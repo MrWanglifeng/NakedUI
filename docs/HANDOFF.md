@@ -3,16 +3,17 @@
 > 这份文档只回答两件事：**下一步做什么、即将实现的部件长什么样**。
 > 能力总览、尾项全表、已完成部件的已知缺陷，见 `docs/OVERVIEW.md`。
 >
-> 基线：2026-12-13，`master`（`2fc0524`，已合并同事的 TreeView 高级档）。接手前先跑一遍第五节的命令，确认基线是绿的。
+> 基线：2026-12-13，`master`（含同事的 TreeView 高级档 `2fc0524` 与本轮的 `PlainTextEdit`）。接手前先跑一遍第五节的命令，确认基线是绿的。
 
 ## 一、当前进度判断
 
 - **Ribbon**：能力面已到 90% 左右。R1–R8 全部收口；R9（平台面）里 UIA provider 已随 TreeView 那批写好（`win32_uia.cpp`），i18n 还没开。加上已明确排除的动画、就地拖拽、特效，剩下的全是集成面：i18n、UIA 回归、布局差量节流、`effects` 消费方。
 - **Dock + 字体引擎**：两块底座已落地（分割树、四步落点、浮窗拖拽、Flyout、JSON 快照；GDI 与自研 TTF 双路径）。
 - **TreeView**：高级档已由同事一次性实现并合入（`2fc0524`），原 23 条缺口（A1–A4 / B1–B10 / C1–C6 / D1–D2 / E1）全部落地，详见第二节。
-- **真正的空白**：`PlainTextEdit`（多行编辑）、取色系、`effects`、i18n。UIA 代码已就位但按用户决定挂起。
+- **`PlainTextEdit`**：已落地（见 §4.2），十万行打开 7 ms，单测 63 条全绿。
+- **真正的空白**：取色系（Popover 化）、`effects`、i18n。UIA 代码已就位但按用户决定挂起。
 
-所以下一步主线换成 **`PlainTextEdit`**，之后是 Popover + 取色系，再往后是 Ribbon 集成面与容器件。
+所以下一步主线换成 **Popover + 取色系**，之后是容器与导航件、Ribbon 集成面。
 
 ## 二、刚合入的 TreeView 高级档（接手要点）
 
@@ -35,13 +36,12 @@
 
 ## 三、后续排队（按价值）
 
-1. **`PlainTextEdit`**（本轮主线）—— 多行编辑是脚注、备注、日志窗的前提。
-2. **Popover + 取色系** —— 属性面板要用，`Menu` 塞不了任意控件。
-3. **容器与导航件** —— `GroupBox` / `Expander` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`。
-4. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。只剩两条要拍板：浮窗是否改"带系统标题栏"、落点预览是否改置顶分层窗；另加一次落点偏移实测。清单见 `OVERVIEW.md` §4.2。
-5. **Ribbon 集成面** —— `effects` 消费方、`setRole` 发信号、批量灌命令入口、`applyLayout` 差量节流。
-6. **UIA 收口** —— provider 已写好（TreeView + Ribbon），差的是回归测试；按用户决定最后处理，和 i18n 一批。
-7. **`effects` 与控件级动画编排** —— 最后做。
+1. **Popover + 取色系**（下一轮主线）—— 属性面板要用，`Menu` 塞不了任意控件。
+2. **容器与导航件** —— `GroupBox` / `Expander` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`。
+3. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。只剩两条要拍板：浮窗是否改"带系统标题栏"、落点预览是否改置顶分层窗；另加一次落点偏移实测。清单见 `OVERVIEW.md` §4.2。
+4. **Ribbon 集成面** —— `effects` 消费方、`setRole` 发信号、批量灌命令入口、`applyLayout` 差量节流。
+5. **UIA 收口** —— provider 已写好（TreeView + Ribbon），差的是回归测试；按用户决定最后处理，和 i18n 一批。
+6. **`effects` 与控件级动画编排** —— 最后做。
 
 ## 四、即将实现的部件：功能需求
 
@@ -51,25 +51,27 @@
 
 非功能要求同样达成：十万节点打开与末尾增删在单测里计时；滚动只处理可见区间；可见区外常驻子控件为 0（一万行滚动用例里工厂实例数恒定为 5）。UIA 是唯一没验收的一项，挂起。
 
-### 4.2 PlainTextEdit
+### 4.2 PlainTextEdit（已完成，留作回归口径）
 
-目标：多行纯文本编辑，够做脚注、备注、日志、简单脚本输入。
+原需求——按行存储 + 只排版可见行、十万行不卡、选区/撤销/剪贴板、IME、导航、软/硬换行、只读/最大长度/Tab/行号栏、三个信号——已全部实现。
 
-必须有的能力：
+**代码分布**：`include/nakedui/widgets/plaintextedit.h`（公共头，约 270 行）；`plaintextedit.cpp`（文档模型、撤销栈、排版与几何、绘制）；`plaintextedit_input.cpp`（鼠标、键盘、输入法、滚轮）。外观复用 `LineEditStyle`（输入框一族共用 token，换主题不用改两处），行号栏底色取 `theme().surfaceAlt`。
 
-- 文本模型：按行存储 + 行长度前缀和，只排版可见行；10 万行不卡。
-- 编辑：插入/删除、选区（拖动 / 双击选词 / 三击选行 / Shift 扩展 / Ctrl+A）、撤销重做、剪切复制粘贴（走系统剪贴板）。
-- 输入法：组字串、候选窗定位、上屏替换（复用 `LineEdit` 的 IME 路径）。
-- 导航：↑↓←→ / Home / End / Ctrl+Home / Ctrl+End / PgUp / PgDn；光标移动自动滚进视口。
-- 换行：软换行（按宽度断行）与硬换行两档，`\n` / `\r\n` 归一。
-- 只读模式、最大长度、Tab 宽度、行号栏（可选）。
-- 信号：`textChanged`、`cursorPositionChanged`、`selectionChanged`。
+**几条实现口径，改之前先看**：
 
-接口草案：`setPlainText` / `plainText` / `insertPlainText` / `appendPlainText` / `setReadOnly` / `setWordWrap` / `setTabWidth` / `setLineNumbersVisible` / `cursorPosition` / `setCursorPosition` / `selectAll` / `selectedText`。
+- 文档是 `vector<string>`，每行一条；`lineStart_` 存行首字节偏移（末尾会多算一个"虚拟换行"，`byteLength()` 因此减 1）；视觉行数在 `rows_` 里按行缓存，`rowPrefix_` 是前缀和，`rowDirtyFrom_` 标记从哪行起作废。
+- 对外位置一律是**全文 UTF-8 字节偏移**；内部是 `(行, 行内字节)`。`setCursorPosition` 落在码点中间会自动退到码点起点。
+- 所有改写只有一个出口 `replaceRange(a, b, text)`；撤销/重做是它的逆操作，只存"删掉的串 + 插入的串"，不存整篇快照。连续打字/连续退格各合并成一条记录，栈封顶 500 条。
+- 软换行宽度取 `areaRect().w`（已扣内边距、行号栏、竖向条）。**竖向条在软换行模式下总是预留 9dp**，避免"有没有滚动条"来回抖；不换行模式按内容高度决定。
+- `visualLineCount()` 在 ≤2000 行时全部量准；超过 2000 行按 1 行/条估值（真量就是排版全篇，正是要避免的），滚到哪儿量到哪儿。这是**已知近似**，不影响命中与绘制。
+- 字面 `\t` 显示时按一格宽画（不展开），Tab 键插入的是软空格——所以列对齐靠 Tab 键，老文本里的硬 Tab 不会对齐。这是有意的简化。
+- 横向滚动范围取"视口里见过的最宽一行"（`widestSeen_`），不去全量量十万行；所以横向滚动条长度会随可见内容变化。
 
-验收：10 万行滚动帧率与 `VirtualList` 同档；IME 组字过程中不丢字符；撤销栈在 1 万次编辑后内存不爆。
+**回归口径**：`plaintext_edit_test`（63 条）覆盖打字/回车/行首退格/跨行删除、撤销重做与合并、500 条封顶、码点边界、点击命中和 `layoutText` 逐点对齐、软换行视觉行数、十万行打开与跳转、`appendPlainText` 一万次（日志场景）、只读、IME 上屏、Tab 缩进、换行归一与信号、行号栏整行选中，以及一帧真录制（`DisplayListCanvas` + `CmdType::Text` 计数）。
 
-### 4.3 Popover + 取色系
+**还没接的**：UIA（`TextPattern`/`ValuePattern` 没做，和 UIA 那一批一起）；RichText/语法着色（明确不做）；`grep`/查找替换（Table 已有 `findNext`，编辑器侧没接）。
+
+### 4.3 Popover + 取色系（下一轮）
 
 `Popover`：非模态浮层，内容可以是任意控件（`Menu` 做不到这点）。`popupAt(owner, anchorRect, content)`、`dismiss()`、点外/Esc 关闭、贴边翻转、层级在 `Menu` 之下、`Toast` 之上。
 
@@ -104,6 +106,7 @@ cd D:\QtProject\NakedUI
 .\build\ut\treeview_test.exe
 .\build\ut\ribbon_test.exe
 .\build\ut\dock_test.exe
+.\build\ut\plaintext_edit_test.exe
 
 # 4. 看一眼示例（gallery 全量巡航；treeview_demo 是树的高级档专项）
 .\build\gallery.exe
