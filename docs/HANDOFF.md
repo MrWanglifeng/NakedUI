@@ -3,7 +3,7 @@
 > 这份文档只回答两件事：**下一步做什么、即将实现的部件长什么样**。
 > 能力总览、尾项全表、已完成部件的已知缺陷，见 `docs/OVERVIEW.md`。
 >
-> 基线：2026-12-13，`master`（含同事的 TreeView 高级档 `2fc0524`、`PlainTextEdit` 与 Popover + 取色系）。接手前先跑一遍第五节的命令，确认基线是绿的。
+> 基线：2026-12-13，`master`（含同事的 TreeView 高级档 `2fc0524`、`PlainTextEdit`、Popover + 取色系与 `GroupBox` / `CardGroupBox`）。接手前先跑一遍第五节的命令，确认基线是绿的。
 
 ## 一、当前进度判断
 
@@ -12,9 +12,10 @@
 - **TreeView**：高级档已由同事一次性实现并合入（`2fc0524`），原 23 条缺口（A1–A4 / B1–B10 / C1–C6 / D1–D2 / E1）全部落地，详见第二节。
 - **`PlainTextEdit`**：已落地（见 §4.2），十万行打开 7 ms，单测 63 条全绿。
 - **`Popover` + 取色系**：已落地（见 §4.3），四件套 + 浮层基座，单测 78 条全绿。
-- **真正的空白**：容器与导航件（`GroupBox` / `Expander` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`）、`effects`、i18n。UIA 代码已就位但按用户决定挂起。
+- **`GroupBox` / `CardGroupBox`**：已落地（见 §4.4），一个控件两种外观（Frame / Card），单测 63 条全绿。
+- **真正的空白**：容器与导航件（`Expander` / `AccordionMenu` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` / `ContentPanel`）、`effects`、i18n。UIA 代码已就位但按用户决定挂起。
 
-所以下一步主线换成 **容器与导航件**，之后是 Ribbon 集成面与 Dock 尾项。
+所以下一步主线换成 **容器与导航件剩下的部分**（从 `Expander` 起步，折叠箭头直接复用分组框标题带），之后是 Ribbon 集成面与 Dock 尾项。
 
 ## 二、刚合入的 TreeView 高级档（接手要点）
 
@@ -37,7 +38,7 @@
 
 ## 三、后续排队（按价值）
 
-1. **容器与导航件**（下一轮主线）—— `GroupBox` / `Expander` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`。
+1. **容器与导航件**（下一轮主线）—— `Expander` / `AccordionMenu` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` / `ContentPanel`。（`GroupBox` / `CardGroupBox` 已完成，见 §4.4。）
 2. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。只剩两条要拍板：浮窗是否改"带系统标题栏"、落点预览是否改置顶分层窗；另加一次落点偏移实测。清单见 `OVERVIEW.md` §4.2。
 3. **Ribbon 集成面** —— `effects` 消费方、`setRole` 发信号、批量灌命令入口、`applyLayout` 差量节流。
 4. **UIA 收口** —— provider 已写好（TreeView + Ribbon），差的是回归测试；按用户决定最后处理，和 i18n 一批。`PlainTextEdit` / 取色系的 UIA 也并进这一批。
@@ -93,13 +94,34 @@
 
 **还没接的**：UIA（取色器没有 `ValuePattern` / `RangeValuePattern`，和 UIA 那批一起）；色板不支持键盘微调（方向键留给宿主）；没有"最近使用颜色"；`ColorPickerPanel` 的预设是固定 16 格，宿主可 `setPresets` 换掉。
 
-### 4.4 Ribbon UIA + i18n
+### 4.4 GroupBox / CardGroupBox（已完成，留作回归口径）
+
+原需求：属性面板与设置页要一个"带标题的内容容器"，且要能顶替 PipeUI 的 `CardGroupBox`。做法是**一个控件两种外观**，不是两个控件：
+
+- `GroupBoxLook::Frame`：只有一圈描边，标题在框内左上、用次级文字色，**底板透明**——它能叠在卡片、侧栏、对话框任何一层上，不会带出自己的色块。
+- `GroupBoxLook::Card`：卡片底（`theme.surface`）+ 顶部标题带（`theme.surfaceAlt`）+ 左侧强调条（`theme.accent`）+ 外框，即原 `CardGroupBox` 的样子。
+- `CardGroupBox` 只是把外观钉死在 `Card` 的子类，`title` / `setTitle` / `isAccentVisible` / `contentPadding` / `contentRect` / `contentRadius` / `addContentWidget` / `contentLayout` 与 PipeUI 原 API 同名同义（`contentLayout()` 返回 NakedUI 的 `Layout*`）。
+
+**几条实现口径，改之前先看**：
+
+- 标题带高度**按字体行高实测**（`measureTextStandalone("Ag")`），不按标题文字量：换长标题不会把带子撑高，带内用 `TextEllipsis` 截断。行高按 `scaleFactor()` 缓存，窗口换屏（缩放变了）自动重算。
+- 内容边距不是自己摆的，而是写进 `layout()->margins()`，让基类的 `setGeometry → layout->apply` 一条路走完。Card 的上边距 = 标题带 + pad/2；Frame = 样式留白 + 行高 + titleGap。`setContentPadding(0)` 是"内容铺满"，标题仍然让开（不要把它理解成"连标题也不要留白"）。
+- 边距变化但尺寸没变时，基类 `setGeometry` 会提前返回、不重跑布局，所以 `GroupBox::setGeometry` 自己在末尾补一次 `relayout()`。删掉这段会出现"换外观后内容区还停在旧位置，动一下窗口才对"。
+- 绘制走 `paintGroupBoxVisual`（`visual.h`）：`shape` 非空时只接管底板，标题仍由库里画；标题带的填充必须 `clipRoundRect` 到卡片轮廓，否则带子会从圆角探出两个直角。
+- 禁用态不另造一套色：标题降到 `textDisabled`、强调条向底板混合，其余照常。
+- `sizeHint()` 额外把标题宽度算进最小宽度（空内容的分组框不该把标题截断），`minimumSizeHint()` 保底 160dp 宽、标题带 + 上下留白高。
+
+**回归口径**：`groupbox_test`（63 条）覆盖两种外观的主题取色、内容边距与 `contentPadding` 覆盖（含 0）、子控件摆放与改尺寸、嵌套（卡片里放 Frame）、`contentRadius = radius - pad`、`sizeHint` / `minimumSizeHint`、`setStyle` 覆盖不被 `notifyStyleChanged` 丢掉、`titleChanged` 只在真变时发、四类绘制冒烟（Frame / Card / 关强调条 / 空标题 / 禁用 / 铺满）。
+
+**还没接的**：`Expander` / `AccordionMenu` 还没做（折叠箭头可以直接复用标题带，别再写一套卡片绘制）；`ContentPanel`（清单底板）还没做；分组框没有可勾选标题（`checkable`）与标题栏按钮槽位。
+
+### 4.5 Ribbon UIA + i18n
 
 UIA：provider 已经写完（`src/platform/win32/win32_uia.cpp`，TreeView 节点与 Ribbon 页签/组/命令都在里面，模式覆盖 `Invoke` / `Toggle` / `ExpandCollapse` / `Selection`）。缺的是回归：`treeview_uia_test` 本机卡在 `ElementFromHandle`，**按用户决定挂起**。收口时先查同进程 MTA 客户端查刚显示窗口这条路径，别急着改 provider 逻辑。
 
 i18n：字符串表（key → 多语言），`tr(key)` 取值，语言切换发一次全局信号，`Ribbon` / `Menu` / `Dialog` / `Toast` 接入；默认语言仍是中文，切换语言不重建控件（只刷文案）。
 
-### 4.5 AboutDialog / FileExplorerDialog
+### 4.6 AboutDialog / FileExplorerDialog
 
 `AboutDialog`：产品名、版本、构建时间、许可、第三方声明（当前为零）、可滚动正文、一个"确定"。
 
@@ -122,6 +144,7 @@ cd D:\QtProject\NakedUI
 .\build\ut\dock_test.exe
 .\build\ut\plaintext_edit_test.exe
 .\build\ut\colorpicker_test.exe
+.\build\ut\groupbox_test.exe
 
 # 4. 看一眼示例（gallery 全量巡航；treeview_demo 是树的高级档专项）
 .\build\gallery.exe
