@@ -13,9 +13,10 @@
 - **`PlainTextEdit`**：已落地（见 §4.2），十万行打开 7 ms，单测 63 条全绿。
 - **`Popover` + 取色系**：已落地（见 §4.3），四件套 + 浮层基座，单测 78 条全绿。
 - **`GroupBox` / `CardGroupBox`**：已落地（见 §4.4），一个控件两种外观（Frame / Card），单测 63 条全绿。
-- **真正的空白**：容器与导航件（`Expander` / `AccordionMenu` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` / `ContentPanel`）、`effects`、i18n。UIA 代码已就位但按用户决定挂起。
+- **`Expander` / `AccordionMenu`**：已落地（见 §4.7），折叠段落 + 互斥手风琴，单测 90 条全绿。
+- **真正的空白**：容器与导航件剩下的（`SegmentedControl` / `BreadcrumbBar` / `StatusBar` / `ContentPanel`）、`effects`、i18n。UIA 代码已就位但按用户决定挂起。
 
-所以下一步主线换成 **容器与导航件剩下的部分**（从 `Expander` 起步，折叠箭头直接复用分组框标题带），之后是 Ribbon 集成面与 Dock 尾项。
+所以下一步主线是 **容器与导航件剩下的部分**（`SegmentedControl` / `BreadcrumbBar` / `StatusBar` / `ContentPanel`），之后是 Ribbon 集成面与 Dock 尾项。
 
 ## 二、刚合入的 TreeView 高级档（接手要点）
 
@@ -38,7 +39,7 @@
 
 ## 三、后续排队（按价值）
 
-1. **容器与导航件**（下一轮主线）—— `Expander` / `AccordionMenu` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` / `ContentPanel`。（`GroupBox` / `CardGroupBox` 已完成，见 §4.4。）
+1. **容器与导航件**（当前主线）—— `SegmentedControl` / `BreadcrumbBar` / `StatusBar` / `ContentPanel`。（`GroupBox` / `CardGroupBox` 见 §4.4，`Expander` / `AccordionMenu` 见 §4.7，均已完成。）
 2. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。只剩两条要拍板：浮窗是否改"带系统标题栏"、落点预览是否改置顶分层窗；另加一次落点偏移实测。清单见 `OVERVIEW.md` §4.2。
 3. **Ribbon 集成面** —— `effects` 消费方、`setRole` 发信号、批量灌命令入口、`applyLayout` 差量节流。
 4. **UIA 收口** —— provider 已写好（TreeView + Ribbon），差的是回归测试；按用户决定最后处理，和 i18n 一批。`PlainTextEdit` / 取色系的 UIA 也并进这一批。
@@ -113,7 +114,26 @@
 
 **回归口径**：`groupbox_test`（63 条）覆盖两种外观的主题取色、内容边距与 `contentPadding` 覆盖（含 0）、子控件摆放与改尺寸、嵌套（卡片里放 Frame）、`contentRadius = radius - pad`、`sizeHint` / `minimumSizeHint`、`setStyle` 覆盖不被 `notifyStyleChanged` 丢掉、`titleChanged` 只在真变时发、四类绘制冒烟（Frame / Card / 关强调条 / 空标题 / 禁用 / 铺满）。
 
-**还没接的**：`Expander` / `AccordionMenu` 还没做（折叠箭头可以直接复用标题带，别再写一套卡片绘制）；`ContentPanel`（清单底板）还没做；分组框没有可勾选标题（`checkable`）与标题栏按钮槽位。
+**还没接的**：`ContentPanel`（清单底板）还没做；分组框没有可勾选标题（`checkable`）与标题栏按钮槽位；标题带右侧没留通用按钮槽（`Expander` 的折叠箭头是直接覆盖 `titleTrailingRoomPx()` 实现的，见 §4.7）。
+
+### 4.7 Expander / AccordionMenu（已完成，留作回归口径）
+
+排队里只要求"折叠段落"，因此取的是 PipeUI `Expander` 的语义、砍掉 `AccordionMenu` 的侧栏那一套（rail 折叠 / 密度三档 / 阴影 / 段内 QAction 按钮都没做）：
+
+- **`Expander` 继承 `GroupBox`**，不重写卡片绘制。构造默认 `Card` 外观；`setLook(Frame)` 就是一行描边 + 标题的折叠条。
+- 新增 API：`isExpanded()/setExpanded/toggleExpanded`、`isChevronVisible/setChevronVisible`、`headerHeightPx()`、`Signal<bool> expandedChanged`。
+- 标题带右侧折叠箭头用 `iconGeometry(IconId::ChevronUp/Down, dp(12), 1.8f)` 画路径（1.8px 描边，太细会糊成实心）；标题宽度自动减去 `titleTrailingRoomPx()`，不会压到箭头。
+- 收起时 `sizeHint()/minimumSizeHint()` 高度 = `collapsedHeightPx()`：Card 是标题带高，Frame 是 `2×contentPad + 行高`；`paintBandHeightPx()` 覆盖成"取控件整高"，所以 Card 收起后整张卡就是标题带、标题垂直居中。
+- 内容隐藏走 `layout()->itemWidget(i)->setVisible(expanded_)`，不动直接 `new` 在控件下的子节点（那是宿主自己的事）。
+- 交互：标题带按下、同一区域松开才切换（拖出去松手 = 取消）；空格 / 回车切换，← 收起、→ 展开；`acceptsFocus()` 恒真。鼠标点击 `setFocusVisible(false)`，键盘焦点在标题带下沿画 `dp(2)` 的 `focusRing` 线（不画整卡焦点环，会和卡片边框打架）。
+- **不做动画**：折叠即时生效，`setExpanded` 里 `updateGeometry()` 让父布局下一帧按新 `sizeHint` 重排；展开时先 `relayout()` 把内容摆回新边距。
+- **`AccordionMenu`**：`std::vector<Expander*>`，`addSection(title)` 返回索引，**首段默认展开、其余默认收起**；`setExpandedSection(index)`（`-1` 全收、越界忽略）、`expandedSection()` 返回最后展开段、`isAutoCollapseSections/setAutoCollapseSections` 默认互斥、`setSectionLook` 整体换外观、`sectionSpacing` 默认 8dp、`Signal<int> expandedSectionChanged`。
+- 段的摆放**不用 Layout**（`Layout::apply` 在 total < avail 且无 stretch 时会把余量平均分给控件，段会被拉高、内容区忽大忽小）：`reflow()` 按每段 `sizeHint().h` 从 y=0 依次 `setGeometry(Rect(0, y, width(), h))`，剩余空间留白；`reflow()` 不调 `updateGeometry()`（否则 `resizeEvent → reflow → 置父脏 → 再布局` 会自激），改由 add/toggle/set 这些真改 `sizeHint` 的入口显式调。
+- `syncing_` 防互斥互收时的信号回环：`onSectionToggled` 在 `syncing_` 里直接返回；`setExpandedSection` 批量设置后只发一次信号。
+
+**回归口径**：`expander_test`（90 条）覆盖默认态与显隐、收起后 `sizeHint` 只剩标题带、子项可见性、点标题带切换 / 点内容区不切换 / 按下拖出取消 / 右键忽略 / 禁用忽略、空格 / 回车 / ← / →、箭头开关与绘制指令数、Frame 收起高度、Accordion 首段展开 / 互斥 / `-1` 全收 / 越界忽略 / 关互斥多开 / 信号次数与值、段位置与宽度、段间距、展开段下方的段下移、`contentPadding(0)` 仍让开标题带。
+
+**还没接的**：水平方向折叠（PipeUI 有 `orientation`）没做；没有折叠动画；`AccordionMenu` 的对齐 PipeUI 侧栏档（rail 折叠、density、阴影、段内命令按钮、段图标）没做——要做等于重开一套侧栏件，别顺手加。
 
 ### 4.5 Ribbon UIA + i18n
 
@@ -145,6 +165,7 @@ cd D:\QtProject\NakedUI
 .\build\ut\plaintext_edit_test.exe
 .\build\ut\colorpicker_test.exe
 .\build\ut\groupbox_test.exe
+.\build\ut\expander_test.exe
 
 # 4. 看一眼示例（gallery 全量巡航；treeview_demo 是树的高级档专项）
 .\build\gallery.exe
