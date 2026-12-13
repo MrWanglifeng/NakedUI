@@ -97,15 +97,15 @@
 - [x] B15 `RibbonAppearance`：`contentRadius` / `contentSideMargin`（-1 跟随样式）、`groupTitleUnderline`（默认关）、`showAllText`（false 时小/中项只画图标，几何不变）、`effects`（仅存值）；`setAppearance` / `setShowAllText` + `appearanceChanged`，默认值 = 现观感
 - [x] B7 页签四档：`RibbonTabStyle{Underline,Tab,Combined,Connected}`，默认 Underline 与旧观感逐像素一致；`setTabStyle` + `tabStyleChanged`。（`separateSurface` / `surfaceInset` 已在 R5 补：默认关，开时 `pageRect` 顶部让出 inset）
 - [x] B6 页签溢出：`tabsOverflow()`、`tabScrollOffset()`、`scrollTabs(n)`、左右箭头 `tabOverflowLeftRect/RightRect`（点击/滚轮翻页签）、`ensureCurrentTabVisible()` 在切页后把当前页签带进视口
-- [ ] C6 `showAllText`
-- [ ] effects 开关（Ribbon 级，与主题取与）
-- [ ] D5 换肤重同步（显式设过的不覆盖）
+- [x] C6 `showAllText`（R3 随 B15 落地，见上）
+- [ ] effects 开关（Ribbon 级，与主题取与）—— 目前只存值（`RibbonAppearance::effects`），未参与绘制，是已知缺口
+- [x] D5 换肤重同步：`notifyStyleChanged` 置 `styleDirty_` 并下发给每一页，显式 `setStyle` 过的保留（`hasStyle_`）
 
 ### R4 · 宿主槽位与 QAT 外部化（v1.64）
 - [x] B11 页签行宿主槽位：`setTabRowLeadingWidget` / `addTabRowWidget` / `removeTabRowWidget` / `setTabRowTrailingWidget` / `setTabRowSearchWidget`（顶掉内置放大镜）/ `setTabRowLeadingGap` / `setTabRowTrailingGap` / `refreshTabRowLayout`；槽位宽算进 `tabLead` / `tabRightReserve`，折叠箭头、翻页箭头的锚点跟着让位
 - [x] B9 `setTabRowHeight` / `setTabRowControlSize`（0 = 自动，走 metrics 覆盖，页签行/折叠箭头/搜索/翻页箭头一起跟着变）
 - [x] B12 QAT 独立部件：`RibbonQuickAccessBar`（add/remove/clear/setChecked/setMaxVisible/「⋯」溢出 + `clicked`/`overflowClicked`），不依赖 RibbonBar，可挂页签行左槽或标题栏
-- [ ] 页签行预留宽度下发给页签条（折叠箭头、翻页按钮整体让位）
+- [x] 页签行预留宽度下发给页签条：`tabRightReserve()` 已把折叠箭头、翻页箭头一起让位
 
 ### R5 · 布局模型与覆盖（v1.65，最大一批）
 - [x] A3 `RibbonLayout` + `applyLayout` + 文本读写（`layoutToText/layoutFromText`）；JSON 读写留到 R6 前补（`json.h`）
@@ -130,7 +130,7 @@
 - [x] 布局对隐藏的响应：`groupWidthPx` 与列构造跳过 `Item::hidden`，宽度与定位循环跳过不可见组
 - [x] 序列化：文本行加 `  group id=… title=… visible=… items="key:vis:size|…"`；JSON 的 `groups` 从字符串数组升成对象数组（解析仍兼容旧字符串条目）
 - [x] 对话框接草稿：组行/项行都有勾选框，`hiddenGroups_` / `hiddenItems_`（键为 `页|组`、`页|项key`），点「应用」才落盘；尺寸档暂不进对话框（留给 C5 的 Auto 三档一起做）
-- [ ] `resetGroup` / `resetItem`（单组/单项回默认）——等 C5 尺寸档定稿一起补
+- [x] `resetGroup` / `resetItem`（单组/单项回默认，R7 已补）
 
 ### R7 · 项层细节（v1.67）
 - [x] C1 组图标：`setGroupIcon/groupIcon`；折叠组名按钮里画在组名上方（高度不够自动让位）
@@ -150,7 +150,7 @@ R7 质量基线：`build\ut\ribbon_test.exe` 新增 `[27]` 30 条断言，整体
 > 动画部分（D1 折叠动画、D2 切页过渡、D3 折叠态页签预览、B8 页签 hover/选中滑动）
 > 已由用户明确判定"暂不做"，从任务列表移出；下面是 R8 剩下的非动画项。
 
-- [ ] D4 `PipeRibbonForm`（标题栏 + QAT + 搜索 + Ribbon + workspace 的整壳，两种摆放）
+- [x] D4 `PipeRibbonForm`（标题栏 + QAT + 搜索 + Ribbon + workspace 的整壳，两种摆放）—— 见 `include/nakedui/widgets/ribbonform.h`，标题带与页签行已一体化为一条 chrome
 - [x] B7 续：`RibbonCustomizeView` 换成宽版两栏（720×430，卡片 760dp）：左列命令清单、右列页→组→项结构树，两列各自滚动并各带滑块；改动只落草稿，`应用` 无差异时置灰；左下角「恢复默认布局」走 `defaultLayoutModel()`（新增访问器）只改草稿
 - [x] B7 续·结构树换控件：右列不再自绘，改用新控件 `TreeView`（`include/nakedui/widgets/treeview.h`）——勾选=显示、祖先隐藏时子项置灰；勾选回写草稿只刷新灰显，不重建树（重建会丢当前选中）；视图自己不抢焦点，方向键/空格转给树，回车仍交给对话框的默认按钮
 
