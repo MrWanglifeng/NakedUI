@@ -2168,6 +2168,51 @@ void buildUi(Window* win) {
 
     rootLayout->addWidget(noteCard);
 
+    // ---- 取色：ColorButton 点开浮层取色器（色板 / 色相 / 透明度 / 数值 / 预设） ----
+    auto* colorCard = new Panel(root);
+    colorCard->setBackground(theme().surface);
+    colorCard->setBorderColor(theme().border);
+    auto* colorLayout = new Layout(Layout::Vertical, Margins(20, 14, 20, 14), 8);
+    colorCard->setLayout(std::unique_ptr<Layout>(colorLayout));
+
+    auto* colorHeader = new Widget(colorCard);
+    auto* colorHeaderLayout = new Layout(Layout::Horizontal, Margins(0), 8);
+    colorHeader->setLayout(std::unique_ptr<Layout>(colorHeaderLayout));
+    auto* colorTitle = makeLabel("取色 · ColorButton / ColorPickerPopup", 11, theme().textPrimary, colorHeader);
+    colorTitle->setBold(true);
+    colorHeaderLayout->addWidget(colorTitle);
+    colorHeaderLayout->addStretch(1);
+    auto* colorHint = makeLabel("点色块弹出浮层；点外部或 Esc 关闭", 9, theme().textDisabled, colorHeader);
+    colorHeaderLayout->addWidget(colorHint);
+    colorLayout->addWidget(colorHeader);
+
+    auto* colorRow = new Widget(colorCard);
+    auto* colorRowLayout = new Layout(Layout::Horizontal, Margins(0), 12);
+    colorRow->setLayout(std::unique_ptr<Layout>(colorRowLayout));
+
+    auto* colorState = makeLabel("", 9, theme().textDisabled, colorRow);
+
+    auto addColorButton = [&](const char* name, Color initial) {
+        auto* btn = new ColorButton(colorRow);
+        btn->setColor(initial);
+        btn->setToolTip(std::string(name) + "：点开取色器");
+        colorRowLayout->addWidget(btn);
+        btn->colorChanged.connect([colorState, name](const Color& c) {
+            colorState->setText(std::string(name) + " = " + formatHexColor(c, c.a < 255) + "（A " +
+                                std::to_string(c.a) + "）");
+        });
+        return btn;
+    };
+    addColorButton("线色", Color::fromHex(0x2FC18C));
+    addColorButton("填充", Color::rgba(0x4C, 0x8D, 0xFF, 0xB4));
+    addColorButton("标注", Color::fromHex(0xE8A33D));
+
+    colorRowLayout->addWidget(colorState, 1);
+    colorLayout->addWidget(colorRow);
+    colorState->setText("线色 / 填充 / 标注：点开取色器试试（填充那条带透明度）");
+
+    rootLayout->addWidget(colorCard);
+
     // ---- 页脚 ----
     auto* footerRow = new Widget(root);
     footerRow->setLayout(std::unique_ptr<Layout>(new Layout(Layout::Horizontal, Margins(0), 8)));

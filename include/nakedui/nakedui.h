@@ -38,6 +38,7 @@
 
 #include "widgets/button.h"
 #include "widgets/checkbox.h"
+#include "widgets/colorpicker.h"
 #include "widgets/combobox.h"
 #include "widgets/dialog.h"
 #include "widgets/filterpanel.h"
@@ -47,6 +48,7 @@
 #include "widgets/menu.h"
 #include "widgets/panel.h"
 #include "widgets/plaintextedit.h"
+#include "widgets/popover.h"
 #include "widgets/progressbar.h"
 #include "widgets/ribbon.h"
 #include "widgets/ribbonform.h"
