@@ -3,11 +3,11 @@
 > 这份文档只回答两件事：**下一步做什么、即将实现的部件长什么样**。
 > 能力总览、尾项全表、已完成部件的已知缺陷，见 `docs/OVERVIEW.md`。
 >
-> 基线：2026-12-13，`master`（`7e48f88`）。接手前先跑一遍第五节的四条命令，确认基线是绿的。
+> 基线：2026-12-13，`master`（`7115804`）。接手前先跑一遍第五节的四条命令，确认基线是绿的。
 
 ## 一、当前进度判断
 
-- **Ribbon**：能力面已到 90% 左右，R1–R9 全部收口（除已明确排除的动画、就地拖拽、i18n、特效）。剩下的是集成面：UIA、i18n、布局差量节流、`effects` 消费方。
+- **Ribbon**：能力面已到 90% 左右。R1–R8 全部收口；R9（平台面：UIA、i18n）当时就定为"可后置"，至今未开。加上已明确排除的动画、就地拖拽、特效，剩下的全是集成面：UIA、i18n、布局差量节流、`effects` 消费方。
 - **Dock + 字体引擎**：两块底座已落地（分割树、四步落点、浮窗拖拽、Flyout、JSON 快照；GDI 与自研 TTF 双路径）。
 - **TreeView**：第一版已落地（模型/视图分离、多列、三态勾选、固定行高虚拟化），但离"高级功能全面覆盖"还差一批。
 - **真正的空白**：`PlainTextEdit`（多行编辑）、取色系、`effects`、UIA、i18n。
@@ -88,7 +88,7 @@ void removeCellWidget(int id, int col);
 1. **TreeView 高级能力**（本轮）。
 2. **`PlainTextEdit`** —— 多行编辑是脚注、备注、日志窗的前提。
 3. **Ribbon 集成面** —— UIA provider、i18n、`effects` 消费方、`setRole` 发信号、批量入口。
-4. **Dock 尾项** —— 清单在 `OVERVIEW.md` §4.2，先做第 1–4 条（待拍板）与第 7–8 条（tooltip、Esc）。
+4. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。只剩两条要拍板：浮窗是否改"带系统标题栏"、落点预览是否改置顶分层窗；另加一次落点偏移实测。清单见 `OVERVIEW.md` §4.2。
 5. **Popover + 取色系** —— 属性面板要用。
 6. **容器与导航件** —— `GroupBox` / `Expander` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`。
 7. **`effects` 与控件级动画编排** —— 最后做。
@@ -170,7 +170,7 @@ cd D:\QtProject\NakedUI
 ## 六、不能碰的
 
 - **PipeUI 源码**（`D:\QtProject\PipeUI`）只读，改一行都要先申请授权。
-- **其他模块的文件**：动 `ribbon` / `dialog` / `dock*` / `window` / `platform` / 字体之前，先说明"改哪个文件、为什么非改不可、影响哪些调用方"，拿到授权再动。本轮允许改的只有：`treeview.h/.cpp`、`tree_model.h/.cpp`、`vector_tree_model.h`、`tests/treeview_test.cpp`、`docs/*`、`CMakeLists.txt` 的新增行。
+- **其他模块的文件**：动 `ribbon` / `dialog` / `dock*` / `window` / `platform` / 字体之前，先说明"改哪个文件、为什么非改不可、影响哪些调用方"，拿到授权再动。上一轮 Ribbon / Dialog 的授权范围（`ribbon.h/.cpp`、`ribbonform.h/.cpp`、`dialog.h/.cpp`、`nakedui.h`、`tests/ribbon_test.cpp`、`examples/gallery/main.cpp`）已用完并提交，**新开工要重新申请**。TreeView 主线当前可改：`treeview.h/.cpp`、`tree_model.h/.cpp`、`vector_tree_model.h`、`tests/treeview_test.cpp`、`docs/*`、`CMakeLists.txt` 的新增行。
 - 不把平台概念漏进内核（`include/nakedui`、`src/core|raster|text` 不许出现 `windows.h`）。
 - 不改"已拍板不做"的项：QML、运行时样式表、属性名动画、每帧重算样式、嵌入 Qt。动画 / i18n / 特效按第三节的排期走，不要顺手提前做。
 - 改 `TreeModel` 只加带默认实现的虚函数，不加纯虚函数，避免所有外部模型被迫重编。

@@ -4,16 +4,16 @@
 > 本文是唯一的总览文档，回答三件事：**已具备什么能力 / 还欠什么 / 已完成的部件有哪些已知缺陷**。
 > 下一步做什么、每个部件的功能规格，见 `docs/HANDOFF.md`。
 >
-> 基线：2026-12-13，`master` 分支（提交 `7e48f88`）。
+> 基线：2026-12-13，`master` 分支（提交 `7115804`）。
 
 ## 一、规模与形态
 
 | 项 | 数值 |
 |---|---|
 | 自有代码 | 约 4.57 万行 / 160 个文件（`src` + `include`） |
-| 字体子模块 `nkfont` | 约 1.0 万行 / 48 个文件（自研 TTF/TTC 解析，唯一真源） |
+| 字体子模块 `nkfont` | 约 1.53 万行 / 69 个文件（自研 TTF/TTC 解析，唯一真源） |
 | 控件 | 32 个公共头（含 6 个 Dock 部件） |
-| 测试 | 30 套单测 + 1 个渲染演示 `bench` + 1 个 `gallery` 示例 |
+| 测试 | 30 套单测 + 渲染基线 `bench` + 两个示例（`gallery`、`dock_demo`） |
 | 依赖 | **零第三方**：JSON、SVG、PNG 解码、字体解析、排序算法全部自研 |
 | 产物 | 全静态 exe，`exe + assets\` 拷走即跑，无运行时 DLL |
 
@@ -50,7 +50,7 @@
 | 浮层 | 菜单级联、Tooltip、Toast、Esc/点外关闭、贴边翻转定位 |
 | 滚动 | `ScrollView`（视口裁剪 + 子控件剔除）、`ScrollArea`、`VirtualList`（池化 + 变高前缀和）；滚动条三态策略 × 两档位置、静止 4dp / 显形 9dp、宽判定带 |
 | 窗口 | 无边框窗口、自绘标题栏（五段布局 + 插槽）、窗口按钮、缩放边、跨 DPI、1px 描边 |
-| 资源 | SVG 路径解析（91 图标 / 266 轮廓）、PNG 解码、位图、九宫格 |
+| 资源 | SVG 路径解析（91 个字形 / 266 条路径，供 51 个 `IconId` 取用）、PNG 解码、位图、九宫格 |
 | 支撑设施 | `nui::Timer`（对象化定时器，一次性/周期、析构自停）、`json.h`、`sort.h`（8 种排序 + 比较器）、`anim.h`/`easing.h` |
 
 ### 3.2 控件（32 个）
@@ -64,7 +64,7 @@
 - **RibbonForm**：标题带与页签行同高、底色同取、底边线透明，视觉上一条连续 chrome；工作区槽位；QAT 可在标题栏 / 页签行两侧切换。
 - **TreeView**：`TreeModel` 抽象 + `VectorTreeModel` 内置实现，视图只认模型；多列（0 宽度吃剩余）；三态勾选（聚合策略在 Model）；固定行高 + 摊平式虚拟化；基本键盘导航；`cellClicked/cellDoubleClicked/currentChanged/activated/nodeDoubleClicked/expandedChanged/checkChanged`。
 - **Dialog**：卡片式布局，`OverlayPolicy::Modal`，`setCardWidth` / `setCardMaxHeight` / `setBodyMinHeight` / `setBodyScrollable` / `buttonAt` / `setButtonEnabled` / `cardSize`。
-- **Dock**：分割树、四步落点（容器四边条 + 区域十字 + 页签插入光标）、页签拖拽浮出与拖回、Flyout 四边自动隐藏、JSON v2 快照、真中央块、Toast 抬到模态之上、跨窗口（主窗 ↔ 浮窗）拖拽。
+- **Dock**：分割树、四步落点（容器四边条 + 区域十字 + 页签插入光标）、页签拖拽浮出与拖回、整组浮出（拖标题带 / 拖页签组）、浮窗停回原位（记父分割器路径 + 索引 + 比例）、跟手窗透明度（拖动 0.88 / 收进自动隐藏边 0.66）、拖拽中抑制 tooltip、Esc 取消、Flyout 四边自动隐藏、页签溢出改滚动键、JSON v2 快照、命名视角（perspective）、真中央块、Toast 抬到模态之上、F6 区域轮换与 Ctrl+Tab 面板轮换、跨窗口（主窗 ↔ 浮窗）拖拽。
 - **字体**：双路径可切换——GDI `GetGlyphOutlineW` 与自研 `TtfFontEngine`（`nkfont`：GPOS、CFF、可变字体、彩色字形、子集化、回退链），默认走自研路径。
 
 ## 四、尾项清单
@@ -82,19 +82,27 @@
 | R-7 | gallery 未接 `RibbonForm` | 示例仍用裸 `RibbonBar`，整壳没有可视回归 |
 | — | 动画、就地拖拽 | 已明确排除，不再列 |
 
-### 4.2 Dock 待办（记录于第六轮审查，最新提交已修页签拖放与图标对齐，其余需复核）
+### 4.2 Dock 待办（2026-12-13 复核）
 
-1. 浮窗窗口风格是否改成"带系统标题栏"（Win11 圆角/阴影/双击最大化）——待拍板。
-2. 跟手窗透明度（PipeUI 约 0.85，当前不透明）——待拍板。
-3. 落点预览是否改成置顶分层窗——待拍板。
-4. `clearLayout` 是否保留中央区、`focusNextDock` 遍历顺序、`aboutToClose` 命名——待拍板。
-5. 标题带整体拖动（整组浮出）未做，现在拖标题带是搬整扇主窗。
-6. 浮窗落点偏移（`dp()` 与物理像素混用）需重测。
-7. 拖拽中仍会弹 tooltip，建议拖拽期间 `setToolTip("")`。
-8. Esc 取消拖拽的键盘接线未接。
-9. 跨窗口拖拽只覆盖"主窗 ↔ 浮窗"。
-10. `layers` 场景 `--verify` 有 9939px 的 ±1~2 通道差（图层/平面两条路径的舍入差，非回归项）。
-11. `clearLayout` / `collectWidgets` 只有声明。
+**已解决、不再列为尾项**（旧审查记录里挂着的，代码里已经做了）：
+
+- 跟手窗透明度：`dockmanager.cpp:1299` 拖动时 0.88、收进自动隐藏边 0.66。
+- Esc 取消拖拽：16ms 轮询里检 `VK_ESCAPE`，按 `dragOriginArea_/dragOriginIndex_` 放回。
+- 浮窗原位：`FloatOrigin` 记父分割器路径 + 索引 + 比例，`resolveOrigin` 恢复。
+- 整组浮动：`floatGroup` / `beginAreaDrag`，浮窗只剩一页时拖页签可移动现有窗口。
+- 拖拽中 tooltip：`if (moving_) setToolTip({})`，不再跟出小气泡。
+- 键盘：F6 区域轮换、Ctrl+Tab / Ctrl+Shift+Tab 面板轮换，`setKeyboardNavigationEnabled` 可关。
+- 页签 tooltip、页签溢出改滚动键（对齐 `PipeTabBar`）。
+- `clearLayout` 已实现；`collectWidgets` 已不存在（旧"空声明"一条作废）。
+- 新增能力：命名视角 `addPerspective/restorePerspective/savePerspectives`。
+
+**仍然开放的**：
+
+1. 浮窗仍是自绘无边框（`setFrameless(true)`），是否改成"带系统标题栏"（Win11 圆角/阴影/双击最大化）——待拍板。
+2. 落点预览在主窗里绘制，是否改成置顶分层窗（让浮窗与箭头同时可见）——待拍板。
+3. 落点偏移（`dp()` 与物理像素混用）需要真机重测一次。
+4. 跨窗口拖拽只认"主窗 ↔ 浮窗"，第三个不相干窗口不认（PipeUI 也不认，可以留）。
+5. `layers` 场景 `--verify` 有 9939px 的 ±1~2 通道差（图层/平面两条路径的舍入差，非回归项）。
 
 ### 4.3 库级缺口
 
@@ -117,13 +125,14 @@
 
 ### 4.4 Table 债务
 
-- 框选拖出视口不自动滚动（夹到首/末可见行）。
-- 查找 `findNext` 仍是 O(行数)（104 万行 36–43 ms）；缺列索引/位图倒排（低基数列可压到 1 ms 级）。
+- 框选拖出视口不自动滚动（夹到首/末可见行；全库无 `autoScroll` 一类的拖拽滚屏）。
+- 查找 `findNext` 仍是逐行比串、O(行数)（104 万行 36–43 ms）；缺列索引/位图倒排（低基数列可压到 1 ms 级）。
 - 自动行高在超 `autoRowHeightLimit`（默认 5000）行时是"量到才准"。
-- `replaceAll` 当 `column >= cols` 时退化成全列扫描（不影响正确性，多干一倍活）。
-- 编辑只支持 `LineEdit`，无编辑器工厂。
-- 自动列宽只量可见 200 行，分布不均时可能偏窄。
+- 编辑只支持 `LineEdit`（表里只有一个 `editor_` 实例），无编辑器工厂。
+- 自动列宽只量可见 200 行（`kAutoFitRows = 200`），分布不均时可能偏窄。
 - 布局动画未接（tween 已有）。
+
+关于 `replaceAll`：代码已写成 `if (column >= 0 && column < cols && c != column) continue;`，**越界列号等同"不限定列"是显式守卫、不是缺陷**，旧清单里那条可以划掉。
 
 ### 4.5 窗口与系统集成
 
@@ -146,11 +155,19 @@
 | TreeView | 只有单选；无列头/编辑/内嵌控件 | 多选、排序、行内编辑都要另写 |
 | TreeView | 固定行高 | 两行文字/换行项放不下 |
 | TableView | 框选拖出视口不滚动 | 只能选到可见范围 |
-| TableView | `replaceAll` 列号越界退化为全列 | 性能问题，非正确性问题 |
-| Window | 无 Snap Layouts、无真投影 | 与 Win11 原生观感有差距 |
-| 文字 | 深底浅字偏灰（gamma 未定档） | 观感问题 |
-| 文字 | 竖排仍靠逐字堆 | `drawTextRotated` 已落地，尚未接进 `Label`/`LineEdit` |
+| Window | 无 Snap Layouts | `WM_NCHITTEST` 一律报 `HTCLIENT`，是 v1.14 窗口按钮迁客户区后的**已知取舍**，注释里写明了 |
+| Window | 菜单/浮层无真投影 | `Menu::shadowExtent()` 返回 0（"控件矩形即脏区"，不越界绘制），是设计取舍 |
+| 文字 | gamma 校正默认关闭 | 已实现（`EngineOptions::gammaCorrectBlend`，rasterizer 有 gamma 表），默认 `false`；深底浅字是否默认开启待定 |
+| 文字 | 竖排尚未接进控件 | `Canvas::drawTextRotated` 已有且测试通过，但全库没有控件调用它；`Label` 不支持竖排 |
 | gallery | "项目"/"设置"按钮留着点击计数器 | 调试残留，可删 |
+
+复核记录（2026-12-13，逐条对着代码与单测查过）：
+
+- 30 套单测全绿（`fails=0` / `FAIL 0`），`--verify` 仍是 `0 px differ`。
+- 旧清单里 Dock 的 7 条（透明度、Esc、浮窗原位、整组浮动、拖拽 tooltip、键盘轮换、页签溢出）已在代码里实现，本次从尾项清单移除，改列在 §4.2 的"已解决"里。
+- `replaceAll` 的"列号越界"是显式守卫，从缺陷表移除。
+- gamma 校正早已实现（默认关闭），旧说法"未定档"不准确，已改写。
+- 唯一发现的文档层问题：`include/nakedui/canvas.h:109` 的注释还指向已删除的 `docs/DEVELOPMENT.md §3`，等授权后改成 `docs/OVERVIEW.md` 第二节。
 
 ## 六、质量基线（每次改动都要跑）
 
@@ -170,17 +187,17 @@ cd D:\QtProject\NakedUI
 
 | 路径 | 内容 |
 |---|---|
-| `include/nakedui/` | 公共头：几何、颜色、画布、信号、主题、控件 |
+| `include/nakedui/` | 公共头：几何、颜色、画布、信号、主题、`timer.h`（header-only 定时器）、控件 |
 | `include/nakedui/widgets/` | 32 个控件头 |
-| `src/core/` | 控件树、布局、样式、事件、浮层、timer、json、sort |
+| `src/core/` | 控件树、布局、样式、事件、浮层、json、sort |
 | `src/raster/` | 光栅器、Surface、tile 调度、图层缓存 |
 | `src/text/` | 排版、字形缓存、TTF 引擎适配、双向/竖排 |
-| `src/widgets/` | 控件实现（`ribbon.cpp` 约 6,000 行是最大单体） |
+| `src/widgets/` | 控件实现（`ribbon.cpp` 8,900 行是最大单体，其次 `tableview.cpp` 2,093、`dockmanager.cpp` 1,962） |
 | `src/platform/win32/` | 窗口过程、消息循环、DPI、DWM、上屏 |
 | `nkfont/` | 自研 TTF/TTC 解析子模块 |
 | `tests/` | 30 套单测 |
 | `bench/` | 渲染演示与像素基线 |
-| `examples/` | gallery 示例 |
+| `examples/` | `gallery`（全控件巡航）、`dock_demo`（Dock 专项） |
 | `assets/` | 图标、字体、图片资源 |
 
 ## 八、硬约定（破一条就会出连锁问题）
