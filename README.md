@@ -148,8 +148,8 @@ src/widgets/         全部控件（ribbon / dock / tableview / toolbar ...）
 src/platform/win32/  Win32 平台层：窗口、上屏、字体轮廓、输入法
 src/backend/         字体目录扫描等后端
 nkfont/   自研 TTF 字体子模块（只依赖标准库）
-examples/            gallery（控件画廊）、dock_demo（停靠系统）
-tests/               30 套单测
+examples/            gallery（控件画廊）、dock_demo（停靠系统）、treeview_demo（树高级档）
+tests/               32 套单测
 bench/               内核基准
 docs/                两份文档：项目总览 + 交接
 ```
@@ -161,7 +161,7 @@ docs/                两份文档：项目总览 + 交接
 
 ## 状态与路线
 
-内核、控件树、样式体系、无边框窗口、Ribbon、Dock、TreeView、字体引擎都已打通，32 个控件可用。当前主线是把 `TreeView` 补到高级档（列头 / 多选 / 行内编辑 / 内嵌控件 / 惰性加载），随后是 `PlainTextEdit` 与取色系。欠账与优先级见 `docs/OVERVIEW.md`。
+内核、控件树、样式体系、无边框窗口、Ribbon、Dock、TreeView、字体引擎都已打通，32 个控件可用。`TreeView` 已补到高级档（惰性加载、过滤/排序代理、多选、列头、行内编辑、内嵌控件、拖拽换序、可变行高、状态持久化），下一步主线是 `PlainTextEdit` 与取色系；UIA 已写好 provider，回归测试暂时挂起。欠账与优先级见 `docs/OVERVIEW.md`。
 
 ## 平台
 

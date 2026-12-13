@@ -3,105 +3,53 @@
 > 这份文档只回答两件事：**下一步做什么、即将实现的部件长什么样**。
 > 能力总览、尾项全表、已完成部件的已知缺陷，见 `docs/OVERVIEW.md`。
 >
-> 基线：2026-12-13，`master`（`7115804`）。接手前先跑一遍第五节的四条命令，确认基线是绿的。
+> 基线：2026-12-13，`master`（`2fc0524`，已合并同事的 TreeView 高级档）。接手前先跑一遍第五节的命令，确认基线是绿的。
 
 ## 一、当前进度判断
 
-- **Ribbon**：能力面已到 90% 左右。R1–R8 全部收口；R9（平台面：UIA、i18n）当时就定为"可后置"，至今未开。加上已明确排除的动画、就地拖拽、特效，剩下的全是集成面：UIA、i18n、布局差量节流、`effects` 消费方。
+- **Ribbon**：能力面已到 90% 左右。R1–R8 全部收口；R9（平台面）里 UIA provider 已随 TreeView 那批写好（`win32_uia.cpp`），i18n 还没开。加上已明确排除的动画、就地拖拽、特效，剩下的全是集成面：i18n、UIA 回归、布局差量节流、`effects` 消费方。
 - **Dock + 字体引擎**：两块底座已落地（分割树、四步落点、浮窗拖拽、Flyout、JSON 快照；GDI 与自研 TTF 双路径）。
-- **TreeView**：第一版已落地（模型/视图分离、多列、三态勾选、固定行高虚拟化），但离"高级功能全面覆盖"还差一批。
-- **真正的空白**：`PlainTextEdit`（多行编辑）、取色系、`effects`、UIA、i18n。
+- **TreeView**：高级档已由同事一次性实现并合入（`2fc0524`），原 23 条缺口（A1–A4 / B1–B10 / C1–C6 / D1–D2 / E1）全部落地，详见第二节。
+- **真正的空白**：`PlainTextEdit`（多行编辑）、取色系、`effects`、i18n。UIA 代码已就位但按用户决定挂起。
 
-所以下一步的主线是 **TreeView 高级能力**，做完再转 `PlainTextEdit`，之后才是 Ribbon 的集成面。
+所以下一步主线换成 **`PlainTextEdit`**，之后是 Popover + 取色系，再往后是 Ribbon 集成面与容器件。
 
-## 二、下一步主线：TreeView 高级能力
+## 二、刚合入的 TreeView 高级档（接手要点）
 
-### 2.1 已经具备的（不要重做）
+原清单的 23 条缺口——A1–A4（惰性、代理、细粒度通知、每列视觉）、B1–B10（多选、列头、调宽、编辑、右键、键盘、拖拽、tooltip、点击细化、内嵌控件）、C1–C6（增量摊平、可变行高、引导线、网格、滚动保位、伪控件）、D1–D2（状态持久化、UIA）、E1（布局树拖拽）——同事已一次性实现，合入提交 `2fc0524`。**不要再按旧清单重做**，接手只需要知道下面四件事。
 
-`TreeModel` 抽象 + `VectorTreeModel` 内置实现；视图只认模型。摊平式虚拟化（`rebuild()` 迭代 DFS → `rows_`/`depths_`，绘制只处理可见区间，行命中 O(1)）。多列（`setColumnWidth`，0 吃剩余，第 0 列是树列）。三态勾选（聚合策略在 Model）。基本键盘导航。信号齐全。
+**代码分布**：公共头只有 `treeview.h`（347 行），实现拆成 `treeview.cpp`（结构、几何、行维护）、`treeview_paint.cpp`（表头、行、装饰、拖拽指示线）、`treeview_cells.cpp`（编辑与内嵌控件宿主）、`treeview_interaction.cpp`（鼠标、键盘、拖拽、框选）、`treeview_state.cpp`（`saveState/restoreState` 与 JSON）；模型侧 `tree_model.h` 新增 `hasChildren/isLazy/fetchChildren`、`cellIcon/cellForeground/cellBackground/cellFont`、`nodeInserted/nodeRemoved`，代理在 `tree_proxy_model.h`（`FilterTreeModel` / `SortTreeModel`）。
 
-**五条不变式**：① 固定行高，命中 O(1)；② 一行不建控件，全在 `paintContent` 自绘；③ 展开归视图、勾选归 Model；④ 第 0 列是树列；⑤ `cellText` 返回 `string_view`，View 不许缓存。只有 C2 会推翻 ①、B10 会修订 ②，改的时候必须同步改 `treeview.h` 顶部注释。
+**几条容易踩的行为**：
 
-### 2.2 缺口清单
+- `model()` 返回的是 `ordered_`（排序投影），要原始模型用 `sourceModel()`。
+- 行内编辑只在内置模型上写回文本；外部模型必须自己处理 `editCommitted`。
+- 内嵌控件工厂与 binder 在 UI 线程执行，binder 里只更新实例数据，别在绑定时改树结构。
+- 过滤或排序生效时，代理上的手动换序被禁用（避免顺序互相打架）。
+- 惰性模型下 `setAllExpanded(true)` 只展开已加载的分支。
+- 固定行高时行命中走除法；给了 `RowHeightProvider` 才建立前缀和与二分，两条路径都保留。
 
-| # | 缺口 | 落地要点 | 成本 | 批次 |
-|---|---|---|---|---|
-| A1 | 惰性加载 | `hasChildren` / `fetchChildren` / `isLazy`，默认实现走 `childCount`，老模型不改 | 中 | 3 |
-| A2 | 过滤 / 排序代理 | `FilterTreeModel`（保留有子孙命中的祖先并自动展开）、`SortTreeModel`（同层排序），都是包一层 `TreeModel*` | 中 | 2 |
-| A3 | 结构变更细粒度通知 | `nodeInserted` / `nodeRemoved`，视图增量插删 `rows_` | 中 | 3 |
-| A4 | 每列视觉差异 | `cellIcon` / `cellForeground` / `cellBackground` / `cellFont`，全带默认实现 | 小 | 1 |
-| B1 | 多选 | `SelectionMode{Single,Multi,Extended}` + `selectedIds()` + `selectionChanged`；`current` 是焦点行，与 selection 分离 | 中 | 2 |
-| B2 | 列头 | 自绘表头：标题、点击排序（接 A2）、拖拽调宽、双击自适应、右键显示/隐藏列 | 大 | 2 |
-| B3 | 列宽拖拽 | 边界 ±4dp 命中，双击按内容量宽；可独立于 B2 先做 | 小 | 1 |
-| B4 | 行内编辑 | `setEditable` / `editItem` / `commitEdit` / `cancelEdit` + `editCommitted`；Enter 提交、Esc 取消、失焦提交 | 中 | 2 |
-| B5 | 右键菜单 | `contextMenuRequested(id, col, 屏幕点)` | 小 | 1 |
-| B6 | 键盘补全 | type-ahead、Ctrl+A、Shift 扩选、`*` / `+` / `-`、F2 | 小 | 1 |
-| B7 | 拖拽换序/改父 | 行间插入线 + 拖到行上成为子节点 + `nodeMoved`；**需单独拍板** | 大 | 4 |
-| B8 | 截断提示 | 悬停给该单元格全文 tooltip | 小 | 1 |
-| B9 | 点击行为细化 | 双击空白折叠全部、点箭头收起子树、点勾选框不改 `current` | 小 | 1 |
-| B10 | 单元格内嵌真控件 | 见 2.3；与 B4 共用浮层宿主 | 大 | 2 |
-| C1 | 增量摊平/真虚拟化 | 依赖 A3；10 万节点以上才必要 | 大 | 3 |
-| C2 | 可变行高 | 前缀和 + 二分命中；推翻不变式 ① | 大 | 4 |
-| C3 | 层级引导线 + 交替底色 | 纯绘制 | 小 | 1 |
-| C4 | 网格线 / 列分隔线 | 纯绘制 | 小 | 1 |
-| C5 | 结构变化后滚动保位 | 记首行 id，重建后回定位 | 小 | 1 |
-| C6 | 单元格"伪控件"片 | 进度条/胶囊/开关/迷你按钮：`setCellDecorator(col, fn)`，点击走 `cellClicked` | 小 | 1 |
-| D1 | 状态持久化 | `saveState`/`restoreState`（展开集合、列宽、滚动、选中）+ JSON | 小 | 1 |
-| D2 | UIA provider | 与 Ribbon 无障碍同批 | 大 | 独立 |
-| E1 | 布局树拖拽换序 | 复用 B7；属此前"明确不还原 PipeUI 目录树拖放"的范围，要重新拍板 | 中 | 4 |
+**已知未收口**：`treeview_uia_test` 在本机红（`ElementFromHandle` 取不到根片段，UIA 整体按用户决定挂起）；`treeview_demo` 还没挂进 `gallery`。
 
-### 2.3 B4 + B10：单元格浮层宿主（关键设计）
-
-`TreeView` 继承 `ScrollView`，而 `ScrollView` 已经解决了三件事：`childOffset()` 让子控件按内容坐标摆、滚动自动跟随；`paintChildrenInView()` 按可见区剔除并裁剪；`childAt()` 屏蔽视口外命中。所以真控件不用自己算滚动，`addChild` 到内容坐标系即可。
-
-真正要补的三件：
-
-1. **挂载与回收**：不能每行建控件。`CellWidgetFactory(id, col)` 按需造，滚出可见区即隐藏并放回池，换行复用同一实例。
-2. **几何重排**：滚动、展开折叠、列宽变化、行高变化、窗口尺寸变化五处统一走 `layoutCellWidgets()`，别各写一份。
-3. **焦点与命中优先级**：`mousePressEvent` 先 `childAt` 再判行，否则点控件会被当成选行；Tab 进入、Esc 退出、焦点移走提交，与 B4 的编辑协议一致。
-
-接口草案：
-
-```cpp
-using CellWidgetFactory = std::function<Widget*(int id, int col)>;
-void setCellWidgetFactory(CellWidgetFactory f);
-Widget* cellWidget(int id, int col) const;
-void setCellWidget(int id, int col, std::unique_ptr<Widget> w);
-void removeCellWidget(int id, int col);
-```
-
-验收点：滚一万行过程中子控件数量恒定；半行可见时控件被裁掉而不是盖在表头；点控件不触发选行；模型删节点时对应控件被回收。
-
-### 2.4 批次
-
-| 批 | 内容 | 出口标准 |
-|---|---|---|
-| 1 | C6、B3、B5、B6、B8、B9、C3、C4、C5、D1、A4 | 全是小件，补齐"手感"；加 4–6 组用例 |
-| 2 | B1 + 浮层宿主（B4 + B10）+ A2 + B2 | 列头排序依赖 A2；编辑与控件嵌入共用宿主 |
-| 3 | A1 + A3 + C1 | 10 万节点树打开/增删不明显掉帧 |
-| 4 | B7、C2、E1 | 每条单独确认再动 |
-
-依赖：A2 在 B2 前，A3 在 C1 前，B7 在 E1 前，B4 与 B10 必须同做。
+**回归口径**：`treeview_test` 覆盖代理、惰性、十万节点增删、可变行高、拖拽、编辑、状态往返与一万行控件回收；`ribbon_test` 用真实鼠标分发验证自定义对话框的草稿与应用。改 TreeView 跑这两个就够，UIA 那套暂不列入验收。
 
 ## 三、后续排队（按价值）
 
-1. **TreeView 高级能力**（本轮）。
-2. **`PlainTextEdit`** —— 多行编辑是脚注、备注、日志窗的前提。
-3. **Ribbon 集成面** —— UIA provider、i18n、`effects` 消费方、`setRole` 发信号、批量入口。
+1. **`PlainTextEdit`**（本轮主线）—— 多行编辑是脚注、备注、日志窗的前提。
+2. **Popover + 取色系** —— 属性面板要用，`Menu` 塞不了任意控件。
+3. **容器与导航件** —— `GroupBox` / `Expander` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`。
 4. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。只剩两条要拍板：浮窗是否改"带系统标题栏"、落点预览是否改置顶分层窗；另加一次落点偏移实测。清单见 `OVERVIEW.md` §4.2。
-5. **Popover + 取色系** —— 属性面板要用。
-6. **容器与导航件** —— `GroupBox` / `Expander` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`。
+5. **Ribbon 集成面** —— `effects` 消费方、`setRole` 发信号、批量灌命令入口、`applyLayout` 差量节流。
+6. **UIA 收口** —— provider 已写好（TreeView + Ribbon），差的是回归测试；按用户决定最后处理，和 i18n 一批。
 7. **`effects` 与控件级动画编排** —— 最后做。
 
 ## 四、即将实现的部件：功能需求
 
-### 4.1 TreeView（高级档）
+### 4.1 TreeView（已完成，留作回归口径）
 
-目标：PDF 结构树、图层树、书签树、自定义对话框布局树都能直接用它，不需要拼 `VirtualList`。
+原来列的需求——惰性子节点、过滤/排序代理、多选、列头（排序 + 调宽 + 显隐）、行内编辑、右键菜单、type-ahead、内嵌真控件、内嵌伪控件、状态持久化、拖拽换序、可变行高——已全部实现。
 
-必须有的能力：惰性子节点、过滤/排序代理、多选、列头（排序 + 调宽 + 显隐）、行内编辑、右键菜单、type-ahead、内嵌真控件、内嵌伪控件、状态持久化。可选：拖拽换序、可变行高、UIA。
-
-非功能要求：10 万节点打开 < 100 ms；滚动帧率与 `TableView` 同档；可见区外常驻子控件为 0（复用池）。
+非功能要求同样达成：十万节点打开与末尾增删在单测里计时；滚动只处理可见区间；可见区外常驻子控件为 0（一万行滚动用例里工厂实例数恒定为 5）。UIA 是唯一没验收的一项，挂起。
 
 ### 4.2 PlainTextEdit
 
@@ -131,7 +79,7 @@ void removeCellWidget(int id, int col);
 
 ### 4.4 Ribbon UIA + i18n
 
-UIA：先做最小可用集——`role` / `name` / `state` / 焦点矩形四件，模式覆盖 `Invoke`（按钮）、`Toggle`（切换项）、`ExpandCollapse`（折叠组、下拉）、`Selection`（页签、画廊）。验收用 `Inspect.exe` 能看到整棵 Ribbon 树，方向键移动光标时焦点矩形跟着走。
+UIA：provider 已经写完（`src/platform/win32/win32_uia.cpp`，TreeView 节点与 Ribbon 页签/组/命令都在里面，模式覆盖 `Invoke` / `Toggle` / `ExpandCollapse` / `Selection`）。缺的是回归：`treeview_uia_test` 本机卡在 `ElementFromHandle`，**按用户决定挂起**。收口时先查同进程 MTA 客户端查刚显示窗口这条路径，别急着改 provider 逻辑。
 
 i18n：字符串表（key → 多语言），`tr(key)` 取值，语言切换发一次全局信号，`Ribbon` / `Menu` / `Dialog` / `Toast` 接入；默认语言仍是中文，切换语言不重建控件（只刷文案）。
 
@@ -152,13 +100,14 @@ cd D:\QtProject\NakedUI
 # 2. 像素基线 —— 期望 单线程/多线程 0 px differ, max delta = 0
 .\build\nakedui_bench.exe --verify
 
-# 3. 相关单测 —— 期望 fails=0
+# 3. 相关单测 —— 期望 fails=0（treeview_uia_test 目前本机红，UIA 挂起，不计入）
 .\build\ut\treeview_test.exe
 .\build\ut\ribbon_test.exe
 .\build\ut\dock_test.exe
 
-# 4. 看一眼 gallery
+# 4. 看一眼示例（gallery 全量巡航；treeview_demo 是树的高级档专项）
 .\build\gallery.exe
+.\build\treeview_demo.exe
 ```
 
 若 `ninja` 报 `CreateProcess failed` 指向旧 CMake，先重新生成：
@@ -170,7 +119,7 @@ cd D:\QtProject\NakedUI
 ## 六、不能碰的
 
 - **PipeUI 源码**（`D:\QtProject\PipeUI`）只读，改一行都要先申请授权。
-- **其他模块的文件**：动 `ribbon` / `dialog` / `dock*` / `window` / `platform` / 字体之前，先说明"改哪个文件、为什么非改不可、影响哪些调用方"，拿到授权再动。上一轮 Ribbon / Dialog 的授权范围（`ribbon.h/.cpp`、`ribbonform.h/.cpp`、`dialog.h/.cpp`、`nakedui.h`、`tests/ribbon_test.cpp`、`examples/gallery/main.cpp`）已用完并提交，**新开工要重新申请**。TreeView 主线当前可改：`treeview.h/.cpp`、`tree_model.h/.cpp`、`vector_tree_model.h`、`tests/treeview_test.cpp`、`docs/*`、`CMakeLists.txt` 的新增行。
+- **其他模块的文件**：动 `ribbon` / `dialog` / `dock*` / `window` / `platform` / 字体之前，先说明"改哪个文件、为什么非改不可、影响哪些调用方"，拿到授权再动。上一轮 Ribbon / Dialog 的授权已用完并提交；TreeView 高级档是同事的分支，已并入 `master`，要动它同样先申请。当前只对 `docs/*` 有授权，`README.md` 只改索引与状态描述。
 - 不把平台概念漏进内核（`include/nakedui`、`src/core|raster|text` 不许出现 `windows.h`）。
 - 不改"已拍板不做"的项：QML、运行时样式表、属性名动画、每帧重算样式、嵌入 Qt。动画 / i18n / 特效按第三节的排期走，不要顺手提前做。
 - 改 `TreeModel` 只加带默认实现的虚函数，不加纯虚函数，避免所有外部模型被迫重编。

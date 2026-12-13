@@ -10,10 +10,10 @@
 
 | 项 | 数值 |
 |---|---|
-| 自有代码 | 约 4.57 万行 / 160 个文件（`src` + `include`） |
+| 自有代码 | 约 4.86 万行 / 168 个文件（`src` + `include`） |
 | 字体子模块 `nkfont` | 约 1.53 万行 / 69 个文件（自研 TTF/TTC 解析，唯一真源） |
 | 控件 | 32 个公共头（含 6 个 Dock 部件） |
-| 测试 | 30 套单测 + 渲染基线 `bench` + 两个示例（`gallery`、`dock_demo`） |
+| 测试 | 32 套单测 + 渲染基线 `bench` + 三个示例（`gallery`、`dock_demo`、`treeview_demo`） |
 | 依赖 | **零第三方**：JSON、SVG、PNG 解码、字体解析、排序算法全部自研 |
 | 产物 | 全静态 exe，`exe + assets\` 拷走即跑，无运行时 DLL |
 
@@ -60,9 +60,9 @@
 关键部件的档位：
 
 - **TableView**：纯虚拟化（固定行高 O(1) / 自动行高前缀和二分）、表头三件套（文字/排序箭头/筛选漏斗）、三态排序、`ResizeMode` 四态 + `stretchLastSection`、单元格编辑、自动换行、查找替换、列级对齐、`FilterTableModel` 值索引与级联、框选。104 万行现算 Model 单帧 0.015–0.023 ms。
-- **Ribbon**：页签四档样式、拖拽换序、右键菜单、溢出翻页、双击折叠；密度三档、组标题开关、两种溢出策略、折叠组真面板；`RibbonCommandRegistry`（category / kind / shortcut / keyTip / roles）+ 四路加权搜索 + NFKC 归一 + 命令面板（真 `LineEdit`）；KeyTip（Alt 150ms 延迟、前缀收窄、中文输入）；项级键盘光标导航；`RibbonQuickAccessBar` + 共享 `RibbonQuickAccessModel`；`RibbonLayout` 覆盖模型（文本/JSON 双向、`applyLayout`、版本迁移、`reset*`）；自定义模式视觉层与自定义对话框（树 + 复选框 + 组/项差量 + 新建页/新建组）；画廊绑表。
+- **Ribbon**：页签四档样式、拖拽换序、右键菜单、溢出翻页、双击折叠；密度三档、组标题开关、两种溢出策略、折叠组真面板；`RibbonCommandRegistry`（category / kind / shortcut / keyTip / roles）+ 四路加权搜索 + NFKC 归一 + 命令面板（真 `LineEdit`）；KeyTip（Alt 150ms 延迟、前缀收窄、中文输入）；项级键盘光标导航；`RibbonQuickAccessBar` + 共享 `RibbonQuickAccessModel`；`RibbonLayout` 覆盖模型（文本/JSON 双向、`applyLayout`、版本迁移、`reset*`）；自定义模式视觉层与自定义对话框（树 + 复选框 + 组/项差量 + 新建页/新建组 + 布局树拖拽换序）；画廊绑表；UIA provider（页签 / 组 / 命令，与 TreeView 共用一套）。
 - **RibbonForm**：标题带与页签行同高、底色同取、底边线透明，视觉上一条连续 chrome；工作区槽位；QAT 可在标题栏 / 页签行两侧切换。
-- **TreeView**：`TreeModel` 抽象 + `VectorTreeModel` 内置实现，视图只认模型；多列（0 宽度吃剩余）；三态勾选（聚合策略在 Model）；固定行高 + 摊平式虚拟化；基本键盘导航；`cellClicked/cellDoubleClicked/currentChanged/activated/nodeDoubleClicked/expandedChanged/checkChanged`。
+- **TreeView**：`TreeModel` 抽象 + `VectorTreeModel` 内置实现，视图只认模型，中间叠一层 `SortTreeModel` 做排序投影；`tree_proxy_model.h` 提供 `FilterTreeModel` / `SortTreeModel` 代理（保留命中路径、同层稳定排序、id 原样透传）。惰性加载（`hasChildren` / `isLazy` / `fetchChildren`，默认实现走 `childCount`，老模型不改）；细粒度结构通知（`nodeInserted` / `nodeRemoved`）只替换受影响的可见行，不再整表重建；多列 + 表头（标题、点击排序、拖拽调宽、双击量宽、右键显隐列）；单/多/扩展三档选择（Ctrl 点选、Shift 连选、Ctrl+A、Alt 框选）；三态勾选（聚合在 Model）；行内编辑（Enter 提交 / Esc 取消 / 失焦提交）；单元格内嵌真控件（工厂 + 复用池 + binder，可见区外实例归零）与伪控件装饰器 `setCellDecorator`；拖拽换序与改父（`setDropValidator`、`nodeMoved`）；固定行高按除法、可变行高走前缀和 + 二分；type-ahead、`*` / `+` / `-`、F2；右键菜单、截断 tooltip、层级引导线、交替底色、网格线；`saveState` / `restoreState` 含 JSON 往返；另带 Win32 UI Automation provider（与 Ribbon 共用 `win32_uia.cpp`）。
 - **Dialog**：卡片式布局，`OverlayPolicy::Modal`，`setCardWidth` / `setCardMaxHeight` / `setBodyMinHeight` / `setBodyScrollable` / `buttonAt` / `setButtonEnabled` / `cardSize`。
 - **Dock**：分割树、四步落点（容器四边条 + 区域十字 + 页签插入光标）、页签拖拽浮出与拖回、整组浮出（拖标题带 / 拖页签组）、浮窗停回原位（记父分割器路径 + 索引 + 比例）、跟手窗透明度（拖动 0.88 / 收进自动隐藏边 0.66）、拖拽中抑制 tooltip、Esc 取消、Flyout 四边自动隐藏、页签溢出改滚动键、JSON v2 快照、命名视角（perspective）、真中央块、Toast 抬到模态之上、F6 区域轮换与 Ctrl+Tab 面板轮换、跨窗口（主窗 ↔ 浮窗）拖拽。
 - **字体**：双路径可切换——GDI `GetGlyphOutlineW` 与自研 `TtfFontEngine`（`nkfont`：GPOS、CFF、可变字体、彩色字形、子集化、回退链），默认走自研路径。
@@ -73,7 +73,7 @@
 
 | # | 项 | 说明 |
 |---|---|---|
-| R-1 | 无障碍 UIA | 全库 0 条 `IAccessible`。先做 `role` / `name` / `state` / 焦点矩形四件，与库级 UIA 同一批 |
+| R-1 | 无障碍 UIA | provider 已落地（`win32_uia.cpp`，`role` / `name` / `state` / 焦点矩形 / `Invoke` / `Toggle` / `ExpandCollapse` / `Selection` 都在），Ribbon 页签、组、命令可被 `Inspect.exe` 查到；差的是回归：`treeview_uia_test` 本机红。**按用户决定挂起，最后处理** |
 | R-2 | i18n | 文案硬编码，`ribbon.cpp` 约 196 处中文字面量；无字符串表、无 `tr()`、无语言切换信号 |
 | R-3 | `effects` 开关 | `ribbon.h:573` 只有声明，全库无消费方，设了不生效 |
 | R-4 | `setRole` 不发信号 | 改角色后需手动 `refreshCommands()` |
@@ -121,7 +121,7 @@
 
 模块层的整块缺口：`effects`（Glow/WidgetEffects 等，0 实现）、控件级动画编排（`WidgetAnimator` 一类，只有 tween 内核）、多色/分层图标、绘图基元复用层（虚线圆角框、箭头、对勾已有重复实现）、`AutoIconColor` / `BadgeUtils` / `BlurUtils`、`ThemeEditor`、资源打包初始化。
 
-平台与工程层：Android 后端、UIA provider、i18n、光标形状表（I 型/手型）、`TableDelegate` 抽象。
+平台与工程层：Android 后端、i18n、光标形状表（I 型/手型）、`TableDelegate` 抽象。UIA provider 已写完（TreeView + Ribbon），差回归测试，按挂起处理。
 
 ### 4.4 Table 债务
 
@@ -140,6 +140,14 @@
 - 菜单没有真投影（"控件矩形即脏区"与外扩绘制冲突）。
 - 焦点链（Tab 顺序）是简单顺序，无循环与无障碍语义。
 
+### 4.6 TreeView 剩余
+
+主线（原 A1–A4、B1–B10、C1–C6、D1–D2、E1 共 23 条）已全部落地，只剩三条收尾：
+
+1. UIA 集成测试（`treeview_uia_test`）——按用户决定**挂起，最后再处理**。
+2. `setAllExpanded` 在惰性模型下只展开已加载分支（见缺陷表）。
+3. `treeview_demo` 还没挂进 `gallery`，日常回归只能单独跑这个例子。
+
 ## 五、已完成部件的已知缺陷
 
 | 部件 | 现象 | 影响 / 规避 |
@@ -151,9 +159,8 @@
 | Ribbon | 标题带与页签行只是"视觉一体化" | 窗口按钮不在页签行里；彻底合并要改栏高与 `NCHITTEST` 模型 |
 | Ribbon | 页签行搜索是文字按钮 | `Button` 没有图标 API，只能用文字 |
 | Ribbon | 文案硬编码 | 无法切换语言（约 196 处） |
-| TreeView | 结构变化整表 `rebuild()` | O(n)，大树上增删一个节点会卡 |
-| TreeView | 只有单选；无列头/编辑/内嵌控件 | 多选、排序、行内编辑都要另写 |
-| TreeView | 固定行高 | 两行文字/换行项放不下 |
+| TreeView | UIA 集成测试本机不过 | `treeview_uia_test` 第一条断言（`ElementFromHandle` 取根片段）失败，后续断言未执行；外部 UIA 客户端访问 `gallery` 正常，判断是测试场景的时序/同进程 COM 问题，**按挂起处理，最后再收** |
+| TreeView | `setAllExpanded` 只展开已加载分支 | 惰性模型下要逐层 `fetchChildren`，一次性全展开拿不到未加载的子孙 |
 | TableView | 框选拖出视口不滚动 | 只能选到可见范围 |
 | Window | 无 Snap Layouts | `WM_NCHITTEST` 一律报 `HTCLIENT`，是 v1.14 窗口按钮迁客户区后的**已知取舍**，注释里写明了 |
 | Window | 菜单/浮层无真投影 | `Menu::shadowExtent()` 返回 0（"控件矩形即脏区"，不越界绘制），是设计取舍 |
@@ -163,7 +170,8 @@
 
 复核记录（2026-12-13，逐条对着代码与单测查过）：
 
-- 30 套单测全绿（`fails=0` / `FAIL 0`），`--verify` 仍是 `0 px differ`。
+- 合并前的基线：30 套单测全绿（`fails=0` / `FAIL 0`），`--verify` 仍是 `0 px differ`。
+- 合并 TreeView 高级档后重跑：32 套里 31 套绿，只有 `treeview_uia_test` 红，已按挂起项登记。
 - 旧清单里 Dock 的 7 条（透明度、Esc、浮窗原位、整组浮动、拖拽 tooltip、键盘轮换、页签溢出）已在代码里实现，本次从尾项清单移除，改列在 §4.2 的"已解决"里。
 - `replaceAll` 的"列号越界"是显式守卫，从缺陷表移除。
 - gamma 校正早已实现（默认关闭），旧说法"未定档"不准确，已改写。
@@ -175,10 +183,11 @@
 cd D:\QtProject\NakedUI
 & "D:\CppToolchain\Ninja_V1.13.2\ninja.exe" -C build      # 零告警：-Wall -Wextra
 .\build\nakedui_bench.exe --verify                        # 期望 0 / 8294400 px differ, max delta = 0
-.\build\ut\ribbon_test.exe                                # 30 套单测，全部 fails=0
+.\build\ut\ribbon_test.exe                                # 32 套单测，除 treeview_uia_test 外全部 fails=0
 ```
 
-- 单测清单（30 套）：`layout` `json` `scroll` `table_model` `table_view` `tabwidget` `progressbar` `switch` `spinbox` `splitter` `toolbar` `ribbon` `treeview` `dock` `lineedit`，以及字体与文本 13 套（`font_*` `text_*` `bidi_text` `vertical_text` `variable_axis` `color_glyph` `subpixel`）。
+- 单测清单（32 套）：`layout` `json` `undo` `scroll` `table_model` `table_view` `tabwidget` `progressbar` `switch` `spinbox` `splitter` `toolbar` `ribbon` `treeview` `treeview_uia` `dock` `lineedit`，以及字体与文本 14 套（`font_*` `text_*` `bidi_text` `vertical_text` `variable_axis` `color_glyph` `subpixel`）。
+- `treeview_uia_test` 当前在本机红（`ElementFromHandle` 取不到根片段），**不计入验收**，UIA 整体挂到最后处理；其余 31 套必须全绿。
 - `--verify` 里 `pixel diff vs flat : 9939 / 8294400 (max delta 2)` 是图层/平面两条路径的已知舍入差，**不是验收项**；只看 `单线程/多线程 0 px differ`。
 - 视觉类改动必须截图比对，且要声明 DPI 感知、等 ≥1s、放大 8–12 倍看细节、用 `GetPixel` 读具体 RGB——只看放大图会被抗锯齿骗过去。
 - 悬停类测试必须"移过去 → 移开 2–3px → 再移回"，光标原地不动不会产生 `WM_MOUSEMOVE`。
@@ -189,13 +198,13 @@ cd D:\QtProject\NakedUI
 |---|---|
 | `include/nakedui/` | 公共头：几何、颜色、画布、信号、主题、`timer.h`（header-only 定时器）、控件 |
 | `include/nakedui/widgets/` | 32 个控件头 |
-| `src/core/` | 控件树、布局、样式、事件、浮层、json、sort |
+| `src/core/` | 控件树、布局、样式、事件、浮层、`tree_model` / `tree_proxy_model`、json、sort |
 | `src/raster/` | 光栅器、Surface、tile 调度、图层缓存 |
 | `src/text/` | 排版、字形缓存、TTF 引擎适配、双向/竖排 |
-| `src/widgets/` | 控件实现（`ribbon.cpp` 8,900 行是最大单体，其次 `tableview.cpp` 2,093、`dockmanager.cpp` 1,962） |
-| `src/platform/win32/` | 窗口过程、消息循环、DPI、DWM、上屏 |
+| `src/widgets/` | 控件实现（`ribbon.cpp` 8,979 行最大；`tableview.cpp` 2,093、`dockmanager.cpp` 1,962；TreeView 拆成 `treeview.cpp` + `treeview_paint/cells/interaction/state.cpp`） |
+| `src/platform/win32/` | 窗口过程、消息循环、DPI、DWM、上屏、`win32_uia.cpp`（UI Automation provider） |
 | `nkfont/` | 自研 TTF/TTC 解析子模块 |
-| `tests/` | 30 套单测 |
+| `tests/` | 32 套单测 |
 | `bench/` | 渲染演示与像素基线 |
 | `examples/` | `gallery`（全控件巡航）、`dock_demo`（Dock 专项） |
 | `assets/` | 图标、字体、图片资源 |
