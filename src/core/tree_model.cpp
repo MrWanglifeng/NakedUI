@@ -13,7 +13,8 @@ int VectorTreeModel::addNode(int parentId, std::string text) {
 }
 
 int VectorTreeModel::insertNode(int parentId, int index, std::string text) {
-    if (parentId != 0 && !contains(parentId)) return 0;   // 父不存在：不留孤儿
+    Node* parent = find(parentId);
+    if (parentId != 0 && !parent) return 0;
 
     Node n;
     n.id = nextId_++;
@@ -22,45 +23,65 @@ int VectorTreeModel::insertNode(int parentId, int index, std::string text) {
     n.cells[0] = std::move(text);
 
     const int id = n.id;
-    std::vector<int>& siblings = parentId == 0 ? roots_ : nodes_[parentId].children;
-    nodes_.emplace(id, std::move(n));
-    if (index < 0 || index >= static_cast<int>(siblings.size())) {
-        siblings.push_back(id);
-    } else {
+    auto& siblings = parent ? parent->children : roots_;
+    if (index < 0 || index > static_cast<int>(siblings.size())) index = static_cast<int>(siblings.size());
+    const auto node = nodes_.emplace(id, std::move(n)).first;
+    try {
         siblings.insert(siblings.begin() + index, id);
+    } catch (...) {
+        nodes_.erase(node);
+        throw;
     }
 
-    changed.emit();
+    nodeInserted.emit(parentId, index);
     return id;
 }
 
 bool VectorTreeModel::removeNode(int id) {
-    if (!contains(id)) return false;
-    // 先收集整棵子树，再从父的 children 里摘，最后统一删（避免遍历时失效）
-    std::vector<int> stack{id};
-    std::vector<int> doomed;
-    while (!stack.empty()) {
-        const int cur = stack.back();
-        stack.pop_back();
-        doomed.push_back(cur);
-        auto it = nodes_.find(cur);
-        if (it == nodes_.end()) continue;
-        for (int c : it->second.children) stack.push_back(c);
+    const Node* node = find(id);
+    if (!node) return false;
+    const int parentId = node->parent;
+    const int index = indexOf(id);
+    auto& siblings = parentId == 0 ? roots_ : find(parentId)->children;
+    // 收集完再修改数据。移除子树只需要从外部同级列表摘掉根。
+    std::vector<int> doomed{id};
+    for (size_t i = 0; i < doomed.size(); ++i) {
+        const auto& children = find(doomed[i])->children;
+        doomed.insert(doomed.end(), children.begin(), children.end());
     }
+    siblings.erase(siblings.begin() + index);
     for (int d : doomed) {
-        auto it = nodes_.find(d);
-        if (it == nodes_.end()) continue;
-        if (it->second.parent == 0) {
-            roots_.erase(std::remove(roots_.begin(), roots_.end(), d), roots_.end());
-        } else {
-            auto pit = nodes_.find(it->second.parent);
-            if (pit != nodes_.end()) {
-                std::vector<int>& sib = pit->second.children;
-                sib.erase(std::remove(sib.begin(), sib.end(), d), sib.end());
-            }
-        }
-        nodes_.erase(it);
+        auto style = styles_.lower_bound({d, 0});
+        while (style != styles_.end() && style->first.first == d) style = styles_.erase(style);
+        nodes_.erase(d);
     }
+    nodeRemoved.emit(parentId, index);
+    return true;
+}
+
+bool VectorTreeModel::canMoveNode(int id, int parentId, int index) const {
+    const Node* node = find(id);
+    const Node* parent = find(parentId);
+    if (!node || (parentId != 0 && !parent)) return false;
+    const bool sameParent = node->parent == parentId;
+    const int count = childCount(parentId) - (sameParent ? 1 : 0);
+    if (index < 0 || index > count || (sameParent && index == indexOf(id))) return false;
+    for (; parent; parent = find(parent->parent)) {
+        if (parent->id == id) return false;
+    }
+    return true;
+}
+
+bool VectorTreeModel::moveNode(int id, int parentId, int index) {
+    if (!canMoveNode(id, parentId, index)) return false;
+    Node* node = find(id);
+    const int oldIndex = indexOf(id);
+    auto& from = node->parent == 0 ? roots_ : find(node->parent)->children;
+    auto& to = parentId == 0 ? roots_ : find(parentId)->children;
+    if (&from != &to) to.reserve(to.size() + 1);
+    from.erase(from.begin() + oldIndex);
+    to.insert(to.begin() + index, id);
+    node->parent = parentId;
     changed.emit();
     return true;
 }
@@ -69,7 +90,7 @@ void VectorTreeModel::clear() {
     const bool wasEmpty = nodes_.empty() && roots_.empty();
     nodes_.clear();
     roots_.clear();
-    nextId_ = 1;
+    styles_.clear();
     if (!wasEmpty) changed.emit();
 }
 
@@ -139,6 +160,41 @@ int VectorTreeModel::columnAlign(int col) const {
 IconId VectorTreeModel::nodeIcon(int id) const {
     const Node* n = find(id);
     return n ? n->icon : IconId::None;
+}
+
+const VectorTreeModel::CellStyle* VectorTreeModel::cellStyle(int id, int col) const {
+    const auto it = styles_.find({id, col});
+    return it == styles_.end() ? nullptr : &it->second;
+}
+
+IconId VectorTreeModel::cellIcon(int id, int col) const {
+    const auto* style = cellStyle(id, col);
+    return style && style->icon ? *style->icon : TreeModel::cellIcon(id, col);
+}
+
+std::optional<Color> VectorTreeModel::cellForeground(int id, int col) const {
+    const auto* style = cellStyle(id, col);
+    return style ? style->foreground : std::nullopt;
+}
+
+std::optional<Color> VectorTreeModel::cellBackground(int id, int col) const {
+    const auto* style = cellStyle(id, col);
+    return style ? style->background : std::nullopt;
+}
+
+std::optional<FontSpec> VectorTreeModel::cellFont(int id, int col) const {
+    const auto* style = cellStyle(id, col);
+    return style ? style->font : std::nullopt;
+}
+
+void VectorTreeModel::setCellStyle(int id, int col, CellStyle style) {
+    if (!contains(id) || col < 0) return;
+    if (style.icon || style.foreground || style.background || style.font) {
+        styles_.insert_or_assign({id, col}, std::move(style));
+    } else {
+        styles_.erase({id, col});
+    }
+    nodeChanged.emit(id);
 }
 
 bool VectorTreeModel::nodeDim(int id) const {

@@ -16,6 +16,7 @@
 #include "icon.h"
 #include "signal.h"
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -23,7 +24,7 @@ namespace nui {
 
 class TreeModel {
 public:
-    virtual ~TreeModel() = default;
+    virtual ~TreeModel() { destroying.emit(); }
 
     TreeModel(const TreeModel&) = delete;
     TreeModel& operator=(const TreeModel&) = delete;
@@ -34,6 +35,18 @@ public:
     virtual int childAt(int parentId, int index) const = 0;
     virtual int parentOf(int id) const = 0;
     virtual int indexOf(int id) const = 0;   // 在父节点里的下标；-1 = 这棵树里没有
+    virtual bool contains(int id) const { return id != 0 && indexOf(id) >= 0; }
+    // 代理可暂时隐藏节点。视图用此接口区分隐藏与真正删除。
+    virtual bool retainsId(int id) const { return contains(id); }
+    virtual bool hasChildren(int id) const { return isLazy(id) || childCount(id) > 0; }
+    virtual bool isLazy(int) const { return false; }
+    // 只在用户展开时调用。数据可同步或稍后发布，发布后发结构通知。
+    virtual void fetchChildren(int) {}
+    virtual bool wantsExpanded(int) const { return false; }
+
+    // index 是摘下被移动节点后，目标同级列表中的插入位置。
+    virtual bool canMoveNode(int, int, int) const { return false; }
+    virtual bool moveNode(int, int, int) { return false; }
 
     // ---- 每行的内容 ----
     virtual int columnCount() const { return 1; }
@@ -53,6 +66,10 @@ public:
         (void)id;
         return IconId::None;
     }
+    virtual IconId cellIcon(int id, int col) const { return col == 0 ? nodeIcon(id) : IconId::None; }
+    virtual std::optional<Color> cellForeground(int, int) const { return {}; }
+    virtual std::optional<Color> cellBackground(int, int) const { return {}; }
+    virtual std::optional<FontSpec> cellFont(int, int) const { return {}; }
     // 次要项：文字画成禁用色，勾选 / 选中状态都不动
     virtual bool nodeDim(int id) const {
         (void)id;
@@ -80,9 +97,14 @@ public:
     }
 
     // ---- 通知 ----
-    Signal<> changed;              // 结构变了（增删 / 换序 / 列数变了）：View 重建摊平表
+    Signal<> changed;              // 批量变化 / 换序 / 列数变了：View 重建摊平表
+    // 二者在改完数据后发出。插入用新下标，移除用旧下标，整棵子树算一次。
+    // 一次结构变化发细粒度通知或 changed。
+    Signal<int, int> nodeInserted;
+    Signal<int, int> nodeRemoved;
     Signal<int> nodeChanged;       // 单个节点变了（文字 / 图标 / 灰显 / 勾选）：只脏一行
     Signal<int, bool> checkChanged;   // (id, 现在是否全选)；三态下的半选也走 nodeChanged
+    Signal<> destroying;          // 仅摘除引用，此时禁止访问派生模型的数据
 
 protected:
     TreeModel() = default;

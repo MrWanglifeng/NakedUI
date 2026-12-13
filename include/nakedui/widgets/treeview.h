@@ -1,159 +1,347 @@
-// NakedUI - 树视图
-//
-// 与 TableView 的分工不是"能不能复用"，而是数据形状不同：
-//   TableView —— 二维数据（行 × 列），行是扁平的，靠列对齐
-//   TreeView  —— 层级数据（父 → 子），一行一个节点，靠缩进表达深度
-//
-// 这一版起和 TableView 一样把数据拆出去：TreeView 只认 TreeModel（见 tree_model.h），
-// 结构 / 文字 / 勾选都在 Model 里；视图只管摊平、几何、绘制与交互。
-// 想临时搭一棵树又不想写 Model，用内置的 VectorTreeModel（默认就有一个）。
-//
-// 固定的几条（别重新论证）：
-//   1. 固定行高：第 i 行的位置 = i * rowH，可见区间与命中都是 O(1)
-//   2. 一行不建控件：展开箭头、勾选框、图标、各列文字全在 paintContent 里画
-//   3. 展开状态归视图（同一模型可以两棵树，一棵全展一棵全收），勾选归 Model
-//   4. 第 0 列是树列（缩进 / 箭头 / 勾选 / 图标），其余列只画文字；宽度 0 = 吃剩余
+// NakedUI - 树视图。模型负责结构、单元格内容与勾选，展开和选择归视图。
+// 第 0 列绘制树结构，宽度为 0 的列分配剩余空间。
+// 默认固定行高，按除法定位；启用可变行高后用前缀和与二分。
+// 单元格默认自绘，编辑器和可见区内的真控件共用坐标、裁剪和命中宿主。
 #pragma once
 
-#include "../tree_model.h"
+#include "../json.h"
+#include "../tree_proxy_model.h"
 #include "../vector_tree_model.h"
 #include "scrollview.h"
 
+#include <chrono>
+#include <map>
 #include <memory>
-#include <string>
-#include <vector>
+#include <set>
+#include <unordered_set>
+#include <utility>
 
 namespace nui {
 
-class VectorTreeModel;
+class LineEdit;
 
 class TreeView : public ScrollView {
 public:
     enum class CheckMode { None, Checkbox, TriState };
     enum class CheckState { Unchecked, Checked, Partial };
+    enum class SelectionMode { Single, Multi, Extended };
+    using CellDecorator = std::function<void(Canvas&, const Rect&, int id)>;
+    using CellWidgetFactory = std::function<Widget*(int id, int col)>;
+    // 返回 true 表示实例可复用，并已重绑到新数据。
+    using CellWidgetBinder = std::function<bool(Widget&, int id, int col)>;
+    using RowHeightProvider = std::function<int(int id)>;   // 逻辑像素，<= 0 用默认高度
+    using DropValidator = std::function<bool(int id, int parentId, int index)>;
 
     explicit TreeView(Widget* parent = nullptr);
+    ~TreeView() override;
 
-    // ---- 数据 ----
-    // 传 nullptr 回到内置 VectorTreeModel（内容清空）。外部模型的生命周期由调用方管
-    void setModel(TreeModel* m);
-    TreeModel* model() const { return model_; }
+    // 传 nullptr 回到内置模型。外部模型仍由调用方所有。
+    void setModel(TreeModel* model);
+    TreeModel* model() const { return ordered_.sourceModel(); }
+    const TreeModel& viewModel() const { return ordered_; }
+    int modelRevision() const { return modelRevision_; }
+    void setAccessibleName(std::string name) { accessibleName_ = std::move(name); }
+    const std::string& accessibleName() const { return accessibleName_; }
+    Signal<> structureChanged;
     VectorTreeModel* defaultModel() const { return owned_.get(); }
-    // 下面的便捷接口只在用内置模型时有效；外部模型时返回 0 / 空
-    bool usingDefaultModel() const { return external_ == nullptr; }
+    bool usingDefaultModel() const { return model() == owned_.get(); }
 
-    // ---- 结构（内置模型） ----
-    int addNode(int parentId, const std::string& text);   // parentId = 0 表示加到根
+    int addNode(int parentId, const std::string& text);
     int insertNode(int parentId, int index, const std::string& text);
-    bool removeNode(int id);                              // 连同子树
+    bool removeNode(int id);
     void clear();
     int nodeCount() const;
     bool contains(int id) const;
-
-    int parentOf(int id) const;             // 0 = 根
-    int childCount(int id) const;           // id = 0 时数根节点
+    int parentOf(int id) const;
+    int childCount(int id) const;
     int childIdAt(int id, int index) const;
-    int depthOf(int id) const;              // 根节点 0
+    int depthOf(int id) const;
 
     void setText(int id, const std::string& text, int col = 0);
     std::string text(int id, int col = 0) const;
     void setIcon(int id, IconId icon);
     IconId icon(int id) const;
-    void setData(int id, const std::string& data);   // 调用方挂自己的东西（页 id / 组 id）
+    void setData(int id, const std::string& data);
     std::string data(int id) const;
-    void setDim(int id, bool dim);                   // 次要项：文字灰掉，勾选状态不动
+    void setDim(int id, bool dim);
     bool isDim(int id) const;
 
-    // ---- 列 ----
-    // 逻辑像素宽；0 = 吃剩余宽度（默认第 0 列）。列数来自 Model::columnCount()
     void setColumnWidth(int col, int logicalPx);
-    int columnWidth(int col) const;
+    int columnWidth(int col) const;                          // 设备像素，0 表示弹性列
     int columnCount() const;
-    Signal<int, int> cellClicked;         // (id, 列号)：非树列的单击，比如"尺寸"那列
+    void resizeColumnToContents(int col);
+    void setColumnResizeEnabled(bool on) { columnResizeEnabled_ = on; }
+    void setHeaderVisible(bool on);
+    bool headerVisible() const { return headerVisible_; }
+    void setHeaderHeight(int logicalPx);
+    int headerHeight() const;                               // 设备像素，表头隐藏时为 0
+    void setColumnTitle(int col, std::string title);
+    std::string_view columnTitle(int col) const;
+    void setColumnHidden(int col, bool hidden);
+    bool isColumnHidden(int col) const { return hiddenColumns_.contains(col); }
+    void setSortingEnabled(bool on);
+    void sortByColumn(int col, bool ascending = true);      // -1 恢复模型顺序
+    void setCellDecorator(int col, CellDecorator decorator);
+    Signal<int, int> cellClicked;                           // (id, 列)，箭头与勾选框单独处理
     Signal<int, int> cellDoubleClicked;
+    Signal<int, int, Point> contextMenuRequested;           // 空白处 id=0；坐标为屏幕坐标
+    void setDefaultContextMenuEnabled(bool on) { defaultContextMenuEnabled_ = on; }
 
-    // ---- 展开 ----
     void setExpanded(int id, bool on);
     bool isExpanded(int id) const;
-    void setAllExpanded(bool on);
-    Signal<int, bool> expandedChanged;               // (id, 现在是否展开)
+    void setAllExpanded(bool on);                           // 批量展开已加载的节点
+    Signal<int, bool> expandedChanged;
 
-    // ---- 勾选 ----
-    void setCheckMode(CheckMode m);                  // 内置模型时才算"策略"
+    void setCheckMode(CheckMode mode);
     CheckMode checkMode() const { return checkMode_; }
-    void setCheckState(int id, CheckState st);
+    void setCheckState(int id, CheckState state);
     CheckState checkState(int id) const;
     bool isChecked(int id) const { return checkState(id) == CheckState::Checked; }
-    Signal<int, bool> checkChanged;                  // (id, 是否变成全选)
+    Signal<int, bool> checkChanged;
 
-    // ---- 选择 ----
     int currentId() const { return current_; }
-    void setCurrentId(int id);                       // 0 = 清掉选中
+    void setCurrentId(int id);                              // 单选档同步选择，多选档只移动焦点
+    void setSelectionMode(SelectionMode mode);
+    SelectionMode selectionMode() const { return selectionMode_; }
+    std::vector<int> selectedIds() const;
+    bool isSelected(int id) const { return selected_.contains(id); }
+    void setSelectedIds(const std::vector<int>& ids);
+    void setIdSelected(int id, bool on);
+    void setRubberBandSelectionEnabled(bool on);
     Signal<int> currentChanged;
-    Signal<int> activated;                           // 双击 / 回车 / 点已选中的行
-    Signal<int> nodeDoubleClicked;                   // 双击树列：行内改名之类的入口
+    Signal<> selectionChanged;
+    Signal<int> activated;                                  // 双击叶节点 / 回车
+    Signal<int> nodeDoubleClicked;
 
-    // ---- 度量 ----
     void setRowHeight(int logicalPx);
-    int rowHeight() const;                           // 设备像素
+    int rowHeight() const;                                  // 默认行高，设备像素
+    void setRowHeightProvider(RowHeightProvider provider);
+    void invalidateRowHeights();
     void setIndent(int logicalPx);
-    int indent() const;                              // 设备像素
+    int indent() const;
     void setEmptyText(const std::string& text);
+    void setAlternatingRowColors(bool on);
+    void setRootDecorationLines(bool on);
+    void setGridLines(bool horizontal, bool vertical);
 
-    // ---- 查询 ----
     int visibleRowCount() const { return static_cast<int>(rows_.size()); }
-    int rowOfId(int id) const;                       // -1 = 当前不可见（被折叠）
+    int rowOfId(int id) const;
     int idAtRow(int row) const;
-    Rect rowRect(int id) const;                      // 行在内容坐标里的矩形（行内编辑定位用）
+    Rect rowRect(int id) const;                             // 以下两个矩形均使用内容坐标
+    Rect cellRect(int id, int col) const;
+    int idAt(const Point& localPos) const;
+    void scrollToId(int id);
+
+    void setEditable(bool on);
+    bool isEditable() const { return editable_; }
+    bool editItem(int id, int col = 0);
+    bool commitEdit();
+    void cancelEdit();
+    Signal<int, int, const std::string&> editCommitted;
+    // 工厂返回堆上新实例或 nullptr。传 binder 时跨行复用，否则只构造当前可见格。
+    void setCellWidgetFactory(CellWidgetFactory factory, CellWidgetBinder binder = {});
+    Widget* cellWidget(int id, int col) const;
+    void setCellWidget(int id, int col, std::unique_ptr<Widget> widget);
+    void removeCellWidget(int id, int col);
+
+    void setDragDropEnabled(bool on);
+    void setDropValidator(DropValidator validator);
+    bool moveNode(int id, int parentId, int index);          // 目标下标见 TreeModel::moveNode
+    Signal<int, int, int> nodeMoved;
+
+    struct State {
+        std::vector<int> collapsed;
+        std::vector<int> openedLazy;
+        std::vector<int> columnWidths;                      // 逻辑像素
+        std::vector<int> hiddenColumns;
+        std::vector<int> selected;
+        int current = 0;
+        Point scroll;                                       // 设备像素
+        JsonValue toJson() const;
+        static std::optional<State> fromJson(const JsonValue& json);
+    };
+    State saveState() const;
+    void restoreState(const State& state);
 
     Size sizeHint() const override;
     Size contentSize() const override;
-
+    void paint(Canvas& c) override;
     void paintContent(Canvas& c, const Rect& view) override;
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseDoubleClickEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
+    bool mouseReleaseEvent(MouseEvent& e) override;
+    void observePointerMove(const Point& localPos) override;
     void leaveEvent() override;
+    void focusOutEvent() override;
     bool keyPressEvent(KeyEvent& e) override;
+    bool charInputEvent(KeyEvent& e) override;
+    void notifyStyleChanged() override;
+
+protected:
+    int contentTopInset() const override { return headerHeight(); }
+    Widget* hitTestContent(const Point& contentPos) const override;
+    void onScrollChanged() override;
+    void onViewportResized() override;
 
 private:
-    // 一行里各个热区的几何（内容坐标）
+    struct Row {
+        int id;
+        int depth;
+        int heightLogical;
+    };
+    struct ViewAnchor {
+        int id = 0;
+        int row = -1;
+        int offset = 0;
+        bool currentWasOnscreen = false;
+    };
     struct RowGeom {
         Rect row;
         int depth = 0;
-        Rect chevron;   // 有子节点才有意义
-        Rect check;     // 可勾选才有意义
-        int textX = 0;
-        std::vector<Rect> cells;   // 每列的矩形
+        Rect chevron;
+        Rect check;
+        int labelX = 0;
+        std::vector<Rect> cells;
     };
+    struct DropTarget {
+        int parent = 0;
+        int index = 0;
+        int row = -1;
+        bool onRow = false;
+        bool after = false;
+    };
+    using CellKey = std::pair<int, int>;
 
-    void rebuild();                       // 重新摊平可见行
-    RowGeom geomOfRow(int row, const Rect& contentView) const;
+    void rebuild();
+    void appendChildren(int parent, int depth, std::vector<Row>& into) const;
+    void appendBranch(int id, int depth, std::vector<Row>& into) const;
+    void replaceRows(int first, int end, const std::vector<Row>& replacement);
+    void reindexRows(int first);
+    int subtreeEnd(int row) const;
+    int insertionRow(int parentRow, int previousSibling) const;
+    ViewAnchor viewAnchor() const;
+    void restoreAnchor(const ViewAnchor& anchor);
+    void finishStructure(const ViewAnchor& anchor, bool prune);
+    int visibleAncestor(int id) const;
+    void refreshLayout();
+    int logicalHeightFor(int id) const;
+    void updateRowTops(int first);
+    int rowTop(int row) const;
+    int rowHeightAt(int row) const;
+    std::pair<int, int> visibleRows(const Rect& view) const;
     int rowAtContentY(int y) const;
-    int columnAtX(int x, const Rect& contentView) const;
-    std::vector<int> columnWidths(const Rect& contentView) const;
+    Rect contentViewport() const;
+    Point toContent(const Point& local) const { return local - childOffset(); }
+    std::vector<int> columnWidths() const;
+    int columnAtX(int x, const std::vector<int>& widths) const;
+    int columnBoundaryAt(const Point& local) const;
+    RowGeom geomOfRow(int row, const std::vector<int>& widths, int viewWidth) const;
+    Rect labelRect(const RowGeom& geom, int id, int col) const;
+    FontSpec defaultFont() const;
+    void paintTreeColumn(Canvas& c, const RowGeom& geom, int id, bool selected);
+    void paintCell(Canvas& c, const RowGeom& geom, int id, int col, bool selected, bool hovered, const FontSpec& font);
+    void paintDragIndicator(Canvas& c, int width);
     void scrollRowIntoView(int row);
-    void moveCurrent(int delta);
+    void setSelection(int current, std::set<int> ids, bool scroll);
+    void selectRow(int row, int modifiers, bool click);
+    void moveCurrent(int delta, int modifiers);
+    void toggleCheck(int id);
     void onStructureChanged();
+    void onChildInserted(int parent, int index);
+    void onChildRemoved(int parent, int index);
     void onNodeChanged(int id);
+    bool isOpen(int id) const;
+    void reflowBranch(int id);
 
-    std::unique_ptr<VectorTreeModel> owned_;   // 没设外部模型时用它
-    TreeModel* external_ = nullptr;
-    TreeModel* model_ = nullptr;
-    int changedConn_ = 0;
-    int nodeConn_ = 0;
-    int checkConn_ = 0;
+    bool headerContains(const Point& local) const;
+    void openColumnMenu(const Point& local);
+    void openDefaultContextMenu(int id, int col, const Point& local);
+    void updatePointer(const Point& local);
+    void clearCellToolTip();
+    bool handleTypeAhead(std::string_view text);
+    void expandSiblings(int id);
+    bool childConsumesAt(const Point& local) const;
+    bool canDrop(int id, int parent, int index) const;
+    std::optional<DropTarget> dropTargetAt(const Point& local, int id) const;
+    void updateDrag(const Point& local);
+    void resetDrag();
+    void beginRubberBand(const Point& local, bool additive);
+    void updateRubberBand(const Point& local);
 
-    std::vector<int> rows_;      // 可见节点 id，按显示顺序
-    std::vector<int> depths_;    // 与 rows_ 平行
-    std::vector<int> collapsed_; // 收起的节点（默认展开）
+    void layoutCellWidgets();
+    void pruneCellWidgets();
+    void clearFactoryWidgets();
+    void refreshCellWidgets(int id);
+    void recycleWidget(CellKey key, std::unique_ptr<Widget> widget);
+    std::unique_ptr<Widget> acquireWidget(CellKey key);
+    void closeEditor(bool restoreFocus);
+
+    std::unique_ptr<VectorTreeModel> owned_;
+    SortTreeModel ordered_;
+    TreeModel* const model_ = &ordered_;                    // 包含排序的视图投影
+    int modelRevision_ = 0;
+    std::string accessibleName_ = "树视图";
+    std::vector<Row> rows_;
+    std::unordered_map<int, int> rowIndex_;
+    std::vector<int> rowTops_;                              // 有 provider 才建立，含末尾边界
+    std::unordered_set<int> collapsed_;
+    std::unordered_set<int> openedLazy_;
+    RowHeightProvider rowHeightProvider_;
+    std::set<int> selected_;
     int current_ = 0;
+    int currentColumn_ = 0;
+    int selectionAnchor_ = 0;
     int hoverRow_ = -1;
+    std::string cellToolTip_;
+    std::string staticToolTip_;
+    std::string typeAhead_;
+    std::chrono::steady_clock::time_point lastTyped_;
     CheckMode checkMode_ = CheckMode::None;
+    SelectionMode selectionMode_ = SelectionMode::Single;
     int rowLogical_ = 24;
     int indentLogical_ = 16;
+    int headerLogical_ = 28;
     std::string emptyText_ = "（空）";
-    std::vector<int> colWidthLogical_;   // 0 = 吃剩余
+    std::vector<int> colWidthLogical_;
+    std::vector<std::string> columnTitles_;
+    std::set<int> hiddenColumns_;
+    std::map<int, CellDecorator> decorators_;
+    bool headerVisible_ = false;
+    bool sortingEnabled_ = true;
+    bool columnResizeEnabled_ = true;
+    bool alternatingRows_ = false;
+    bool rootLines_ = false;
+    bool horizontalGrid_ = false;
+    bool verticalGrid_ = false;
+    bool defaultContextMenuEnabled_ = false;
+    int resizedColumn_ = -1;
+    int resizeStartX_ = 0;
+    int resizeStartWidth_ = 0;
+    int headerPressColumn_ = -1;
+
+    bool editable_ = false;
+    CellKey editing_{};
+    std::unique_ptr<LineEdit> editor_;
+    CellWidgetFactory widgetFactory_;
+    CellWidgetBinder widgetBinder_;
+    std::map<CellKey, std::unique_ptr<Widget>> explicitWidgets_;
+    std::map<CellKey, std::unique_ptr<Widget>> factoryWidgets_;
+    std::set<CellKey> factoryExclusions_;
+    std::map<int, std::vector<std::unique_ptr<Widget>>> widgetPool_;
+    bool layingOutWidgets_ = false;
+
+    bool dragDropEnabled_ = false;
+    DropValidator dropValidator_;
+    int dragId_ = 0;
+    bool draggingNode_ = false;
+    Point dragStart_;
+    std::optional<DropTarget> dropTarget_;
+    bool rubberBandEnabled_ = false;
+    bool rubberBandActive_ = false;
+    Point rubberStart_;
+    Rect rubberRect_;
+    std::set<int> rubberBaseSelection_;
 };
 
 }   // namespace nui
