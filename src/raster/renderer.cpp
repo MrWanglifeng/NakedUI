@@ -662,6 +662,9 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
         const float sn = std::sin(rad);
         const float cx = static_cast<float>(cmd.rect.x) + cmd.rect.w * 0.5f;
         const float cy = static_cast<float>(cmd.rect.y) + cmd.rect.h * 0.5f;
+        // 旋转后字形会跑出原矩形：必须把图元包围盒扩到旋转后的范围，
+        // 否则 tile 级裁剪会把这整条指令当成"不在可视区"直接跳过（30°/45° 会整段消失）。
+        float gMinX = 1e9f, gMinY = 1e9f, gMaxX = -1e9f, gMaxY = -1e9f;
         for (std::size_t li = 0; li < layout.lines.size(); ++li) {
             const TextLine& line = layout.lines[li];
             int x = cmd.rect.x;
@@ -696,8 +699,18 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
                 cl.bounds = Rect(static_cast<int>(std::floor(minX)), static_cast<int>(std::floor(minY)),
                                  static_cast<int>(std::ceil(maxX - minX)) + 1,
                                  static_cast<int>(std::ceil(maxY - minY)) + 1);
+                gMinX = std::min(gMinX, minX);
+                gMinY = std::min(gMinY, minY);
+                gMaxX = std::max(gMaxX, maxX);
+                gMaxY = std::max(gMaxY, maxY);
                 p.colorLayers.push_back(std::move(cl));
             }
+        }
+        if (gMaxX > gMinX && gMaxY > gMinY) {
+            const Rect rot(static_cast<int>(std::floor(gMinX)), static_cast<int>(std::floor(gMinY)),
+                           static_cast<int>(std::ceil(gMaxX - gMinX)) + 1,
+                           static_cast<int>(std::ceil(gMaxY - gMinY)) + 1);
+            p.bounds = p.bounds.united(rot);
         }
         return; // 斜排不画装饰线：跟着转的线要另外算角度，收益不值这个复杂度
     }
