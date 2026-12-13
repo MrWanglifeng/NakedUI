@@ -1,0 +1,141 @@
+// NakedUI - DockArea（一组页签 + 标题带）
+//
+// 一个 DockArea 就是"一条标题带 + 一块内容区"，里面可以有多个 DockWidget 当页签。
+// 标题带永远显示 —— 只有一块面板的区域照样有标题带（关/浮/收的入口不能因为
+// "只剩一个面板"就消失），这一点和 PipeUI 的 DockAreaWidget 一致。
+//
+// 标题带上的按键自绘，不用子控件：页签宽度要随文本算、要能被拖着走、
+// 还要在拖动时整条带当"拖拽手柄"，做成按钮子控件反而更绕。
+#pragma once
+
+#include "nakedui/widgets/docktypes.h"
+#include "nakedui/widget.h"
+
+#include <string>
+#include <vector>
+
+namespace nui {
+
+class DockWidget;
+class DockContainer;
+class DockManager;
+
+// 标题带右侧的按钮。顺序与语义完全照 PipeUI 的 DockAreaTitleBar：
+//   停靠区：页签条 → 图钉(自动隐藏) → 浮动 → 关闭
+//   浮窗  ：页签条 → 停靠回主窗(dock_back) → 关闭
+// 早先这里还有一枚"≡ 菜单"键（右键菜单入口），PipeUI 的 dock 里没有这枚键，
+// 已去掉；右键菜单改挂在页签上（右键点页签弹同一份菜单）。
+enum class DockTitleButton {
+    None,
+    Dock,       // 停靠回主容器（只在浮窗标题带上出现）
+    AutoHide,   // 收进自动隐藏侧栏（图钉）
+    Float,      // 浮出成独立窗口
+    Close,
+};
+
+// 标题带：页签条 + 右侧按键。
+class DockTitleBar : public Widget {
+public:
+    explicit DockTitleBar(DockArea* area);
+
+    DockArea* area() const { return area_; }
+
+    int tabAt(const Point& p) const;      // -1 = 不在任何页签上
+    Rect tabRect(int index) const;
+    Rect tabStripRect() const;
+    Rect buttonRect(DockTitleButton b) const;
+    DockTitleButton buttonAt(const Point& p) const;
+
+    // 页签放不下时，页签条两端出现 « / » 两个滚动位（与 PipeUI 的 PipeTabBar 滚动键同语义：
+    // 页签保持最小可读宽度，靠滚动看全部，不再把每枚压成一条缝）。
+    bool scrollNeeded() const;
+    Rect scrollRect(bool rightSide) const;
+    void scrollBy(int delta);
+    void ensureTabVisible(int index);
+
+    Size sizeHint() const override;
+    Size minimumSizeHint() const override;
+    void paint(Canvas& c) override;
+
+    bool mousePressEvent(MouseEvent& e) override;
+    bool mouseMoveEvent(MouseEvent& e) override;
+    bool mouseReleaseEvent(MouseEvent& e) override;
+    bool mouseDoubleClickEvent(MouseEvent& e) override;
+    void leaveEvent() override;
+
+    // 键盘：左右键切页签，Ctrl+W 关当前页，回车把焦点交给内容
+    bool keyPressEvent(KeyEvent& e) override;
+    bool acceptsFocus() const override { return true; }
+
+private:
+    // 标题带这一帧的页签排布：rects 与 docks 同下标，看不见的给空矩形
+    struct TabLayout {
+        std::vector<Rect> rects;
+        bool overflow = false;
+        int first = 0;
+        int last = -1;   // 最后一个拿到矩形的下标
+    };
+    TabLayout layoutTabs() const;
+    std::vector<int> naturalTabWidths() const;
+    bool canScrollRight() const;
+
+    DockArea* area_ = nullptr;
+    int hoverTab_ = -1;
+    DockTitleButton hoverButton_ = DockTitleButton::None;
+    int scroll_ = 0;        // 第一个可见页签
+    int hoverArrow_ = 0;    // -1 左箭头 / +1 右箭头 / 0 无
+    bool dragging_ = false;
+    bool dragToManager_ = false;   // 已经交给管理器接管（跟手浮窗 / 落点预览）
+    Point dragStart_;
+};
+
+// 一组页签的容器。
+class DockArea : public Widget {
+public:
+    DockArea(DockManager* manager, DockContainer* container, Widget* parent = nullptr);
+    ~DockArea() override;
+
+    DockManager* manager() const { return manager_; }
+    DockContainer* container() const { return container_; }
+
+    void addDockWidget(DockWidget* dock, int index = -1);
+    void removeDockWidget(DockWidget* dock, bool destroy = false);
+    // 全部摘下来（恢复布局前清壳用），不销毁
+    void takeDockWidgets();
+
+    const std::vector<DockWidget*>& docks() const { return docks_; }
+    int count() const { return static_cast<int>(docks_.size()); }
+    DockWidget* dockAt(int index) const;
+    int indexOf(const DockWidget* w) const;
+
+    DockWidget* currentDock() const;
+    int currentIndex() const { return current_; }
+    void setCurrentIndex(int index);
+
+    DockTitleBar* titleBar() const { return titleBar_; }
+    Rect contentRect() const;
+
+    // 区域在容器坐标系里的矩形（跨分割器用）
+    Rect rectInContainer() const;
+
+    Size sizeHint() const override;
+    Size minimumSizeHint() const override;
+    void paint(Canvas& c) override;
+    void resizeEvent(const Size& oldSize) override;
+    bool keyPressEvent(KeyEvent& e) override;
+
+    // 区域空了（最后一个面板被摘走）
+    Signal<DockArea*> becameEmpty;
+    Signal<> currentChanged;
+
+private:
+    void layoutDocks();
+
+    DockManager* manager_ = nullptr;
+    DockContainer* container_ = nullptr;
+    DockTitleBar* titleBar_ = nullptr;
+    std::vector<DockWidget*> docks_;
+    int current_ = -1;
+};
+
+}  // namespace nui

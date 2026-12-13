@@ -1,0 +1,182 @@
+// NakedUI - 绘图接口（后端无关）
+// 后端实现：GDI（当前）/ Direct2D / DirectWrite / CoreGraphics ...
+#pragma once
+
+#include "brush.h"
+#include "color.h"
+#include "geometry.h"
+#include "image.h"
+#include "path.h"
+
+#include <string>
+#include <vector>
+
+namespace nui {
+
+// 可变字体轴：用户值（不是归一化值），tag 是 4 字符，例如 "wght" / "wdth" / "opsz" / "ital" / "slnt"。
+// 例：FontSpec{..., .axes = {{"wght", 650.f}}} 拿到比 Bold(700) 稍细一点的同一族真字重。
+struct FontAxis {
+    std::string tag;
+    float value = 0.f;
+};
+
+struct FontSpec {
+    std::string family = "Microsoft YaHei UI";
+    int pointSize = 10;
+    bool bold = false;
+    bool italic = false;
+    // 空 = 字体自带的默认实例；非空时引擎按这些坐标取字形（走 gvar/HVAR 插值）。
+    // 字体不是可变字体、或没有对应的轴，引擎会忽略这一组并退回默认实例。
+    std::vector<FontAxis> axes{};
+    // OpenType 脚本 / 语言系统（都能留空）。
+    // language 用来选 langsys：中日韩共用码位的汉字要靠它 + 字体的 locl 拿到
+    // 对应语言的字形（"直"在日文字体里是另一套写法）。常用值 "ZHS"/"ZHT"/"JAN"/"KOR"。
+    std::string script{};    // 空 = 由文本自动判断（先 latn，再 DFLT）
+    std::string language{};  // 空 = 该脚本的默认 langsys
+    // 额外启用的 feature（"smcp"/"pnum"/"onum"/"ss01"…）与明确关闭的默认 feature
+    // （"liga"/"calt"…）。tag 必须是 4 个字符，其它忽略；ccmp/locl 不允许关。
+    std::vector<std::string> features{};
+    std::vector<std::string> disabledFeatures{};
+};
+
+inline bool operator==(const FontSpec& a, const FontSpec& b) {
+    if (a.family != b.family || a.pointSize != b.pointSize || a.bold != b.bold || a.italic != b.italic) {
+        return false;
+    }
+    if (a.script != b.script || a.language != b.language) return false;
+    if (a.features != b.features || a.disabledFeatures != b.disabledFeatures) return false;
+    if (a.axes.size() != b.axes.size()) return false;
+    for (std::size_t i = 0; i < a.axes.size(); ++i) {
+        if (a.axes[i].tag != b.axes[i].tag || a.axes[i].value != b.axes[i].value) return false;
+    }
+    return true;
+}
+
+// 文本对齐 / 排版标志
+enum TextFlag {
+    AlignLeft = 0x01,
+    AlignHCenter = 0x02,
+    AlignRight = 0x04,
+    AlignTop = 0x10,
+    AlignVCenter = 0x20,
+    AlignBottom = 0x40,
+    TextWordWrap = 0x100,   // 自动换行
+    TextEllipsis = 0x200,   // 单行省略号
+    // 硬裁剪到文本矩形：超出的字形直接不画。
+    // 默认不开 —— 有些调用方故意传 w=1 的矩形当"不限宽"用（LineEdit 的滚动文本就是这样），
+    // 一律裁剪会把那些文字整段抹掉。表格的格子/表头需要它（窄列不能让字压到隔壁）。
+    TextClip = 0x400,
+    // 分散对齐：把一行里的字形间距拉开，铺满文本矩形宽度（表格「分散对齐」用）。
+    // 只有一个字、或者行宽已经超过矩形时不拉伸，按原样画。
+    TextJustify = 0x800,
+    // 竖排：文字自上而下排，矩形宽度用来看列距、高度决定换列（配合 TextWordWrap）。
+    // 标点走 vert/vrt2，拉丁字母保持正立（不做 90° 旋转）。
+    TextVertical = 0x1000,
+    // 下划线：线的位置与粗细取自字体自己的 post 表（没有就按字号推），不是固定的 1px。
+    // 和字形同色、跟着字形落在每行基线下方；竖排下忽略。
+    TextUnderline = 0x2000,
+    // 删除线：位置/粗细取自 OS/2 的 yStrikeoutPosition/yStrikeoutSize，穿在字腰上。
+    TextStrikeOut = 0x4000,
+    // 整段逆时针转 90°（等价 PipeUI 的 painter.rotate(-90)）：字头朝左、自下而上读。
+    // 与 TextVertical 的区别是"字本身也转了"，拉丁字母同样侧躺 —— 自动隐藏条的竖条
+    // 就是这一种。只支持单行（多行时退回正常方向，不画错位的东西）。
+    TextRotate90 = 0x8000,
+};
+
+class Canvas {
+public:
+    virtual ~Canvas() = default;
+
+    // 设备缩放比（96 DPI = 1.0）
+    virtual float scaleFactor() const = 0;
+    // 逻辑像素 -> 设备像素
+    int dp(int logical) const {
+        const float v = static_cast<float>(logical) * scaleFactor();
+        return static_cast<int>(v < 0 ? v - 0.5f : v + 0.5f);
+    }
+
+    // 状态栈
+    virtual void save() = 0;
+    virtual void restore() = 0;
+
+    // 坐标平移（逻辑像素）
+    virtual void translate(int dx, int dy) = 0;
+
+    // 裁剪：与当前裁剪区求交，坐标为当前局部坐标
+    virtual void clipRect(const Rect& r) = 0;
+    // 圆角裁剪：继续与当前裁剪区求交。用于"卡片里的子控件不许溢出圆角"。
+    // 光栅器不会逐像素现算圆角，而是把这张圆角遮罩按尺寸缓存成 8 位覆盖图，
+    // 之后每个像素只多一次乘法（详见 docs/DEVELOPMENT.md §3 预乘 alpha）。
+    virtual void clipRoundRect(const Rect& r, int radius) = 0;
+    virtual Rect clip() const = 0;
+
+    // ---- 组透明 ----
+    // begin/endOpacity 之间画的所有东西先在离屏缓冲里合成，再整体乘 alpha 叠上去。
+    // 这才是真正的"组透明"：内部多次重叠的地方不会互相透出（层叠 alpha 会）。
+    // 代价是一次 tile 级离屏 + 一次合成，只在 alpha < 1 时产生。
+    virtual void beginOpacity(float alpha) = 0;
+    virtual void endOpacity() = 0;
+
+    // ---- 图层 ----
+    // beginLayer 之后的绘制被录进一个独立的子树；渲染器把它光栅化一次后缓存，
+    // 之后只要内容哈希没变就只做 blit（滚动、平移、重绘都退化成拷贝）。
+    // localRect 是本控件坐标系里的图层范围（通常是 rect()）。
+    // 返回 false 表示当前画布不支持图层，调用方照常直接画即可。
+    virtual bool beginLayer(int layerId, const Rect& localRect) {
+        (void)layerId;
+        (void)localRect;
+        return false;
+    }
+    virtual void endLayer() {}
+
+    // 填充 / 描边
+    virtual void fillRect(const Rect& r, const Color& c) = 0;
+    // 渐变版本：Brush::solid 也行，但纯色请用上面的重载（少一次分支、少一份指令体积）
+    virtual void fillRect(const Rect& r, const Brush& b) = 0;
+    virtual void fillRoundRect(const Rect& r, int radius, const Color& c) = 0;
+    virtual void fillRoundRect(const Rect& r, int radius, const Brush& b) = 0;
+    virtual void strokeRect(const Rect& r, const Color& c, int width = 1) = 0;
+    virtual void strokeRoundRect(const Rect& r, int radius, const Color& c, int width = 1) = 0;
+    virtual void drawLine(const Point& a, const Point& b, const Color& c, int width = 1) = 0;
+    virtual void fillEllipse(const Rect& r, const Color& c) = 0;
+    virtual void fillEllipse(const Rect& r, const Brush& b) = 0;
+    virtual void strokeEllipse(const Rect& r, const Color& c, int width = 1) = 0;
+    virtual void drawPolyline(const Point* pts, int count, const Color& c, int width = 1) = 0;
+
+    // 任意多边形集合填充（非零环绕）。at 是几何原点的落点（当前局部坐标）。
+    // 几何本身是共享的：图标这类"同一形状多处复用"的场景只付一次构造成本。
+    virtual void fillPath(const PathRef& path, const Point& at, const Color& c) = 0;
+
+    // 位图：src 是图片像素矩形（1:1 对应图片像素，不是逻辑像素），dst 是设备像素目标矩形。
+    // 缩放时 smooth=true 走双线性（在预乘空间插值，边缘不会渗出黑边），false 走最近邻（像素画）。
+    // alpha 是整体不透明度。图片本身已经是预乘格式，这里不再做任何通道换算。
+    virtual void drawImage(const ImageRef& img, const Rect& src, const Rect& dst, float alpha = 1.f,
+                           bool smooth = true) = 0;
+
+    // 文本
+    virtual void setFont(const FontSpec& f) = 0;
+    virtual FontSpec font() const = 0;
+    virtual void drawText(const Rect& r, const std::string& utf8, const Color& c, int flags) = 0;
+
+    // 任意角度文本：先按 0° 排版，再把整块绕矩形中心转 degrees（顺时针为正，屏幕坐标）。
+    // 非 90° 倍数的角度不进字形图集，而是逐字形取轮廓→旋转→填充，所以：
+    //   * 每个字形都按原始轮廓重新光栅化，任意角度都是全精度，不会出现位图旋转的锯齿；
+    //   * hinting 仍然在字形坐标系里做（笔宽统一到整像素，旋转保持长度），
+    //     但"边落在设备整像素上"在斜角下不存在，别指望它；
+    //   * 装饰线、彩色位图字形（emoji）不参与旋转，跟 TextRotate90 的取舍一致。
+    // 默认实现退回 drawText：不支持旋转的画布不会画错，只是不转。
+    virtual void drawTextRotated(const Rect& r, const std::string& utf8, float degrees, const Color& c,
+                                 int flags) {
+        (void)degrees;
+        drawText(r, utf8, c, flags);
+    }
+
+    // maxWidth < 0 表示不约束宽度
+    virtual Size measureText(const std::string& utf8, int maxWidth = -1, int flags = 0) = 0;
+};
+
+// 无画布环境下的文本测量（用于 sizeHint），内部使用共享测量 DC
+Size measureTextStandalone(const std::string& utf8, const FontSpec& font, float scale, int maxWidth = -1,
+                           int flags = 0);
+
+} // namespace nui

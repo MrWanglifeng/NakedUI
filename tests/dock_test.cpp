@@ -1,0 +1,555 @@
+// NakedUI - Dock 模块单测
+//   1) 区域/页签的基本增删与当前页
+//   2) 按方位切分：容器贴边 / 区域旁边 / 并成页签
+//   3) 落点判定：区域十字 + 容器四边 + 页签插入位置
+//   4) 布局保存 / 恢复（JSON 快照 + 中央工作区钉住）
+//   5) 浮出 / 停回
+//   6) 自动隐藏 / 收回
+//   7) 对话框（模态阻断 + Tab 焦点锁 + Esc）
+//   8) Toast（不挡鼠标）
+// 期望输出末行 fails=0。
+#include "nakedui/theme.h"
+#include "nakedui/widgets/dialog.h"
+#include "nakedui/widgets/dockarea.h"
+#include "nakedui/widgets/dockcontainer.h"
+#include "nakedui/widgets/dockmanager.h"
+#include "nakedui/widgets/dockwidget.h"
+#include "nakedui/widgets/panel.h"
+#include "nakedui/widgets/splitter.h"
+#include "nakedui/widgets/toast.h"
+#include "nakedui/window.h"
+
+#include <cstdio>
+#include <string>
+
+using namespace nui;
+
+namespace {
+
+int g_fails = 0;
+
+void check(bool ok, const std::string& tag, const std::string& detail) {
+    if (!ok) ++g_fails;
+    std::printf("%s %-52s %s\n", ok ? "PASS" : "FAIL", tag.c_str(), detail.c_str());
+}
+
+void expectInt(const char* tag, int got, int want) {
+    char buf[128];
+    std::snprintf(buf, sizeof buf, "got=%d want=%d", got, want);
+    check(got == want, tag, buf);
+}
+
+DockWidget* makeDock(DockManager* mgr, const char* id, const char* title) {
+    auto* d = new DockWidget(id, title);
+    d->setContent(new Panel());
+    (void)mgr;
+    return d;
+}
+
+// ---------------------------------------------------------------- 1. 基本增删
+
+void testBasic() {
+    std::printf("\n[1] 区域 / 页签\n");
+    Window win;
+    win.resize(1200, 800);
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 1200, 800));
+
+    DockWidget* a = makeDock(mgr, "a", "属性");
+    DockWidget* b = makeDock(mgr, "b", "图层");
+    mgr->addDockWidget(DockSide::Right, a);
+    mgr->addDockWidget(DockSide::Center, b);
+
+    auto areas = mgr->container()->areas();
+    expectInt("一块区域", static_cast<int>(areas.size()), 1);
+    expectInt("两个页签", areas.empty() ? -1 : areas[0]->count(), 2);
+    expectInt("当前页 = 后加入的", areas.empty() ? -1 : areas[0]->currentIndex(), 1);
+    check(a->isVisible() == false, "旧页签被隐藏", "");
+    check(b->isVisible() == true, "新页签可见", "");
+
+    areas[0]->setCurrentIndex(0);
+    check(a->isVisible() && !b->isVisible(), "切页签改可见性", "");
+
+    b->close();
+    expectInt("关掉一个只剩 1", areas[0]->count(), 1);
+    check(b->isClosed(), "closed 标记", "");
+}
+
+// ---------------------------------------------------------------- 2. 切分
+
+void testSplit() {
+    std::printf("\n[2] 按方位切分\n");
+    Window win;
+    win.resize(1200, 800);
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 1200, 800));
+
+    DockWidget* center = makeDock(mgr, "c", "画布");
+    mgr->addDockWidget(DockSide::Center, center);
+    auto* container = mgr->container();
+    DockArea* right = container->areas().front();
+    check(right != nullptr, "首块区域建立", "");
+
+    DockWidget* left = makeDock(mgr, "l", "目录");
+    mgr->addDockWidget(DockSide::Left, left);
+
+    auto areas = container->areas();
+    expectInt("切成两块区域", static_cast<int>(areas.size()), 2);
+    DockArea* la = left->area();
+    DockArea* ra = center->area();
+    check(la && ra && la != ra, "左右各一块", "");
+    if (la && ra) {
+        check(la->rectInContainer().x < ra->rectInContainer().x, "左区域在左", "");
+        expectInt("宽度守恒", la->width() + ra->width(), 1200 - 6);
+        // 区域级切分是 50/50（ADS 口径）；"占 1/3"那条规则只给容器外圈落点
+        check(std::abs(la->width() - ra->width()) <= 1, "区域切分对半", "");
+    }
+
+    // 同向插入：再切一个 Right，参照 right 区域
+    DockWidget* more = makeDock(mgr, "r2", "检查器");
+    mgr->addDockWidget(DockSide::Right, more, ra);
+    expectInt("三块区域", static_cast<int>(container->areas().size()), 3);
+
+    // 并成页签
+    DockWidget* tab = makeDock(mgr, "t", "历史");
+    mgr->addDockWidget(DockSide::Center, tab, ra);
+    expectInt("并进参照区域", ra->count(), 2);
+}
+
+// ---------------------------------------------------------------- 3. 落点判定
+
+void testDropTarget() {
+    std::printf("\n[3] 落点判定\n");
+    Window win;
+    win.resize(1200, 800);
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 1200, 800));
+
+    DockWidget* a = makeDock(mgr, "a", "A");
+    mgr->addDockWidget(DockSide::Center, a);
+    DockArea* area = a->area();
+    const Rect ar = area->rectInContainer();
+
+    DockDropTarget t;
+    DockArea* hover = nullptr;
+    const bool ok = mgr->container()->dropTargetAt(Point(ar.x + 2, ar.y + ar.h / 2), &t, &hover, nullptr,
+                                                  DockSidesAll);
+    check(ok, "左边缘有落点", "");
+    check(t.side == DockSide::Left, "判成左侧切分", "");
+    check(hover == area, "hover 区域回填", "");
+
+    // 区域正中间：命中十字的中央格 → 并页签
+    const bool ok2 = mgr->container()->dropTargetAt(Point(ar.x + ar.w / 2, ar.y + ar.h / 2), &t, &hover, nullptr,
+                                                   DockSidesAll);
+    check(ok2, "中心有落点", "");
+    expectInt("中心格 = Center", t.side == DockSide::Center ? 1 : 0, 1);
+
+    // 只允许 Center 时，贴边也不该切成左
+    const bool ok3 = mgr->container()->dropTargetAt(Point(ar.x + 2, ar.y + ar.h / 2), &t, &hover, nullptr,
+                                                    DockSidesCenter);
+    check(!ok3 || t.side == DockSide::Center, "掩码生效", "");
+}
+
+// ---------------------------------------------------------------- 4. 保存 / 恢复
+
+void testSaveRestore() {
+    std::printf("\n[4] 布局保存 / 恢复\n");
+    Window win;
+    win.resize(1200, 800);
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 1200, 800));
+
+    mgr->addDockWidget(DockSide::Left, makeDock(mgr, "l", "目录"));
+    mgr->addDockWidget(DockSide::Center, makeDock(mgr, "c", "画布"));
+    mgr->addDockWidget(DockSide::Center, makeDock(mgr, "c2", "画布2"));
+    mgr->addDockWidget(DockSide::Bottom, makeDock(mgr, "o", "输出"));
+
+    const int areasBefore = static_cast<int>(mgr->container()->areas().size());
+    const std::string state = mgr->saveState();
+    check(!state.empty(), "saveState 非空", "");
+
+    // 打乱：全部并进同一块区域（其余区域空掉后应被收起）
+    DockArea* bucket = mgr->dockWidget("o")->area();
+    for (DockWidget* d : mgr->dockWidgets()) bucket->addDockWidget(d);
+    const int areasMessy = static_cast<int>(mgr->container()->areas().size());
+
+    const bool ok = mgr->restoreState(state);
+    check(ok, "restoreState 成功", "");
+    expectInt("恢复后区域数一致", static_cast<int>(mgr->container()->areas().size()), areasBefore);
+    check(areasMessy != areasBefore || areasBefore == 1, "打乱确实变了", "");
+
+    DockWidget* c = mgr->dockWidget("c2");
+    check(c != nullptr, "按 id 找回面板", "");
+    // 左边"目录"与"画布/画布2"本来并成一组（Center 并进第一块区域），下面是输出区
+    check(c && c->area() && c->area()->count() == 3, "页签分组恢复", "");
+}
+
+// ---------------------------------------------------------------- 4b. JSON 快照
+
+void testJsonSnapshot() {
+    std::printf("\n[4b] JSON 布局快照（含浮窗 / 自动隐藏 / 中央块）\n");
+    Window win;
+    win.resize(1200, 800);
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 1200, 800));
+
+    mgr->setCentralWidget(new Panel());
+    DockWidget* central = mgr->dockWidget(DockManager::CentralDockId);
+    check(central != nullptr, "中央工作区落地", "");
+    DockArea* centralArea = central ? central->area() : nullptr;
+    check(centralArea != nullptr, "中央块有自己的区域", "");
+
+    mgr->addDockWidget(DockSide::Left, makeDock(mgr, "l", "目录"));
+    DockWidget* r = makeDock(mgr, "r", "属性");
+    mgr->addDockWidget(DockSide::Right, r, centralArea);
+    DockWidget* r2 = makeDock(mgr, "r2", "图层");
+    mgr->addDockWidget(DockSide::Center, r2, r->area());
+
+    // 三态各来一份：停靠 / 浮出 / 自动隐藏
+    mgr->setDockWidgetFloating(r, true);
+    DockWidget* hidden = mgr->dockWidget("l");
+    mgr->setDockWidgetAutoHidden(hidden, true);
+
+    const std::string state = mgr->saveState();
+    check(state.find("\"format\": \"nakedui.dock\"") != std::string::npos, "快照是 JSON v2", "");
+    check(state.find("\"version\": 2") != std::string::npos, "版本号 = 2", "");
+    check(state.find("\"floating\"") != std::string::npos, "写了浮窗段", "");
+    check(state.find("\"autoHide\"") != std::string::npos, "写了自动隐藏段", "");
+
+    // 打乱：全部停回同一块区域
+    for (DockWidget* d : mgr->dockWidgets()) {
+        if (d == central) continue;
+        if (mgr->isFloating(d)) mgr->setDockWidgetFloating(d, false);
+        if (mgr->isAutoHidden(d)) mgr->setDockWidgetAutoHidden(d, false);
+    }
+
+    check(mgr->restoreState(state), "restoreState 成功", "");
+    check(mgr->isFloating(mgr->dockWidget("r")), "浮出状态恢复", "");
+    check(mgr->isAutoHidden(mgr->dockWidget("l")), "自动隐藏状态恢复", "");
+    // 浮出的是"被拖走的那个页签"，同组另一个留在容器里（PipeUI 的单页签语义）
+    check(mgr->dockWidget("r2")->area() != nullptr && !mgr->isFloating(mgr->dockWidget("r2")),
+          "同组另一个仍在容器里", "");
+    check(mgr->isCentralArea(mgr->dockWidget(DockManager::CentralDockId)->area()), "中央块仍在原位", "");
+
+    // 坏输入不能崩
+    check(!mgr->restoreState(""), "空串拒绝", "");
+    check(!mgr->restoreState("{ not json"), "坏 JSON 拒绝", "");
+    check(!mgr->restoreState("{\"format\":\"other\"}"), "别的格式拒绝", "");
+}
+
+// ---------------------------------------------------------------- 4c. 中央工作区
+
+void testCentralWidget() {
+    std::printf("\n[4c] 中央工作区（钉住）\n");
+    Window win;
+    win.resize(1200, 800);
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 1200, 800));
+
+    Widget* page = new Panel();
+    mgr->setCentralWidget(page);
+    DockWidget* central = mgr->dockWidget(DockManager::CentralDockId);
+    check(central && central->content() == page, "内容挂上中央面板", "");
+    check(!central->hasFeature(DockFeature::Movable), "不可拖", "");
+    check(!central->hasFeature(DockFeature::Floatable), "不可浮出", "");
+    check(!central->hasFeature(DockFeature::AutoHideable), "不可自动隐藏", "");
+    check(central->hasFeature(DockFeature::Closable), "仍可关闭（和 PipeUI 一致）", "");
+
+    // 并页签被拒
+    DockWidget* other = makeDock(mgr, "x", "X");
+    DockArea* centralArea = central->area();
+    check(mgr->container()->addDockWidget(DockSide::Center, other, centralArea) == nullptr, "中央块不收页签", "");
+
+    // 浮出 / 自动隐藏 / 拖拽都被挡
+    mgr->setDockWidgetFloating(central, true);
+    check(!mgr->isFloating(central), "浮出被拒", "");
+    mgr->setDockWidgetAutoHidden(central, true);
+    check(!mgr->isAutoHidden(central), "自动隐藏被拒", "");
+    mgr->beginDockDrag(central, Point(10, 10));
+    check(!mgr->isDragging(), "拖拽被拒", "");
+    mgr->cancelDockDrag();
+
+    // 在旁边切一刀仍然允许（布置初始布局的正常用法）
+    DockArea* left = mgr->container()->addDockWidget(DockSide::Left, other, centralArea);
+    check(left != nullptr, "中央块旁边可以切一刀", "");
+    check(mgr->isCentralArea(central->area()), "切刀之后中央块还是它", "");
+
+    // 摘掉中央：能力位还回去，之后再设一遍还能钉上
+    mgr->setCentralWidget(nullptr);
+    check(central->hasFeature(DockFeature::Movable), "取消中央后能力位复原", "");
+}
+
+// ---------------------------------------------------------------- 5. 浮出
+
+void testFloating() {
+    std::printf("\n[5] 浮出 / 停回\n");
+    Window win;
+    win.resize(1200, 800);
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 1200, 800));
+
+    DockWidget* a = makeDock(mgr, "a", "A");
+    DockWidget* b = makeDock(mgr, "b", "B");
+    mgr->addDockWidget(DockSide::Left, a);
+    mgr->addDockWidget(DockSide::Center, b, a->area());
+
+    mgr->setDockWidgetFloating(a, true);
+    check(mgr->isFloating(a), "进入浮出", "");
+    expectInt("容器里少了它那一组", static_cast<int>(mgr->container()->areas().size()), 1);
+    check(a->area() != nullptr && a->area()->count() == 1, "浮出的是单独一块", "");
+
+    mgr->setDockWidgetFloating(a, false);
+    check(!mgr->isFloating(a), "停回", "");
+    expectInt("区域回来", static_cast<int>(mgr->container()->areas().size()), 2);
+
+    // 浮窗里的区域必须是可见的：detachArea 会把它藏起来防幽灵绘制，
+    // 换宿主后不重新露出来，浮窗里就只剩一块背景色
+    mgr->setDockWidgetFloating(a, true);
+    check(a->area() && a->area()->isVisible(), "浮出的区域可见", "");
+    check(a->isVisible(), "浮出的面板可见", "");
+    check(a->area()->geometry().w > 0 && a->area()->geometry().h > 0, "浮出的区域有尺寸", "");
+
+    // 多页签区域里浮出其中一个：停回要挨着原区域，不能插到最前
+    DockWidget* c = makeDock(mgr, "c", "C");
+    mgr->addDockWidget(DockSide::Center, c, b->area());
+    const int tabsBefore = b->area()->count();
+    mgr->setDockWidgetFloating(c, true);
+    check(mgr->isFloating(c), "同组里的一个页签能单独浮出", "");
+    check(tabsBefore == 2 && b->area() && b->area()->count() == 1, "同组另一个留在容器里", "");
+    mgr->setDockWidgetFloating(c, false);
+    check(!mgr->isFloating(c), "停回", "");
+    check(c->area() && c->area() != b->area(), "停回后是独立一块", "");
+    Splitter* back = dynamic_cast<Splitter*>(c->area()->parent());
+    check(back != nullptr, "停回的父节点是分割器", "");
+    if (back) {
+        const int i = back->indexOf(c->area());
+        check(i > 0, "停回位置不是最前", "index=" + std::to_string(i));
+    }
+}
+
+// ---------------------------------------------------------------- 6. 自动隐藏
+
+void testAutoHide() {
+    std::printf("\n[6] 自动隐藏 / 收回\n");
+    Window win;
+    win.resize(1200, 800);
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 1200, 800));
+
+    DockWidget* a = makeDock(mgr, "a", "A");
+    mgr->addDockWidget(DockSide::Left, a);
+    DockArea* area = a->area();
+
+    mgr->setDockWidgetAutoHidden(a, true);
+    check(mgr->isAutoHidden(a), "进入自动隐藏", "");
+    check(!a->isVisible(), "面板收起", "");
+    expectInt("容器里没有它了", static_cast<int>(mgr->container()->areas().size()), 0);
+
+    mgr->setDockWidgetAutoHidden(a, false);
+    check(!mgr->isAutoHidden(a), "取消自动隐藏", "");
+    expectInt("又回到容器", static_cast<int>(mgr->container()->areas().size()), 1);
+    check(a->area() != nullptr, "有了新区域", "");
+    (void)area;
+}
+
+// ---------------------------------------------------------------- 7. 对话框
+
+void testDialog() {
+    std::printf("\n[7] 模态对话框\n");
+    Window win;
+    win.resize(900, 600);
+
+    auto* dlg = new Dialog(&win, "确认");
+    dlg->setMessage("要删除吗？");
+    bool confirmed = false;
+    dlg->addButton("取消", ButtonVariant::Secondary, {});
+    dlg->addButton("删除", ButtonVariant::Primary, [&] { confirmed = true; });
+    dlg->open();
+
+    check(win.hasModalOverlay(), "模态已挂上", "");
+    check(dlg->isVisible(), "对话框可见", "");
+
+    // 点卡片外的空白：模态不关
+    win.framePointer(PointerAction::Press, Point(5, 5), MouseButton::Left, LeftButton, 0, NoModifier);
+    win.framePointer(PointerAction::Release, Point(5, 5), MouseButton::Left, 0, 0, NoModifier);
+    check(win.hasModalOverlay(), "点外部不关", "");
+
+    // Tab 焦点被锁在对话框里
+    win.focusNext(true);
+    Widget* f = win.focusWidget();
+    bool inside = false;
+    for (Widget* p = f; p; p = p->parent()) {
+        if (p == dlg) {
+            inside = true;
+            break;
+        }
+    }
+    check(inside, "Tab 焦点在模态内", "");
+
+    // Esc 关闭，结果码 -1
+    win.frameKeyPress(Key_Escape, 0);
+    check(!win.hasModalOverlay(), "Esc 关闭", "");
+    expectInt("结果码 -1", dlg->result(), -1);
+
+    // 点主按钮 → 回调 + 结果码
+    auto* d2 = new Dialog(&win, "再来一次");
+    d2->setMessage("确认？");
+    d2->addButton("取消", ButtonVariant::Secondary, {});
+    d2->addButton("确定", ButtonVariant::Primary, [&] { confirmed = true; });
+    d2->open();
+    win.frameKeyPress(Key_Return, 0);
+    check(confirmed, "回车触发默认键", "");
+    check(!win.hasModalOverlay(), "回车后关闭", "");
+    expectInt("结果码 = 按钮序号", d2->result(), 1);
+}
+
+// ---------------------------------------------------------------- 8. Toast
+
+void testToast() {
+    std::printf("\n[8] Toast\n");
+    Window win;
+    win.resize(900, 600);
+
+    const size_t before = win.overlays().size();
+    Toast::success(&win, "已保存");
+    expectInt("多了一个浮层", static_cast<int>(win.overlays().size() - before), 1);
+    // InputTransparent：鼠标穿过气泡，点得到下面的控件，也不抢焦点
+    const Widget* host = win.overlays().empty() ? nullptr : win.overlays().back();
+    check(host && win.overlayPolicy(host) == Window::OverlayPolicy::InputTransparent, "Toast 不吃鼠标", "");
+    check(win.focusWidget() == nullptr, "Toast 不抢焦点", "");
+    Toast::clear(&win);
+    check(true, "clear 不崩", "");
+
+    // 模态期间：Toast 不消失，但要抬到遮罩之上（浮层链更靠后），并且仍然不吃鼠标
+    auto* dlg = new Dialog(&win, "确认");
+    dlg->setMessage("开着对话框也要能提示");
+    dlg->open();
+    const size_t beforeModal = win.overlays().size();
+    Toast::warning(&win, "对话框里的提示");
+    check(win.overlays().size() == beforeModal, "模态期间复用同一个宿主", "");
+    const Widget* host2 = win.overlays().empty() ? nullptr : win.overlays().back();
+    check(host2 != nullptr && win.overlayPolicy(host2) == Window::OverlayPolicy::InputTransparent,
+          "抬层之后仍然 InputTransparent", "");
+    check(win.overlayPolicy(dlg) == Window::OverlayPolicy::Modal, "对话框仍是模态", "");
+    check(win.hasModalOverlay(), "模态还在", "");
+}
+
+// ---------------------------------------------------------------- 9. 键盘轮换 / 落盘 / 原位
+
+void testShortcutsAndFiles() {
+    std::printf("\n[9] 快捷键 / 存盘 / 浮窗原位\n");
+    Window win;
+    win.resize(1200, 800);
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 1200, 800));
+
+    DockWidget* a = makeDock(mgr, "a", "属性");
+    DockWidget* b = makeDock(mgr, "b", "图层");
+    DockWidget* c = makeDock(mgr, "c", "历史");
+    mgr->addDockWidget(DockSide::Center, a);
+    mgr->addDockWidget(DockSide::Right, b);
+    mgr->addDockWidget(DockSide::Bottom, c);
+
+    // Ctrl+Tab 轮换：在所有可见面板间走一圈，一次都不能卡住
+    check(mgr->focusNextDock(1), "Ctrl+Tab 能走", "");
+    check(mgr->focusNextDock(-1), "Ctrl+Shift+Tab 能回", "");
+    // 只有一块面板时没得轮换
+    Window single;
+    single.resize(400, 300);
+    auto* mgr1 = new DockManager(&single);
+    mgr1->setGeometry(Rect(0, 0, 400, 300));
+    mgr1->addDockWidget(DockSide::Center, makeDock(mgr1, "s", "唯一"));
+    check(!mgr1->focusNextDock(1), "单面板不轮换", "");
+
+    // 落盘 / 读盘：走的是同一份 JSON
+    const std::string path = "dock_test_layout.json";
+    const std::string before = mgr->saveState();
+    check(mgr->saveStateToFile(path), "写盘成功", path);
+    mgr->clearLayout();
+    // 保留中央工作区：清布局不该把视口抹掉（其余面板都要下树）
+    check(mgr->container()->areas().size() <= 1, "clearLayout 之后只剩中央区", "");
+    check(a->isVisible() == false, "clearLayout 之后面板隐藏", "");
+    check(mgr->loadStateFromFile(path), "读盘成功", "");
+    check(mgr->saveState() == before, "读回后快照与写盘前一致", "");
+    std::remove(path.c_str());
+
+    // 浮窗原位：浮出再停回，必须回到原来那一格（不是掉到根末尾）
+    DockArea* right = nullptr;
+    for (DockArea* area : mgr->container()->areas()) {
+        if (area->count() == 1 && area->dockAt(0) == b) right = area;
+    }
+    check(right != nullptr, "找到右栏区域", "");
+    const std::string layoutBefore = mgr->container()->saveLayout();
+    mgr->setDockWidgetFloating(b, true);
+    check(b->window() != &win, "浮出后换了宿主窗口", "");
+    mgr->setDockWidgetFloating(b, false);
+    check(mgr->container()->saveLayout() == layoutBefore, "停回后布局逐字相同", "");
+
+    // 关浮窗等价于停回：走 aboutToClose 回调，不靠每帧轮询
+    mgr->setDockWidgetFloating(b, true);
+    Window* fw = b->window();
+    if (fw) fw->close();
+    check(b->area() != nullptr && b->window() == &win, "关浮窗后停回主窗", "");
+}
+
+// ---------------------------------------------------------------- 10. 跨窗口拖拽
+
+void testCrossWindowDrag() {
+    std::printf("\n[10] 跨 HWND 拖拽\n");
+    Window win;
+    win.setGeometry(Rect(60, 60, 1100, 720));
+    win.show();
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 1100, 720));
+
+    DockWidget* a = makeDock(mgr, "a", "主窗里的面板");
+    DockWidget* b = makeDock(mgr, "b", "会被浮出的面板");
+    mgr->addDockWidget(DockSide::Center, a);
+    mgr->addDockWidget(DockSide::Right, b);
+
+    mgr->setDockWidgetFloating(b, true);
+    Window* fw = b->window();
+    check(fw != nullptr && fw != &win, "浮窗起来了", "");
+    if (!fw) return;
+    const Rect fr = fw->geometry();
+    const Point inFloat(fr.x + fr.w / 2, fr.y + fr.h / 2);
+
+    // 主窗 → 浮窗：拖到浮窗中间，应该并成浮窗的一页
+    const Point fromMain = mgr->mapToGlobal(Point(40, 40));
+    mgr->beginDockDrag(a, fromMain);
+    mgr->updateDockDrag(inFloat);
+    mgr->endDockDrag(inFloat);
+    check(a->window() == fw, "主窗面板拖进浮窗后换了宿主", "");
+    check(fw->isShown(), "浮窗还在", "");
+
+    // 浮窗 → 主窗：PipeUI 里浮窗面板的页签带拖动就是"拖整扇浮窗"（beginDockDrag 会拒收），
+    // 松手压在主容器上才停回去；所以这里走 beginFloatingWindowMove。
+    win.raiseToFront();
+    const Rect wr = win.geometry();
+    const Point inMain = mgr->mapToGlobal(Point(mgr->width() / 2, mgr->height() - 8));
+    check(!mgr->beginDockDrag(a, inFloat), "浮窗面板不走停靠拖拽", "");
+    check(mgr->beginFloatingWindowMove(a, inFloat), "浮窗拖动起手", "");
+    mgr->updateDockDrag(inMain);
+    mgr->endDockDrag(inMain);
+    check(a->window() == &win, "浮窗面板拖回主窗", "");
+}
+
+}  // namespace
+
+int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    testBasic();
+    testSplit();
+    testDropTarget();
+    testSaveRestore();
+    testJsonSnapshot();
+    testCentralWidget();
+    testFloating();
+    testAutoHide();
+    testDialog();
+    testToast();
+    testShortcutsAndFiles();
+    testCrossWindowDrag();
+    std::printf("\nfails=%d\n", g_fails);
+    return g_fails == 0 ? 0 : 1;
+}

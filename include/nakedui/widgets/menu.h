@@ -1,0 +1,120 @@
+// NakedUI - 菜单控件（支持子菜单级联）
+// 菜单本身是个浮层控件：调用 Menu::popup(anchor, items) 就会在锚点旁翻转型展开；
+// 悬停到带 submenu 的项上会在右侧（放不下则左侧）再开一层，形成级联链。
+#pragma once
+
+#include "nakedui/placement.h"
+#include "nakedui/style.h"
+#include "nakedui/widget.h"
+
+#include <string>
+#include <vector>
+
+namespace nui {
+
+struct MenuItem {
+    std::string label;
+    int id = 0;
+    bool enabled = true;
+    bool separator = false;
+    bool checked = false;
+    std::vector<MenuItem> submenu;  // 非空 = 有子菜单
+    // 这一行画不画勾选框：自定义面板最底下那条"清空快速访问栏"是动作不是开关。
+    // 放在最后：MenuItem 到处用聚合初始化，插在中间会把后面那个 submenu 顶错位。
+    bool showCheck = true;
+};
+
+class Menu : public Widget {
+public:
+    explicit Menu(std::vector<MenuItem> items, Widget* parent = nullptr);
+
+    // 在 anchor 旁边弹出；返回新菜单指针（所有权归窗口，关闭时自动释放）
+    static Menu* popup(Widget* anchor, std::vector<MenuItem> items, Placement pref = Placement::Auto);
+    // 锚点是一块区域而不是整个控件：工具条的一格、表格的一列、列表的一行。
+    // owner 只用于取窗口与"关掉后把焦点还回去"，anchorRect 是**窗口客户区坐标**。
+    static Menu* popupAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem> items,
+                         Placement pref = Placement::Auto);
+
+    const std::vector<MenuItem>& items() const { return items_; }
+    int selectedIndex() const { return selected_; }
+
+    Size sizeHint() const override;
+    Size minimumSizeHint() const override { return sizeHint(); }
+    bool acceptsFocus() const override { return true; }
+
+    // 显式样式覆盖（菜单是浮层，换主题时要靠 Application::setTheme 单独通知）
+    // 每一行都摆一个勾选框（未勾选也画空框）—— 自定义快速访问栏这类"清单"用它，
+    // 视觉走 paintCheckVisual，跟真 CheckBox 是同一套外观函数。
+    void setCheckable(bool on);
+    bool isCheckable() const { return checkable_; }
+
+    // 勾选"清单"模式：点一行只翻它自己的勾，**不关菜单**，可以连着勾好几行；
+    // 关菜单交给"点外面/Esc"。快速访问栏自定义就是这种用法（勾一项就收太难受了）。
+    void setKeepOpenOnCheck(bool on) { keepOpenOnCheck_ = on; }
+    bool keepOpenOnCheck() const { return keepOpenOnCheck_; }
+
+    // 滚动位置 / 可滚范围：给宿主脚本和单测读，别自己算（轨道几何是菜单内部的）
+    int scrollOffset() const { return scrollY_; }
+    int scrollRange() const { return maxScroll(); }
+    // 可见滑块的几何（悬停会加宽）：单测和宿主都能读到"看得见的滑块在哪"
+    Rect scrollThumbRect() const;
+
+    void setStyle(const MenuStyle& s);
+    const MenuStyle& style() const;
+    void notifyStyleChanged() override;
+
+    void paint(Canvas& c) override;
+    // 菜单有外投影：告诉窗口把浮层裁剪框放大，否则阴影被整圈切掉、角上留黑三角
+    int shadowExtent() const override;
+    // 项数超过窗口高度时，菜单自己滚（PipeUI 的下拉也这样：不撑出屏幕，超了滚）
+    bool wheelEvent(MouseEvent& e) override;
+    bool mousePressEvent(MouseEvent& e) override;
+    bool mouseMoveEvent(MouseEvent& e) override;
+    bool mouseReleaseEvent(MouseEvent& e) override;
+    bool keyPressEvent(KeyEvent& e) override;
+    void leaveEvent() override;
+    // 窗口强制关闭浮层（Esc / 点外部）之前回调：把焦点还给打开它的控件
+    void overlayClosing() override;
+
+    // 叶子项被点中 / 回车确认
+    Signal<int> triggered;
+
+private:
+    int rowHeight() const;
+    int maxScroll() const;                 // 内容高 - 可视高（>= 0）
+    void ensureRowVisible(int index);      // 键盘/悬停走到看不见的行时把它滚进来
+    int indexAt(const Point& localPos) const;
+    Rect rowRect(int index) const;
+    bool itemEnabled(int index) const;
+    void moveSelection(int dir);
+    void openSubmenu(int index);
+    void closeSubmenu();
+    void dismissChain();
+    void activate(int index);
+    Menu* childMenu() const;  // 当前开着的子菜单（在窗口浮层里找）
+    Menu* parentMenu() const { return parentMenu_; }
+    void reachable(int dir);
+    Rect scrollTrackRect() const;
+    int scrollFromThumbY(int thumbY) const;
+
+    std::vector<MenuItem> items_;
+    int selected_ = -1;
+    int hovered_ = -1;
+    int openSub_ = -1;  // 当前展开子菜单的项下标
+    int scrollY_ = 0;   // 内容纵向滚动（项多到撑不下时才有非零值）
+    bool checkable_ = false;
+    bool keepOpenOnCheck_ = false;   // 点勾选行不关菜单（自定义清单）
+    bool draggingThumb_ = false;   // 正在拖滚动条滑块
+    bool hoverScroll_ = false;     // 鼠标压在滚动条击区上（滑块加宽）
+    int dragOffsetY_ = 0;          // 按下点相对滑块顶的偏移
+    Menu* parentMenu_ = nullptr;
+    Widget* anchor_ = nullptr;   // 打开它的控件（关掉时把焦点还回去）
+    Widget* prevFocus_ = nullptr;  // 打开前的焦点
+    mutable int rowHeightPx_ = 0;  // 缓存：只跟缩放比有关（sizeHint 是 const）
+
+    mutable MenuStyle style_;
+    mutable bool styleDirty_ = true;
+    bool hasStyle_ = false;
+};
+
+} // namespace nui

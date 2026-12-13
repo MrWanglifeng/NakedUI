@@ -1,0 +1,334 @@
+#include "nakedui/widgets/dialog.h"
+
+#include "nakedui/anim.h"
+#include "nakedui/canvas.h"
+#include "nakedui/visual.h"
+#include "nakedui/widgets/button.h"
+#include "nakedui/window.h"
+
+#include <algorithm>
+#include <utility>
+
+namespace nui {
+
+namespace {
+
+FontSpec titleFont(const Theme& t) {
+    FontSpec f;
+    f.family = t.fontFamily;
+    f.pointSize = t.fontHeading;
+    f.bold = true;
+    return f;
+}
+
+FontSpec bodyFont(const Theme& t) {
+    FontSpec f;
+    f.family = t.fontFamily;
+    f.pointSize = t.fontNormal;
+    return f;
+}
+
+}  // namespace
+
+Dialog::Dialog(Window* owner, const std::string& title) : owner_(owner), title_(title) {
+    setVisible(false);
+    setCursor(CursorShape::Arrow);
+    setAnimated(true);
+}
+
+Dialog::~Dialog() = default;
+
+void Dialog::setTitle(const std::string& t) {
+    title_ = t;
+    update();
+}
+
+void Dialog::setMessage(const std::string& text) {
+    message_ = text;
+    if (content_) {
+        Widget* doomed = content_;
+        content_ = nullptr;
+        releaseChild(doomed);
+        delete doomed;
+    }
+    layoutChildren();
+    update();
+}
+
+void Dialog::setContent(Widget* content) {
+    if (content_ == content) return;
+    if (content_) {
+        Widget* doomed = content_;
+        content_ = nullptr;
+        releaseChild(doomed);
+        delete doomed;
+    }
+    content_ = content;
+    message_.clear();
+    if (content_) addChild(content_);
+    layoutChildren();
+    update();
+}
+
+void Dialog::addButton(const std::string& text, ButtonVariant variant, std::function<void()> onClick) {
+    auto* b = new Button(text, this);
+    b->setVariant(variant);
+    const int index = static_cast<int>(buttons_.size());
+    b->clicked.connect([this, index] {
+        if (index >= 0 && index < static_cast<int>(actions_.size()) && actions_[static_cast<size_t>(index)])
+            actions_[static_cast<size_t>(index)]();
+        close(index);
+    });
+    buttons_.push_back(b);
+    actions_.push_back(std::move(onClick));
+    // 默认主按钮：最后一个加进来的（视觉上最右），和 Windows 的"默认键"一致。
+    defaultButton_ = index;
+    layoutChildren();
+    update();
+}
+
+void Dialog::open() {
+    if (!owner_) owner_ = window();
+    if (!owner_) return;
+    setGeometry(owner_->rect());
+    setVisible(true);
+    enter01_ = 0.f;
+    setAnimated(true);
+    owner_->addOverlay(this, Window::OverlayPolicy::Modal);
+    layoutChildren();
+    setFocus();
+    update();
+}
+
+void Dialog::close(int result) {
+    if (closing_) return;
+    closing_ = true;
+    result_ = result;
+    if (!owner_) owner_ = window();
+    if (owner_ && owner_->hasOverlay(this)) {
+        owner_->closeOverlay(this);  // 会在 overlayClosing() 里发 finished 并回收
+    } else {
+        overlayClosing();
+        setVisible(false);
+    }
+}
+
+void Dialog::overlayClosing() {
+    if (!closing_) {
+        closing_ = true;
+        if (result_ == -1) result_ = -1;
+    }
+    finished.emit(result_);
+}
+
+// ---------------------------------------------------------------- 几何
+
+Rect Dialog::cardRect() const {
+    const Rect r = rect();
+    if (r.isEmpty()) return Rect();
+    const int margin = dp(32);
+    int w = std::min(r.w - margin * 2, dp(460));
+    w = std::max(w, std::min(r.w, dp(240)));
+
+    // 高度：标题带 + 正文（按卡片宽度换行量出来）+ 底部按钮行
+    int bodyH = 0;
+    if (content_) {
+        bodyH = content_->sizeHint().h;
+    } else if (!message_.empty()) {
+        FontSpec f = bodyFont(theme());
+        const int textW = std::max(1, w - dp(20) * 2);
+        const Size m = measureTextStandalone(message_, f, scaleFactor(), textW, TextWordWrap);
+        bodyH = m.h;
+    }
+    const int headerH = dp(46);
+    const int footerH = buttons_.empty() ? dp(18) : dp(58);
+    const int padY = dp(8);
+    int h = headerH + bodyH + padY * 2 + footerH;
+    h = std::min(h, r.h - margin * 2);
+    h = std::max(h, dp(120));
+
+    const int x = r.x + (r.w - w) / 2;
+    const int y = r.y + (r.h - h) / 2;
+    return Rect(x, y, w, h);
+}
+
+Rect Dialog::headerRect() const {
+    const Rect card = cardRect();
+    return Rect(card.x, card.y, card.w, dp(46));
+}
+
+Rect Dialog::bodyRect() const {
+    const Rect card = cardRect();
+    const Rect head = headerRect();
+    const int footerH = buttons_.empty() ? dp(18) : dp(58);
+    const int top = head.y + head.h + dp(8);
+    const int bottom = card.y + card.h - footerH - dp(8);
+    return Rect(card.x + dp(20), top, std::max(1, card.w - dp(40)), std::max(1, bottom - top));
+}
+
+Rect Dialog::footerRect() const {
+    const Rect card = cardRect();
+    const int h = buttons_.empty() ? dp(18) : dp(58);
+    return Rect(card.x + dp(20), card.y + card.h - h, std::max(1, card.w - dp(40)), h);
+}
+
+Rect Dialog::closeButtonRect() const {
+    const Rect head = headerRect();
+    const int side = dp(30);
+    return Rect(head.x + head.w - side - dp(8), head.y + (head.h - side) / 2, side, side);
+}
+
+void Dialog::layoutChildren() {
+    const Rect body = bodyRect();
+    if (content_) content_->setGeometry(body);
+
+    if (buttons_.empty()) return;
+
+    const Rect foot = footerRect();
+    const int gap = dp(8);
+    int x = foot.x + foot.w;
+    const int y = foot.y + foot.h - dp(30) - dp(14);
+    for (int i = static_cast<int>(buttons_.size()) - 1; i >= 0; --i) {
+        Button* b = buttons_[static_cast<size_t>(i)];
+        const Size hint = b->sizeHint();
+        const int w = std::min(std::max(hint.w, dp(76)), dp(160));
+        x -= w;
+        b->setGeometry(Rect(x, y, w, dp(30)));
+        x -= gap;
+    }
+}
+
+void Dialog::resizeEvent(const Size& oldSize) {
+    Widget::resizeEvent(oldSize);
+    layoutChildren();
+}
+
+// ---------------------------------------------------------------- 绘制
+
+void Dialog::paint(Canvas& c) {
+    const Theme& t = theme();
+    const Rect r = rect();
+    if (r.isEmpty()) return;
+    const float k = std::clamp(enter01_, 0.f, 1.f);
+
+    // scrim：整窗压暗（主题的 overlay 已经带 alpha）
+    Color scrim = t.overlay;
+    scrim.a = static_cast<uint8_t>(static_cast<float>(scrim.a) * k);
+    c.fillRect(r, scrim);
+
+    Rect card = cardRect();
+    if (card.isEmpty()) return;
+
+    // 入场：卡片从 96% 放大到 100%（以中心为锚）
+    if (k < 1.f) {
+        const float s = 0.96f + 0.04f * k;
+        const int w = static_cast<int>(static_cast<float>(card.w) * s);
+        const int h = static_cast<int>(static_cast<float>(card.h) * s);
+        card = Rect(card.x + (card.w - w) / 2, card.y + (card.h - h) / 2, w, h);
+    }
+
+    const int radius = std::max(1, dp(t.radius));
+    // 阴影：只靠卡片外围一圈半透明叠色近似（本库脏区模型不支持窗内投影外溢）
+    Color shadow = Color(0, 0, 0, 90);
+    c.fillRoundRect(Rect(card.x - dp(2), card.y + dp(4), card.w + dp(4), card.h + dp(4)), radius + dp(2), shadow);
+    c.fillRoundRect(card, radius, t.surfaceAlt);
+    c.strokeRoundRect(card, radius, t.border, visualStroke(c, t.borderWidth));
+
+    // 标题
+    const Rect head = headerRect();
+    c.setFont(titleFont(t));
+    const int titleW = std::max(1, head.w - dp(48) - dp(16));
+    c.drawText(Rect(head.x + dp(16), head.y, titleW, head.h), title_, t.textPrimary,
+               AlignLeft | AlignVCenter | TextEllipsis | TextClip);
+
+    // 右上角关闭键：两条斜线，悬停时垫一层底色
+    const Rect cb = closeButtonRect();
+    if (hoverClose_) c.fillRoundRect(Rect(cb.x, cb.y, cb.w, cb.h), dp(t.radiusSmall), t.controlHover);
+    const int inset = dp(10);
+    Color glyph = hoverClose_ ? t.danger : t.textSecondary;
+    const int lw = std::max(1, dp(1));
+    c.drawLine(Point(cb.x + inset, cb.y + inset), Point(cb.x + cb.w - inset, cb.y + cb.h - inset), glyph, lw);
+    c.drawLine(Point(cb.x + cb.w - inset, cb.y + inset), Point(cb.x + inset, cb.y + cb.h - inset), glyph, lw);
+
+    // 正文（自定义控件由子控件自己画）
+    if (!content_ && !message_.empty()) {
+        const Rect body = bodyRect();
+        c.setFont(bodyFont(t));
+        c.drawText(body, message_, t.textSecondary, AlignLeft | AlignTop | TextWordWrap | TextClip);
+    }
+
+    // 卡片与标题带之间的分隔线
+    const Rect sep(head.x, head.y + head.h, head.w, 1);
+    c.fillRect(sep, t.border);
+}
+
+// ---------------------------------------------------------------- 事件
+
+bool Dialog::mousePressEvent(MouseEvent& e) {
+    if (e.button() == MouseButton::Left && closeButtonRect().contains(e.pos())) {
+        close(-1);
+    }
+    e.accept();
+    return true;  // 模态：点在卡片外也只是吃掉，不穿透
+}
+
+bool Dialog::mouseMoveEvent(MouseEvent& e) {
+    const bool hover = closeButtonRect().contains(e.pos());
+    if (hover != hoverClose_) {
+        hoverClose_ = hover;
+        update(closeButtonRect());
+    }
+    e.accept();
+    return true;
+}
+
+bool Dialog::keyPressEvent(KeyEvent& e) {
+    if (e.key() == Key_Escape) {
+        if (closesOnEscape_) close(-1);
+        e.accept();
+        return true;
+    }
+    if (e.key() == Key_Return) {
+        const int idx = defaultButton_;
+        if (idx >= 0 && idx < static_cast<int>(buttons_.size())) {
+            // 走按钮自己的点击路径：回调 + 关闭都在那里
+            buttons_[static_cast<size_t>(idx)]->clicked.emit();
+            e.accept();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Dialog::animate(double dtMs) {
+    if (enter01_ >= 1.f) {
+        setAnimated(false);
+        return false;
+    }
+    enter01_ = std::min(1.f, enter01_ + static_cast<float>(dtMs) / 140.f);
+    update();
+    return enter01_ < 1.f;
+}
+
+// ---------------------------------------------------------------- 便捷入口
+
+Dialog* showMessageDialog(Window* owner, const MessageDialogOptions& opt) {
+    auto* d = new Dialog(owner, opt.title);
+    d->setMessage(opt.message);
+    d->addButton(opt.okText, ButtonVariant::Primary, {});
+    d->open();
+    return d;
+}
+
+Dialog* showConfirmDialog(Window* owner, const std::string& title, const std::string& message,
+                          std::function<void()> onConfirm, const std::string& okText,
+                          const std::string& cancelText) {
+    auto* d = new Dialog(owner, title);
+    d->setMessage(message);
+    d->addButton(cancelText, ButtonVariant::Secondary, {});
+    d->addButton(okText, ButtonVariant::Primary, std::move(onConfirm));
+    d->open();
+    return d;
+}
+
+}  // namespace nui

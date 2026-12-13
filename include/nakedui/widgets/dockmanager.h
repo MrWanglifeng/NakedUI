@@ -1,0 +1,219 @@
+// NakedUI - DockManager（停靠系统总控）
+//
+// 它同时是"窗口里的停靠宿主"和"所有停靠状态的所有者"：
+//   - 持有 DockContainer（停靠树）、四条自动隐藏侧栏、所有浮出窗口；
+//   - 管拖拽（起手 / 跟手 / 落点 / 收手）与落点预览浮层；
+//   - 管视图模式（Docked / Floating / AutoHidden）的切换与回收；
+//   - 管布局快照（saveState / restoreState）与命名视角（perspective）。
+//
+// 与 PipeUI 的 DockManager 一一对应的动作：
+//   addDockWidget / removeDockWidget / setDockWidgetFloating / setDockWidgetAutoHidden /
+//   isDockAreaFloating / isDockAreaAutoHidden / saveState / restoreState /
+//   addPerspective / restorePerspective / setCentralWidget。
+//
+// 浮出用的是本库自己的无边框 Window：内容还是同一块 DockArea，不复制，
+// 所以面板状态（滚动位置、选中项）在浮出/停回之间不会丢 —— 和 PipeUI 一致。
+#pragma once
+
+#include "nakedui/timer.h"
+#include "nakedui/widgets/docktypes.h"
+#include "nakedui/widget.h"
+
+#include <map>
+#include <string>
+#include <vector>
+
+namespace nui {
+
+class DockArea;
+class DockContainer;
+class DockWidget;
+class DockAutoHideBar;
+
+
+class DockFlyout;
+class Window;
+
+class DockManager : public Widget {
+public:
+    enum class ViewMode {
+        Docked,
+        Floating,
+        AutoHidden,
+    };
+
+    explicit DockManager(Widget* parent = nullptr);
+    ~DockManager() override;
+
+    // 中央工作区那枚 DockWidget 的固定 id：布局快照里按它找回工作区那一格，
+    // 外面也可以 dockWidget(CentralDockId) 拿到它（改标题、换图标之类）。
+    static constexpr const char* CentralDockId = "__central__";
+
+    DockContainer* container() const { return container_; }
+
+    // ---- 面板 ----
+    DockWidget* addDockWidget(DockSide side, DockWidget* dock, DockArea* ref = nullptr);
+    void removeDockWidget(DockWidget* dock, bool destroy = false);
+    // 重开一个已关闭的面板：回到它原来那块区域；没有就并到第一块
+    void restoreDockWidget(DockWidget* dock);
+
+    const std::vector<DockWidget*>& dockWidgets() const { return docks_; }
+    DockWidget* dockWidget(const std::string& id) const;
+    DockWidget* dockWidgetByTitle(const std::string& title) const;
+    DockArea* dockAreaAt(const Point& globalPos) const;
+
+    // ---- 中央工作区 ----
+    // 中央块钉住：别的面板不能并进来，它自己也不能被拖走（PipeUI 的 centralDockArea）
+    void setCentralWidget(Widget* w);
+    Widget* centralWidget() const { return central_; }
+    bool isCentralArea(const DockArea* area) const;
+
+    // ---- 视图模式 ----
+    ViewMode viewMode(const DockWidget* dock) const;
+    void setViewMode(DockWidget* dock, ViewMode mode);
+    void setDockWidgetFloating(DockWidget* dock, bool on);
+    void setDockWidgetAutoHidden(DockWidget* dock, bool on);
+    // 收进指定那条边（side == DockSide::None 时按区域在容器里的位置判断）。
+    // 恢复布局时必须给 side：那一刻面板还没进树，按位置算只会全落到左边。
+    void setDockWidgetAutoHidden(DockWidget* dock, bool on, DockSide side);
+    bool isFloating(const DockWidget* dock) const;
+    bool isAutoHidden(const DockWidget* dock) const;
+    bool isManagedOutsideContainer(const DockArea* area) const;
+
+    // ---- 拖拽 ----
+    // 拖拽起手（PipeUI DockManager::startDockDrag 的同一套语义）：
+    //   · 已经浮在独立窗口里的面板**不参与**停靠拖拽 —— 那趟拖拽只会画落点框、
+    //     窗口原地不动，用户会以为拖不动；它该被当成窗口移动（由标题带交给系统）。
+    //   · 起手不脱窗：指针还在源页签带上时只做页签重排提示，离开页签带才脱出。
+    // 返回 false 表示这一趟不归 DockManager 管。
+    // 拖拽入口：把面板从页签带上抓起来。
+    // 返回 false 表示这次不该走"停靠拖拽"——面板已经在独立浮窗里（PipeUI 同一处守卫），
+    // 调用方应当改走 beginFloatingWindowMove（拖着整扇浮窗走）。
+    bool beginDockDrag(DockWidget* dock, const Point& globalPos);
+    // 浮窗被拖着走：窗口跟着光标，每帧在主窗口里试落点；松手压到主容器上就停回去。
+    bool beginFloatingWindowMove(DockWidget* dock, const Point& globalPos);
+    void updateDockDrag(const Point& globalPos);
+    void endDockDrag(const Point& globalPos);
+    void cancelDockDrag();
+    bool isDragging() const { return dragging_ != nullptr; }
+
+    // ---- 持久化 ----
+    std::string saveState() const;
+    bool restoreState(const std::string& data);
+    // 落盘（UTF-8 JSON）。写盘是用户显式动作，不做任何后台/定时写。
+    bool saveStateToFile(const std::string& path) const;
+    bool loadStateFromFile(const std::string& path);
+    // 清空所有面板与树（恢复出厂布局前用；面板对象不销毁，只摘下来隐藏）
+    void clearLayout();
+    void addPerspective(const std::string& name);
+    bool restorePerspective(const std::string& name);
+    std::vector<std::string> perspectives() const;
+    void removePerspective(const std::string& name);
+
+    // ---- 右键菜单 / 键盘 ----
+    void showDockContextMenu(DockWidget* dock, const Point& globalPos);
+    // F6 式轮换：在所有可见区域之间跳焦点
+    bool focusNextArea(int delta);
+    // Ctrl+Tab 式轮换：在所有面板之间跳（跨区域、含浮窗），并激活它那一页
+    bool focusNextDock(int delta);
+
+    // 延迟删除：事件处理中途不能 delete（控件自己的栈还在），统一在帧末收
+    void scheduleDelete(Widget* w);
+
+    // 自动隐藏面板的弹出层（同一时刻只有一个）
+    void openAutoHideFlyout(DockWidget* dock);
+    void closeAutoHideFlyout();
+
+    // ---- Widget ----
+    Size sizeHint() const override;
+    void paint(Canvas& c) override;
+    void resizeEvent(const Size& oldSize) override;
+    bool animate(double dtMs) override;
+    bool keyPressEvent(KeyEvent& e) override;
+
+private:
+    void layoutBars();
+    DockArea* takeAreaFor(DockWidget* dock);   // 把面板"就地"变成一块独立区域（必要时）
+    void floatArea(DockArea* area, const Point& globalTopLeft);
+    // 恢复浮窗时按"一组页签"整体浮出（单面板也走它，只是 group 只有一个）
+    void floatGroup(const std::vector<DockWidget*>& group, const Rect& globalRect, int active);
+    // 中央块的能力位与能力按钮统一在这儿下发（换区域、恢复布局之后都要再走一遍）
+    void applyCentralState();
+    void dockAreaBack(DockArea* area);
+    void collectWidgets(Widget* w);
+    void cleanupDrag();
+    void releaseAreaIfEmpty(DockArea* area);   // 拖空之后收掉源区域（树里拆 / 浮窗关掉）
+
+    // 拖拽的三个动作，与 PipeUI 一一对应
+    void refreshDragTarget(const Point& globalPos);   // 算落点 + 画指示（refreshDropTarget）
+    void detachDragWindow(const Point& globalPos);    // 脱成真浮窗（detachToFloatingWindow）
+    bool isOverSourceTitleBar(const Point& globalPos) const;
+    void startDragPolling();
+    void stopDragPolling();
+    void pollDragCursor();
+
+    // 浮出前它所在的那一格（重启后靠它把面板停回原位）
+    struct FloatOrigin {
+        std::string path;        // 父分割器在树里的下标路径，根为 ""
+        int index = -1;          // 插回父分割器的位置
+        std::vector<int> sizes;  // 父分割器的分配比例
+    };
+
+    DockContainer* container_ = nullptr;
+    Widget* central_ = nullptr;
+    std::vector<DockWidget*> docks_;
+    std::vector<DockAutoHideBar*> bars_;
+    std::vector<Widget*> pendingDelete_;
+
+    std::map<DockWidget*, ViewMode> modes_;
+    std::map<DockWidget*, DockAreaPlacement> placements_;
+    std::map<DockArea*, Window*> floatWindows_;
+    std::map<DockArea*, FloatOrigin> floatOrigin_;   // 浮出前的原位（树路径 + 索引 + 比例）
+    std::map<DockWidget*, std::string> hiddenOrder_;  // 自动隐藏条的排列顺序（保留插入序）
+    std::map<DockWidget*, DockSide> homeSide_;        // 自动隐藏前在哪条边（恢复时靠它）
+
+    std::map<std::string, std::string> perspectives_;
+
+    // 拖拽状态
+    DockWidget* dragging_ = nullptr;
+    DockArea* dragSourceArea_ = nullptr;
+    Point dragStartGlobal_;
+    bool dragArmed_ = false;      // 还没超过阈值
+    // 拖拽跟手的是"真浮窗"（PipeUI detachToFloatingWindow 那套）：
+    // 起手就把这块区域脱成一扇普通顶层窗口，内容、外框、圆角、阴影全是真的，
+    // 松手有落点就停回去，没落点就留在原地当浮动面板。
+    Window* dragWindow_ = nullptr;
+    DockArea* dragArea_ = nullptr;     // dragWindow_ 里装的那块区域
+    Point dragGrab_;                   // 光标在窗口里的抓取点（窗口跟着它移动）
+    bool dragOwnsWindow_ = false;      // 这扇窗是不是本次拖拽新建的
+    bool dragFromFloat_ = false;       // 这趟拖的是"已经浮在独立窗口里的面板"（松手要停回去）
+    bool dragWindowHidden_ = false;    // 当前是否为了露出落点指示而藏起来
+    // PipeUI 的 16ms 轮询：脱成真窗之后鼠标消息未必还落在主窗（新窗压在指针底下、
+    // 捕获也可能丢），只靠 mouseMove 会出现"拖着拖着不跟手"。轮询光标 + 左键状态，
+    // 跟手和"松手"都从轮询里来，跟手就一定不会断。
+    Timer dragPollTimer_;
+    int dragPollTicks_ = 0;
+    // 脱出后的抓取点（光标相对浮窗左上角），起手时按 PipeUI 的 (80,24) 定，脱出时夹进标题带
+    Point dragAnchor_ = Point(80, 24);
+    DockArea* dragOriginArea_ = nullptr;   // Esc 取消要放回的地方
+    int dragOriginIndex_ = -1;
+    Widget* preview_ = nullptr;
+    DockArea* hoverArea_ = nullptr;
+    DockDropTarget target_;
+    // 跨 HWND：拖拽可能落在另一个顶层窗口上（浮窗 ←→ 主窗）
+    Window* dragHost_ = nullptr;         // 起手时的宿主窗口（ghost 画在这里）
+    DockArea* crossFloatArea_ = nullptr;  // 指针停在某个浮窗的区域上 → 并进那个浮窗
+    bool crossToMain_ = false;            // 指针停在主窗口上 → 并回主容器
+    // 拖到容器外松手时的落点（屏幕坐标）：浮窗就落在手松开的地方，
+    // 而不是永远弹回"主窗左上偏 120,80"那个固定位置。
+    Point floatDropPos_;
+    bool hasFloatDropPos_ = false;
+    bool floatDropExact_ = false;   // 拖拽脱出：floatDropPos_ 就是窗口左上角，不要再偏移
+    // 拖拽起手时的"按原尺寸浮出"：浮窗尺寸保持被拖面板的当前大小，
+    // 否则会先弹成 sizeHint 再跟手，看着是跳一下。
+    Size pendingFloatSize_;
+    bool hasPendingFloatSize_ = false;
+    DockFlyout* flyout_ = nullptr;
+};
+
+}  // namespace nui

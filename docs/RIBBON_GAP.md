@@ -1,0 +1,184 @@
+# Ribbon 缺口清单与实施编排（对照 PipeUI v1.9x）
+
+> 基线：NakedUI v1.60（Ribbon 到 v1.58，`src/widgets/ribbon.cpp` 约 5,000 行）。
+> 对照对象：`D:\QtProject\PipeUI\lib\include\PipeUI\ribbon\*.hpp`（16 个头）。
+> 范围：**除"自定义模式下的就地拖拽（F-03）"外，PipeUI Ribbon 的能力全部补齐**。
+> 验收统一：`build.ps1` 零告警 + `nakedui_bench --verify` 0 differ + `ribbon_test` 与相关单测 `fails=0`；新能力至少补一条断言。
+>
+> 编号规则：`R批次-序号`。勾选框在动工时改 `[x]`，并在 `DEVELOPMENT.md` 记一条版本。
+
+## 一、能力对照总表
+
+### A. 命令模型与数据
+
+| # | 缺口 | PipeUI | NakedUI 现状 | 落地要点 | 批次 |
+|---|---|---|---|---|---|
+| A1 | 命令元数据不全 | `RibbonCommandSpec`：`category` / `kind` / `QKeySequence shortcut` / `roles` / `QAction` | `RibbonCommand` 只有 id/text/tooltip/shortcut(字符串)/keyTip/icon/enabled/checked | 补 `category`、`roles`、`kind`；shortcut 仍存显示串，另加规范化匹配串 | R2 |
+| A2 | 命令与外部动作绑定 | 一个命令 = 一个 `QAction`，enabled/checked 自动同步 | 只有注册表内部状态，宿主需自己 `refreshCommands()` | 无 Qt，等价物是"宿主改注册表 → 发 `commandsChanged`"；补批量 `setEnabled(ids,on)` | R2 |
+| A3 | 声明式布局模型 | `RibbonLayout` + JSON 读写 + 页懒建 | 命令式 `addPage/addGroup/addItem` + 文本导出 | 新增 `RibbonLayout` 结构（页/组/项 + 密度 + 标题开关）与 `applyLayout()`；现有命令式 API 保留为语法糖 | R5 |
+| A4 | 稳定标识 | `pageId` / `groupId` / `itemKey`（重复项 `#2`） | 全靠页标题 / 组标题 / 项 id | 页 id 本批先落地；组 / 项 key 随布局模型一起做 | R1 / R5 |
+| A5 | 用户布局覆盖 | `RibbonLayoutOverride`：顺序 / 隐藏 / 新增 / 尺寸 + `baseVersion` + 迁移 + 「新命令」组 | 无；`importLayout` 整份删页重建 | 默认布局为基线，只存差量；导入改成"就地改"，绝不销毁宿主持有的 `RibbonPage*` | R5 |
+| A6 | 覆盖持久化与恢复 | 文件 / JSON / 资源载入、`resetLayout/Page/Group/Item` | 无 | 复用自研 `json.h`，不引第三方 | R5 |
+| A7 | 宿主槽位部件 | `setSlotWidget(slotId, widget)`，重建前摘出、不 delete | `addWidget()` 接管所有权 | 槽位表 + 重建时先 `setParent(nullptr)` 再还宿主 | R5 |
+
+### B. RibbonBar 外壳与页签
+
+| # | 缺口 | PipeUI | NakedUI 现状 | 落地要点 | 批次 |
+|---|---|---|---|---|---|
+| B1 | 变更信号 | density / overflow / showAllText / groupTitles / height / collapsed / keyTips / pageOrder / pageRenamed / pageRestored / pageClosed / layoutOverrideChanged / customizeLayoutEdited | 只有 clicked/toggled/currentChanged/pageCloseRequested/layoutImported 等 | setter 内只发一次；高度用"算出来再比"的 `announceHeight()`，别在 `layoutPages()` 里发 | R1 |
+| B2 | 页 id | `pageId` 稳定主键 | 无 | `page1` 递增 + 去重；`pageIndexById`；导出带 `id=`，旧文件无 id 自动补 | R1 |
+| B3 | 页操作 | `movePage` / `renamePage` / `closePage` / `hiddenPageIds` / `restorePage` | 只有 insert/remove/setPageTitle | 关闭 = 从页签摘掉但保住页对象（隐藏表），恢复回原位；当前页跟着走 | R1 |
+| B4 | 页签拖拽换序 | 拖动阈值 + 插入缝 + `tabMoved` | 无 | 与"就地拖拽自定义"不同，这条要补；按下先记候选，超过系统阈值才拖 | R2 |
+| B5 | 页签右键菜单 | 重命名 / 隐藏 / 自定义此页 / 恢复隐藏页 | 无 | 菜单项按页能力置灰；重命名走页内联编辑 | R2 |
+| B6 | 页签溢出 | 左右翻页按钮 + 滚动 + 拖拽落点高亮 | 只裁切 | 页签总宽 > 可用宽时出箭头；`tabRect` 要扣掉箭头区 | R3 |
+| B7 | 页签外观 | 四档 `TabStyle`（Underline/Tab/Combined/Connected）+ `separateSurface` + `surfaceInset` | 单一形态 | 抽 `tabskin` 几何/取色函数；页签条与内容卡片的留白/圆角联动 | R3 |
+| B8 | 页签动效 | 悬停淡入淡出、选中底滑动 | 瞬切 | 复用 `anim.h` tween；只脏参与插值的页签矩形 | R8 |
+| B9 | 页签带高 / 控件尺寸 | `setTabRowHeight` / `setTabRowControlSize` | 写死 | 0 = 自动；调大后页签长高、右端三个按钮仍居中对齐 | R4 |
+| B10 | 整条高度与折叠 | `ribbonHeight()` / `collapsedChanged` / 折叠动画 | 有 collapsed，无信号、无动画 | 本批只补信号；动画在 R8 | R1 / R8 |
+| B11 | 页签行宿主槽位 | `setCornerWidget` / `addTabRowWidget` / `addTabRowTrailingWidget` / `setTabRowSearchWidget` / leading&trailing gap / `refreshTabRowLayout` | 布局写死在 `layoutPages()` | 页签行改成"左槽 + 页签 + 弹性 + QAT + 搜索 + 右槽"；预留宽度下发给页签条 | R4 |
+| B12 | QAT 外部化 | 独立 `RibbonQuickAccessBar`（批设置 / 尺寸 / 溢出开关 / 尾部部件 / refresh） | 内建，只有 add/remove/max/checked | 语义搬到可独立摆放的部件；宿主能把它挂标题栏或页签行 | R4 |
+| B13 | 命令搜索 | 独立按钮 + `placeholder` + 文本/分类/id/快捷键四路匹配 + NFKC | 内置放大器 + 文本子串 | 匹配面扩到四路并加权；全角折半角；提供 `matchingCommandIds()` 自检 | R2 |
+| B14 | 角色 | `setRole` / `role`，按 `roles` 集合建项 | 无 | 换角色只重建受影响页，不动用户覆盖 | R2 |
+| B15 | 外观开关 | `RibbonAppearance`（内容圆角 / 左右留白 / 组名下划线）+ `showAllText` + `effects` | 无 | 默认值等于现观感，升级不变样 | R3 |
+| B16 | 键盘光标导航 | start/stop/move/activate + 光标目标 + 返回焦点 + 自动横向滚 | 无（只有 ←→ 切页 + Alt） | 每页维护 `cursorIndex_`，方向键按几何邻接；折叠组算一格；焦点环复用现有 focus 绘制 | R2 |
+| B17 | KeyTip 收口 | `showKeyTips/hideKeyTips/isKeyTipsVisible/keyTipCount/keyTipForCommand/setKeyTipsEnabled` + Alt 延迟 | 只有 `setKeyTipsVisible`；Alt 立即吞 | 补公开 API；Alt 延迟 150ms，期间有其它键就取消（避免吞 Alt+X）；同页重复标签补数字后缀 | R2 |
+| B18 | 自定义模式（不含拖拽） | F-01 虚线外框 + 组把手 + 点组发信号 | 无 | 覆盖层只负责视觉与命中，不进拖拽 | R6 |
+| B19 | 自定义对话框 | 左命令树（按 category）+ 右布局树（页→组→项）+ 只读模式 + 草稿应用 | 无 | 全部改动落在草稿 `RibbonLayout`，点应用才生成差量 | R6 |
+| B20 | 无障碍 | UIA provider（Qt 天然带） | 0 | role/name/state/焦点矩形四件，依赖 B16 的游标 | R9 |
+
+### C. 页面 / 分组 / 项
+
+| # | 缺口 | PipeUI | NakedUI 现状 | 落地要点 | 批次 |
+|---|---|---|---|---|---|
+| C1 | 组图标 | 折叠按钮上方、面板标题左侧 | 无 | `setGroupIcon`；图标取注册表里的命令图标 | R7 |
+| C2 | 组折叠态高亮 | `setCollapsedGroupActive`（面板打开中） | 只有 hover | 只改底色，不改几何 | R7 |
+| C3 | 组流式排版 | `setFlowMode`：复用同一组控件，按宽换行 | 面板另排一套 | 若已满足则只补 API；不满足再改 | R7 |
+| C4 | 项类型 | `Label` / `Spacer` | 只有按钮/勾选/分隔/画廊/真控件 | 加两种便宜项；导出/导入同步 | R7 |
+| C5 | Auto 尺寸三档 | Large → Small → IconOnly 自动降级 | 固定 Small/Medium/Large | 页宽不够时整组降档；iconOnly 只对 Auto 生效 | R7 |
+| C6 | 全文本 | `setShowAllText`：宽 = max(默认, 文本, 图标) | 无 | 下发到页与项；省略号规则同步 | R3 |
+| C7 | 项边框 / 选中胶囊 | border 四件 + `usesSelectionPill` | 无（引擎自绘项） | 先补 border；胶囊等 `CommandGroup` 一起 | R7 |
+| C8 | 运行时重排 | `moveItem` / `takeItem` / `insertItem` | 无 | 自定义对话框与布局覆盖的前置 | R5 |
+| C9 | 下拉菜单动态化 | `menuAboutToShow`（弹前改 enabled/checked） | 静态 `MenuItem` 数组 | 加弹前回调/信号；宿主按当前文档状态改 | R7 |
+| C10 | 勾选三态 | `Qt::PartiallyChecked` | bool | 项状态扩到三态；点击仍只走未选↔选中 | R7 |
+| C11 | 画廊联动与动效 | 条目绑 action、`showPopup()`、紧凑档、悬停淡化 / 涟漪 / 翻页动画 | 有条目与展开网格，无绑定/动画 | 条目 id 与注册表勾选双向同步；动画后置 | R7 |
+| C12 | 组启动器信号带 key | `groupDialogLauncherClicked(pageId, groupId)` | 只有组下标 | 稳定 key 落地后改签名（保留旧重载） | R5 |
+
+### D. 形态与壳
+
+| # | 缺口 | PipeUI | NakedUI 现状 | 落地要点 | 批次 |
+|---|---|---|---|---|---|
+| D1 | 折叠动画 | 高度 + 页栈淡出 + 箭头翻转同一条进度 | 无 | 先做高度，再叠透明度 | R8 |
+| D2 | 切页过渡 | 旧/新页截图 + 圆形展开合成 | 无 | 截图走 `Surface`，结束摘覆盖层 | R8 |
+| D3 | 折叠态页签预览 | 300ms hover 弹整页缩略 + 临时浮层 | 无 | 依赖 D1 的折叠态 | R8 |
+| D4 | `PipeRibbonForm` | 标题栏 + QAT + 搜索 + Ribbon + workspace，两种摆放 | 无 | 等 `Window` 标题栏宿主槽位（B11）就绪后做 | R8 |
+| D5 | 主题/换肤联动 | 换肤后重同步圆角/留白/下划线 | `notifyStyleChanged` 已有 | 外观项显式设过的不覆盖 | R3 |
+
+## 二、批次编排
+
+每批一个版本号，批内按"A 档 → B 档"顺序；每批收口都要过质量基线。
+
+### R1 · 页签与页操作（v1.61）
+- [x] B1 变更信号 10 个（density / overflow / groupTitles / collapsed / keyTips / height / pageOrder / pageRenamed / pageClosed / pageRestored）
+- [x] B2 页 id：`addPageWithId` / `pageId` / `pageIndexById` / `setPageId`，自动 `pageN` 去重
+- [x] B3 页操作：`movePage` / `renamePage` / `closePage` / `hiddenPageIds` / `restorePage`
+- [x] 导出格式带 `id=`，导入兼容旧文件（无 id 自动补）
+- [x] `ribbon_test` 补"页 id / 换序 / 关闭恢复 / 信号计数"四组断言
+
+### R2 · 键盘与命令面（v1.62）
+- [x] B16 键盘光标导航（几何邻接、Enter 激活、Esc 还焦点、折叠组算一格、滚动档自动带进视口）
+- [x] B17 KeyTip：全部完成。公开 API、Alt 150ms 延迟（`nui::Timer`，任何其它键取消，`setKeyTipDelay(0)` 可关）、同页重名数字后缀（`视1/视2`）
+- [x] B13 命令搜索：四路匹配（标题整串 1000 / 前缀 900 / 包含 800 / 快捷键整串 700 / id 650 / 分类 600 / 快捷键包含 500 / 页名 400）+ 全角折半角 + 去符号快捷键 + 加权稳定排序；`matchingCommandIds(query)` 公开自检
+- [x] B4 页签拖拽换序 + `pageOrderChanged`：按下记候选、4dp 阈值、拖动中实时换位、松手不再切页
+- [x] B5 页签右键菜单（重命名 / 隐藏 / 恢复 / 自定义此页）：`showPageContextMenu` 内置菜单，`beginPageRename/commitPageRename/cancelPageRename` 就地改名（Enter/Esc/点别处），`pageCustomizeRequested` 抛给宿主
+- [x] A1/A2 命令元数据：`RibbonCommand` 补 `category` / `roles` / `kind`（`RibbonCommandKind`），`setCategory/setRoles/setKind`；批量启停 `setEnabledAll(on)` / `setEnabledForCategory(cat,on)` 返回改动条数（`commandsChanged` 信号仍按住手，宿主改完调 `refreshCommands()`）
+- [x] B14 角色：`setRole` / `role`，`RibbonCommand.roles` 白名单，搜索与（后续）自定义对话框按角色过滤；已排进功能区的项不因此消失
+
+### R3 · 外观与页签条（v1.63）
+- [x] B15 `RibbonAppearance`：`contentRadius` / `contentSideMargin`（-1 跟随样式）、`groupTitleUnderline`（默认关）、`showAllText`（false 时小/中项只画图标，几何不变）、`effects`（仅存值）；`setAppearance` / `setShowAllText` + `appearanceChanged`，默认值 = 现观感
+- [x] B7 页签四档：`RibbonTabStyle{Underline,Tab,Combined,Connected}`，默认 Underline 与旧观感逐像素一致；`setTabStyle` + `tabStyleChanged`。（`separateSurface` / `surfaceInset` 已在 R5 补：默认关，开时 `pageRect` 顶部让出 inset）
+- [x] B6 页签溢出：`tabsOverflow()`、`tabScrollOffset()`、`scrollTabs(n)`、左右箭头 `tabOverflowLeftRect/RightRect`（点击/滚轮翻页签）、`ensureCurrentTabVisible()` 在切页后把当前页签带进视口
+- [ ] C6 `showAllText`
+- [ ] effects 开关（Ribbon 级，与主题取与）
+- [ ] D5 换肤重同步（显式设过的不覆盖）
+
+### R4 · 宿主槽位与 QAT 外部化（v1.64）
+- [x] B11 页签行宿主槽位：`setTabRowLeadingWidget` / `addTabRowWidget` / `removeTabRowWidget` / `setTabRowTrailingWidget` / `setTabRowSearchWidget`（顶掉内置放大镜）/ `setTabRowLeadingGap` / `setTabRowTrailingGap` / `refreshTabRowLayout`；槽位宽算进 `tabLead` / `tabRightReserve`，折叠箭头、翻页箭头的锚点跟着让位
+- [x] B9 `setTabRowHeight` / `setTabRowControlSize`（0 = 自动，走 metrics 覆盖，页签行/折叠箭头/搜索/翻页箭头一起跟着变）
+- [x] B12 QAT 独立部件：`RibbonQuickAccessBar`（add/remove/clear/setChecked/setMaxVisible/「⋯」溢出 + `clicked`/`overflowClicked`），不依赖 RibbonBar，可挂页签行左槽或标题栏
+- [ ] 页签行预留宽度下发给页签条（折叠箭头、翻页按钮整体让位）
+
+### R5 · 布局模型与覆盖（v1.65，最大一批）
+- [x] A3 `RibbonLayout` + `applyLayout` + 文本读写（`layoutToText/layoutFromText`）；JSON 读写留到 R6 前补（`json.h`）
+- [x] A5 默认布局 + 覆盖模型（页顺序 / 隐藏 / 标题 / `baseVersion`）；组与项级的差量随 R6 对话框补
+- [x] A5 覆盖迁移 + 「新命令」组（`baseVersion < layoutVersion` 或 0 时把注册表新增命令追加进末页）
+- [x] A6 JSON 读写（新 `json.h`，零依赖）+ `applyLayoutJson` + `markDefaultLayout` / `resetLayout` / `resetPage`；文件/资源载入由宿主自己做（库里不碰磁盘）；`resetGroup` / `resetItem` 等组/项级差量落地后再补
+- [x] **导入改成不销毁页对象**：`applyLayout` 走 `closePage/restorePage/movePage`，宿主手里的 `RibbonPage*` 不悬空
+- [x] A4 稳定 `groupId`（自动 `gN`，可 `setGroupId` 去重）/ `itemKey`（重复项 `#2`）
+- [x] A7 槽位表（不需要了）：导入改成就地改之后没有"重建"这个动作，R4 的页签行槽位控件全程不被摘除，宿主手里的指针不会失效
+- [x] C8 `moveItem`（跨组也保持区间连续）/ `detachItem` 摘下 / `attachItem` 放回
+- [x] C12 `Signal<std::string,std::string> groupLauncherKey(pageId, groupId)`；旧的 `dialogLauncherClicked(group)` 保留
+
+### R6 · 自定义（不含拖拽）（v1.66）
+- [x] B18 自定义模式视觉层：`setCustomizeMode` / `customizeModeChanged` / `groupCustomizeRequested(pageId, groupId)`；组虚线外框（自绘 dash）+ 左上角六点把手；模式下吞掉命令点击，避免误触
+- [x] B19 自定义对话框（第一版）：`openCustomizeDialog(focusPageId)`，正文是自绘的两栏（左=按 category 的命令清单，右=页→组→项结构树），页行可勾选显隐，点「应用」才把草稿并进 `RibbonLayout` 走 `applyLayout`；「取消」丢弃。组/项的可勾选等布局模型长出组/项级差量后再开
+- [ ] 就地拖拽（F-03）**不做**，只在文档里留接口位
+
+### R7 · 项层细节（v1.67）
+- [ ] C1 组图标
+- [ ] C2 折叠组 active 底色
+- [ ] C3 组流式排版 API 收口
+- [ ] C4 Label / Spacer 项
+- [ ] C5 Auto 三档降级（含 iconOnly）
+- [ ] C7 项边框四件
+- [ ] C9 菜单 `menuAboutToShow`
+- [ ] C10 勾选三态
+- [ ] C11 画廊条目与注册表双向同步 + `showPopup()`
+
+### R8 · 动画与形态（v1.68）
+- [ ] D1 折叠动画
+- [ ] D2 切页过渡
+- [ ] D3 折叠态页签预览
+- [ ] D4 `PipeRibbonForm`
+- [ ] B8 页签 hover / 选中滑动
+
+### R9 · 平台面（v1.69+，可后置）
+- [ ] B20 UIA provider（role/name/state/焦点矩形）
+- [ ] 文案外置 + 运行期切换（i18n）
+
+## 三、依赖与风险
+
+- **R1 是后面所有批次的地基**：没有稳定 `pageId`，R5 的覆盖文件和 R2 的页签菜单都只能按下标写，改一次顺序就全错位。
+- **R5 的导入必须"就地改"**：现在 `importLayout()` 会 `removePage` + `delete`，宿主手里的 `RibbonPage*` 直接悬空，这是现存最危险的一处。
+- **外观默认值必须等于现观感**：`RibbonAppearance` / `showAllText` / `effects` 打开后不能让现有截图基线变化。
+- **Alt 延迟**：宿主可能把 `Alt+X` 当命令快捷键，KeyTip 不能在 Alt 按下时立刻吞。
+- **"就地拖拽"不做**：R6 只做视觉层与对话框；`moveCustomizeItem` 一类接口留空位，不实现拖拽载荷。
+
+## 四、当前状态
+
+- 2026-12-13：清单建立。R1 完成并经质量基线（零告警 / `--verify` 0 differ / `ribbon_test` fails=0）。
+- 2026-12-13：R2 的 B16 完成（键盘光标导航），B17 的公开 API 完成。复核时发现并修掉一个既有缺陷：`RibbonPage::append` 直接 `push_back`，**先建多个组再往里填项**时各组的 `first` 都是 0，后一组的矩形会覆盖前一组的项，末尾项干脆没有矩形；现在按"组内连续区间"插入并同步后移后续组。该缺陷此前没暴露，是因为所有用例都是"建一组填一组"。
+- R1 实现口径：`closePage` 不销毁页对象（进隐藏表，`restorePage` 原对象原位放回）；页 id 撞车自动顺延，`setPageId` 拒绝重复；`ribbonHeightChanged` 只在算出的高度真变时发。
+- 备注：本轮开始时 `lineedit.cpp` 的换行编辑正在改（`paintWrapped` / `caretX(layout, x)` 未收口），全量构建一度失败；收口后已复跑，整树零告警。
+- 2026-12-13：修掉"启动时组内真控件戳出组面板"——宿主布局在启动阶段会先给一个小于 pageHeight 的临时高度，`contentH` 却恒取 metrics 值。现在按组内实际可用高度夹 `contentH`/`contentTop`（太矮时退化成贴组内沿），并在 `syncWidgets()` 里把控件矩形再与组矩形、页面矩形求交做兜底；新增 `[18] 组内真控件几何` 用例覆盖 142/110/90/60/40 五档高度与窄页折叠。`nui::Timer` 已把 Alt 延迟与以后的定时需求统一成对象。
+- 2026-12-13：**R2 收口**。B4/B5/B13/B14/B16/B17 与 A1/A2 全部完成。命令面这一层：`RibbonCommand` 补 `category` / `roles` / `kind`，注册表加 `setCategory/setRoles/setKind`、批量 `setEnabledAll/setEnabledForCategory`、`setRole/role` + `visibleForRole`；搜索从"标题子串"升级成四路加权（标题整串 1000 → 前缀 900 → 包含 800 → 快捷键整串 700 → id 650 → 分类 600 → 快捷键包含 500 → 页名 400），全角折半角 + 小写归一（本库无 ICU，不做完整 NFKC），`matchingCommandIds(query)` 给宿主自检；命令面板行顺带修了两个旧错（`id` 错填成项下标、`enabled` 恒 true）。质量基线：零告警、`ribbon_test` fails=0（新增 `[21]` 24 条断言）、`--verify` 0/8294400。
+- 备注：角色目前只过滤"命令搜索可见性"，不会把已排进功能区的项抹掉——那需要布局覆盖模型（R5）配合，等 R5 再统一。
+- 2026-12-13：**R3 收口（不含 B8 页签动效，动画按约定先不做）**。B6 页签溢出：总宽超可用宽时右端出左右两颗翻页箭头，点击/在页签条上滚轮都能翻，`tabRect` 统一扣掉箭头区再算平移；`ensureCurrentTabVisible()` 挂在 `setCurrentIndex` 后，键盘切页/恢复隐藏页都不会把当前页签滚出视口。B7 四档页签：`RibbonTabStyle` 默认 `Underline`，其余三档只在选中页签上铺底/连线，默认路径的绘制分支与以前逐像素一致（`--verify` 0/8294400）。B9 `setTabRowHeight` / `setTabRowControlSize` 以 metrics 覆盖实现，折叠箭头、搜索按钮、翻页箭头一起跟着变，0 回自动。B15 `RibbonAppearance`：圆角/左右留白可覆盖（-1 跟随样式）、组名下划线可开、`showAllText=false` 时小/中项只画图标（几何不动）、`effects` 先存值；`setAppearance` 同时下发给活动页与隐藏页。质量基线：零告警、`ribbon_test` fails=0（新增 `[22]` 17 条断言）。
+- 备注：`B6` 的"拖拽落点高亮"没做——现在拖拽是实时换位（松手即定），落点就是被换过去的那一格，加高亮反而像多了一个选中态；如果以后改成"松手才换位"，再补插入缝高亮。`B7` 的 `separateSurface` / `surfaceInset` 跟着布局覆盖（R5）一起做，否则页签条与内容卡的留白联动没地方落。
+- 2026-12-13：**R4 收口**。B11 页签行宿主槽位：左端 leading 槽 + 追加槽（可多个）、右端搜索槽 + trailing 槽，两个 gap 可调；槽位控件由功能区 `addChild` 接管所有权，宽高取 `sizeHint` 并垂直居中于页签带。槽位宽度全部算进 `tabLead()` / `tabRightReserve()`，所以页签、溢出箭头、折叠箭头、内置搜索按钮会自动让位；`setTabRowSearchWidget` 非空时内置放大镜自动隐藏（`commandSearchRect()` 返回空）。`refreshTabRowLayout()` 在 resize、页签行高/控件尺寸变化、增删槽位时都会重排。
+- 2026-12-13：B12 QAT 外部化：新增 `RibbonQuickAccessBar`，自己管 id + 图标 + 勾选，`setMaxVisible(n)` 超出部分收进右端「⋯」（发 `overflowClicked`），点击发 `clicked(id)`；不依赖 `RibbonBar`，宿主可以用 `setTabRowLeadingWidget()` 挂进页签行，也可以挂到自己的标题栏。内建 QAT 保留（`setQuickAccessVisible(false)` 可让位），两者数据不共享，宿主自己决定谁当主。
+- 质量基线：零告警、`ribbon_test` fails=0（新增 `[23]` 11 条断言）、`--verify` 0/8294400。
+- 2026-12-13：**R5 进行到一半**。A3/A4/A5（页级）/C8 落地：
+  - `RibbonLayout` / `RibbonLayoutPage`（帧）→ `exportLayoutModel` / `applyLayout` / `layoutToText` / `layoutFromText` + `layoutVersion` / `newCommandsGroupTitle`。
+  - `applyLayout` 全部走"就地改"：隐藏页 `closePage`（页对象进隐藏表，不 delete）、顺序 `movePage`、标题 `renamePage`、恢复 `restorePage`；布局里的隐藏是显式意图，不受页签 `closable` 标记限制（用完还原该标记）。
+  - 版本迁移：`baseVersion < layoutVersion` 或 `baseVersion == 0` 时，把"注册表里有、页面上没有、角色可见"的命令追加进末页「新命令」组（`Medium`）——这是 PipeUI 的口径，规则可再调。
+  - A4 稳定标识：组 `gN` 自增（`setGroupId` 撞车自动 `_2`），项 key 为命令 id，重复项带 `#2`。
+  - C8：`moveItem(from,to)`（跨组移动后 `normalizeGroups()` 重排成连续区间）、`detachItem(id)` 返回句柄、`attachItem(handle,group,at)` 放回。这是 R6 对话框的底子。
+  - 质量基线：零告警、`ribbon_test` fails=0（新增 `[24]` 24 条断言，含组区间求和不丢项）、`--verify` 0/8294400。
+  - 未做：组/项级的顺序与隐藏差量（要等 R6 对话树定形状再落字段）、`resetLayout/Page/Group/Item`、JSON 读写（`json.h`）、A7 槽位表、C12 启动器信号带 key、`separateSurface` / `surfaceInset`。
+- 2026-12-13（续）：**R5 收口（页级）**。新增零依赖 `include/nakedui/json.h`（对象/数组/字符串/数字/布尔/null，`\uXXXX` 解 BMP 与代理对，解析失败给"人话 + 偏移"），Ribbon 侧接上 `layoutToJson` / `layoutFromJson` / `applyLayoutJson`；`markDefaultLayout()` + `resetLayout()`（整份回默认，复位不触发版本迁移）+ `resetPage(id)`（单页的标题/可见/位置回默认）；`groupLauncherKey(pageId, groupId)` 在组启动器被点时发，旧下标信号保留；`RibbonAppearance::separateSurface` / `surfaceInset` 补上（默认关，开时 `pageRect` 顶部让出 inset，`--verify` 仍是 0 differ）。A7 判定为"不需要"：就地改之后没有重建，槽位控件不会被动过。
+- 质量基线：零告警（`json.h` 的 `-Wmissing-field-initializers` 已清）、`ribbon_test` fails=0（`[24]` 现在 34 条断言）、`--verify` 0/8294400。
+- R5 剩余：组/项级的顺序、隐藏、尺寸差量（`RibbonLayoutPage.groupTitles` 现在只做导出与回填标题，`applyLayout` 不重排组）。**建议放到 R6 一起做**：自定义对话框的树形结构决定了这些字段的形状（页→组→项、组是否可拖、项尺寸三档），先落字段大概率返工。R6 的接口已经够用：`moveItem` / `detachItem` / `attachItem` / `groupId` / `itemKey`。
+- 2026-12-13：**R6 第一版（不含拖拽）**。B18：`RibbonBar::setCustomizeMode` 把开关下发给所有页（含隐藏页），页里画虚线外框 + 左上角把手，`customizeGroupAt` 命中组后发 `customizeGroupClicked(group)`，功能区再转成 `groupCustomizeRequested(pageId, groupId)`；自定义模式下页吞掉所有点击，命令不会被误触发（测试专门验了"点项不回 `clicked`"，退出后恢复正常）。虚线是自绘的：`Canvas` 没有 dash，用 `on=4dp / off=3dp` 的短线拼四条边。
+- B19：`openCustomizeDialog(focusPageId)` 用现成的 `Dialog`（模态浮层）承载一个自绘 `RibbonCustomizeView`：左栏命令清单按 `RibbonCommand::category` 分组（只读），右栏页→组→项结构树，页行带勾选框；勾选只落在草稿（`std::set<std::string> hidden_`），点「应用」才构造 `RibbonLayout` 并 `applyLayout`，「取消」直接扔掉。页签右键的「自定义此页…」已经接到这里，会顺带把那页选中。没有窗口时调用只返回，不崩（有用例兜底）。
+- 质量基线：零告警、`ribbon_test` fails=0（`[25]` 12 条断言）、`--verify` 0/8294400。
+- R6 剩余：对话框里的组/项勾选与尺寸档位（依赖组/项级差量）、自定义模式下的"组把手拖动"按约定不做。**本轮只改了 `ribbon.h` / `ribbon.cpp` / `tests/ribbon_test.cpp` / `docs/RIBBON_GAP.md`**，没有动其他模块。

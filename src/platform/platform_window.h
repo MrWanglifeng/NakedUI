@@ -1,0 +1,80 @@
+// NakedUI 内部：窗口后端接口
+#pragma once
+
+#include "nakedui/geometry.h"
+
+#include <string>
+#include <vector>
+
+namespace nui {
+
+class Window;
+
+namespace detail {
+
+class WindowImpl {
+public:
+    virtual ~WindowImpl() = default;
+
+    virtual void setTitle(const std::string& title) = 0;
+    virtual void show() = 0;
+    virtual void hide() = 0;
+    virtual void close() = 0;
+    virtual void setClientSize(const Size& size) = 0;
+    virtual void setFrame(const Rect& frame) = 0;
+    virtual void centerOnScreen() = 0;
+    virtual void invalidate() = 0;
+    // 只让这一块（客户区坐标）失效；整窗失效会把 ps.rcPaint 撑成全窗口
+    virtual void invalidateRect(const Rect& clientRect) = 0;
+    virtual void* nativeHandle() const = 0;
+    virtual double scaleFactor() const = 0;
+    virtual Point screenPosition() const = 0;
+    // 最小化时暂停动画，避免白烧 CPU
+    virtual bool isMinimized() const = 0;
+
+    // ---- 无边框窗口（自定义标题栏的底座） ----
+    // 去掉系统标题栏/边框，客户区 = 整个窗口；仍然保留系统的
+    // 拖动、缩放、吸附、最大化过渡，靠的是"客户区铺满 + NCHITTEST 只报边框"这套做法。
+    virtual void setFrameless(bool on) = 0;
+    virtual bool isFrameless() const = 0;
+    // 进入系统拖动循环（自带 Aero Snap、贴边最大化）。必须在鼠标左键按下的过程中调用。
+    virtual void startSystemMove() = 0;
+    virtual void toggleMaximize() = 0;
+    virtual bool isMaximized() const = 0;
+    virtual void minimize() = 0;
+    // 自绘标题栏把三个按钮的位置告诉平台层（客户区坐标）。
+    // 平台层在 WM_NCHITTEST 里把它们报成 HTREDUCE / HTZOOM / HTCLOSE——
+    // Windows 11 的 Snap Layouts（悬停最大化按钮弹出的贴靠布局）只认这个返回值。
+    // 传空矩形表示没有这些按钮。
+    virtual void setCaptionButtonRects(const Rect& minimize, const Rect& maximize, const Rect& close) = 0;
+    // 标题栏整条矩形 + 插槽里可交互控件的矩形（都是客户区坐标）。
+    //
+    // 标题栏空白处在 NCHITTEST 里报 HTCAPTION，系统拖动/双击最大化/贴边吸附都靠它；
+    // 但 HTCAPTION 意味着这块区域走的是非客户区消息，**任何放进去的子控件都收不到鼠标**。
+    // 所以插槽里的控件必须单独报 HTCLIENT，把它们的矩形从 caption 区里挖出来。
+    //
+    // 默认空实现：不需要"非客户区拖动"的平台（Android）完全不用管这两个。
+    virtual void setCaptionBarRect(const Rect& bar) { (void)bar; }
+    virtual void setCaptionInteractiveRects(const std::vector<Rect>& rects) { (void)rects; }
+    // ---- 抬头窗（拖拽跟手物这类临时小窗） ----
+    // alpha < 0 关掉这套样式；alpha >= 0 时窗口变成"置顶 + 不抢焦点 + 点击穿透 + 整体不透明度"，
+    // 用来让预览块能跨出主窗边界跟着光标走，又不吃鼠标、不抢激活。
+    // 默认空实现：不需要这类窗口的后端可以完全不管。
+    virtual void setHeadsUp(float alpha) { (void)alpha; }
+    // ---- 拖拽中的真浮窗 ----
+    // 只加 WS_EX_NOACTIVATE：窗口长得跟普通窗口一样（DWM 圆角/阴影/动画都在），
+    // 但点它不抢激活，拖拽期间的鼠标捕获还留在主窗上。默认空实现。
+    virtual void setNoActivate(bool on) { (void)on; }
+    // 整体不透明度（0..1）。默认什么都不做，各平台自己实现。
+    virtual void setOpacity(float alpha) { (void)alpha; }
+
+    // 三个标题栏按钮是不是由系统接管（Windows：报 HT 角色后点一下系统就处理了）。
+    // 为 true 时自绘 TitleBar 只更新视觉状态、不再自己调 minimize/close/toggleMaximize，
+    // 避免"点一次、动作两次"。
+    virtual bool systemHandlesCaptionButtons() const = 0;
+};
+
+WindowImpl* createWindowImpl(Window* owner);
+
+} // namespace detail
+} // namespace nui

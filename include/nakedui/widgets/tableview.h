@@ -1,0 +1,398 @@
+// NakedUI - 表格视图（虚拟化：只画视口里的那几行，一格一个控件都不建）
+//
+// 与 VirtualList 的分工不是"能不能复用"，而是两者对"一行"的定义相反：
+//   VirtualList —— 行是控件：造池、绑数据、回收位置，行里有按钮/进度条才好用
+//   TableView   —— 行是数据：一帧只问 Model 要可见那几格的文字，画完就扔
+// 硬把 TableView 做成"每格一个委托控件"，5 万行 × 6 列就是 30 万个控件，
+// 光构造就够卡住；所以这里干脆不建控件，选择/悬停全是几个整数。
+//
+// 已经定死的三条（见 docs/DEVELOPMENT.md §5.1，不要重新论证）：
+//   1. 数据模型独立成层：只认 TableModel，换数据源不改这里一行
+//   2. 默认固定行高：行 i 的位置 = i * rowH，可见区间 O(1)
+//   3. 单元格不建控件：默认委托直接画，进编辑态才建那一个控件（第 5 步）
+#pragma once
+
+#include "../table_model.h"
+#include "scrollview.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace nui {
+
+class LineEdit;
+class FilterPanel;
+
+class TableView : public ScrollView {
+public:
+    enum class SelectionMode {
+        None,
+        SingleRow,   // 整行一条
+        Range,       // 框选：一个矩形，按格判断
+    };
+
+    // 选中的格子矩形（内容坐标的行列号，闭区间）。top/left 为 -1 表示没选
+    struct CellRange {
+        int top = -1;
+        int left = -1;
+        int bottom = -1;
+        int right = -1;
+        bool valid() const { return top >= 0 && left >= 0 && bottom >= top && right >= left; }
+    };
+
+    explicit TableView(Widget* parent = nullptr);
+    ~TableView() override;
+
+    // 不持有模型，只观察它的 changed / cellChanged。传 nullptr 断开旧模型
+    void setModel(TableModel* m);
+    TableModel* model() const { return model_; }
+
+    // ---- 度量 ----
+    // 逻辑像素进、设备像素出：dp 换算与 Widget::dp 同一口径，
+    // 换显示器（DPI 变了）时 notifyStyleChanged 会重算，不是每帧算
+    void setRowHeight(int logicalPx);
+    int rowHeight() const { return rowH_; }        // 设备像素
+
+    void setColumnWidths(std::vector<int> logicalWidths);
+    void setColumnWidth(int col, int logicalPx);
+    int columnWidth(int col) const;                // 设备像素
+    int totalColumnWidth() const;
+    int columnCount() const;                       // 来自 Model
+
+    // ---- 列宽模式（对齐 QHeaderView::ResizeMode）----
+    //   Interactive       用户可拖列边界，尺寸持久（默认，Qt 默认也是它）
+    //   Fixed             用户不能拖，只有代码能改
+    //   Stretch           自动吃掉剩余空间；用户和代码都改不了（Qt 语义）
+    //   ResizeToContents  按内容算最优宽度，受 resizeContentsPrecision 限制
+    enum class ResizeMode : std::uint8_t { Interactive, Fixed, Stretch, ResizeToContents };
+
+    void setResizeMode(ResizeMode m);                    // 改"默认模式"（对没单独设过的列生效）
+    ResizeMode defaultResizeMode() const { return defaultMode_; }
+    void setColumnResizeMode(int col, ResizeMode m);
+    ResizeMode columnResizeMode(int col) const;
+
+    // 末列铺满（QHeaderView::stretchLastSection，默认 false）：
+    // 打开后末列连同它自己的模式一起被覆盖，永远吃满右边剩下的空间
+    void setStretchLastSection(bool on);
+    bool stretchLastSection() const { return stretchLast_; }
+
+    // 段宽上下限（Qt 口径）。max 传 -1 = 不设上限；Stretch 段不吃上限（和 Qt 一致）
+    void setMinimumSectionSize(int logicalPx);
+    int minimumSectionSize() const { return minColumnLogical_; }
+    void setMaximumSectionSize(int logicalPx);
+    int maximumSectionSize() const { return maxColumnLogical_; }
+
+    // ResizeToContents / 双击适配 量多少行：-1 = 全部，0 = 只看可见区，n = 前 n 行（默认 200）
+    void setResizeContentsPrecision(int n);
+    int resizeContentsPrecision() const { return resizePrecision_; }
+
+    // 按模式把列宽整体重算一遍（视口宽变、模式变、内容变都可以调；幂等）
+    void resizeSections();
+
+    // ---- 兼容层：v1.32 的三档"横向占满"映射到上面的 Qt 模式 ----
+    //   None         全部 Interactive，不铺末列
+    //   LastColumn   全部 Interactive + stretchLastSection
+    //   Proportional 全部 Stretch（等分剩余空间 = Qt 的 Stretch 语义）
+    enum class ColumnStretch : std::uint8_t { None, LastColumn, Proportional };
+    void setColumnStretch(ColumnStretch mode);
+    ColumnStretch columnStretch() const;
+
+    // 兼容旧接口：true = 末列铺满，false = 不铺满
+    void setStretchLastColumn(bool on);
+    bool stretchLastColumn() const { return stretchLast_; }
+
+    // 这一列"按内容该多宽"（设备像素）：表头 + 可见那 200 行量一遍，有上下限。
+    // 表头列边界双击走的就是它；也留给调用方做"全部列自动适配"。
+    int autoFitWidth(int col) const;
+    void autoFitColumn(int col);
+
+    // ---- 表头 ----
+    // 默认跟随数据：Model 有任何一列表头文字就显示。显式调过 setHeaderVisible 之后不再自动判断
+    void setHeaderVisible(bool on);
+    bool headerVisible() const { return headerVisible_; }
+    void setHeaderHeight(int logicalPx);
+    int headerHeight() const;                      // 生效高度（设备像素，隐藏时为 0）
+
+    // 排序指示只负责画一个三角。
+    // 点表头默认会"点一下排序"：Model 实现了 SortableTableModel 就由 View 切换方向并调用它；
+    // 没实现就只发 headerClicked，顺序由调用方自己换。
+    void setSortIndicator(int col, bool ascending);
+    void clearSortIndicator();
+    int sortColumn() const { return sortCol_; }
+    bool sortAscending() const { return sortAsc_; }
+
+    // 点表头是否自动排序（默认开）。关掉后行为回到"只发 headerClicked"。
+    void setClickSortEnabled(bool on);
+    bool clickSortEnabled() const { return clickSort_; }
+    // 自定义比较器（可空 = SmartComparator：能当数字按数值，否则按文本）。
+    // 只在 Model 实现 SortableTableModel 时生效，View 把它原样传给 Model。
+    void setSortComparator(std::shared_ptr<const CellComparator> cmp);
+
+    // ---- 表头筛选按钮（漏斗）----
+    // 打开后每列表头右端画一个漏斗，点击发 filterClicked，由调用方弹面板/接 Model。
+    // 默认关闭：关着的时候表头与老版本逐像素一致，不会把回归测试搞红。
+    void setFilterEnabled(bool on);
+    bool filterEnabled() const { return filterEnabled_; }
+    // 打开筛选面板时，候选值是否随"其它列的筛选"联动缩小（PipeUI 的级联语义）。
+    // 默认开。关掉 = 永远列这一列的全量值（值索引常驻，零扫描、最快）。
+    void setFilterCascadeEnabled(bool on) { filterCascade_ = on; }
+    bool filterCascadeEnabled() const { return filterCascade_; }
+    // 这一列当前是否有筛选生效（决定漏斗是灰的还是强调色）。由调用方同步。
+    void setColumnFiltered(int col, bool on);
+    bool columnFiltered(int col) const;
+
+    // 点漏斗弹出的值集合面板。
+    // Model 实现了 FilterValueProvider 就直接用（TableView 自己弹 FilterPanel）；
+    // 没实现就只发 filterClicked，由调用方自己处理。
+    // anchor 是表头那一格的窗口坐标矩形，面板贴在它下沿、下方放不下就翻到上方。
+    void openFilterPanel(int col);
+    void closeFilterPanel();
+    bool filterPanelOpen() const { return filterPanel_ != nullptr; }
+
+    // ---- 选择 ----
+    void setSelectionMode(SelectionMode m);
+    SelectionMode selectionMode() const { return selectionMode_; }
+    void selectRow(int row);                       // 不滚；row < 0 清空
+    int selectedRow() const { return selected_; }
+    void selectRange(const CellRange& r);          // Range 模式用
+    CellRange selection() const;
+    bool isCellSelected(int row, int col) const;   // 委托据此画自己那格
+
+    // ---- 自动换行 ----
+    // 开了之后一格里按列宽折行；auto_row_height 打开时行高按内容实时算
+    // （列宽变化、换模型都会重算），关掉时行高固定，超出部分裁掉。
+    void setCellWrap(bool on);
+    bool cellWrap() const { return wrap_; }
+
+    // 自动行高：按每格折行后的最大行数算这一行的高度。
+    // 行数超过 maxAutoRows（默认 5000）时自动退化成固定行高，避免上百万行算不动。
+    void setAutoRowHeight(bool on);
+    bool autoRowHeight() const { return autoRowHeight_; }
+    void setAutoRowHeightLimit(int rows);
+    int autoRowHeightLimit() const { return autoRowHeightLimit_; }
+    int rowHeightAt(int row) const;          // 设备像素
+
+    // 列宽下限（逻辑像素）：setColumnWidth / 拖列宽 / 自动适配都不会低于它
+    void setMinimumColumnWidth(int logicalPx);
+    int minimumColumnWidth() const { return minColumnLogical_; }
+
+    // ---- 列级对齐覆盖 ----
+    // flags 取 AlignLeft / AlignHCenter / AlignRight / TextJustify 加 AlignVCenter。
+    // 设过之后这一列优先用它，Model::cellAlign 只作为没设时的默认值；
+    // 传 -1 取消覆盖，回到 Model 的说法。表头文字始终左对齐，不受这里影响。
+    void setColumnAlignment(int col, int flags);
+    int columnAlignment(int col) const;      // 没设过返回 -1
+    void clearColumnAlignments();
+
+    // ---- 单元格编辑（第 5 步）----
+    // 编辑态才建 1 个 LineEdit，顶在那一格上；退出编辑就删掉，常驻子控件回到 0。
+    // 进入：双击 / F2 / beginEdit()。提交：Enter、点到别处、开始编辑另一格。取消：Esc。
+    void setEditable(bool on);
+    bool isEditable() const { return editable_; }
+    bool beginEdit(int row, int col);
+    void commitEdit();
+    void cancelEdit();
+    bool isEditing() const { return editRow_ >= 0; }
+    int editRow() const { return editRow_; }
+    int editColumn() const { return editCol_; }
+
+    // ---- 查找 / 替换 ----
+    // 行号一律是 View 看到的行号（套了筛选代理就是筛完之后的号）。
+    struct FindSpec {
+        std::string text;
+        int column = -1;         // -1 = 所有列
+        bool matchCase = false;
+        bool wholeWord = false;
+        bool backwards = false;
+    };
+    int findNext(const FindSpec& spec, int fromRow);   // 命中行号（会自动滚动并选中该格），-1 = 没找到
+    bool replaceAt(int row, int col, const std::string& find, const std::string& with, bool matchCase);
+    // 返回替换了几格；limit > 0 时替换到上限就停（1000 万行的表别让它跑到底）
+    int replaceAll(const std::string& find, const std::string& with, bool matchCase, int column = -1,
+                   int limit = 0);
+
+    // ---- 几何：全部是内容坐标（y 从内容顶部算，不含滚动量）----
+    Rect rowRect(int row) const;
+    Rect cellRect(int row, int col) const;
+    int rowIndexAt(int contentY) const;            // 越界返回 -1
+    int columnIndexAt(int contentX) const;         // 越界返回 -1
+    int firstVisibleRow() const;                   // 含只露半截的第一行
+    int lastVisibleRow() const;                    // 含只露半截的最后一行
+    int firstVisibleColumn() const;
+    int lastVisibleColumn() const;                 // 含只露半截的最后一列
+
+    Size contentSize() const override;
+
+    // ---- 诊断：验收"常驻控件 0"就是看这些 ----
+    int paintedRows() const { return paintedRows_; }        // 上一帧真画了几行
+    int paintedCells() const { return paintedCells_; }      // 上一帧真画了几格（虚拟化的护栏）
+    int layoutNodes() const { return layoutNodes_; }        // 上一帧建了几个部件节点（同上）
+    int liveChildren() const;                               // 常驻子控件数，恒 0
+    int modelResets() const { return resets_; }             // 收到几次整表失效
+    int repaintedCells() const { return repaintedCells_; }  // 收到几次单格失效
+
+    Signal<int> rowSelected;      // 选择落到某一行（键盘/点击都发）
+    Signal<int> rowClicked;       // 左键按下与松开在同一行
+    Signal<int> headerClicked;    // 点表头某一列（排序请 Model 自己换顺序后发 changed）
+    Signal<int, SortOrder> sortChanged;   // 点表头完成了一次排序（列号 / 新方向）
+    Signal<int, int> columnResized;   // (列号, 新宽度/设备像素)，拖完松手才发
+    Signal<int, int, int, int> rangeChanged;   // (top, left, bottom, right)
+    Signal<int, int> editStarted;    // (行, 列)
+    Signal<int, int, const std::string&> editCommitted;   // (行, 列, 新文本)
+    Signal<int> filterClicked;       // 点了某列表头的漏斗（列号）
+    // 格内部件被点中（行, 列, 部件 id）。Model 的 cellPartActivated 返回 true 时不发。
+    Signal<int, int, std::uint16_t> cellPartClicked;
+
+protected:
+    void paintContent(Canvas& c, const Rect& view) override;
+    void onScrollChanged() override;
+    void onViewportResized() override;
+    int wheelStep() const override;
+    int lineStep() const override;
+    void notifyStyleChanged() override;
+    void resizeEvent(const Size& oldSize) override;
+
+    bool mousePressEvent(MouseEvent& e) override;
+    bool mouseReleaseEvent(MouseEvent& e) override;
+    bool mouseMoveEvent(MouseEvent& e) override;
+    bool mouseDoubleClickEvent(MouseEvent& e) override;
+    // 编辑态的 LineEdit 是 ScrollView 里唯一的真子控件，命中要能落到它身上
+    Widget* hitTestContent(const Point& contentPos) const override;
+    // 滚动条边缘带在表头那一段要让位给"拖列宽"：表头的列边界优先
+    Widget* childAt(const Point& localPos) const override;
+    void leaveEvent() override;
+    bool keyPressEvent(KeyEvent& e) override;
+
+private:
+    void syncMetrics();
+    void syncHeaderAuto();
+    void updateScrollBars();
+    int bodyHeight() const;             // 视口减表头，至少 1
+    int rowTop(int row) const;          // 内容 y：表头高度 + row*rowH
+    void paintRow(Canvas& c, int row, const Rect& rowRect, int firstCol, int lastCol);
+    void paintHeader(Canvas& c, const Rect& headerRect, int firstCol, int lastCol);
+    void setSelectedRow(int row, bool ensureScroll);
+    void ensureRowVisible(int row);
+    void updateRow(int row);
+    void setRangeFrom(int anchorRow, int anchorCol, int activeRow, int activeCol);
+    void onModelChanged();
+    void onModelCellChanged(int row, int col);
+    int visibleRowCount() const;
+    // 表头里命中列边界则返回列号（用于拖列宽），否则 -1
+    int columnEdgeAt(int localX) const;
+    void applyDeviceWidth(int col, int deviceWidth);
+    int rowAtLocal(int localY) const;          // 局部 y -> 行号（含表头偏移），越界 -1
+    int rowAtLocalClamped(int localY) const;   // 拖框选时越界就夹到首/末可见行
+
+    void positionEditor();       // 编辑框贴在格子上（内容坐标，滚动由 childOffset 负责）
+    void destroyEditor();
+    int activeColumnForEdit() const;
+
+    // ---- 表头右端的两枚图标（漏斗 + 排序箭头）：位置定死，永不因列窄而隐藏 ----
+    Rect funnelRect(const Rect& headerCell) const;    // 单元格坐标
+    Rect sortRect(const Rect& headerCell, int col) const;
+    int filterIconAt(int localX) const;               // 命中的列号，-1 = 没点到漏斗
+    bool funnelActive(int col) const;                 // 漏斗是否画成"已筛选"色
+
+    // ---- 单元格部件 ----
+    bool buildCellLayout(int row, int col, const Rect& cell, CellLayout& out) const;
+    int hitCellNode(const CellLayout& lay, const Point& inCell) const;
+    void paintCellLayout(Canvas& c, const CellLayout& lay, const Rect& cell, int row, int col);
+    void paintCellNode(Canvas& c, const CellLayout& lay, int index, const Rect& cell, int row, int col);
+    void clearPartHover();
+    void updateHeaderBand();   // 只脏表头那一条（漏斗悬停用）
+
+    // 列宽：按模式重算 widths_（Qt 的 resizeSections）。storedWidth 是"这一列存着的宽度"
+    int storedWidth(int col) const;
+    bool columnUserResizable(int col) const;   // Interactive 且不被末列铺满覆盖
+    void recomputeRowHeights();
+
+    TableModel* model_ = nullptr;
+    LineEdit* editor_ = nullptr;   // 只在编辑态存在
+    FilterPanel* filterPanel_ = nullptr;   // 只在面板打开时存在（窗口浮层，不占子控件位）
+    int editRow_ = -1;
+    int editCol_ = -1;
+    bool editable_ = false;
+    bool wrap_ = false;
+    std::vector<int> columnAlign_;   // 列级对齐覆盖，-1/缺省 = 用 Model 的 cellAlign
+
+    // 逻辑值是源，设备像素只是缓存：DPI 一变重算，不用把调用方设的宽度挨个回溯
+    int rowHeightLogical_ = 26;
+    int defaultColumnLogical_ = 120;
+    int minColumnLogical_ = 24;   // 列宽下限（逻辑像素）
+    std::vector<int> columnLogical_;
+    std::vector<int> widths_;   // 设备像素，长度 = columnCount
+    int rowH_ = 26;             // 设备像素
+
+    // 自动行高：rowTops_ 是前缀和（长度 = 行数 + 1，设备像素），空 = 走固定行高。
+    // 行数 > autoRowHeightLimit_ 时走懒量：只量视口附近这一段，其余先按固定行高，
+    // 滚到哪儿量到哪儿。1M 行全量量文字要几十秒，拖列宽时更不可能每帧全算。
+    bool autoRowHeight_ = false;
+    int autoRowHeightLimit_ = 5000;
+    std::vector<int> rowTops_;
+    bool lazyRows_ = false;              // 懒量模式：rowTops_ 由 rowHeights_ 累加而来
+    bool recomputingRows_ = false;       // 防重入：滚动回调里补量时别再触发一轮
+    std::vector<int> rowHeights_;        // 懒量模式：逐行高度（设备像素）
+    std::vector<char> rowMeasured_;      // 懒量模式：该行在当前列宽下量过
+    std::vector<int> lazyWidths_;        // 懒量模式：这批高度对应的列宽，变了整体作废
+
+    bool headerVisible_ = false;
+    bool headerExplicit_ = false;      // 调用方明确设过，就不再按 Model 自动判断
+    int headerHeightLogical_ = 30;
+    int headerH_ = 30;                 // 设备像素（配置值）
+
+    int sortCol_ = -1;
+    bool sortAsc_ = true;
+    bool clickSort_ = true;                              // 点表头自动排序
+    std::shared_ptr<const CellComparator> sortCmp_;      // 空 = SmartComparator
+    bool applyHeaderSort(int col);                       // 点表头时切换方向并交给 Model
+
+    SelectionMode selectionMode_ = SelectionMode::SingleRow;
+    int selected_ = -1;
+    int hover_ = -1;
+    int hoverCol_ = -1;      // 悬停高亮只落在这一格（不再整行铺色）
+    int headerHoverCol_ = -1;  // 表头漏斗的悬停列：只给那枚图标垫一层底
+    int pressed_ = -1;
+
+    // 框选：锚点（按下那格）与活动角（拖到那格），矩形由两者规范化得到
+    int anchorRow_ = -1, anchorCol_ = -1;
+    int activeRow_ = -1, activeCol_ = -1;
+    bool rangeDragging_ = false;
+
+    // 拖列宽（Qt 语义）：只改被拖的那一列，右边的列跟着平移，总宽会变（超了出横条）
+    int resizeCol_ = -1;
+    int resizeStartX_ = 0;
+    int resizeStartW_ = 0;
+
+    int paintedRows_ = 0;
+    int paintedCells_ = 0;
+    int layoutNodes_ = 0;
+    int resets_ = 0;
+    int repaintedCells_ = 0;
+
+    bool filterEnabled_ = false;
+    bool filterCascade_ = true;
+    std::vector<bool> columnFiltered_;   // 每列漏斗是否为"已筛选"态
+
+    // 列宽模式（QHeaderView 口径）：每列一份，缺省用 defaultMode_
+    ResizeMode defaultMode_ = ResizeMode::Interactive;
+    std::vector<std::uint8_t> colModes_;
+    bool stretchLast_ = false;        // 末列铺满（覆盖末列自己的模式）
+    int maxColumnLogical_ = -1;       // 段宽上限（逻辑像素），-1 = 不设
+    int resizePrecision_ = 200;       // ResizeToContents 量多少行
+    int metricsCols_ = 0;             // syncMetrics() 上次按几列建的度量
+
+    // 部件悬停/按下：只记一格一节点的 id（不是每格一份状态，虚拟化不破）
+    int hoverPartRow_ = -1;
+    int hoverPartCol_ = -1;
+    int hoverPartId_ = 0;
+    int pressPartRow_ = -1;
+    int pressPartCol_ = -1;
+    int pressPartId_ = 0;
+
+    int changedConn_ = 0;
+    int cellConn_ = 0;
+};
+
+} // namespace nui

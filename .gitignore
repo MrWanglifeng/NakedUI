@@ -1,32 +1,36 @@
-# Prerequisites
-*.d
-
-# Compiled Object files
-*.slo
-*.lo
-*.o
+# ---- 构建产物 ----
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.ninja
+.ninja_deps
+.ninja_log
+compile_commands.json
 *.obj
-
-# Precompiled Headers
-*.gch
-*.pch
-
-# Compiled Dynamic libraries
-*.so
-*.dylib
-*.dll
-
-# Fortran module files
-*.mod
-*.smod
-
-# Compiled Static libraries
-*.lai
-*.la
+*.o
 *.a
 *.lib
-
-# Executables
 *.exe
-*.out
-*.app
+*.dll
+*.pdb
+*.ilk
+*.exp
+
+# ---- IDE ----
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+
+# ---- 运行期 / 调试产物 ----
+# 帧缓冲 dump（NFBG）、布局快照、临时截图与日志
+*.bgra
+/caret
+/debug
+/gdi
+/render_font_demo.png
+dock_layout.json
+*.log

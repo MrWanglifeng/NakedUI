@@ -1,0 +1,200 @@
+// NakedUI 内核：渲染器（DisplayList -> 逐 tile 光栅化，可多线程）
+//
+// 缓存策略（"图层缓存"）：
+//   渲染器持有上一帧的 Prim 序列，指令内容哈希一致就直接复用——
+//   包括已展开的轮廓、已定位的字形、已算好的包围盒。
+//   于是"整棵控件树重录一遍指令"变得很便宜：paint() 只写指令，
+//   真正的排版/建轮廓/查图集只在内容真的变了时才做。
+#pragma once
+
+#include "nakedui/display_list.h"
+#include "nakedui/surface.h"
+#include "rasterizer.h"
+#include "text/glyph_atlas.h"
+
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+namespace nui {
+
+// 已定位好的字形实例：目标位置 + 图集源矩形
+struct GlyphPlacement {
+    int x = 0;
+    int y = 0;
+    int sx = 0;
+    int sy = 0;
+    int w = 0;
+    int h = 0;
+    bool rot90 = false;   // 落笔时逆时针转 90°（此时目标宽高 = h,w）
+};
+
+// 文字里的彩色位图字形（emoji）：dst 已算好落点与尺寸
+struct GlyphImagePlacement {
+    Rect dst;
+    GlyphImagePtr image;
+};
+
+// 文字里的矢量彩色图层：轮廓已是设备坐标（含落笔点平移）
+struct ColorLayerPlacement {
+    Contours contours;
+    Rect bounds;
+    Brush brush;
+};
+
+class Renderer {
+public:
+    // 全量重绘
+    void render(Surface& target, const DisplayList& list);
+    // 局部重绘：只光栅化 regions 覆盖的 tile（矩形应是 tile 对齐的，可来自 TileGrid）
+    void render(Surface& target, const DisplayList& list, const std::vector<Rect>& regions);
+
+    GlyphAtlas& atlas() { return atlas_; }
+    size_t lastPrimitiveCount() const { return prims_.size(); }
+    size_t lastTileCount() const { return lastTiles_; }
+    bool lastParallel() const { return lastParallel_; }
+    size_t lastReusedPrimitives() const { return lastReused_; }
+    size_t lastRebuiltPrimitives() const { return lastRebuilt_; }
+    // 帧内耗时拆解（毫秒）：prepare 是单线程排版/图集，raster 是 tile 光栅化
+    double lastPrepareMs() const { return lastPrepareMs_; }
+    double lastRasterMs() const { return lastRasterMs_; }
+    // 图层缓存：本帧有几层是"重新光栅化"、几层是"直接 blit 命中"
+    size_t lastLayerRebuilds() const { return lastLayerRebuilds_; }
+    size_t lastLayerBlits() const { return lastLayerBlits_; }
+    // 超预算被推迟的层：其中"有旧内容、先 blit 旧的"与"冷的、本帧直接画"分别计数
+    size_t lastLayerDeferredStale() const { return lastLayerDeferredStale_; }
+    size_t lastLayerFallback() const { return lastLayerFallback_; }
+    // 本帧建层累计耗时（毫秒），用来验证预算是否生效
+    double lastLayerMs() const { return lastLayerMs_; }
+    int layerCount() const { return static_cast<int>(layers_.size()); }
+    size_t lastLayerBytes() const { return lastLayerBytes_; }
+    size_t lastMaskBytes() const { return lastMaskBytes_; }
+    size_t maskCount() const { return masks_.size(); }
+
+private:
+    struct Layer;
+
+    // 圆角裁剪遮罩（按尺寸缓存，8 位覆盖率）
+    struct Mask {
+        int w = 0;
+        int h = 0;
+        float radius = 0.f;
+        uint64_t frame = 0;
+        std::vector<uint8_t> bits;
+    };
+
+    struct Prim {
+        bool ready = false;
+        CmdType type = CmdType::FillRect;
+        Rect bounds;
+        Rect rect;
+        Rect clip;
+        Color color;
+        float radius = 0.f;
+        float thickness = 1.f;
+        Point p0;
+        Point p1;
+        // 渐变（brush.kind != Solid 时用）
+        Brush brush;
+        // 圆角裁剪：原始形状 + 解析好的遮罩指针（prepare 阶段一次性解析）
+        RoundClip rounds[2];
+        int roundCount = 0;
+        ClipMask cm;
+        // 组透明：PushOpacity 的配对位置（PopOpacity 的下标），以及 alpha
+        size_t pair = 0;
+        float opacity = 1.f;
+        // 轮廓在准备阶段建一次，tile 光栅化时只读复用
+        Contours contours;
+        // 位图（type == Image）：像素共享、源矩形、不透明度、采样方式
+        ImageRef image;
+        Rect srcRect;
+        float imageAlpha = 1.f;
+        bool smooth = true;
+        // 文字：每条指令自带字形放置表，哈希命中时整段复用
+        std::vector<GlyphPlacement> glyphs;
+        // 文字里的彩色字形：位图（emoji 位图字体）与矢量图层（COLR）分开存
+        std::vector<GlyphImagePlacement> glyphImages;
+        std::vector<ColorLayerPlacement> colorLayers;
+        // 文本装饰线（下划线/删除线）：设备像素矩形，用本条指令的颜色画
+        std::vector<Rect> decor;
+        // 图层（type == Layer）：指向缓存的离屏位图
+        const Layer* layer = nullptr;
+        // 图层降级：本帧没建成层，改画 fallbackPrims_ 里 [fbBegin, fbBegin+fbCount) 这段
+        // （这些 Prim 是层内子指令，坐标是"层内局部坐标"）
+        size_t fbBegin = 0;
+        size_t fbCount = 0;
+    };
+
+    // 一层离屏位图 + 它自己的 Prim 序列（与子列表同索引）
+    struct Layer {
+        int w = 0;
+        int h = 0;
+        PixelFormat format = PixelFormat::BGRA8;
+        uint64_t hash = 0;
+        bool valid = false;
+        bool opaque = false;  // 全像素 alpha==255：blit 可以用逐行 memcpy
+        uint64_t seenFrame = 0;
+        std::vector<uint32_t> pixels;  // 预乘
+        std::vector<Prim> prims;
+        // 本帧排队待光栅化：Prim 已在 prepare 里建好，像素还没画。
+        // 拆成两段是为了让"画像素"进线程池——建 prim 便宜且碰图集，必须单线程。
+        bool pending = false;
+    };
+
+    void prepare(const DisplayList& list, PixelFormat format, bool gamma);
+    void buildPrim(const DrawCmd& cmd, Prim& p);
+    void emitText(const DrawCmd& cmd, Prim& p);
+    void resolveMasks(Prim& p);
+    const Mask* maskFor(const Rect& r, float radius);
+    void drawTile(Surface& target, const Rect& tile, bool gamma) const;
+    void drawPrim(const Prim& p, Surface& target, bool gamma) const;
+    // 一条指令在给定 tile 内的绘制（含图层降级的就地直绘）；组透明内部也复用它
+    void drawPrimClipped(const Prim& p, Surface& dst, const Rect& tileClip, bool gamma) const;
+    // 组透明：把 [begin,end) 这段指令画进离屏缓冲，再整块乘 alpha 叠上去
+    void drawGroup(Surface& target, const Rect& tileClip, size_t begin, size_t end, float alpha, bool gamma,
+                   int depth) const;
+    void pruneMasks();
+    // 图层：内容哈希一致就只 blit，否则重新光栅化一次
+    const Layer* prepareLayer(const DrawCmd& cmd, PixelFormat format, bool gamma);
+    // 只画像素（prims 已就绪）：这一半写 pixels，不碰图集，可多线程并行
+    void rasterizeLayerPixels(Layer& layer, bool gamma) const;
+    // 本帧排队的层：并行光栅化后清空
+    void flushPendingLayers(bool gamma);
+    void pruneLayers();
+
+    std::vector<Prim> prims_;      // 与 cmds 同索引，跨帧复用
+    // 本帧"降级直绘"的层内子指令（每帧重建；只在超预算的帧里有内容）
+    std::vector<Prim> fallbackPrims_;
+    std::vector<uint64_t> hashes_;  // 本帧每条指令的内容哈希
+    std::vector<uint64_t> prevHashes_;
+    std::vector<Rect> tiles_;
+    std::unordered_map<int, Layer> layers_;
+    std::unordered_map<uint64_t, Mask> masks_;
+    size_t lastMaskBytes_ = 0;
+    uint64_t frameNo_ = 0;
+    size_t lastLayerRebuilds_ = 0;
+    size_t lastLayerBlits_ = 0;
+    size_t lastLayerDeferredStale_ = 0;
+    size_t lastLayerFallback_ = 0;
+    double lastLayerMs_ = 0.0;
+    // 本帧建层预算的记账
+    int layerBudgetUsed_ = 0;
+    double layerBudgetSpentMs_ = 0.0;
+    // 自适应层数上限：layerRebuildBudgetMs > 0 时，按上一帧实测耗时回灌这个值（初值≈不限）
+    int layerAdaptiveCap_ = 256;
+    std::vector<Layer*> pendingLayers_;
+    size_t lastLayerBytes_ = 0;
+    GlyphAtlas atlas_;
+    size_t lastTiles_ = 0;
+    size_t lastReused_ = 0;
+    size_t lastRebuilt_ = 0;
+    bool lastParallel_ = false;
+    double lastPrepareMs_ = 0.0;
+    double lastRasterMs_ = 0.0;
+    // 重入保护：render() 会 prepare 进 prims_ 再派发 tile 任务。若绘制过程中又被
+    // 同步触发一次 render（同一窗口的第二条 paint 路径），后一次会就地清掉 prims_，
+    // 而 worker 正在读它 —— 直接跳过后一次，等这一帧画完。
+    bool rendering_ = false;
+};
+
+} // namespace nui

@@ -1,0 +1,884 @@
+#include "rasterizer.h"
+
+#include "text_tuning.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace nui {
+
+namespace {
+
+constexpr int kSubSamples = 4;
+// 字形蒙版的垂直子采样数。只在 glyph_atlas 建蒙版时用到，之后再走缓存，
+// 所以可以开得很足；16 级已经足够让 1px 粗的横笔画拿到准确的覆盖率。
+constexpr int kGlyphSubSamples = 16;
+
+// ---------------------------------------------------------------- gamma 表
+
+struct GammaTables {
+    float toLinear[256];
+    uint8_t toSrgb8[4096];
+
+    GammaTables() {
+        for (int i = 0; i < 256; ++i) {
+            const double c = i / 255.0;
+            const double l = (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+            toLinear[i] = static_cast<float>(l);
+        }
+        for (int i = 0; i < 4096; ++i) {
+            const double l = i / 4095.0;
+            const double s = (l <= 0.0031308) ? (l * 12.92) : (1.055 * std::pow(l, 1.0 / 2.4) - 0.055);
+            int v = static_cast<int>(s * 255.0 + 0.5);
+            if (v < 0) v = 0;
+            if (v > 255) v = 255;
+            toSrgb8[i] = static_cast<uint8_t>(v);
+        }
+    }
+
+    uint8_t encode(float linear) const {
+        int idx = static_cast<int>(linear * 4095.f + 0.5f);
+        if (idx < 0) idx = 0;
+        if (idx > 4095) idx = 4095;
+        return toSrgb8[idx];
+    }
+};
+
+const GammaTables& gammaTables() {
+    static const GammaTables t;
+    return t;
+}
+
+// ---------------------------------------------------------------- 混合
+
+// 预乘 source-over：out = src*cov + dst*(1 - src.a*cov)
+// alpha 恒为 255 的源（最常见：不透明色 + 覆盖率）走同一条式子，结果是 dst/src 按 cov 线性插值，
+// 和旧实现逐 bit 相同；只有"半透明填充"这一种情况被修正。
+inline uint32_t blendSrgb(uint32_t dst, uint32_t src, uint32_t cov) {
+    return blendPremultiplied(dst, src, cov);
+}
+
+// 目标是不透明窗口表面：输出 alpha = 源有效 alpha
+inline uint32_t blendLinear(uint32_t dst, const RasterBrush& b, uint32_t cov) {
+    if (cov == 0) return dst;
+    const float cf = static_cast<float>(cov) * (1.f / 255.f);
+    const float aEff = b.alpha * cf;  // 源在目标上的实际覆盖率
+    if (aEff >= 0.999f) return b.srgb;
+    if (aEff <= 0.f) return dst;
+
+    const GammaTables& t = gammaTables();
+    const float k = 1.f - aEff;
+    const float d0 = t.toLinear[dst & 0xFF];
+    const float d1 = t.toLinear[(dst >> 8) & 0xFF];
+    const float d2 = t.toLinear[(dst >> 16) & 0xFF];
+    // b.l* 已经是"线性 × 源 alpha"，再乘 cf 即线性预乘 × 有效覆盖率
+    const uint32_t o0 = t.encode(b.l0 * cf + d0 * k);
+    const uint32_t o1 = t.encode(b.l1 * cf + d1 * k);
+    const uint32_t o2 = t.encode(b.l2 * cf + d2 * k);
+    // over 的 alpha 是 aEff + dstA*(1-aEff)，不是 aEff。
+    // 少了目标 alpha 这一项，画到不透明画布上会留下半透明像素（RGB 对、alpha 错），
+    // 之后任何一次"读回来再合成"（图层 blit、抓屏）都会和直绘对不上。
+    const float da = static_cast<float>((dst >> 24) & 0xFFu) * (1.f / 255.f);
+    const uint32_t outA = std::min(255u, static_cast<uint32_t>((aEff + da * k) * 255.f + 0.5f));
+    return (outA << 24) | (o2 << 16) | (o1 << 8) | o0;
+}
+
+inline uint32_t blendPixel(uint32_t dst, const RasterBrush& b, uint32_t cov) {
+    return b.gamma ? blendLinear(dst, b, cov) : blendSrgb(dst, b.srgb, cov);
+}
+
+// 逐像素色的混合入口（渐变用）：把直通色临时定值成画刷再走同一段数学，
+// 保证"渐变填充"与"纯色填充"在 gamma / 半透明两种设置下用完全相同的公式。
+inline uint32_t blendColor(uint32_t dst, const Color& c, uint32_t cov, PixelFormat fmt, bool gamma) {
+    if (cov == 0 || c.a == 0) return dst;
+    const RasterBrush b = makeBrush(c, fmt, gamma);
+    return b.gamma ? blendLinear(dst, b, cov) : blendSrgb(dst, b.srgb, cov);
+}
+
+// ---------------------------------------------------------------- 扫描线
+
+struct Edge {
+    float x0, y0, x1, y1;
+};
+
+void addSpan(std::vector<float>& cov, int base, int width, float xa, float xb, float weight) {
+    if (xb <= xa) return;
+    float fa = xa - static_cast<float>(base);
+    float fb = xb - static_cast<float>(base);
+    if (fb <= 0.f || fa >= static_cast<float>(width)) return;
+    if (fa < 0.f) fa = 0.f;
+    if (fb > static_cast<float>(width)) fb = static_cast<float>(width);
+    int i0 = static_cast<int>(std::floor(fa));
+    int i1 = static_cast<int>(std::floor(fb));
+    if (i0 < 0 || i0 >= width) return;
+    if (i0 == i1) {
+        cov[static_cast<size_t>(i0)] += (fb - fa) * weight;
+        return;
+    }
+    cov[static_cast<size_t>(i0)] += (static_cast<float>(i0 + 1) - fa) * weight;
+    for (int i = i0 + 1; i < i1 && i < width; ++i) cov[static_cast<size_t>(i)] += weight;
+    if (i1 >= 0 && i1 < width) cov[static_cast<size_t>(i1)] += (fb - static_cast<float>(i1)) * weight;
+}
+
+// sink(y, base, 覆盖率数组, 宽度, 内部整段起点, 内部整段终点)
+// subSamples 是垂直方向的子采样数：图形填充用 kSubSamples（4，够用且快），
+// 字形蒙版用 kGlyphSubSamples（16）—— 文字只有 1~2px 粗的横笔画，4 级量化
+// 会让覆盖率只能落在 0/0.25/0.5/0.75/1 上，笔画看起来就是发灰发虚。
+// 字形蒙版进图集后只生成一次，多花的这点光栅时间完全值。
+template <typename Sink>
+void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov, bool allowInterior,
+                  int subSamples, Sink&& sink) {
+    const int W = area.w;
+    if (W <= 0 || area.h <= 0) return;
+
+    static thread_local std::vector<Edge> edges;
+    static thread_local std::vector<int> order;
+    static thread_local std::vector<int> active;
+    static thread_local std::vector<float> xs;
+    static thread_local std::vector<int> dirs;
+    static thread_local std::vector<float> spans;
+
+    edges.clear();
+    for (const auto& c : cs) {
+        if (c.size() < 3) continue;
+        for (size_t i = 0; i < c.size(); ++i) {
+            const PointF& a = c[i];
+            const PointF& b = c[(i + 1) % c.size()];
+            if (a.y == b.y) continue;
+            edges.push_back(Edge{a.x, a.y, b.x, b.y});
+        }
+    }
+    if (edges.empty()) return;
+
+    const int n = static_cast<int>(edges.size());
+    order.resize(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) order[static_cast<size_t>(i)] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const float ya = std::min(edges[static_cast<size_t>(a)].y0, edges[static_cast<size_t>(a)].y1);
+        const float yb = std::min(edges[static_cast<size_t>(b)].y0, edges[static_cast<size_t>(b)].y1);
+        return ya < yb;
+    });
+
+    active.clear();
+    int cursor = 0;
+
+    for (int y = area.top(); y < area.bottom(); ++y) {
+        const float bandLo = static_cast<float>(y);
+        const float bandHi = static_cast<float>(y + 1);
+
+        while (cursor < n) {
+            const Edge& e = edges[static_cast<size_t>(order[static_cast<size_t>(cursor)])];
+            if (std::min(e.y0, e.y1) >= bandHi) break;
+            active.push_back(order[static_cast<size_t>(cursor)]);
+            ++cursor;
+        }
+        size_t keep = 0;
+        for (size_t i = 0; i < active.size(); ++i) {
+            const Edge& e = edges[static_cast<size_t>(active[i])];
+            if (std::max(e.y0, e.y1) > bandLo) active[keep++] = active[i];
+        }
+        active.resize(keep);
+        if (active.empty()) continue;
+
+        spans.clear();
+        float rowMin = 1e30f;
+        float rowMax = -1e30f;
+        float maxStart = -1e30f;
+        float minEnd = 1e30f;
+        bool uniform = true;
+
+        for (int k = 0; k < subSamples; ++k) {
+            const float sy = static_cast<float>(y) + (static_cast<float>(k) + 0.5f) / static_cast<float>(subSamples);
+            xs.clear();
+            dirs.clear();
+            for (int idx : active) {
+                const Edge& e = edges[static_cast<size_t>(idx)];
+                if ((e.y0 <= sy && sy < e.y1) || (e.y1 <= sy && sy < e.y0)) {
+                    const float t = (sy - e.y0) / (e.y1 - e.y0);
+                    xs.push_back(e.x0 + t * (e.x1 - e.x0));
+                    dirs.push_back(e.y1 > e.y0 ? 1 : -1);
+                }
+            }
+            const int m = static_cast<int>(xs.size());
+            if (m < 2) {
+                uniform = false;
+                continue;
+            }
+            for (int i = 1; i < m; ++i) {
+                const float x = xs[static_cast<size_t>(i)];
+                const int d = dirs[static_cast<size_t>(i)];
+                int j = i - 1;
+                while (j >= 0 && xs[static_cast<size_t>(j)] > x) {
+                    xs[static_cast<size_t>(j + 1)] = xs[static_cast<size_t>(j)];
+                    dirs[static_cast<size_t>(j + 1)] = dirs[static_cast<size_t>(j)];
+                    --j;
+                }
+                xs[static_cast<size_t>(j + 1)] = x;
+                dirs[static_cast<size_t>(j + 1)] = d;
+            }
+            int wind = 0;
+            float st = 0.f;
+            int cnt = 0;
+            for (int i = 0; i < m; ++i) {
+                if (wind == 0) st = xs[static_cast<size_t>(i)];
+                wind += dirs[static_cast<size_t>(i)];
+                if (wind == 0) {
+                    const float en = xs[static_cast<size_t>(i)];
+                    if (en > st) {
+                        spans.push_back(st);
+                        spans.push_back(en);
+                        rowMin = std::min(rowMin, st);
+                        rowMax = std::max(rowMax, en);
+                        if (cnt == 0) {
+                            maxStart = std::max(maxStart, st);
+                            minEnd = std::min(minEnd, en);
+                        }
+                        ++cnt;
+                    }
+                }
+            }
+            if (cnt != 1) uniform = false;
+        }
+
+        if (rowMin > rowMax) continue;
+
+        int base = static_cast<int>(std::floor(rowMin)) - 1;
+        int endX = static_cast<int>(std::ceil(rowMax)) + 1;
+        if (base < area.left()) base = area.left();
+        if (endX > area.right()) endX = area.right();
+        const int width = endX - base;
+        if (width <= 0) continue;
+
+        if (static_cast<int>(cov.size()) < width) cov.resize(static_cast<size_t>(width));
+
+        int iStart = endX;
+        int iEnd = endX;
+        if (allowInterior && uniform) {
+            iStart = std::max(base, static_cast<int>(std::ceil(maxStart)));
+            iEnd = std::min(endX, static_cast<int>(std::floor(minEnd)));
+            if (iEnd < iStart) iEnd = iStart;
+        }
+
+        if (allowInterior) {
+            const int leftTo = std::max(0, iStart - base);
+            const int rightFrom = std::max(0, iEnd - base);
+            if (leftTo > 0) std::fill(cov.begin(), cov.begin() + leftTo, 0.f);
+            if (rightFrom < width) std::fill(cov.begin() + rightFrom, cov.begin() + width, 0.f);
+
+            const float fStart = static_cast<float>(iStart);
+            const float fEnd = static_cast<float>(iEnd);
+            for (size_t i = 0; i + 1 < spans.size(); i += 2) {
+                const float a = spans[i];
+                const float b = spans[i + 1];
+                addSpan(cov, base, width, a, std::min(b, fStart), 1.f / static_cast<float>(subSamples));
+                addSpan(cov, base, width, std::max(a, fEnd), b, 1.f / static_cast<float>(subSamples));
+            }
+        } else {
+            std::fill(cov.begin(), cov.begin() + width, 0.f);
+            for (size_t i = 0; i + 1 < spans.size(); i += 2) {
+                addSpan(cov, base, width, spans[i], spans[i + 1], 1.f / static_cast<float>(subSamples));
+            }
+        }
+
+        sink(y, base, cov.data(), width, iStart, iEnd);
+    }
+}
+
+} // namespace
+
+RasterBrush makeBrush(const Color& c, PixelFormat format, bool gamma) {
+    RasterBrush b;
+    b.srgb = packPremultiplied(c, format);
+    b.gamma = gamma;
+    b.alpha = static_cast<float>(c.a) * (1.f / 255.f);
+    if (gamma) {
+        const GammaTables& t = gammaTables();
+        const float a = static_cast<float>(c.a) / 255.f;
+        const uint8_t s0 = (format == PixelFormat::BGRA8) ? c.b : c.r;
+        const uint8_t s2 = (format == PixelFormat::BGRA8) ? c.r : c.b;
+        b.l0 = t.toLinear[s0] * a;
+        b.l1 = t.toLinear[c.g] * a;
+        b.l2 = t.toLinear[s2] * a;
+    }
+    return b;
+}
+
+Rect contoursBounds(const Contours& cs) {
+    float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+    bool any = false;
+    for (const auto& c : cs) {
+        for (const auto& p : c) {
+            any = true;
+            minX = std::min(minX, p.x);
+            minY = std::min(minY, p.y);
+            maxX = std::max(maxX, p.x);
+            maxY = std::max(maxY, p.y);
+        }
+    }
+    if (!any) return Rect();
+    const int x0 = static_cast<int>(std::floor(minX));
+    const int y0 = static_cast<int>(std::floor(minY));
+    const int x1 = static_cast<int>(std::ceil(maxX));
+    const int y1 = static_cast<int>(std::ceil(maxY));
+    return Rect(x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0));
+}
+
+// ---------------------------------------------------------------- 渐变
+
+// t 只由几何决定：把"求 t"和"按 t 取色"拆开，前者逐像素、后者可以查表
+static float gradientT(const Brush& g, float x, float y) {
+    if (g.kind == BrushKind::LinearGradient) {
+        const float dx = g.to.x - g.from.x;
+        const float dy = g.to.y - g.from.y;
+        const float len2 = dx * dx + dy * dy;
+        return (len2 <= 1e-6f) ? 0.f : (((x - g.from.x) * dx + (y - g.from.y) * dy) / len2);
+    }
+    const float dx = x - g.center.x;
+    const float dy = y - g.center.y;
+    if (g.kind == BrushKind::SweepGradient) {
+        // 角度渐变：t 是"从起始角转到像素"的占比，绕一圈回到起点
+        float span = g.endAngle - g.startAngle;
+        if (!(span > 1e-4f) || span > 6.2831853f * 2.f) span = 6.2831853f;  // 非法/整圈
+        float ang = std::atan2(dy, dx) - g.startAngle;
+        const float tau = 6.2831853f;
+        ang = std::fmod(ang, tau);
+        if (ang < 0.f) ang += tau;
+        if (span < tau && ang > span) ang = span;  // 超出弧段就压在末端色标
+        return ang / span;
+    }
+    const float r = g.radius <= 0.f ? 1.f : g.radius;
+    return std::sqrt(dx * dx + dy * dy) / r;
+}
+
+static Color gradientAt(const Brush& g, float t) {
+    if (g.kind == BrushKind::Solid || g.stopCount == 0) return g.color;
+    if (g.stopCount == 1) return g.stops[0].color;
+    if (t <= g.stops[0].pos) return g.stops[0].color;
+    for (int i = 1; i < g.stopCount; ++i) {
+        if (t <= g.stops[i].pos) {
+            const float p0 = g.stops[i - 1].pos;
+            const float p1 = g.stops[i].pos;
+            const float f = (p1 - p0) <= 1e-6f ? 0.f : (t - p0) / (p1 - p0);
+            return Color::lerp(g.stops[i - 1].color, g.stops[i].color, f);
+        }
+    }
+    return g.stops[g.stopCount - 1].color;
+}
+
+Color sampleGradient(const Brush& g, float x, float y) { return gradientAt(g, gradientT(g, x, y)); }
+
+namespace {
+
+// 渐变查找表：把 t 量化成 256 级，预先算好"已转换到目标格式的预乘像素"。
+// 逐像素就退化成"算 t → 查表 → 写"，省掉每像素一次的 Color::lerp + 格式转换 + 混合。
+// 全部色标都不透明时还能直接覆写（不混合），这就是渐变最贵的那一半开销。
+struct GradLut {
+    uint32_t px[256];
+    bool opaque = true;
+};
+
+void buildGradLut(const Brush& g, PixelFormat fmt, bool gamma, GradLut& lut) {
+    lut.opaque = true;
+    for (int i = 0; i < 256; ++i) {
+        const Color c = gradientAt(g, static_cast<float>(i) / 255.f);
+        if (c.a < 255) lut.opaque = false;
+        lut.px[i] = makeBrush(c, fmt, gamma).srgb;
+    }
+}
+
+inline int lutIndex(float t) {
+    const float v = t * 255.f + 0.5f;
+    if (v <= 0.f) return 0;
+    if (v >= 255.f) return 255;
+    return static_cast<int>(v);
+}
+
+} // namespace
+
+void Rasterizer::fillRectFast(Surface& s, const Rect& r, const RasterBrush& brush, const ClipMask* cm) const {
+    if (s.isEmpty()) return;
+    const Rect d = r.intersected(s.clip);
+    if (d.isEmpty()) return;
+    const uint32_t a = (brush.srgb >> 24) & 0xFFu;
+    for (int y = d.top(); y < d.bottom(); ++y) {
+        uint32_t* row = s.row(y);
+        if (!cm) {
+            if (a == 255u) {
+                std::fill(row + d.left(), row + d.right(), brush.srgb);
+            } else {
+                for (int x = d.left(); x < d.right(); ++x) row[x] = blendPixel(row[x], brush, 255u);
+            }
+            continue;
+        }
+        for (int x = d.left(); x < d.right(); ++x) {
+            const uint32_t cov = cm->at(x, y);
+            if (cov == 0) continue;
+            // 不透明笔刷 + 遮罩：覆盖率直接当 over 的 alpha 用，省掉 RasterBrush 那一套
+            if (a == 255u && !brush.gamma) {
+                row[x] = cov >= 255u ? brush.srgb : blendPremultiplied(row[x], brush.srgb, cov);
+            } else {
+                row[x] = blendPixel(row[x], brush, cov);
+            }
+        }
+    }
+}
+
+void Rasterizer::fill(Surface& s, const Contours& cs, const RasterBrush& brush, const ClipMask* cm) const {
+    if (s.isEmpty() || cs.empty()) return;
+    fill(s, cs, contoursBounds(cs), brush, cm);
+}
+
+void Rasterizer::fill(Surface& s, const Contours& cs, const Rect& boundsHint, const RasterBrush& brush,
+                      const ClipMask* cm) const {
+    if (s.isEmpty() || cs.empty()) return;
+    const Rect area = boundsHint.intersected(s.clip);
+    if (area.isEmpty()) return;
+
+    static thread_local std::vector<float> cov;
+    // 只有"完全不透明的源"才能把实心段直接覆写；半透明源必须逐像素合成
+    const bool opaque = brush.alpha >= 0.999f && cm == nullptr;
+    scanContours(cs, area, cov, true, kSubSamples, [&](int y, int base, const float* c, int w, int iStart, int iEnd) {
+        uint32_t* row = s.row(y);
+        if (iEnd > iStart) {
+            if (opaque) {
+                std::fill(row + iStart, row + iEnd, brush.srgb);
+            } else {
+                for (int x = iStart; x < iEnd; ++x) {
+                    const uint32_t m = cm ? cm->at(x, y) : 255u;
+                    if (m == 0) continue;
+                    row[x] = blendPixel(row[x], brush, m);
+                }
+            }
+        }
+
+        const int leftTo = std::max(0, iStart - base);
+        const int rightFrom = std::max(0, iEnd - base);
+        for (int pass = 0; pass < 2; ++pass) {
+            const int from = (pass == 0) ? 0 : rightFrom;
+            const int to = (pass == 0) ? leftTo : w;
+            for (int i = from; i < to; ++i) {
+                const float v = c[i];
+                if (v <= 0.002f) continue;
+                int a = static_cast<int>(v * 255.f + 0.5f);
+                if (a > 255) a = 255;
+                const int x = base + i;
+                if (cm) {
+                    a = static_cast<int>(static_cast<uint32_t>(a) * cm->at(x, y) / 255u);
+                    if (a == 0) continue;
+                }
+                row[x] = blendPixel(row[x], brush, static_cast<uint32_t>(a));
+            }
+        }
+    });
+}
+
+void Rasterizer::fillGradient(Surface& s, const Contours& cs, const Rect& boundsHint, const Brush& g, PixelFormat fmt,
+                              bool gamma, const ClipMask* cm) const {
+    if (s.isEmpty() || cs.empty() || !g.valid()) return;
+    const Rect area = boundsHint.intersected(s.clip);
+    if (area.isEmpty()) return;
+
+    GradLut lut;
+    const bool fast = !gamma;
+    if (fast) buildGradLut(g, fmt, gamma, lut);
+    const bool cover = fast && lut.opaque && cm == nullptr;
+
+    static thread_local std::vector<float> cov;
+    scanContours(cs, area, cov, true, kSubSamples, [&](int y, int base, const float* c, int w, int iStart, int iEnd) {
+        uint32_t* row = s.row(y);
+        const float cy = static_cast<float>(y) + 0.5f;
+        for (int x = iStart; x < iEnd; ++x) {
+            const uint32_t m = cm ? cm->at(x, y) : 255u;
+            if (m == 0) continue;
+            if (!fast) {
+                row[x] = blendColor(row[x], sampleGradient(g, static_cast<float>(x) + 0.5f, cy), m, fmt, gamma);
+                continue;
+            }
+            const uint32_t px = lut.px[lutIndex(gradientT(g, static_cast<float>(x) + 0.5f, cy))];
+            row[x] = (cover && m >= 255u) ? px : blendPremultiplied(row[x], px, m);
+        }
+
+        const int leftTo = std::max(0, iStart - base);
+        const int rightFrom = std::max(0, iEnd - base);
+        for (int pass = 0; pass < 2; ++pass) {
+            const int from = (pass == 0) ? 0 : rightFrom;
+            const int to = (pass == 0) ? leftTo : w;
+            for (int i = from; i < to; ++i) {
+                const float v = c[i];
+                if (v <= 0.002f) continue;
+                int a = static_cast<int>(v * 255.f + 0.5f);
+                if (a > 255) a = 255;
+                const int x = base + i;
+                if (cm) {
+                    a = static_cast<int>(static_cast<uint32_t>(a) * cm->at(x, y) / 255u);
+                    if (a == 0) continue;
+                }
+                if (!fast) {
+                    row[x] = blendColor(row[x], sampleGradient(g, static_cast<float>(x) + 0.5f, cy),
+                                        static_cast<uint32_t>(a), fmt, gamma);
+                    continue;
+                }
+                const uint32_t px = lut.px[lutIndex(gradientT(g, static_cast<float>(x) + 0.5f, cy))];
+                row[x] = blendPremultiplied(row[x], px, static_cast<uint32_t>(a));
+            }
+        }
+    });
+}
+
+void Rasterizer::blitCoverage(Surface& s, int x, int y, const uint8_t* cov, int cw, int ch, int covStride,
+                             const RasterBrush& brush, const ClipMask* cm) const {
+    if (!cov || cw <= 0 || ch <= 0) return;
+    for (int j = 0; j < ch; ++j) {
+        const int dy = y + j;
+        if (dy < s.clip.top() || dy >= s.clip.bottom()) continue;
+        const uint8_t* src = cov + static_cast<size_t>(j) * covStride;
+        uint32_t* row = s.row(dy);
+        int x0 = 0;
+        int x1 = cw;
+        if (x < s.clip.left()) x0 = s.clip.left() - x;
+        if (x + cw > s.clip.right()) x1 = s.clip.right() - x;
+        for (int i = x0; i < x1; ++i) {
+            uint32_t a = src[i];
+            if (a == 0) continue;
+            if (cm) {
+                a = (a * cm->at(x + i, dy)) / 255u;
+                if (a == 0) continue;
+            }
+            uint32_t& px = row[x + i];
+            px = blendPixel(px, brush, a);
+        }
+    }
+}
+
+// 逆时针 90° 贴图：目标宽高与源互换。等价 rotate(-90) 后再 blit，
+// 但只做一次转置索引，不必真的拷一份旋转后的缓冲。
+//   目标 (dx,dy) ← 源 (cw-1-dy, dx)
+void Rasterizer::blitCoverageRot90(Surface& s, int x, int y, const uint8_t* cov, int cw, int ch, int covStride,
+                                   const RasterBrush& brush, const ClipMask* cm) const {
+    if (!cov || cw <= 0 || ch <= 0) return;
+    const int dw = ch;
+    const int dh = cw;
+    for (int dy = 0; dy < dh; ++dy) {
+        const int py = y + dy;
+        if (py < s.clip.top() || py >= s.clip.bottom()) continue;
+        uint32_t* row = s.row(py);
+        const uint8_t* col = cov + static_cast<size_t>(cw - 1 - dy);
+        int x0 = 0;
+        int x1 = dw;
+        if (x < s.clip.left()) x0 = s.clip.left() - x;
+        if (x + dw > s.clip.right()) x1 = s.clip.right() - x;
+        for (int i = x0; i < x1; ++i) {
+            uint32_t a = col[static_cast<size_t>(i) * covStride];
+            if (a == 0) continue;
+            if (cm) {
+                a = (a * cm->at(x + i, py)) / 255u;
+                if (a == 0) continue;
+            }
+            uint32_t& px = row[x + i];
+            px = blendPixel(px, brush, a);
+        }
+    }
+}
+
+void Rasterizer::coverage(const Contours& cs, int w, int h, std::vector<uint8_t>& out) {
+    out.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+    if (cs.empty() || w <= 0 || h <= 0) return;
+    std::vector<float> scratch;
+    // 覆盖率先量化到 0..255，再过 gamma 查找表：字形边缘的半覆盖像素按视觉预期加权，
+    // 小字号不会因为"几何面积正确、视觉偏细"而发灰。
+    const uint8_t* lut = coverageLut();
+    scanContours(cs, Rect(0, 0, w, h), scratch, false, kGlyphSubSamples,
+                 [&](int y, int base, const float* c, int width, int, int) {
+                     uint8_t* dst = out.data() + static_cast<size_t>(y) * w;
+                     for (int i = 0; i < width; ++i) {
+                         int a = static_cast<int>(c[i] * 255.f + 0.5f);
+                         a = std::min(255, std::max(0, a));
+                         dst[base + i] = lut[a];
+                     }
+                 });
+}
+
+// gamma 模式下的预乘源 over：直绘走的是"线性空间插值"，blit 必须走同一条，
+// 否则同一个像素"先建层再 blit"和"直接画"会差几十个通道（实测最大 254）。
+// 做法：预乘 sRGB → 反预乘 → 转线性 → 线性 over → 编码回 sRGB。
+// 注意：这里不能写 inline —— 本 TU 内所有调用点都会被内联掉，GCC 就不再产出
+// 外部定义，renderer.cpp 那边跨 TU 调用会 undefined reference（已踩）。
+uint32_t blendPremulLinear(uint32_t dst, uint32_t src, uint32_t cov) {
+    const uint32_t sa = (src >> 24) & 0xFFu;
+    if (sa == 0 || cov == 0) return dst;
+    if (sa == 255u && cov >= 255u) return src;  // 全不透明全遮盖：和直绘的 aEff>=0.999 同义
+
+    const GammaTables& t = gammaTables();
+    // 预乘 sRGB 通道 ≈ linear(色) × a，反预乘要乘 255/sa 才回到 linear(色)
+    const float inv = 255.f / static_cast<float>(sa);
+    const float aEff = (static_cast<float>(sa) * (1.f / 255.f)) * (static_cast<float>(cov) * (1.f / 255.f));
+    const float k = 1.f - aEff;
+
+    const float sl0 = t.toLinear[src & 0xFFu] * inv;
+    const float sl1 = t.toLinear[(src >> 8) & 0xFFu] * inv;
+    const float sl2 = t.toLinear[(src >> 16) & 0xFFu] * inv;
+    const float d0 = t.toLinear[dst & 0xFFu];
+    const float d1 = t.toLinear[(dst >> 8) & 0xFFu];
+    const float d2 = t.toLinear[(dst >> 16) & 0xFFu];
+    const float da = static_cast<float>((dst >> 24) & 0xFFu) * (1.f / 255.f);
+
+    const uint32_t o0 = t.encode(sl0 * aEff + d0 * k);
+    const uint32_t o1 = t.encode(sl1 * aEff + d1 * k);
+    const uint32_t o2 = t.encode(sl2 * aEff + d2 * k);
+    const uint32_t outA = std::min(255u, static_cast<uint32_t>((aEff + da * k) * 255.f + 0.5f));
+    return (outA << 24) | (o2 << 16) | (o1 << 8) | o0;
+}
+
+
+void Rasterizer::fillRectGradient(Surface& s, const Rect& r, const Brush& g, PixelFormat fmt, bool gamma,
+                                  const ClipMask* cm) const {
+    if (s.isEmpty() || !g.valid()) return;
+    const Rect d = r.intersected(s.clip);
+    if (d.isEmpty()) return;
+
+    GradLut lut;
+    const bool fast = !gamma;
+    if (fast) buildGradLut(g, fmt, gamma, lut);
+    const bool cover = fast && lut.opaque && cm == nullptr;
+
+    // 最常见的两种：纯竖向 / 纯横向线性渐变。
+    // 竖向渐变每行的 t 是常量 → 一整行同色，可以直接 fill，快得像铺纯色。
+    const bool linear = g.kind == BrushKind::LinearGradient;
+    const bool vertical = linear && g.from.x == g.to.x && g.from.y != g.to.y;
+    const bool horizontal = linear && g.from.y == g.to.y && g.from.x != g.to.x;
+
+    for (int y = d.top(); y < d.bottom(); ++y) {
+        uint32_t* row = s.row(y);
+        const float cy = static_cast<float>(y) + 0.5f;
+        if (!fast) {
+            for (int x = d.left(); x < d.right(); ++x) {
+                const uint32_t cov = cm ? cm->at(x, y) : 255u;
+                if (cov == 0) continue;
+                row[x] = blendColor(row[x], sampleGradient(g, static_cast<float>(x) + 0.5f, cy), cov, fmt, gamma);
+            }
+            continue;
+        }
+        if (cover && vertical) {
+            std::fill(row + d.left(), row + d.right(), lut.px[lutIndex(gradientT(g, cy, cy))]);
+            continue;
+        }
+        if (cover && horizontal) {
+            // t 随 x 线性变化：按增量推进，避免每像素一次除法
+            const float inv = 1.f / (g.to.x - g.from.x);
+            float t = (static_cast<float>(d.left()) + 0.5f - g.from.x) * inv;
+            const float dt = inv;
+            for (int x = d.left(); x < d.right(); ++x, t += dt) row[x] = lut.px[lutIndex(t)];
+            continue;
+        }
+        for (int x = d.left(); x < d.right(); ++x) {
+            const uint32_t cov = cm ? cm->at(x, y) : 255u;
+            if (cov == 0) continue;
+            const uint32_t px = lut.px[lutIndex(gradientT(g, static_cast<float>(x) + 0.5f, cy))];
+            if (cover) {
+                row[x] = px;
+            } else {
+                row[x] = gamma ? blendPremulLinear(row[x], px, cov) : blendPremultiplied(row[x], px, cov);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 圆角遮罩
+
+// 圆角矩形的有符号距离场（内部为负），按 1px 过渡换算成覆盖率。
+// 逐像素只做一次 sqrt，且只在"建遮罩时"做一次；渲染时是查表 + 一次乘法。
+void makeRoundRectMask(int w, int h, float radius, std::vector<uint8_t>& out) {
+    out.assign(static_cast<size_t>(w > 0 ? w : 0) * static_cast<size_t>(h > 0 ? h : 0), 0);
+    if (w <= 0 || h <= 0) return;
+
+    float r = radius;
+    const float maxR = 0.5f * static_cast<float>(std::min(w, h));
+    if (r < 0.f) r = 0.f;
+    if (r > maxR) r = maxR;
+
+    const float hw = static_cast<float>(w) * 0.5f;
+    const float hh = static_cast<float>(h) * 0.5f;
+    const float innerW = hw - r;
+    const float innerH = hh - r;
+
+    for (int y = 0; y < h; ++y) {
+        const float py = static_cast<float>(y) + 0.5f - hh;
+        uint8_t* row = out.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            const float px = static_cast<float>(x) + 0.5f - hw;
+            const float qx = std::fabs(px) - innerW;
+            const float qy = std::fabs(py) - innerH;
+            const float cx = qx > 0.f ? qx : 0.f;
+            const float cy = qy > 0.f ? qy : 0.f;
+            const float outer = std::sqrt(cx * cx + cy * cy);
+            const float inner = std::min(std::max(qx, qy), 0.f);
+            const float d = outer + inner - r;  // <0 在内部
+            float cov = 0.5f - d;
+            if (cov <= 0.f) continue;
+            if (cov >= 1.f) {
+                row[x] = 255;
+                continue;
+            }
+            row[x] = static_cast<uint8_t>(cov * 255.f + 0.5f);
+        }
+    }
+}
+
+void blitPremulMasked(Surface& dst, const uint32_t* src, int sw, int sh, const Point& at, bool gamma,
+                      const ClipMask& cm) {
+    if (!src || sw <= 0 || sh <= 0 || dst.isEmpty() || cm.empty()) return;
+    const Rect area = Rect(at.x, at.y, sw, sh).intersected(dst.clip);
+    if (area.isEmpty()) return;
+    for (int y = area.top(); y < area.bottom(); ++y) {
+        const uint32_t* srow = src + static_cast<size_t>(y - at.y) * static_cast<size_t>(sw);
+        uint32_t* drow = dst.row(y);
+        for (int x = area.left(); x < area.right(); ++x) {
+            const uint32_t s = srow[x - at.x];
+            if ((s >> 24) == 0) continue;
+            const uint32_t cov = cm.at(x, y);
+            if (cov == 0) continue;
+            drow[x] = gamma ? blendPremulLinear(drow[x], s, cov) : blendPremultiplied(drow[x], s, cov);
+        }
+    }
+}
+
+void blitPremul(Surface& dst, const uint32_t* src, int sw, int sh, const Point& at, bool gamma) {
+    if (!src || sw <= 0 || sh <= 0 || dst.isEmpty()) return;
+    const Rect area = Rect(at.x, at.y, sw, sh).intersected(dst.clip);
+    if (area.isEmpty()) return;
+
+    // 预乘源 over 到目标 = blendPremultiplied(dst, src, 255)
+    // 走同一条数学，保证"缓存后 blit"与"直接画"逐像素一致。
+    for (int y = area.top(); y < area.bottom(); ++y) {
+        const uint32_t* srow = src + static_cast<size_t>(y - at.y) * static_cast<size_t>(sw);
+        uint32_t* drow = dst.row(y);
+        for (int x = area.left(); x < area.right(); ++x) {
+            const uint32_t s = srow[x - at.x];
+            if ((s >> 24) == 0) continue;
+            drow[x] = gamma ? blendPremulLinear(drow[x], s, 255u) : blendPremultiplied(drow[x], s, 255u);
+        }
+    }
+}
+
+void blitOpaque(Surface& dst, const uint32_t* src, int sw, int sh, const Point& at) {
+    if (!src || sw <= 0 || sh <= 0 || dst.isEmpty()) return;
+    const Rect area = Rect(at.x, at.y, sw, sh).intersected(dst.clip);
+    if (area.isEmpty()) return;
+    const size_t bytes = static_cast<size_t>(area.w) * sizeof(uint32_t);
+    for (int y = area.top(); y < area.bottom(); ++y) {
+        const uint32_t* srow = src + static_cast<size_t>(y - at.y) * static_cast<size_t>(sw) +
+                               static_cast<size_t>(area.x - at.x);
+        std::memcpy(dst.row(y) + area.left(), srow, bytes);
+    }
+}
+
+namespace {
+
+// 双线性（预乘空间，8 位权重）。权重和为 256*256，所以整体 >>16。
+inline uint32_t bilerp(uint32_t p00, uint32_t p10, uint32_t p01, uint32_t p11, uint32_t fx, uint32_t fy) {
+    const uint32_t w00 = (256u - fx) * (256u - fy);
+    const uint32_t w10 = fx * (256u - fy);
+    const uint32_t w01 = (256u - fx) * fy;
+    const uint32_t w11 = fx * fy;
+    const auto ch = [&](int sh) {
+        return (((p00 >> sh) & 0xFFu) * w00 + ((p10 >> sh) & 0xFFu) * w10 + ((p01 >> sh) & 0xFFu) * w01 +
+                ((p11 >> sh) & 0xFFu) * w11) >>
+               16;
+    };
+    return (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+}
+
+} // namespace
+
+void blitImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect& dstIn, float alpha,
+               const ClipMask* cm, bool smooth, bool gamma) {
+    if (img.empty() || srcIn.isEmpty() || dstIn.isEmpty() || dst.isEmpty()) return;
+    const Rect area = dstIn.intersected(dst.clip);
+    if (area.isEmpty()) return;
+
+    const Rect src = srcIn.intersected(Rect(0, 0, img.width, img.height));
+    if (src.isEmpty()) return;
+
+    const uint32_t a8 = static_cast<uint32_t>(std::min(std::max(alpha, 0.f), 1.f) * 255.f + 0.5f);
+    if (a8 == 0) return;
+
+    const int dw = dstIn.w > 0 ? dstIn.w : 1;
+    const int dh = dstIn.h > 0 ? dstIn.h : 1;
+    const bool exact = (src.w == dw && src.h == dh);
+
+    const int xMax = src.x + src.w - 1;
+    const int yMax = src.y + src.h - 1;
+    const uint32_t* base = img.pixels.data();
+
+    // 合成一小段：把覆盖率（遮罩 × 整体 alpha）乘进预乘源
+    const auto composite = [&](uint32_t* drow, int x, int y, uint32_t c) {
+        if ((c >> 24) == 0) return;
+        uint32_t cov = cm ? cm->at(x, y) : 255u;
+        if (a8 != 255u) cov = cov * a8 / 255u;
+        if (cov == 0) return;
+        drow[x] = gamma ? blendPremulLinear(drow[x], c, cov) : blendPremultiplied(drow[x], c, cov);
+    };
+
+    if (exact) {
+        // 1:1：直接取样，不做插值（缩放为 1 时双线性结果与原点字节相同，只是更慢）
+        for (int y = area.top(); y < area.bottom(); ++y) {
+            const uint32_t* srow = base + static_cast<size_t>(src.y + (y - dstIn.y)) * static_cast<size_t>(img.width);
+            uint32_t* drow = dst.row(y);
+            for (int x = area.left(); x < area.right(); ++x) composite(drow, x, y, srow[src.x + (x - dstIn.x)]);
+        }
+        return;
+    }
+
+    // 16.16 定点步长：每前进一个目标像素，源坐标前进多少
+    const int32_t stepX = static_cast<int32_t>((static_cast<int64_t>(src.w) << 16) / dw);
+    const int32_t stepY = static_cast<int32_t>((static_cast<int64_t>(src.h) << 16) / dh);
+
+    if (!smooth) {
+        for (int y = area.top(); y < area.bottom(); ++y) {
+            int iy = src.y + static_cast<int>((static_cast<int64_t>(y - dstIn.y) * stepY) >> 16);
+            if (iy > yMax) iy = yMax;
+            const uint32_t* srow = base + static_cast<size_t>(iy) * static_cast<size_t>(img.width);
+            uint32_t* drow = dst.row(y);
+            for (int x = area.left(); x < area.right(); ++x) {
+                int ix = src.x + static_cast<int>((static_cast<int64_t>(x - dstIn.x) * stepX) >> 16);
+                if (ix > xMax) ix = xMax;
+                composite(drow, x, y, srow[ix]);
+            }
+        }
+        return;
+    }
+
+    for (int y = area.top(); y < area.bottom(); ++y) {
+        // +0.5 像素的中心采样：源坐标 = src.y + (dy + 0.5) * step - 0.5
+        const int32_t sy16 = (src.y << 16) + static_cast<int32_t>(static_cast<int64_t>(y - dstIn.y) * stepY) +
+                             (stepY - (1 << 16)) / 2;
+        int iy = sy16 >> 16;
+        int fy = (sy16 >> 8) & 0xFF;
+        if (iy < src.y) {
+            iy = src.y;
+            fy = 0;
+        }
+        if (iy > yMax) iy = yMax;
+        const int iy1 = iy + 1 > yMax ? yMax : iy + 1;
+        const uint32_t* r0 = base + static_cast<size_t>(iy) * static_cast<size_t>(img.width);
+        const uint32_t* r1 = base + static_cast<size_t>(iy1) * static_cast<size_t>(img.width);
+        uint32_t* drow = dst.row(y);
+        for (int x = area.left(); x < area.right(); ++x) {
+            const int32_t sx16 = (src.x << 16) + static_cast<int32_t>(static_cast<int64_t>(x - dstIn.x) * stepX) +
+                                 (stepX - (1 << 16)) / 2;
+            int ix = sx16 >> 16;
+            int fx = (sx16 >> 8) & 0xFF;
+            if (ix < src.x) {
+                ix = src.x;
+                fx = 0;
+            }
+            if (ix > xMax) ix = xMax;
+            const int ix1 = ix + 1 > xMax ? xMax : ix + 1;
+            composite(drow, x, y, bilerp(r0[ix], r0[ix1], r1[ix], r1[ix1], static_cast<uint32_t>(fx),
+                                         static_cast<uint32_t>(fy)));
+        }
+    }
+}
+
+} // namespace nui

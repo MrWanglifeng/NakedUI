@@ -1,0 +1,1321 @@
+#include "backend/win32/screen_target.h"
+#include "backend/win32/win32_font.h"
+#include "backend/win32/win32_font_catalog.h"
+#include "nakedui/application.h"
+#include "nakedui/display_list.h"
+#include "nakedui/font.h"
+#include "nakedui/string.h"
+#include "nakedui/window.h"
+#include "platform/platform.h"
+#include "platform/platform_window.h"
+#include "raster/display_list_canvas.h"
+#include "raster/renderer.h"
+#include "text/ttf_font_engine.h"
+
+#include <windows.h>
+#include <windowsx.h>
+#include <imm.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+
+namespace nui {
+namespace detail {
+
+namespace {
+
+constexpr const wchar_t* kWindowClass = L"NakedUI.WindowClass";
+constexpr const wchar_t* kMessageClass = L"NakedUI.MessageClass";
+
+// 定时器：**不用 SetTimer/WM_TIMER**。WM_TIMER 是队列里优先级最低的合成消息，
+// 只有在消息队列真正为空时才会被 GetMessage/PeekMessage 生成；而「每帧 InvalidateRect
+// 重绘」的动画循环几乎永远让队列里躺着一个 WM_PAINT，结果是定时器被无限期饿死
+// （实测 1.5 秒内一次都没到）。这里改成自己记截止时间、在消息泵里显式兑现。
+struct TimerEntry {
+    std::function<void()> fn;
+    double dueMs = 0.0;  // 一次性定时器：到期即摘除，续期靠回调自己 startTimer
+};
+std::unordered_map<UINT_PTR, TimerEntry> g_timers;
+UINT_PTR g_nextTimerId = 1;
+HWND g_messageWindow = nullptr;
+bool g_quitting = false;
+bool g_initialized = false;
+double g_primaryScale = 1.0;
+// 字体引擎二选一：默认 GDI，环境变量 NAKEDUI_FONT_ENGINE=ttf 切到自研 TTF 引擎。
+// 两个引擎都留在树里，随时可以切回去做 A/B 对比。
+std::unique_ptr<FontEngine> g_fontEngine;
+std::function<bool(double)> g_animTick;
+bool g_animating = false;
+
+double qpcNowMs() {
+    static const double period = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? 1000.0 / static_cast<double>(f.QuadPart) : 1.0;
+    }();
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart) * period;
+}
+
+// 默认走自研 TTF 引擎；NAKEDUI_FONT_ENGINE=gdi（或 win32/gdi32）时回退平台 GDI 引擎。
+// GDI 引擎仍留在树里：出问题时设一个环境变量就能切回去做 A/B 对比。
+bool useTtfFontEngine() {
+    char buf[32] = {0};
+    const DWORD n = GetEnvironmentVariableA("NAKEDUI_FONT_ENGINE", buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0 || n >= sizeof(buf)) return true;  // 未设置：默认 TTF
+    std::string v(buf, n);
+    for (char& c : v) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return !(v == "gdi" || v == "win32" || v == "gdi32");
+}
+
+int modifiersNow() {
+    int m = NoModifier;
+    if (GetKeyState(VK_SHIFT) & 0x8000) m |= ShiftModifier;
+    if (GetKeyState(VK_CONTROL) & 0x8000) m |= ControlModifier;
+    if (GetKeyState(VK_MENU) & 0x8000) m |= AltModifier;
+    return m;
+}
+
+int buttonsNow() {
+    int b = NoButton;
+    if (GetKeyState(VK_LBUTTON) & 0x8000) b |= LeftButton;
+    if (GetKeyState(VK_RBUTTON) & 0x8000) b |= RightButton;
+    if (GetKeyState(VK_MBUTTON) & 0x8000) b |= MiddleButton;
+    return b;
+}
+
+HCURSOR cursorFor(CursorShape shape) {
+    LPCWSTR id = IDC_ARROW;
+    switch (shape) {
+    case CursorShape::Arrow:
+        id = IDC_ARROW;
+        break;
+    case CursorShape::IBeam:
+        id = IDC_IBEAM;
+        break;
+    case CursorShape::Hand:
+        id = IDC_HAND;
+        break;
+    case CursorShape::SizeWE:
+        id = IDC_SIZEWE;
+        break;
+    case CursorShape::SizeNS:
+        id = IDC_SIZENS;
+        break;
+    case CursorShape::SizeAll:
+        id = IDC_SIZEALL;
+        break;
+    }
+    return LoadCursorW(nullptr, id);
+}
+
+using SetDpiAwarenessContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+using GetDpiForSystemFn = UINT(WINAPI*)();
+
+GetDpiForWindowFn resolveGetDpiForWindow() {
+    static GetDpiForWindowFn fn = reinterpret_cast<GetDpiForWindowFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")));
+    return fn;
+}
+
+GetDpiForSystemFn resolveGetDpiForSystem() {
+    static GetDpiForSystemFn fn = reinterpret_cast<GetDpiForSystemFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForSystem")));
+    return fn;
+}
+
+LRESULT CALLBACK messageWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// 离最近一个定时器到期还有多久；没有定时器就返回 INFINITE（空闲时用）
+DWORD nextTimerWaitMs() {
+    if (g_timers.empty()) return INFINITE;
+    double earliest = 0.0;
+    bool first = true;
+    for (const auto& kv : g_timers) {
+        if (first || kv.second.dueMs < earliest) {
+            earliest = kv.second.dueMs;
+            first = false;
+        }
+    }
+    const double d = earliest - qpcNowMs();
+    if (d <= 0.0) return 0;
+    if (d > 3600000.0) return 3600000;
+    return static_cast<DWORD>(d + 0.999);  // 向上取整，避免提前醒来空转
+}
+
+// 兑现所有到期定时器。
+// 一次性语义：条目先摘掉再回调。回调想继续就用 startTimer 重新挂一条——
+// 这是唯一正确的续期方式。曾经的做法是"回调前把 dueMs 往后推、条目留在表里"，
+// 结果 LineEdit 的光标闪烁（回调里 blinkTimer_=0 后再 startTimer）会把旧条目
+// 忘在表里：每 530 ms 翻一倍，十几拍后上千条定时器同帧全到期，主线程直接卡死。
+void fireDueTimers() {
+    if (g_timers.empty()) return;
+    const double now = qpcNowMs();
+    std::vector<UINT_PTR> due;
+    due.reserve(g_timers.size());
+    for (const auto& kv : g_timers) {
+        if (kv.second.dueMs <= now) due.push_back(kv.first);
+    }
+    for (UINT_PTR id : due) {
+        const auto it = g_timers.find(id);
+        if (it == g_timers.end()) continue;  // 前一个回调顺手停掉了它
+        std::function<void()> fn = std::move(it->second.fn);
+        g_timers.erase(it);                  // 先摘后调：回调里想续期必须自己 startTimer
+        fn();
+    }
+}
+
+class Win32WindowImpl : public WindowImpl {
+public:
+    explicit Win32WindowImpl(Window* owner);
+    ~Win32WindowImpl() override;
+
+    void setTitle(const std::string& title) override;
+    void show() override;
+    void hide() override;
+    void close() override;
+    void setClientSize(const Size& size) override;
+    void setFrame(const Rect& frame) override;
+    void centerOnScreen() override;
+    void invalidate() override;
+    void invalidateRect(const Rect& clientRect) override;
+    void* nativeHandle() const override { return hwnd_; }
+    Window* owner() const { return owner_; }   // 跨窗口拖放：HWND → Window*
+    double scaleFactor() const override { return scale_; }
+    Point screenPosition() const override;
+    bool isMinimized() const override { return hwnd_ && IsIconic(hwnd_) != FALSE; }
+
+    // ---- 无边框 ----
+    void setFrameless(bool on) override;
+    bool isFrameless() const override { return frameless_; }
+    void applyDwmChrome();
+    // 不变式自愈：无边框窗口的客户区必须与窗口矩形完全重合。任何原因（DWM 过渡、
+    // 切换虚拟桌面、系统重算非客户区）把它缩进一圈，内容就会整体偏移、四角被窗口圆角
+    // 裁掉，随后的坐标换算也全部失准。每次激活与大小时异步校一次，代价是一次 GetClientRect。
+    void ensureClientMatchesWindow();
+    void startSystemMove() override;
+    void toggleMaximize() override;
+    bool isMaximized() const override { return hwnd_ && IsZoomed(hwnd_) != FALSE; }
+    void minimize() override;
+    void setCaptionButtonRects(const Rect& minimize, const Rect& maximize, const Rect& close) override {
+        capMin_ = minimize;
+        capMax_ = maximize;
+        capClose_ = close;
+    }
+    void setCaptionBarRect(const Rect& bar) override { capBar_ = bar; }
+    void setCaptionInteractiveRects(const std::vector<Rect>& rects) override {
+        if (capInteractive_ == rects) return;  // paint 里每次都会重报，别每次都动 vector
+        capInteractive_ = rects;
+    }
+    // 实测结论：DefWindowProc 不会因为 NCHITTEST 报了 HTZOOM / HTREDUCE / HTCLOSE
+    // 就替我们点按钮（WS_POPUP 窗口没有系统标题栏，它没有那套 NC 按钮状态机）。
+    // 这三个值只服务于 Windows 11 Snap Layouts 的悬停探测。
+    // 所以点击动作由内核里的 TitleBar 自己做，这里只负责把消息翻译过去。
+    bool systemHandlesCaptionButtons() const override { return false; }
+
+    // ---- 抬头窗（拖拽跟手物） ----
+    // 置顶 + 不激活 + 点击穿透 + 整体 alpha。用 WS_EX_LAYERED + LWA_ALPHA 做整体不透明度：
+    // 逐像素 alpha 需要在 UpdateLayeredWindow 里自备预乘位图，这里没必要。
+    void setHeadsUp(float alpha) override;
+    void setNoActivate(bool on) override;
+    // 整体不透明度（0..1）：拖拽时把跟手真窗压暗，好让底下的落点箭头透上来。
+    // 走 WS_EX_LAYERED + LWA_ALPHA，逐像素 alpha 用不着 —— 这里只是把整扇窗压淡。
+    void setOpacity(float alpha) override;
+
+    static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+private:
+    void paintWith(HDC dc);
+    // 焦点在"要输入法的控件"上就打开 IME，离开了就把上下文摘掉（否则打字会被输入法吞走）
+    void syncIme();
+
+    Window* owner_ = nullptr;
+    HWND hwnd_ = nullptr;
+    double scale_ = 1.0;
+    win32::ScreenTarget target_;
+    Renderer renderer_;
+    DisplayList list_;  // 跨帧复用，避免每帧重新分配指令数组
+    bool trackingLeave_ = false;
+    wchar_t pendingHighSurrogate_ = 0;
+    HIMC savedIme_ = nullptr;
+    bool imeDetached_ = false;
+    // 关键：用**标准窗口样式**建窗，不是 WS_POPUP。
+    //
+    // 早期版本用 WS_POPUP 让客户区天生铺满，代价是系统不再把它当"可最大化的普通窗口"对待：
+    // 没有最大化/还原/最小化的 DWM 过渡动画，没有窗口阴影，任务栏预览与 Alt+Tab 的观感也不同。
+    // 这几条都是 WS_POPUP 的既定行为，改参数是绕不过去的。
+    //
+    // 现在的做法与 qwindowkit 一致：保留 WS_OVERLAPPEDWINDOW（含 WS_CAPTION），
+    // 只在 WM_NCCALCSIZE 里把客户区顶边拉回原始值——等于整块吃掉系统标题栏，
+    // 但左右下三边的可缩放边框、阴影、阴影过渡、Snap、动画全部原样保留。
+    static constexpr DWORD kInitialStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+
+    bool frameless_ = true;
+    Color lastChromeBg_{};   // 上次设进 DWM 边框色的主题背景色（换主题后要跟着换）
+    // 自绘标题栏的三个系统按钮（客户区坐标），NCHITTEST 用
+    Rect capMin_;
+    Rect capMax_;
+    Rect capClose_;
+    // 整条标题栏（客户区坐标）。标题栏里点在这块、又不在按钮或插槽控件上 → HTCAPTION，
+    // 系统拖动/双击最大化/贴边吸附都回来了。
+    Rect capBar_;
+    // 标题栏插槽里的可交互控件（客户区坐标）→ HTCLIENT。
+    // 这些矩形必须从 caption 区里挖出来，否则子控件的鼠标消息全被 HTCAPTION 吃掉。
+    std::vector<Rect> capInteractive_;
+};
+
+void ensureWindowClass() {
+    static bool registered = false;
+    if (registered) return;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = Win32WindowImpl::wndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kWindowClass;
+    RegisterClassExW(&wc);
+    registered = true;
+}
+
+Win32WindowImpl::Win32WindowImpl(Window* owner) : owner_(owner) {
+    ensureWindowClass();
+    const std::wstring title = L"NakedUI";
+    hwnd_ = CreateWindowExW(0, kWindowClass, title.c_str(), kInitialStyle, CW_USEDEFAULT,
+                            CW_USEDEFAULT, 900, 600, nullptr, nullptr, GetModuleHandleW(nullptr), this);
+    if (hwnd_) {
+        const GetDpiForWindowFn getDpi = resolveGetDpiForWindow();
+        const UINT dpi = getDpi ? getDpi(hwnd_) : GetDeviceCaps(GetDC(hwnd_), LOGPIXELSX);
+        scale_ = static_cast<double>(dpi) / 96.0;
+        // 创建完立刻定窗口外观：不能等 setFrameless(true)，那是 no-op（默认就是无边框）
+        applyDwmChrome();
+    }
+}
+
+Win32WindowImpl::~Win32WindowImpl() {
+    if (hwnd_ && IsWindow(hwnd_)) {
+        SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd_);
+    }
+    hwnd_ = nullptr;
+}
+
+void Win32WindowImpl::setTitle(const std::string& title) {
+    if (hwnd_) SetWindowTextW(hwnd_, toWide(title).c_str());
+}
+
+void Win32WindowImpl::show() {
+    if (!hwnd_) return;
+    // 上屏前先把样式与 DWM 外观"重申"一遍：窗口第一次显示时系统会用自己的默认值
+    // 初始化非客户区与窗口外观（圆角 ROUND、可见边框 1px、caption 位），
+    // 构造期设过的东西会被盖掉。幂等调用，重复执行没有副作用。
+    setFrameless(frameless_);
+    ShowWindow(hwnd_, SW_SHOWNORMAL);
+    applyDwmChrome();
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    UpdateWindow(hwnd_);
+}
+
+void Win32WindowImpl::hide() {
+    if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
+}
+
+void Win32WindowImpl::close() {
+    if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+}
+
+void Win32WindowImpl::setClientSize(const Size& size) {
+    if (!hwnd_ || size.w <= 0 || size.h <= 0) return;
+    RECT rc{0, 0, size.w, size.h};
+    AdjustWindowRectEx(&rc, static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_STYLE)), FALSE,
+                       static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE)));
+    SetWindowPos(hwnd_, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void Win32WindowImpl::setFrame(const Rect& frame) {
+    if (!hwnd_) return;
+    SetWindowPos(hwnd_, nullptr, frame.x, frame.y, frame.w, frame.h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void Win32WindowImpl::setHeadsUp(float alpha) {
+    if (!hwnd_) return;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    if (alpha < 0.f) {
+        ex &= ~static_cast<LONG_PTR>(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+        SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        return;
+    }
+    ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+    // WS_EX_NOACTIVATE 只保证点击不激活；首次上屏还是会抢一次前台，
+    // 所以下面 show 之后由调用方用 SWP_NOACTIVATE 摆位（见 Win32WindowImpl::show）。
+    const float a = alpha < 0.f ? 0.f : (alpha > 1.f ? 1.f : alpha);
+    SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(a * 255.f + 0.5f), LWA_ALPHA);
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+void Win32WindowImpl::setNoActivate(bool on) {
+    if (!hwnd_) return;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    if (on) {
+        ex |= WS_EX_NOACTIVATE;
+    } else {
+        ex &= ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE);
+    }
+    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+void Win32WindowImpl::setOpacity(float alpha) {
+    if (!hwnd_) return;
+    const float a = alpha < 0.f ? 0.f : (alpha > 1.f ? 1.f : alpha);
+    LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    if (a >= 0.999f) {
+        // 回到不透明：把 LAYERED 摘掉，交给 DWM 正常合成（圆角/阴影不受影响）
+        if (ex & WS_EX_LAYERED) {
+            SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+            SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        return;
+    }
+    if (!(ex & WS_EX_LAYERED)) {
+        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(a * 255.f + 0.5f), LWA_ALPHA);
+}
+
+void Win32WindowImpl::centerOnScreen() {
+    if (!hwnd_) return;
+    RECT rc{};
+    GetWindowRect(hwnd_, &rc);
+    HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    const int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
+    const int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
+    SetWindowPos(hwnd_, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void Win32WindowImpl::invalidate() {
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+// Win11 = 22H2 起每个 thick-frame 窗口上那条可见边框的厚度（默认 1 物理像素）。
+// v1.12 起客户区直接铺满窗口矩形，不再按它让位，所以只保留常量给 applyDwmChrome 用。
+constexpr DWORD kVisibleFrameBorderThickness = 37;
+
+// Win11 的窗口外观（圆角 / 边框色 / 可见边框厚度）走 DWM 属性。必须单独成一个函数：
+// 窗口默认就是无边框的，`setFrameless(true)` 会直接 return，那些属性就一次都设不上 ——
+// 实测回读 corner=0（DEFAULT 即 ROUND）、borderThickness=1，画面四角是圆的、边缘还有 1px 白线，
+// 就是用户说的"标题栏下方的面板带圆角""窗口切换后有一圈白边"。
+void Win32WindowImpl::applyDwmChrome() {
+    if (!hwnd_) return;
+
+    // 动态取函数指针：不链接 dwmapi.lib，Win10 上也不会因为缺符号起不来。
+    using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    static DwmSetWindowAttributeFn setAttr = []() -> DwmSetWindowAttributeFn {
+        HMODULE lib = LoadLibraryW(L"dwmapi.dll");
+        if (!lib) return nullptr;
+        // 先转 void* 再转函数指针：避免 -Wcast-function-type 警告
+        void* proc = reinterpret_cast<void*>(GetProcAddress(lib, "DwmSetWindowAttribute"));
+        return reinterpret_cast<DwmSetWindowAttributeFn>(proc);
+    }();
+    if (!setAttr) return;
+
+    // 圆角：保留 Win11 原生圆角。客户区虽然铺满了整个窗口，但 DWM 圆角只作用在
+    // 窗口外轮廓上，被切掉的是窗口四角那几个像素 —— 那正是 Windows 原生窗口该有的样子。
+    // 标题栏和 body 同属一个客户区，一起被裁，不会再出现"标题栏直角、下方面板圆角"的错位。
+    const DWORD kCornerPreference = 33;   // DWMWA_WINDOW_CORNER_PREFERENCE
+    const int roundCorner = 2;            // DWMWCP_ROUND
+    setAttr(hwnd_, kCornerPreference, &roundCorner, sizeof(roundCorner));
+
+    // 边框色：Win11 强制至少 1px 可见边框（设 0 会被 clamp 成 1，实测回读仍是 1）。
+    // 但这圈是**逻辑**像素，125% 是 1px、150% 就变 2px —— 窗口从 2K 拖到 4K 屏会明显变粗。
+    // 所以这里仍然涂成窗口背景色把它"藏掉"，真正的边框交给 Window::framePaint 自绘：
+    // 画布坐标是设备像素、不参与缩放，那条 1px 跨任何 DPI 都恒定为 1 个物理像素。
+    const DWORD kBorderColor = 34;        // DWMWA_BORDER_COLOR
+    if (owner_) {
+        const Color bg = owner_->theme().windowBackground;
+        const DWORD cref = RGB(bg.r, bg.g, bg.b);   // COLORREF = 0x00BBGGRR
+        setAttr(hwnd_, kBorderColor, &cref, sizeof(cref));
+        lastChromeBg_ = bg;
+    } else {
+        const DWORD kColorNone = 0xFFFFFFFE;        // DWMWA_COLOR_NONE
+        setAttr(hwnd_, kBorderColor, &kColorNone, sizeof(kColorNone));
+    }
+
+    // 可见边框厚度：Win11 22H2 起失焦/切换窗口时 DWM 会画一圈浅色描边。置 0 才是真正没有。
+    const UINT zeroThickness = 0;
+    setAttr(hwnd_, kVisibleFrameBorderThickness, &zeroThickness, sizeof(zeroThickness));
+}
+
+void Win32WindowImpl::ensureClientMatchesWindow() {
+    if (!hwnd_ || !frameless_ || IsIconic(hwnd_)) return;
+    // 客户区现在应当与窗口矩形完全一致（NCCALCSIZE 全放行，不再扣边框）。
+    // 一旦不一致，说明客户区没跟着样式变过来 —— 内容会被裁掉一圈或缩在角落里。
+    // 最大化时窗口矩形被系统外扩到屏幕外、客户区等于工作区，两者本来就不等，跳过。
+    if (IsZoomed(hwnd_)) return;
+    RECT wr{}, cr{};
+    if (!GetWindowRect(hwnd_, &wr) || !GetClientRect(hwnd_, &cr)) return;
+    const int ww = wr.right - wr.left;
+    const int wh = wr.bottom - wr.top;
+    if (ww <= 0 || wh <= 0) return;
+    if (cr.right == ww && cr.bottom == wh) return;
+    SetWindowPos(hwnd_, nullptr, 0, 0, ww, wh,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (owner_) owner_->invalidateAll();
+}
+
+// ---------------------------------------------------------------- 无边框窗口
+//
+// 做法是"客户区铺满 + 只把四周窄边报成边框"：
+//   1. 样式换成 WS_POPUP|WS_THICKFRAME（THICKFRAME 必须留，系统的缩放/吸附/最大化过渡全靠它）
+//   2. WM_NCCALCSIZE 返回 0，让客户区覆盖整个窗口 → 没有系统标题栏
+//   3. WM_NCHITTEST 只把四周 6dp 报成 HTLEFT/HTTOP…，其余一律 HTCLIENT
+//      → 自绘标题栏仍然收得到鼠标事件，拖动由我们主动调 startSystemMove()
+// 这三步组合的好处：Aero Snap、贴边、双击最大化、高 DPI 缩放全都不用自己实现。
+void Win32WindowImpl::setFrameless(bool on) {
+    if (!hwnd_) return;
+    // 幂等：状态没变也要把样式重新写一遍。GWL_STYLE 有可能被系统或 DWM 过渡改回去，
+    // 只在"状态变化"那一次写就再也修不回来 —— 症状是客户区四周多出一圈边框、内容整体
+    // 向内偏移几个像素、顶部任意位置都能拖动窗口（DefWindowProc 把 caption 位当成了真的）。
+    frameless_ = on;
+
+    const LONG_PTR oldStyle = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+    LONG_PTR style = oldStyle;
+    if (on) {
+        // 标准样式，只靠 WM_NCCALCSIZE 吃掉标题栏。不换成 WS_POPUP：那样会失去
+        // 最大化/最小化动画、窗口阴影与吸附过渡（都是系统按样式决定的）。
+        style |= WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    } else {
+        style |= WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    }
+
+    if (style != oldStyle) {
+        SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
+        // 样式变了但窗口矩形没变：让非客户区重算，并保持客户区尺寸不变
+        RECT rc{};
+        GetWindowRect(hwnd_, &rc);
+        SetWindowPos(hwnd_, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+
+    applyDwmChrome();
+
+    // 强制整窗重画：只 InvalidateRect 的话，DWM 可能沿用旧帧的某些区域
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (owner_) owner_->invalidateAll();
+    RedrawWindow(hwnd_, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+}
+
+void Win32WindowImpl::startSystemMove() {
+    if (!hwnd_) return;
+    // 必须先把我们的捕获放掉，否则系统拖动循环拿不到鼠标
+    ReleaseCapture();
+    // 交给系统：自带吸附/贴边/多屏处理，比手工 SetWindowPos 稳得多
+    SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+}
+
+void Win32WindowImpl::toggleMaximize() {
+    if (!hwnd_) return;
+    ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+}
+
+void Win32WindowImpl::minimize() {
+    if (hwnd_) ShowWindow(hwnd_, SW_MINIMIZE);
+}
+
+void Win32WindowImpl::invalidateRect(const Rect& r) {
+    if (!hwnd_ || r.isEmpty()) return;
+    RECT rc{r.left(), r.top(), r.right(), r.bottom()};
+    InvalidateRect(hwnd_, &rc, FALSE);
+}
+
+Point Win32WindowImpl::screenPosition() const {
+    if (!hwnd_) return Point(0, 0);
+    POINT pt{0, 0};
+    ClientToScreen(hwnd_, &pt);
+    return Point(pt.x, pt.y);
+}
+
+void Win32WindowImpl::paintWith(HDC dc) {
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    const int w = rc.right;
+    const int h = rc.bottom;
+    if (w <= 0 || h <= 0) return;
+
+    const bool resized = (target_.width() != w || target_.height() != h);
+    target_.ensure(w, h);
+    if (!target_.valid()) return;
+
+    // 主题换了要重设 DWM 边框色，否则窗口边缘会留一圈上一套主题的颜色
+    if (owner_) {
+        const Color bg = owner_->theme().windowBackground;
+        if (bg.r != lastChromeBg_.r || bg.g != lastChromeBg_.g || bg.b != lastChromeBg_.b) applyDwmChrome();
+    }
+
+    // 上屏缓冲被重建过（尺寸变化）→ 里面全是垃圾，必须整窗重画
+    if (resized) owner_->invalidateAll();
+
+    // 帧协议：先由窗口定下本帧脏区（tile 对齐），再记录指令、只光栅化这些区域
+    const bool full = owner_->beginFrame(Size(w, h));
+    const std::vector<Rect>& regions = owner_->frameDirtyRects();
+
+    Surface surface = target_.surface();
+    list_.clear();
+    DisplayListCanvas canvas(list_, Rect(0, 0, w, h), static_cast<float>(scale_));
+    owner_->framePaint(canvas, Size(w, h));
+    renderer_.render(surface, list_, regions);
+
+    if (full) {
+        target_.present(dc, w, h);
+    } else {
+        target_.present(dc, regions);
+    }
+    owner_->endFrame();
+    syncIme();
+}
+
+void Win32WindowImpl::syncIme() {
+    if (!hwnd_) return;
+    // 只有"输入法光标矩形非空"的控件才需要 IME。
+    // 焦点落在按钮/列表上时把输入法上下文摘掉，
+    // 否则中文输入法会先吃掉按键（发一串 WM_IME_*），控件根本收不到字符。
+    const bool want = !owner_->imeCaretRect().isEmpty();
+    if (want == !imeDetached_) return;
+    if (!want) {
+        savedIme_ = ImmAssociateContext(hwnd_, nullptr);
+        imeDetached_ = true;
+    } else {
+        ImmAssociateContext(hwnd_, savedIme_);
+        savedIme_ = nullptr;
+        imeDetached_ = false;
+    }
+}
+
+LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    Win32WindowImpl* self = reinterpret_cast<Win32WindowImpl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        self = static_cast<Win32WindowImpl*>(cs->lpCreateParams);
+        if (!self) return FALSE;
+        self->hwnd_ = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        return TRUE;
+    }
+
+    if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+
+
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+
+    // 无边框：整块吃掉系统非客户区，客户区 = 整个窗口矩形。
+    //
+    // 与 qwindowkit 的做法一致，但比 v1.11 更彻底：
+    //   v1.11 先让 DefWindowProc 算一遍再加回顶边，结果左右下三边仍被扣掉了
+    //   frameBorderThickness（实测 inset L9 T1 R9 B8），于是客户区比窗口小一圈，
+    //   右下各露出 9px 非客户区色带 —— 那就是"切窗口后一圈白边"和
+    //   "最大化后与屏幕边缘留一条缝"的直接原因，也让 body 比标题栏窄 9px，
+    //   形成标题栏下方那道台阶。
+    //
+    // 现在的做法：不调 DefWindowProc，直接让客户区铺满窗口矩形。
+    // 阴影、阴影过渡、最大化/最小化动画、Snap、DWM 圆角全部与客户区大小无关
+    // （它们由 WS_OVERLAPPEDWINDOW + DWM 提供），所以一条都不会丢。
+    //
+    // 最大化时必须重算：系统把最大化窗口的矩形外扩了一个 frame 宽度到屏幕外，
+    // 直接铺满会让内容超出工作区。这里直接对齐显示器工作区（屏幕坐标），
+    // 于是最大化后正好占满可用区域、不盖住任务栏、也不留缝。
+    case WM_NCCALCSIZE: {
+        if (!self->frameless_) break;
+        if (!wp) {
+            // wParam == FALSE：lParam 是一个 RECT，必须返回 0
+            return 0;
+        }
+        auto* params = reinterpret_cast<LPNCCALCSIZE_PARAMS>(lp);
+        if (IsZoomed(hwnd)) {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+                params->rgrc[0] = mi.rcWork;
+            }
+        }
+        // 非最大化：保持系统传入的窗口矩形不动，客户区 100% 铺满。
+        return 0;
+    }
+
+    // 只负责三件事：把自绘标题栏上的三个系统按钮报成真实角色（Windows 11 的
+    // Snap Layouts 只在 NCHITTEST 返回 HTMAXBUTTON 时才会弹出贴靠浮窗）；
+    // 标题栏的空白处报 HTCAPTION（系统自带的拖动/双击最大化/贴边就都回来了）；
+    // 其余一律交给 DefWindowProc —— 左右下的可缩放边框现在由系统自己维护，
+    // 我们再手算一遍只会和真实的非客户区打架。
+    case WM_NCHITTEST: {
+        if (!self->frameless_) break;
+
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(hwnd, &pt);
+
+        const auto hitRect = [&](const Rect& r) {
+            return !r.isEmpty() && pt.x >= r.x && pt.x < r.right() && pt.y >= r.y && pt.y < r.bottom();
+        };
+        // 三个窗口按钮报 HTCLIENT —— 它们和标题栏插槽里的控件是同一类东西。
+        //
+        // 以前这里报 HTREDUCE/HTZOOM/HTCLOSE，鼠标在按钮上走的是 WM_NC* 非客户区路径。
+        // 那条路径上系统不替本窗口执行动作（动作仍由内核 TitleBar 做），代价却是：
+        // 我们得把 NC 消息手工翻译成 framePointer、手工 SetCapture、手工申请
+        // TME_NONCLIENT 的离开通知、还得单独处理 NC 侧被系统"双击化"的第二次按下。
+        // 每个环节都多一次往返，表现就是标题栏按钮永远比客户区按钮慢半拍；
+        // 更糟的是每加一个新的标题栏按钮都要把这套翻译再补一遍。
+        //
+        // 统一报 HTCLIENT 后，窗口按钮与普通控件共用同一条
+        // WM_MOUSEMOVE / WM_LBUTTONDOWN / WM_LBUTTONUP 路径，悬停、按下、连点、
+        // 重绘时序天然一致，以后不需要再为任何按钮单独修一次。
+        //
+        // 唯一代价：Windows 11 的 Snap Layouts 悬停浮窗依赖 HTMAXBUTTON，这里不再触发。
+        // 需要的话在 TitleBar 内自己做悬停浮层（位置和外观反而完全可控）。
+        if (hitRect(self->capMin_) || hitRect(self->capMax_) || hitRect(self->capClose_)) return HTCLIENT;
+
+        // 插槽里的控件是普通客户区控件，必须报 HTCLIENT 抢在 HTCAPTION 前面。
+        // 顺序不能反：HTCAPTION 的判定在后面，一旦先命中，插槽里的按钮就永远收不到鼠标。
+        for (const Rect& r : self->capInteractive_) {
+            if (hitRect(r)) return HTCLIENT;
+        }
+
+        // 可缩放边框必须自己报。
+        // v1.12 之前客户区比窗口小一圈、留着系统的非客户区，DefWindowProc 的 NCHITTEST
+        // 能算出 HTLEFT/HTTOP 这些值；现在客户区铺满整个窗口，非客户区是零，
+        // 它只会一路返回 HTCLIENT —— 窗口就再也拖不动大小了（实测确认）。
+        // 宽度取 SM_CXSIZEFRAME + SM_CXPADDEDBORDER，和系统原生窗口的手感一致。
+        // 放在按钮/插槽之后：三个窗口按钮贴着右上角，不能让缩放区把它们吃掉。
+        if (!IsZoomed(hwnd)) {
+            const int fw = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+            const int fh = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+            RECT crc{};
+            GetClientRect(hwnd, &crc);
+            const bool onLeft = pt.x < fw;
+            const bool onRight = pt.x >= crc.right - fw;
+            const bool onTop = pt.y < fh;
+            const bool onBottom = pt.y >= crc.bottom - fh;
+            if (onTop && onLeft) return HTTOPLEFT;
+            if (onTop && onRight) return HTTOPRIGHT;
+            if (onBottom && onLeft) return HTBOTTOMLEFT;
+            if (onBottom && onRight) return HTBOTTOMRIGHT;
+            if (onLeft) return HTLEFT;
+            if (onRight) return HTRIGHT;
+            if (onTop) return HTTOP;
+            if (onBottom) return HTBOTTOM;
+        }
+
+        // 标题栏空白区：交给系统的 caption 拖动，双击最大化、贴边吸附都原生可用。
+        // 用整条标题栏矩形判定；拿不到时退回按钮高度（兼容没调 setCaptionBarRect 的旧布局）。
+        if (!self->capBar_.isEmpty() && hitRect(self->capBar_)) return HTCAPTION;
+        if (!self->capMin_.isEmpty() && pt.y >= 0 && pt.y < self->capMin_.bottom()) return HTCAPTION;
+
+        return HTCLIENT;
+    }
+
+    // 这里**故意不处理**任何 WM_NC* 鼠标消息。
+    //
+    // v1.13 及以前，标题栏三个窗口按钮在 NCHITTEST 里报 HTREDUCE/HTZOOM/HTCLOSE，
+    // 于是鼠标落在按钮上走的是非客户区路径，需要在下面手工翻译成 framePointer、
+    // 手工 SetCapture、手工申请 TME_NONCLIENT、还得额外处理被系统"双击化"的第二下。
+    // 这带来两个长期问题：一是每个环节都比客户区多一次往返，按钮永远慢半拍；
+    // 二是每新增一个标题栏按钮就得把整套翻译再补一遍。
+    //
+    // 现在按钮一律报 HTCLIENT（见上面的 NCHITTEST），鼠标消息全部走客户区
+    // WM_MOUSEMOVE / WM_LBUTTONDOWN / WM_LBUTTONUP，与普通控件同一条路径：
+    // 悬停、按下、连点、重绘时序天然一致，也不会再有"某个按钮要单独修"的情况。
+    // 非客户区现在只剩标题栏空白（HTCAPTION）和四周缩放边，都由系统自己处理。
+    //
+    // 但"由系统自己处理"有个副作用：最顶上一段标题栏和四周缩放边走的是
+    // WM_NCLBUTTONDOWN，根本不经过 Window::framePointer，于是浮层（下拉菜单、
+    // 组面板）的"点外部就收起"在这里失效 —— 点标题栏时菜单会一直挂着。
+    // 所以这两类非客户区按下要在这里补一刀：先收浮层，再照旧交给系统拖动/缩放。
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONDBLCLK:
+    case WM_NCRBUTTONDOWN:
+    case WM_NCMBUTTONDOWN: {
+        if (self->owner_) self->owner_->dismissAllOverlays();
+        break;   // 交给 DefWindowProc：拖动、缩放、双击最大化全在那边
+    }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        // 系统给的待更新区（露窗、移动）也当作脏区，能省则省
+        if (ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top) {
+            self->owner_->markDirtyClientRect(Rect::fromLTRB(ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right,
+                                                             ps.rcPaint.bottom));
+        }
+        self->paintWith(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    // WM_PRINT / WM_PRINTCLIENT 是"把窗口画到别人的 DC 上"（PrintWindow、截图工具、
+    // 辅助功能、GPU 合成预览）。这里必须整窗重画：增量脏区只覆盖最近变化的 tile，
+    // 画到外部 DC 上会留下上一次的旧像素（截出来的图会"慢一拍"）。
+    case WM_PRINTCLIENT: {
+        if (!wp) return 0;
+        self->owner_->invalidateAll();
+        self->paintWith(reinterpret_cast<HDC>(wp));
+        return 0;
+    }
+
+    // 切换激活状态时，DefWindowProc 会重画一遍非客户区（标题栏/边框）。
+    // 把 lParam 传 -1 就是"别重画"——这是 MSDN 里 WM_NCACTIVATE 的 lParam 条款，
+    // 也是 qwindowkit 的做法。之前没处理这条消息，于是每次 Alt+Tab 回来系统都重刷一圈
+    // 浅色边框，看起来就是"切换窗口后仍有白边"。
+    case WM_NCACTIVATE:
+        return DefWindowProcW(hwnd, WM_NCACTIVATE, wp, -1);
+
+    case WM_ACTIVATE: {
+        // 从别的窗口切回来时 DWM 会把窗口重新套上默认外观（那圈浅色边框就是这么来的）。
+        // 每次激活都重新声明一次，代价是一次属性写入，比"偶发白边"划算得多。
+        if (self->frameless_ && LOWORD(wp) != WA_INACTIVE) {
+            self->applyDwmChrome();
+            // 激活是"白边/内容偏移"最常出现的时机：DWM 重套外观时会连带重算非客户区。
+            // 异步校一次，避免在激活消息里同步改窗口尺寸。
+            PostMessageW(hwnd, WM_APP + 9, 0, 0);
+        }
+        break;  // 继续交给 DefWindowProc
+    }
+
+    case WM_APP + 9: {
+        self->ensureClientMatchesWindow();
+        return 0;
+    }
+
+    case WM_SIZE: {
+        const int w = LOWORD(lp);
+        const int h = HIWORD(lp);
+        if (wp != SIZE_MINIMIZED && w > 0 && h > 0) {
+            self->owner_->frameResize(Size(w, h));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (self->frameless_) PostMessageW(hwnd, WM_APP + 9, 0, 0);
+        }
+        return 0;
+    }
+
+    case WM_MOUSEMOVE: {
+        if (!self->trackingLeave_) {
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            self->trackingLeave_ = true;
+        }
+        self->owner_->framePointer(PointerAction::Move, Point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)), MouseButton::None,
+                                   buttonsNow(), 0, modifiersNow());
+        return 0;
+    }
+
+    case WM_MOUSELEAVE: {
+        self->trackingLeave_ = false;
+        self->owner_->framePointerLeave();
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN: {
+        SetFocus(hwnd);
+        SetCapture(hwnd);
+        const MouseButton button = (msg == WM_LBUTTONDOWN)   ? MouseButton::Left
+                                   : (msg == WM_RBUTTONDOWN) ? MouseButton::Right
+                                                             : MouseButton::Middle;
+        self->owner_->framePointer(PointerAction::Press, Point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)), button, buttonsNow(),
+                                   0, modifiersNow());
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONUP: {
+        const MouseButton button = (msg == WM_LBUTTONUP)   ? MouseButton::Left
+                                   : (msg == WM_RBUTTONUP) ? MouseButton::Right
+                                                           : MouseButton::Middle;
+        self->owner_->framePointer(PointerAction::Release, Point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)), button,
+                                   buttonsNow(), 0, modifiersNow());
+        ReleaseCapture();
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED: {
+        self->owner_->setMouseGrab(nullptr);
+        return 0;
+    }
+
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDBLCLK: {
+        // 和 WM_LBUTTONDOWN 一样抢捕获：这有可能被内核退化成一次按下，
+        // 若不捕获，按着鼠标移出窗口后抬起就收不到，mouseGrab_ 会一直挂着。
+        if (msg == WM_LBUTTONDBLCLK) SetCapture(hwnd);
+        const MouseButton button = (msg == WM_LBUTTONDBLCLK) ? MouseButton::Left : MouseButton::Right;
+        self->owner_->framePointer(PointerAction::DoubleClick, Point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)), button,
+                                   buttonsNow(), 0, modifiersNow());
+        return 0;
+    }
+
+    case WM_MOUSEWHEEL: {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(hwnd, &pt);
+        self->owner_->framePointer(PointerAction::Wheel, Point(pt.x, pt.y), MouseButton::None, buttonsNow(),
+                                   GET_WHEEL_DELTA_WPARAM(wp), modifiersNow());
+        return 0;
+    }
+
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+        self->owner_->frameKeyPress(static_cast<int>(wp), modifiersNow());
+        return 0;
+    }
+
+    case WM_CHAR: {
+        const wchar_t ch = static_cast<wchar_t>(wp);
+        if (ch < 0x20 && ch != L'\t') return 0;
+        if (ch >= 0xD800 && ch <= 0xDBFF) {
+            self->pendingHighSurrogate_ = ch;
+            return 0;
+        }
+        std::wstring w;
+        if (self->pendingHighSurrogate_) {
+            w.push_back(self->pendingHighSurrogate_);
+            w.push_back(ch);
+            self->pendingHighSurrogate_ = 0;
+        } else {
+            w.push_back(ch);
+        }
+        self->owner_->frameCharInput(toUtf8(w));
+        return 0;
+    }
+
+    // ---- 输入法 ----
+    // 内核只认 owner_->frameComposition(preedit, commit)；
+    // 这里负责把 IMM32 的组合串搬过来，并把候选窗摆到插入光标下面。
+    case WM_IME_STARTCOMPOSITION: {
+        HIMC himc = ImmGetContext(hwnd);
+        if (himc) {
+            const Rect caret = self->owner_->imeCaretRect();
+            if (!caret.isEmpty()) {
+                COMPOSITIONFORM cf{};
+                cf.dwStyle = CFS_POINT;
+                cf.ptCurrentPos.x = caret.x;
+                cf.ptCurrentPos.y = caret.y + caret.h;
+                ImmSetCompositionWindow(himc, &cf);
+            }
+            ImmReleaseContext(hwnd, himc);
+        }
+        return 0;
+    }
+
+    case WM_IME_COMPOSITION: {
+        HIMC himc = ImmGetContext(hwnd);
+        if (!himc) return 0;
+
+        std::string committed;
+        std::string preedit;
+
+        if ((lp & GCS_RESULTSTR) != 0) {
+            const int bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
+            if (bytes > 0) {
+                std::wstring w(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+                ImmGetCompositionStringW(himc, GCS_RESULTSTR, w.data(), bytes);
+                committed = toUtf8(w);
+            }
+        }
+        if ((lp & GCS_COMPSTR) != 0) {
+            const int bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+            if (bytes > 0) {
+                std::wstring w(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+                ImmGetCompositionStringW(himc, GCS_COMPSTR, w.data(), bytes);
+                preedit = toUtf8(w);
+            }
+        }
+
+        // 组合串内的光标（UTF-16 码元，相对 preedit 起点）。
+        // IMM32 把它放在 GCS_CURSORPOS 返回值的低 16 位；拿不到就交给内核按"串尾"处理。
+        int cursorUtf16 = -1;
+        if ((lp & GCS_CURSORPOS) != 0 && !preedit.empty()) {
+            const LONG pos = ImmGetCompositionStringW(himc, GCS_CURSORPOS, nullptr, 0);
+            if (pos >= 0) cursorUtf16 = static_cast<int>(static_cast<DWORD>(pos) & 0xFFFFu);
+        }
+
+        // 先把内核状态更新掉，再按更新后的插入符摆窗：
+        // 组合串内的光标可能被 IME 放在串中间，摆窗必须用"应用之后"的位置，
+        // 否则组合框/候选窗总是慢一步（跟着上一次的光标跑）。
+        if (!committed.empty()) self->owner_->frameComposition(committed, true);
+        self->owner_->frameComposition(preedit, false, cursorUtf16);
+
+        const Rect caret = self->owner_->imeCaretRect();
+        if (!caret.isEmpty()) {
+            COMPOSITIONFORM cf{};
+            cf.dwStyle = CFS_POINT;
+            cf.ptCurrentPos.x = caret.x;
+            cf.ptCurrentPos.y = caret.y + caret.h;
+            ImmSetCompositionWindow(himc, &cf);
+
+            CANDIDATEFORM cand{};
+            cand.dwIndex = 0;
+            cand.dwStyle = CFS_CANDIDATEPOS;
+            cand.ptCurrentPos.x = caret.x;
+            cand.ptCurrentPos.y = caret.y + caret.h + 2;
+            ImmSetCandidateWindow(himc, &cand);
+        }
+        ImmReleaseContext(hwnd, himc);
+        return 0;
+    }
+
+    case WM_IME_ENDCOMPOSITION: {
+        self->owner_->frameComposition(std::string(), false);
+        return 0;
+    }
+
+    case WM_IME_SETCONTEXT: {
+        // 组合串由我们自己画（控件里的预输入框），别让系统再画一遍；
+        // 候选窗留给系统（CANDIDATEPOS 已经摆到光标下面）。
+        lp &= ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW);
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    case WM_SETCURSOR: {
+        if (LOWORD(lp) == HTCLIENT) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            SetCursor(cursorFor(self->owner_->frameCursorAt(Point(pt.x, pt.y))));
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        const int minW = static_cast<int>(360 * self->scale_);
+        const int minH = static_cast<int>(260 * self->scale_);
+        RECT rc{0, 0, minW, minH};
+        AdjustWindowRectEx(&rc, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)), FALSE,
+                           static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)));
+        mmi->ptMinTrackSize.x = rc.right - rc.left;
+        mmi->ptMinTrackSize.y = rc.bottom - rc.top;
+
+        // 无边框：最大化必须正好落在工作区（否则会盖住/露出任务栏）
+        if (self->frameless_) {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+                mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+            }
+        }
+        return 0;
+    }
+
+    case WM_DPICHANGED: {
+        self->scale_ = static_cast<double>(HIWORD(wp)) / 96.0;
+        auto* rc = reinterpret_cast<RECT*>(lp);
+        if (rc) {
+            SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        self->owner_->frameDpiChanged(static_cast<float>(self->scale_));
+        return 0;
+    }
+
+    case WM_CLOSE: {
+        self->owner_->frameClose();
+        return 0;
+    }
+
+    case WM_DESTROY: {
+        PostQuitMessage(0);
+        return 0;
+    }
+
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+// ------------------------------------------------------------ WindowImpl 工厂
+
+WindowImpl* createWindowImpl(Window* owner) { return new Win32WindowImpl(owner); }
+
+// -------------------------------------------------------------- 平台服务实现
+
+bool platformInit() {
+    if (g_initialized) return true;
+
+    // 按监视器 DPI 感知（Win10 1703+），失败则退回系统 DPI 感知
+    if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        auto setCtx =
+            reinterpret_cast<SetDpiAwarenessContextFn>(reinterpret_cast<void*>(GetProcAddress(user32,
+                                                                                             "SetProcessDpiAwarenessContext")));
+        if (!setCtx || !setCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+            SetProcessDPIAware();
+        }
+    }
+
+    {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = messageWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = kMessageClass;
+        RegisterClassExW(&wc);
+        g_messageWindow = CreateWindowExW(0, kMessageClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+                                          GetModuleHandleW(nullptr), nullptr);
+    }
+
+    if (const GetDpiForSystemFn getDpi = resolveGetDpiForSystem()) {
+        g_primaryScale = static_cast<double>(getDpi()) / 96.0;
+    } else {
+        HDC dc = GetDC(nullptr);
+        g_primaryScale = static_cast<double>(GetDeviceCaps(dc, LOGPIXELSX)) / 96.0;
+        ReleaseDC(nullptr, dc);
+    }
+
+    // 字体引擎：内核只拿轮廓，栅格化由内核自己完成
+    if (!g_fontEngine) {
+        if (useTtfFontEngine()) {
+            g_fontEngine = std::make_unique<TtfFontEngine>(&win32::resolveFontFiles);
+        } else {
+            g_fontEngine = std::make_unique<win32::Win32FontEngine>();
+        }
+        setFontEngine(g_fontEngine.get());
+    }
+
+    g_initialized = true;
+    return true;
+}
+
+int platformExec() {
+    MSG msg{};
+    double last = qpcNowMs();
+    g_animating = false;
+
+    for (;;) {
+        if (g_quitting) break;
+
+        // 空闲（没有动画）：睡到「下一条消息到来」或「最近一个定时器到期」。
+        // 有动画时按帧走，不再额外睡——每帧都会顺手兑现到期的定时器。
+        if (!g_animating) {
+            MsgWaitForMultipleObjectsEx(0, nullptr, nextTimerWaitMs(), QS_ALLINPUT, 0);
+        }
+
+        bool quit = false;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                quit = true;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (quit) {
+            g_quitting = true;
+            break;
+        }
+
+        fireDueTimers();
+
+        // 每轮消息泵后推进一次动画：没有动画时这次树遍历极廉价，
+        // 有动画时返回 true 让主循环切换到「帧驱动」模式。
+        if (g_animTick) {
+            const double now = qpcNowMs();
+            double dt = now - last;
+            last = now;
+            if (!(dt > 0.0) || dt > 200.0) dt = 16.0;  // 长空闲后不产生巨型时间步
+            g_animating = g_animTick(dt);
+        }
+        if (g_animating) platformWaitForFrame();
+    }
+    g_animating = false;
+    g_quitting = false;
+    return static_cast<int>(msg.wParam);
+}
+
+void platformQuit() {
+    g_quitting = true;
+    PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
+}
+
+int platformStartTimer(int intervalMs, std::function<void()> fn) {
+    const UINT_PTR id = g_nextTimerId++;
+    TimerEntry e;
+    e.fn = std::move(fn);
+    e.dueMs = qpcNowMs() + static_cast<double>(std::max(1, intervalMs));
+    g_timers[id] = std::move(e);
+    // 空闲时若正睡在 MsgWait 里，没有消息就没人来叫醒它——补一条空消息把泵踢醒
+    PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
+    return static_cast<int>(id);
+}
+
+void platformStopTimer(int id) {
+    if (id <= 0) return;
+    g_timers.erase(static_cast<UINT_PTR>(id));
+}
+
+double platformScaleFactor() { return g_primaryScale; }
+
+// 跨窗口拖放：指针（物理像素）落在哪个本库窗口上。WindowFromPoint 只返回最深的
+// 那个 HWND，本库不用子 HWND，所以一般一步命中；再往上走一遍 GetParent 兜底。
+//
+// 绝不能直接把 GWLP_USERDATA 当 Win32WindowImpl* 用：窗口一旦出了本进程（桌面、
+// 别的程序、系统控件），那块 USERDATA 是别人的私货，强转后调 owner() 立刻 0xC0000005。
+// 页签拖到主窗口外面松手就崩，根因就是这里——所以先验"是不是自家的窗"。
+bool isOwnWindow(HWND h) {
+    if (!h) return false;
+    wchar_t cls[64] = {};
+    if (GetClassNameW(h, cls, 64) <= 0) return false;
+    if (std::wcscmp(cls, kWindowClass) != 0) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    return pid == GetCurrentProcessId();
+}
+Window* platformWindowAtPoint(int x, int y) {
+    POINT pt{x, y};
+    for (HWND cur = WindowFromPoint(pt); cur; cur = GetParent(cur)) {
+        if (!isOwnWindow(cur)) continue;
+        auto* impl = reinterpret_cast<Win32WindowImpl*>(GetWindowLongPtrW(cur, GWLP_USERDATA));
+        if (impl) return impl->owner();
+    }
+    return nullptr;
+}
+
+// 找指针底下"除某扇窗之外"的本库窗口：拖拽跟手窗就压在指针底下（它不是点击穿透的，
+// 是一扇正常窗口），WindowFromPoint 只会返回它，所以这里按 z 序从上往下一路枚举，
+// 碰到自己那扇就跳过。只认本库窗口，别的程序一律不算落点。
+Window* platformWindowAtPointBesides(int x, int y, void* excludeHandle) {
+    const HWND exclude = static_cast<HWND>(excludeHandle);
+    for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (h == exclude) continue;
+        if (!IsWindowVisible(h)) continue;
+        if (!isOwnWindow(h)) continue;
+        RECT r{};
+        if (!GetWindowRect(h, &r)) continue;
+        if (x < r.left || x >= r.right || y < r.top || y >= r.bottom) continue;
+        auto* impl = reinterpret_cast<Win32WindowImpl*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (impl) return impl->owner();
+    }
+    return nullptr;
+}
+
+// 拖拽轮询：指针位置与左键状态。脱出成真浮窗之后，新窗压在指针底下、
+// 鼠标捕获也可能丢，mouseMove/mouseRelease 未必还落到主窗 —— 只能主动查。
+void platformCursorPos(int* x, int* y) {
+    POINT pt{0, 0};
+    GetCursorPos(&pt);
+    if (x) *x = pt.x;
+    if (y) *y = pt.y;
+}
+
+bool platformLeftButtonDown() {
+    return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+}
+
+void platformRaiseWindow(void* nativeHandle) {
+    auto h = static_cast<HWND>(nativeHandle);
+    if (!h) return;
+    if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
+}
+
+// ---------------------------------------------------------------- 剪贴板
+// 内核的文本编辑只认 UTF-8 字符串，这里负责跟 CF_UNICODETEXT 互转。
+std::string platformClipboardText() {
+    std::string out;
+    if (!OpenClipboard(nullptr)) return out;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(h));
+        if (p) {
+            out = toUtf8(std::wstring(p));
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
+void platformClipboardSetText(const std::string& text) {
+    if (!OpenClipboard(nullptr)) return;
+    EmptyClipboard();
+    const std::wstring w = toWide(text);
+    const size_t bytes = (w.size() + 1) * sizeof(wchar_t);
+    if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+        if (void* dst = GlobalLock(h)) {
+            std::memcpy(dst, w.c_str(), bytes);
+            GlobalUnlock(h);
+            SetClipboardData(CF_UNICODETEXT, h);
+        } else {
+            GlobalFree(h);
+        }
+    }
+    CloseClipboard();
+}
+
+double platformRefreshRate() {
+    static const double hz = [] {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+            return static_cast<double>(dm.dmDisplayFrequency);
+        }
+        return 60.0;
+    }();
+    return hz;
+}
+
+bool platformWaitForFrame() {
+    // 动态取 DwmFlush：不引入 dwmapi 静态依赖，运行时缺 V1 环境也不至于加载失败
+    using DwmFlushFn = HRESULT(WINAPI*)();
+    static const DwmFlushFn flush = [] () -> DwmFlushFn {
+        HMODULE mod = LoadLibraryW(L"dwmapi.dll");
+        if (!mod) return nullptr;
+        return reinterpret_cast<DwmFlushFn>(reinterpret_cast<void*>(GetProcAddress(mod, "DwmFlush")));
+    }();
+    if (flush && SUCCEEDED(flush())) return true;
+    Sleep(1);  // 拿不到垂直同步就退让 1ms，避免死循环空转
+    return false;
+}
+
+void platformSetAnimationTick(std::function<bool(double)> fn) { g_animTick = std::move(fn); }
+
+} // namespace detail
+} // namespace nui

@@ -1,0 +1,1186 @@
+#include "renderer.h"
+
+#include "nakedui/engine.h"
+#include "nakedui/font.h"
+#include "shapes.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+namespace nui {
+
+namespace {
+
+inline int thicknessOf(float v) {
+    int t = static_cast<int>(v + 0.5f);
+    return t < 1 ? 1 : t;
+}
+
+// ---------------------------------------------------------------- 指令哈希
+// 只哈希"会影响像素"的字段；text/family 逐字节滚动。
+struct Hasher {
+    uint64_t h = 1469598103934665603ull;
+
+    void mix(uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    }
+    void mixU32(uint32_t v) { mix(static_cast<uint64_t>(v)); }
+    void mixI32(int v) { mix(static_cast<uint64_t>(static_cast<uint32_t>(v))); }
+    void mixF32(float f) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        mix(bits);
+    }
+    void mixRect(const Rect& r) {
+        mixI32(r.x);
+        mixI32(r.y);
+        mixI32(r.w);
+        mixI32(r.h);
+    }
+    void mixStr(const std::string& s) {
+        mix(s.size());
+        for (char c : s) mix(static_cast<uint64_t>(static_cast<unsigned char>(c)));
+    }
+};
+
+uint64_t hashCmd(const DrawCmd& c) {
+    Hasher h;
+    h.mix(static_cast<uint64_t>(c.type));
+    h.mixRect(c.rect);
+    h.mixRect(c.clip);
+    h.mixU32(c.color.argbValue());
+    h.mixF32(c.radius);
+    h.mixF32(c.thickness);
+    h.mixI32(c.p0.x);
+    h.mixI32(c.p0.y);
+    h.mixI32(c.p1.x);
+    h.mixI32(c.p1.y);
+    h.mixI32(c.textFlags);
+    h.mixF32(c.scale);
+    h.mixI32(c.pointSize);
+    h.mix(c.bold ? 1u : 0u);
+    h.mix(c.italic ? 1u : 0u);
+    if (c.type == CmdType::Text) {
+        h.mixStr(c.text);
+        h.mixStr(c.family);
+    } else if (c.type == CmdType::Layer) {
+        h.mixI32(c.layerId);
+    } else {
+        // 渐变：形状/色标/方向全部参与哈希，否则"改了渐变色但指令数没变"会复用旧像素
+        h.mixU32(static_cast<uint32_t>(c.brush.kind));
+        h.mixU32(c.brush.color.argbValue());
+        h.mixF32(c.brush.from.x);
+        h.mixF32(c.brush.from.y);
+        h.mixF32(c.brush.to.x);
+        h.mixF32(c.brush.to.y);
+        h.mixF32(c.brush.center.x);
+        h.mixF32(c.brush.center.y);
+        h.mixF32(c.brush.radius);
+        h.mixI32(c.brush.stopCount);
+        for (int i = 0; i < c.brush.stopCount && i < 4; ++i) {
+            h.mixF32(c.brush.stops[i].pos);
+            h.mixU32(c.brush.stops[i].color.argbValue());
+        }
+    }
+    // 圆角裁剪与组透明同样影响像素
+    h.mixI32(c.roundCount);
+    for (int i = 0; i < c.roundCount && i < 2; ++i) {
+        h.mixRect(c.rounds[i].rect);
+        h.mixF32(c.rounds[i].radius);
+    }
+    if (c.type == CmdType::PushOpacity) h.mixF32(c.opacity);
+    // 任意路径：形状本体参与哈希（同一份 PathData 换个落点也能正确区分）
+    if (c.type == CmdType::FillPath) {
+        h.mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.path.get())));
+        h.mix(static_cast<uint64_t>(c.path ? c.path->pointCount() : 0));
+    }
+    // 位图：指针代表"哪张图"，源矩形/alpha/采样方式决定像素，三者都要参与
+    if (c.type == CmdType::Image) {
+        h.mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.image.get())));
+        h.mixRect(c.srcRect);
+        h.mixU32(static_cast<uint32_t>(c.imageAlpha * 4096.f + 0.5f));
+        h.mix(c.smooth ? 1u : 0u);
+    }
+    return h.h;
+}
+
+double msSince(const std::chrono::steady_clock::time_point& t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// 预乘像素整体缩放 alpha（组透明合成用）：四个通道同乘 a/255
+inline uint32_t scalePremul(uint32_t px, uint32_t a) {
+    if (a >= 255u) return px;
+    const uint32_t al = ((px >> 24) & 0xFFu) * a / 255u;
+    const uint32_t r = ((px >> 16) & 0xFFu) * a / 255u;
+    const uint32_t g = ((px >> 8) & 0xFFu) * a / 255u;
+    const uint32_t b = (px & 0xFFu) * a / 255u;
+    return (al << 24) | (r << 16) | (g << 8) | b;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- 准备阶段
+
+void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) {
+    const size_t n = list.cmds.size();
+    prims_.resize(n);
+    prevHashes_.swap(hashes_);
+    hashes_.resize(n);
+
+    lastReused_ = 0;
+    lastRebuilt_ = 0;
+    lastLayerRebuilds_ = 0;
+    lastLayerBlits_ = 0;
+    lastLayerDeferredStale_ = 0;
+    lastLayerFallback_ = 0;
+    lastLayerMs_ = 0.0;
+    layerBudgetUsed_ = 0;
+    layerBudgetSpentMs_ = 0.0;
+    fallbackPrims_.clear();
+    pendingLayers_.clear();
+    ++frameNo_;
+
+    // 组透明的配对：Push/Pop 在指令流里是成对的，这里一次扫描把配对写进 Prim
+    std::vector<size_t> openGroups;
+
+    for (size_t i = 0; i < n; ++i) {
+        const DrawCmd& cmd = list.cmds[i];
+
+        // 组透明标记：没有像素，只维护配对
+        if (cmd.type == CmdType::PushOpacity || cmd.type == CmdType::PopOpacity) {
+            Prim& p = prims_[i];
+            p.ready = true;
+            p.type = cmd.type;
+            p.opacity = cmd.opacity;
+            p.pair = 0;
+            p.layer = nullptr;
+            p.fbCount = 0;
+            p.contours.clear();
+            p.glyphs.clear();
+            if (cmd.type == CmdType::PushOpacity) {
+                openGroups.push_back(i);
+            } else if (!openGroups.empty()) {
+                const size_t b = openGroups.back();
+                openGroups.pop_back();
+                prims_[b].pair = i;
+                p.pair = b;
+            }
+            hashes_[i] = 0;
+            continue;
+        }
+
+        if (cmd.type == CmdType::Layer) {
+            // 图层不走普通哈希复用：要么内容没变（blit），要么重建，要么本帧降级
+            Prim& p = prims_[i];
+            p.ready = true;
+            p.type = cmd.type;
+            p.rect = cmd.rect;
+            p.clip = cmd.clip;
+            p.bounds = cmd.rect;
+            p.contours.clear();
+            p.glyphs.clear();
+            p.fbBegin = 0;
+            p.fbCount = 0;
+            // 图层也可能被圆角裁剪（卡片自己开了图层又被父级 clipRoundRect）：
+            // 遮罩要在 blit 时生效，否则角上会顶出一块方形
+            p.roundCount = cmd.roundCount;
+            for (int k = 0; k < 2; ++k) p.rounds[k] = cmd.rounds[k];
+            resolveMasks(p);
+            p.layer = prepareLayer(cmd, format, gamma);
+            if (!p.layer && cmd.layer) {
+                // 预算不够 / 内存不够：这层本帧没有可用位图，把子指令就地画。
+                // 成本等于"完全不开图层"的那一份，而不是把 150 ms 全压进一帧。
+                p.fbBegin = fallbackPrims_.size();
+                for (const DrawCmd& sc : cmd.layer->cmds) {
+                    Prim sp;
+                    buildPrim(sc, sp);
+                    sp.ready = true;
+                    fallbackPrims_.push_back(std::move(sp));
+                }
+                p.fbCount = fallbackPrims_.size() - p.fbBegin;
+                ++lastLayerFallback_;
+            }
+            hashes_[i] = 0;  // 图层不吃普通复用路径
+            continue;
+        }
+
+        const uint64_t h = hashCmd(cmd);
+        hashes_[i] = h;
+
+        Prim& p = prims_[i];
+        if (p.ready && p.type != CmdType::Layer && i < prevHashes_.size() && prevHashes_[i] == h) {
+            ++lastReused_;  // 轮廓、字形、包围盒全部原样复用（遮罩指针也在上一帧解析好了）
+            continue;
+        }
+        buildPrim(cmd, p);
+        p.layer = nullptr;
+        p.fbCount = 0;
+        p.ready = true;
+        ++lastRebuilt_;
+    }
+
+    pruneMasks();
+    pruneLayers();
+}
+
+// ---------------------------------------------------------------- 图层缓存
+
+const Renderer::Layer* Renderer::prepareLayer(const DrawCmd& cmd, PixelFormat format, bool gamma) {
+    if (!cmd.layer || cmd.rect.w <= 0 || cmd.rect.h <= 0) return nullptr;
+
+    const EngineConfig& cfg = engineConfig();
+    Layer& L = layers_[cmd.layerId];
+    L.seenFrame = frameNo_;
+
+    // 内容哈希：子列表每一条指令 + 尺寸/格式
+    Hasher h;
+    h.mixRect(cmd.rect);
+    h.mixI32(cmd.rect.w);
+    h.mixI32(cmd.rect.h);
+    h.mixU32(static_cast<uint32_t>(format));
+    // 全局渲染开关也算内容：gamma 变了层里的像素就不对了，必须失效重建
+    h.mixU32(gamma ? 1u : 0u);
+    for (const DrawCmd& sc : cmd.layer->cmds) h.mix(hashCmd(sc));
+    const uint64_t hh = h.h;
+
+    if (L.valid && L.hash == hh && L.format == format && L.w == cmd.rect.w && L.h == cmd.rect.h) {
+        ++lastLayerBlits_;  // 命中：这一层本帧只做一次 blit
+        return &L;
+    }
+
+    // ---- 需要重建：先看预算 ----
+    const bool sameSize = (L.w == cmd.rect.w && L.h == cmd.rect.h && L.format == format);
+    const bool hasOldPixels = L.valid && sameSize && !L.pixels.empty();
+
+    // 每帧建层数上限：显式配的 count 与自适应值取小；只配了毫秒预算就用自适应值
+    int cap = cfg.layerRebuildMaxPerFrame;
+    if (cfg.layerRebuildBudgetMs > 0.0) {
+        cap = (cap > 0) ? std::min(cap, layerAdaptiveCap_) : layerAdaptiveCap_;
+    }
+    const bool overCount = cap > 0 && layerBudgetUsed_ >= cap;
+
+    // 内存准入：这一层放不下就不建（阀门，不是策略）
+    const size_t needBytes = static_cast<size_t>(cmd.rect.w) * static_cast<size_t>(cmd.rect.h) * sizeof(uint32_t);
+    bool overMemory = false;
+    if (cfg.layerMemoryBudgetBytes > 0 && !sameSize) {
+        size_t used = 0;
+        for (const auto& kv : layers_) used += kv.second.pixels.size() * sizeof(uint32_t);
+        overMemory = (used + needBytes) > cfg.layerMemoryBudgetBytes;
+    }
+
+    if (overCount || overMemory) {
+        if (hasOldPixels) {
+            // 有旧内容：本帧先 blit 旧的（几帧后才追上真实内容），代价 ≈ 一次拷贝
+            ++lastLayerDeferredStale_;
+            return &L;
+        }
+        // 冷的、还没建过：交给上层走"就地直绘"
+        return nullptr;
+    }
+
+    // 建 prim 很便宜，但会碰字形图集（插入字形），必须留在单线程的 prepare 里；
+    // 真正贵的"把像素画出来"推迟到 flushPendingLayers()，那里可以并行。
+    L.w = cmd.rect.w;
+    L.h = cmd.rect.h;
+    L.format = format;
+    L.hash = hh;
+    L.valid = true;
+
+    L.prims.resize(cmd.layer->cmds.size());
+    for (size_t i = 0; i < cmd.layer->cmds.size(); ++i) {
+        Prim& p = L.prims[i];
+        p = Prim{};
+        buildPrim(cmd.layer->cmds[i], p);
+        p.layer = nullptr;
+        p.ready = true;
+    }
+    L.pending = true;
+    pendingLayers_.push_back(&L);
+
+    ++layerBudgetUsed_;
+    ++lastLayerRebuilds_;
+    return &L;
+}
+
+// 只画像素：prims 已就绪，写自己的 pixels，不碰图集 → 可多线程
+void Renderer::rasterizeLayerPixels(Layer& L, bool gamma) const {
+    L.pixels.assign(static_cast<size_t>(L.w) * static_cast<size_t>(L.h), 0u);
+
+    Surface s;
+    s.width = L.w;
+    s.height = L.h;
+    s.stride = L.w;
+    s.format = L.format;
+    s.pixels = L.pixels.data();
+    s.clip = Rect(0, 0, L.w, L.h);
+
+    for (const Prim& p : L.prims) {
+        if (!p.ready) continue;
+        if (p.bounds.intersected(s.clip).isEmpty()) continue;
+        drawPrim(p, s, gamma);
+    }
+
+    // 全不透明就不必逐像素合成：blit 直接 memcpy
+    L.opaque = true;
+    for (uint32_t px : L.pixels) {
+        if ((px >> 24) != 255u) {
+            L.opaque = false;
+            break;
+        }
+    }
+}
+
+void Renderer::flushPendingLayers(bool gamma) {
+    if (pendingLayers_.empty()) return;
+
+    const EngineConfig& cfg = engineConfig();
+    TaskScheduler* scheduler = effectiveScheduler();
+    const auto t0 = std::chrono::steady_clock::now();
+
+    const int n = static_cast<int>(pendingLayers_.size());
+    // 一层内部是逐条指令顺序画的，层与层之间完全独立——按层并行，天然无锁
+    if (scheduler && n >= 2 && cfg.multithreaded) {
+        scheduler->parallelFor(n, [this, gamma](int i) { rasterizeLayerPixels(*pendingLayers_[i], gamma); });
+    } else {
+        for (Layer* L : pendingLayers_) rasterizeLayerPixels(*L, gamma);
+    }
+
+    const double ms = msSince(t0);
+    lastLayerMs_ = ms;
+    layerBudgetSpentMs_ += ms;
+
+    // 自适应：预算按"上一帧实测"回灌成层数上限。
+    // 初值是 256（≈不限）——并行建层已经把第一帧压到几毫秒，先建完比拖几帧更划算；
+    // 只有实测确实超预算时，才按比例收紧，让下一波批量失效分摊到多帧。
+    if (cfg.layerRebuildBudgetMs > 0.0) {
+        const double budget = cfg.layerRebuildBudgetMs;
+        if (ms > budget) {
+            const int next = static_cast<int>(static_cast<double>(layerAdaptiveCap_) * (budget / ms) * 0.85);
+            layerAdaptiveCap_ = std::clamp(next, 1, 256);
+        } else if (ms < budget * 0.5) {
+            layerAdaptiveCap_ = std::min(256, layerAdaptiveCap_ * 2);
+        }
+    }
+
+    for (Layer* L : pendingLayers_) L->pending = false;
+    pendingLayers_.clear();
+}
+
+void Renderer::pruneLayers() {
+    // 本帧没被用到的图层（控件滚出视口/被删除）立刻释放，内存不随时间增长
+    size_t bytes = 0;
+    for (auto it = layers_.begin(); it != layers_.end();) {
+        if (it->second.seenFrame != frameNo_) {
+            it = layers_.erase(it);
+            continue;
+        }
+        bytes += it->second.pixels.size() * sizeof(uint32_t);
+        ++it;
+    }
+    lastLayerBytes_ = bytes;
+}
+
+void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
+    p.type = cmd.type;
+    p.rect = cmd.rect;
+    p.clip = cmd.clip;
+    p.color = cmd.color;
+    p.radius = cmd.radius;
+    p.thickness = cmd.thickness;
+    p.p0 = cmd.p0;
+    p.p1 = cmd.p1;
+    p.brush = cmd.brush;
+    p.roundCount = cmd.roundCount;
+    for (int i = 0; i < 2; ++i) p.rounds[i] = cmd.rounds[i];
+    p.contours.clear();
+    p.glyphs.clear();
+    p.glyphImages.clear();
+    p.colorLayers.clear();
+    resolveMasks(p);
+
+    switch (cmd.type) {
+    case CmdType::Line: {
+        const int t = thicknessOf(cmd.thickness) + 2;
+        const int x0 = std::min(cmd.p0.x, cmd.p1.x) - t;
+        const int y0 = std::min(cmd.p0.y, cmd.p1.y) - t;
+        p.bounds = Rect(x0, y0, std::abs(cmd.p1.x - cmd.p0.x) + 2 * t, std::abs(cmd.p1.y - cmd.p0.y) + 2 * t);
+        if (cmd.p0.y != cmd.p1.y && cmd.p0.x != cmd.p1.x) {
+            p.contours = makeLineContour(cmd.p0, cmd.p1, static_cast<float>(thicknessOf(cmd.thickness)));
+        }
+        break;
+    }
+    case CmdType::Text:
+        p.bounds = cmd.rect;
+        emitText(cmd, p);
+        break;
+
+    case CmdType::Image:
+        p.image = cmd.image;
+        p.srcRect = cmd.srcRect;
+        p.imageAlpha = cmd.imageAlpha;
+        p.smooth = cmd.smooth;
+        p.bounds = cmd.rect;
+        break;
+
+    case CmdType::FillRoundRect:
+        p.bounds = cmd.rect;
+        p.contours = makeRoundRectContour(cmd.rect, cmd.radius);
+        break;
+
+    case CmdType::FillEllipse:
+        p.bounds = cmd.rect;
+        p.contours = makeEllipseContour(cmd.rect);
+        break;
+
+    case CmdType::FillPath: {
+        if (!cmd.path || cmd.path->empty()) break;
+        const PathData& pd = *cmd.path;
+        p.contours.resize(pd.counts.size());
+        size_t at = 0;
+        const float ox = static_cast<float>(cmd.p0.x);
+        const float oy = static_cast<float>(cmd.p0.y);
+        for (size_t i = 0; i < pd.counts.size(); ++i) {
+            const int n = pd.counts[i];
+            std::vector<PointF>& c = p.contours[i];
+            c.resize(static_cast<size_t>(n));
+            for (int k = 0; k < n; ++k) c[static_cast<size_t>(k)] = PointF{pd.pts[at + k].x + ox, pd.pts[at + k].y + oy};
+            at += static_cast<size_t>(n);
+        }
+        p.bounds = pd.bounds.translated(cmd.p0);
+        break;
+    }
+
+    case CmdType::StrokeRoundRect: {
+        p.bounds = cmd.rect;
+        const int t = thicknessOf(cmd.thickness);
+        Contours outer = makeRoundRectContour(cmd.rect, cmd.radius);
+        Contours inner = makeRoundRectContour(cmd.rect.adjusted(t, t, t, t), cmd.radius - static_cast<float>(t));
+        p.contours = makeRing(std::move(outer), std::move(inner));
+        break;
+    }
+
+    case CmdType::StrokeEllipse: {
+        p.bounds = cmd.rect;
+        const int t = thicknessOf(cmd.thickness);
+        Contours outer = makeEllipseContour(cmd.rect);
+        Contours inner = makeEllipseContour(cmd.rect.adjusted(t, t, t, t));
+        p.contours = makeRing(std::move(outer), std::move(inner));
+        break;
+    }
+
+    default:
+        p.bounds = cmd.rect;
+        break;
+    }
+}
+
+// ---------------------------------------------------------------- 圆角遮罩
+
+const Renderer::Mask* Renderer::maskFor(const Rect& r, float radius) {
+    if (r.isEmpty() || radius <= 0.f) return nullptr;
+    // 半径量化到 0.25 设备像素：1.25/1.5 缩放下的浮点抖动不该打散缓存
+    const uint32_t rq = static_cast<uint32_t>(radius * 4.f + 0.5f);
+    const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(r.w)) |
+                         (static_cast<uint64_t>(static_cast<uint32_t>(r.h)) << 20) |
+                         (static_cast<uint64_t>(rq) << 42);
+    auto it = masks_.find(key);
+    if (it != masks_.end()) {
+        it->second.frame = frameNo_;
+        return &it->second;
+    }
+    Mask m;
+    m.w = r.w;
+    m.h = r.h;
+    m.radius = radius;
+    m.frame = frameNo_;
+    makeRoundRectMask(r.w, r.h, radius, m.bits);
+    auto res = masks_.emplace(key, std::move(m));
+    return &res.first->second;
+}
+
+void Renderer::resolveMasks(Prim& p) {
+    p.cm = ClipMask{};
+    for (int i = 0; i < p.roundCount && i < 2; ++i) {
+        const RoundClip& rc = p.rounds[i];
+        if (rc.isEmpty()) continue;
+        const Mask* m = maskFor(rc.rect, rc.radius);
+        if (!m) continue;
+        const int at = p.cm.count;
+        p.cm.bits[at] = m->bits.data();
+        p.cm.stride[at] = m->w;
+        p.cm.ox[at] = rc.rect.x;
+        p.cm.oy[at] = rc.rect.y;
+        p.cm.count = at + 1;
+    }
+}
+
+void Renderer::pruneMasks() {
+    // 遮罩只在"尺寸变了"时才需要新的一张；总量很小（一张 300×200 约 60 KB）。
+    // 这里只做兜底：超过 16 MB 就按最久未用淘汰，正常界面永远走不到这一步。
+    size_t bytes = 0;
+    for (const auto& kv : masks_) bytes += kv.second.bits.size();
+    lastMaskBytes_ = bytes;
+    constexpr size_t kBudget = 16u * 1024u * 1024u;
+    if (bytes <= kBudget) return;
+    std::vector<uint64_t> order;
+    order.reserve(masks_.size());
+    for (const auto& kv : masks_) order.push_back(kv.first);
+    std::sort(order.begin(), order.end(), [&](uint64_t a, uint64_t b) {
+        return masks_[a].frame < masks_[b].frame;
+    });
+    for (uint64_t k : order) {
+        if (bytes <= kBudget) break;
+        auto it = masks_.find(k);
+        if (it == masks_.end()) continue;
+        if (it->second.frame >= frameNo_) continue;  // 本帧在用的绝不能删
+        bytes -= it->second.bits.size();
+        masks_.erase(it);
+    }
+    lastMaskBytes_ = bytes;
+}
+
+void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
+    FontSpec spec;
+    spec.family = cmd.family;
+    spec.pointSize = cmd.pointSize;
+    spec.bold = cmd.bold;
+    spec.italic = cmd.italic;
+    spec.axes = cmd.axes;
+
+    const Font font(spec, cmd.scale);
+    if (!font.valid()) return;
+
+    const bool wrap = (cmd.textFlags & TextWordWrap) != 0;
+    const bool vertical = (cmd.textFlags & TextVertical) != 0;
+    const bool ellipsis = !wrap && !vertical && (cmd.textFlags & TextEllipsis) != 0;
+    // 竖排：一次排版出一条（或多条）竖列，maxHeight 用的是矩形高度；
+    // 竖排不做省略号（列高一般够，且"…"在竖排里本来就该走 vert 字形）。
+    TextLayout layout = vertical ? layoutTextVertical(cmd.text, font, wrap ? cmd.rect.h : -1, wrap)
+                                 : layoutText(cmd.text, font, wrap ? cmd.rect.w : -1, wrap);
+    if (layout.lines.empty()) return;
+
+    // 省略号：以前这个标志只是"标记"，字形照样画到矩形外面（用户看到的"表头字压漏斗"、
+    // "窄列的字越过竖线"都是它）。现在按宽度真裁：先给 "…" 留位，再从尾部丢字形，末尾补省略号。
+    if (ellipsis) {
+        FontEngine* fe = fontEngine();
+        const GlyphId dot = fe ? fe->glyph(font.id(), 0x2026) : 0;
+        const int dotW = (fe && dot != 0) ? fe->advance(font.id(), dot) : 0;
+        // 旋转 90° 时"可用长度"是矩形高度（块转过来以后沿竖直方向铺）
+        const int limitAll = (cmd.textFlags & TextRotate90) != 0 ? cmd.rect.h : cmd.rect.w;
+        for (TextLine& line : layout.lines) {
+            if (line.width <= limitAll) continue;
+            const int limit = std::max(0, limitAll - dotW);
+            std::vector<PlacedGlyph> kept;
+            kept.reserve(line.glyphs.size() + 1);
+            int pen = 0;
+            for (std::size_t i = 0; i < line.glyphs.size(); ++i) {
+                const PlacedGlyph& g = line.glyphs[i];
+                // 相邻字形的 x 差就是前一个字的步进；最后一个用行宽补
+                const int adv = (i + 1 < line.glyphs.size())
+                                    ? line.glyphs[i + 1].x - g.x
+                                    : line.width - g.x;
+                if (pen + adv > limit) break;
+                kept.push_back(g);
+                pen = g.x + adv;
+            }
+            if (dotW > 0) kept.push_back(PlacedGlyph{dot, pen});
+            line.glyphs.swap(kept);
+            line.width = pen + dotW;
+        }
+    }
+
+    // ---- 整段逆时针转 90°（等价 PipeUI 的 painter.rotate(-90)）----
+    // 单行才做：把这一行当成一个块，绕块中心转，再把块心对到矩形中心。
+    // 字形用图集覆盖图做转置贴图（blitCoverageRot90），彩色字形/装饰线不参与，
+    // 多行时整段退回正常方向 —— 宁可不转，也不画歪。
+    if (!vertical && (cmd.textFlags & TextRotate90) != 0 && layout.lines.size() == 1) {
+        if ((cmd.textFlags & TextClip) != 0) p.clip = p.clip.intersected(cmd.rect);
+        const TextLine& line = layout.lines[0];
+        const int T = line.width;                      // 文本长度 → 旋转后的竖直高度
+        const int cx = cmd.rect.x + cmd.rect.w / 2;
+        const int cy = cmd.rect.y + cmd.rect.h / 2;
+        for (const PlacedGlyph& g : line.glyphs) {
+            const GlyphAtlas::Entry* e = atlas_.get(font.id(), g.glyph, g.sp);
+            if (!e || e->w <= 0 || e->h <= 0) continue;
+            const int gx = g.x + e->offsetX;           // 文本空间：沿基线
+            const int gy = g.y + e->offsetY;           // 文本空间：基线往下为正
+            GlyphPlacement gp;
+            gp.x = cx + gy;                            // (a,b) -> (b + cx, T/2 - a + cy)
+            gp.y = cy + T / 2 - (gx + e->w);
+            gp.sx = e->x;
+            gp.sy = e->y;
+            gp.w = e->w;
+            gp.h = e->h;
+            gp.rot90 = true;
+            p.glyphs.push_back(gp);
+        }
+        return;   // 旋转路径不画装饰线，本条命令到此结束
+    }
+
+    int top = cmd.rect.y;
+    int blockLeft = cmd.rect.x;
+    if (vertical) {
+        // 竖排的"对齐"换轴：左右对齐管整块竖栏，上下对齐管列内首尾
+        if ((cmd.textFlags & AlignVCenter) != 0) {
+            top = cmd.rect.y + (cmd.rect.h - layout.height) / 2;
+        } else if ((cmd.textFlags & AlignBottom) != 0) {
+            top = cmd.rect.bottom() - layout.height;
+        }
+        if ((cmd.textFlags & AlignHCenter) != 0) {
+            blockLeft = cmd.rect.x + (cmd.rect.w - layout.width) / 2;
+        } else if ((cmd.textFlags & AlignRight) != 0) {
+            blockLeft = cmd.rect.right() - layout.width;
+        }
+    } else {
+        if ((cmd.textFlags & AlignVCenter) != 0) {
+            top = cmd.rect.y + (cmd.rect.h - layout.height) / 2;
+        } else if ((cmd.textFlags & AlignBottom) != 0) {
+            top = cmd.rect.bottom() - layout.height;
+        }
+    }
+
+    // 竖排的 PlacedGlyph.y 已经含垂直原点，基线就是块顶；横排才是 top+ascent
+    int baseline = vertical ? top : top + font.ascent();
+
+    // ---- 任意角度：整块绕矩形中心转，逐字形取轮廓 → 旋转 → 当填充路径画 ----
+    // 为什么不走图集：图集是"整像素覆盖图"，旋转位图必然出现锯齿 + 半透明重采样。
+    // 这里按原始轮廓重新光栅化，任意角度都是全精度（代价是不走缓存，斜排文字逐帧算）。
+    // 非 0 一律走轮廓填充：90° 也走这里（比图集转置慢，但任意角度精度一致）。
+    // 老的 TextRotate90 标志仍然保留，走图集转置的快速路径。
+    const bool anyAngle = std::fabs(cmd.angle) > 0.01f;
+    if (anyAngle && !vertical) {
+        FontEngine* fe = fontEngine();
+        if (fe == nullptr) return;
+        if ((cmd.textFlags & TextClip) != 0) p.clip = p.clip.intersected(cmd.rect);
+        const float rad = cmd.angle * 3.14159265358979323846f / 180.f;
+        const float cs = std::cos(rad);
+        const float sn = std::sin(rad);
+        const float cx = static_cast<float>(cmd.rect.x) + cmd.rect.w * 0.5f;
+        const float cy = static_cast<float>(cmd.rect.y) + cmd.rect.h * 0.5f;
+        for (std::size_t li = 0; li < layout.lines.size(); ++li) {
+            const TextLine& line = layout.lines[li];
+            int x = cmd.rect.x;
+            if ((cmd.textFlags & AlignHCenter) != 0) {
+                x = cmd.rect.x + (cmd.rect.w - line.width) / 2;
+            } else if ((cmd.textFlags & AlignRight) != 0) {
+                x = cmd.rect.right() - line.width;
+            }
+            const int lineTop = top + static_cast<int>(li) * font.lineHeight();
+            for (const PlacedGlyph& g : line.glyphs) {
+                GlyphOutline go;
+                if (!fe->outline(font.id(), g.glyph, go) || go.contours.empty()) continue;
+                const float penX = static_cast<float>(x + g.x);
+                const float penY = static_cast<float>(lineTop + font.ascent() + g.y);
+                ColorLayerPlacement cl;
+                cl.contours = std::move(go.contours);
+                cl.brush = Brush::solid(cmd.color);
+                float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+                for (std::vector<PointF>& c : cl.contours) {
+                    for (PointF& pt : c) {
+                        const float dx = penX + pt.x - cx;
+                        const float dy = penY + pt.y - cy;
+                        pt.x = cx + dx * cs - dy * sn;
+                        pt.y = cy + dx * sn + dy * cs;
+                        minX = std::min(minX, pt.x);
+                        minY = std::min(minY, pt.y);
+                        maxX = std::max(maxX, pt.x);
+                        maxY = std::max(maxY, pt.y);
+                    }
+                }
+                if (maxX <= minX || maxY <= minY) continue;
+                cl.bounds = Rect(static_cast<int>(std::floor(minX)), static_cast<int>(std::floor(minY)),
+                                 static_cast<int>(std::ceil(maxX - minX)) + 1,
+                                 static_cast<int>(std::ceil(maxY - minY)) + 1);
+                p.colorLayers.push_back(std::move(cl));
+            }
+        }
+        return; // 斜排不画装饰线：跟着转的线要另外算角度，收益不值这个复杂度
+    }
+    // TextClip：把字形严格裁在文本矩形内（换成图形包围盒的硬裁剪）。
+    // 省略号算完可能还差半像素，这一层兜住，保证"字永远不会跑到隔壁列/图标上"。
+    if ((cmd.textFlags & TextClip) != 0) p.clip = p.clip.intersected(cmd.rect);
+    for (std::size_t li = 0; li < layout.lines.size(); ++li) {
+        const TextLine& line = layout.lines[li];
+        int x = cmd.rect.x;
+        int spread = 0;   // 分散对齐时逐字追加的间距（设备像素）
+        if (vertical) {
+            // 竖排：一条 TextLine 就是一列，列从 blockLeft 往右排
+            x = blockLeft + static_cast<int>(li) * line.width;
+        } else if ((cmd.textFlags & AlignHCenter) != 0) {
+            x = cmd.rect.x + (cmd.rect.w - line.width) / 2;
+        } else if ((cmd.textFlags & AlignRight) != 0) {
+            x = cmd.rect.right() - line.width;
+        } else if (layout.rtl) {
+            // 右起段落没有显式对齐要求时按右对齐（阿拉伯/希伯来文的自然排版方向）
+            x = cmd.rect.right() - line.width;
+        } else if ((cmd.textFlags & TextJustify) != 0 && line.glyphs.size() > 1 && line.width < cmd.rect.w) {
+            // 分散对齐：多出来的宽度平均分给字间空隙，首字贴左、末字贴右
+            spread = (cmd.rect.w - line.width) / static_cast<int>(line.glyphs.size() - 1);
+        }
+        for (std::size_t gi = 0; gi < line.glyphs.size(); ++gi) {
+            const PlacedGlyph& g = line.glyphs[gi];
+            const int penX = x + g.x + spread * static_cast<int>(gi);
+            // g.y：整形给的基线偏移（附标贴合、上下标）。默认 0，普通文字不受影响
+            const int penY = baseline + g.y;
+
+            // 彩色字形优先：位图（emoji 位图字体）→ 矢量图层（COLR）→ 灰度覆盖
+            FontEngine* fe = fontEngine();
+            if (fe != nullptr) {
+                if (GlyphImagePtr img = fe->image(font.id(), g.glyph, 0)) {
+                    GlyphImagePlacement ip;
+                    ip.image = img;
+                    ip.dst = Rect(penX + img->bearingX, penY - img->bearingY, img->width, img->height);
+                    p.glyphImages.push_back(ip);
+                    continue;
+                }
+                std::vector<ColorLayer> layers = fe->colorLayers(font.id(), g.glyph);
+                if (!layers.empty()) {
+                    for (const ColorLayer& layer : layers) {
+                        GlyphOutline go;
+                        if (!fe->outline(font.id(), layer.glyph, go) || go.contours.empty()) continue;
+                        ColorLayerPlacement cl;
+                        cl.contours = go.contours;
+                        const float* m = layer.m;
+                        if (m[0] != 1.f || m[1] != 0.f || m[2] != 0.f || m[3] != 1.f || m[4] != 0.f ||
+                            m[5] != 0.f) {
+                            for (std::vector<PointF>& c : cl.contours) {
+                                for (PointF& pt : c) {
+                                    const float ox = pt.x;
+                                    const float oy = pt.y;
+                                    pt.x = m[0] * ox + m[2] * oy + m[4];
+                                    pt.y = m[1] * ox + m[3] * oy + m[5];
+                                }
+                            }
+                        }
+                        float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+                        for (std::vector<PointF>& c : cl.contours) {
+                            for (PointF& pt : c) {
+                                pt.x += static_cast<float>(penX);
+                                pt.y += static_cast<float>(penY);
+                                minX = std::min(minX, pt.x);
+                                minY = std::min(minY, pt.y);
+                                maxX = std::max(maxX, pt.x);
+                                maxY = std::max(maxY, pt.y);
+                            }
+                        }
+                        if (maxX <= minX || maxY <= minY) continue;
+                        cl.bounds = Rect(static_cast<int>(std::floor(minX)), static_cast<int>(std::floor(minY)),
+                                         static_cast<int>(std::ceil(maxX - minX)) + 1,
+                                         static_cast<int>(std::ceil(maxY - minY)) + 1);
+                        cl.brush = layer.brush;
+                        if (cl.brush.isGradient()) {
+                            // brush 几何是"字形原点、设备像素"，这里平移到落笔点
+                            cl.brush.from.x += static_cast<float>(penX);
+                            cl.brush.from.y += static_cast<float>(penY);
+                            cl.brush.to.x += static_cast<float>(penX);
+                            cl.brush.to.y += static_cast<float>(penY);
+                            cl.brush.center.x += static_cast<float>(penX);
+                            cl.brush.center.y += static_cast<float>(penY);
+                        }
+                        p.colorLayers.push_back(std::move(cl));
+                    }
+                    continue;
+                }
+            }
+
+            const GlyphAtlas::Entry* e = atlas_.get(font.id(), g.glyph, g.sp);
+            if (!e || e->w <= 0 || e->h <= 0) continue;
+            GlyphPlacement gp;
+            gp.x = penX + e->offsetX;
+            gp.y = penY + e->offsetY;
+            gp.sx = e->x;
+            gp.sy = e->y;
+            gp.w = e->w;
+            gp.h = e->h;
+            p.glyphs.push_back(gp);
+        }
+
+        // 下划线 / 删除线：位置与粗细取自字体自己的 post / OS/2，跟着这一行铺满
+        // （分散对齐时要连拉开的那段间距一起盖住）。竖排时"线"是竖的：沿列铺，
+        // 贴在列右侧（下划线）或列中部（删除线，多用于强调）。
+        if ((cmd.textFlags & (TextUnderline | TextStrikeOut)) != 0) {
+            FontEngine* fe = fontEngine();
+            const TextDecoration dec = fe ? fe->decoration(font.id()) : TextDecoration{};
+            if (vertical) {
+                // 列底 = 本列最后一个插入点的 y（carets 里存的就是列内位置，列可能比整块矮）
+                int colLen = 0;
+                for (const TextCaret& c : line.carets) {
+                    colLen = std::max(colLen, static_cast<int>(std::lround(c.y)));
+                }
+                if (colLen <= 0) colLen = layout.height;
+                const int colW = line.width > 0 ? line.width : font.lineHeight();
+                if (colLen > 0) {
+                    if ((cmd.textFlags & TextUnderline) != 0) {
+                        const int t = std::max(1, static_cast<int>(std::lround(dec.underlineThickness)));
+                        p.decor.push_back(Rect(x + colW - t - 1, top, t, colLen));
+                    }
+                    if ((cmd.textFlags & TextStrikeOut) != 0) {
+                        const int t = std::max(1, static_cast<int>(std::lround(dec.strikeoutSize)));
+                        p.decor.push_back(Rect(x + colW / 2, top, t, colLen));
+                    }
+                }
+            } else {
+                int lineW = line.width;
+                if (spread > 0 && line.glyphs.size() > 1) {
+                    lineW += spread * static_cast<int>(line.glyphs.size() - 1);
+                }
+                if (lineW > 0) {
+                    if ((cmd.textFlags & TextUnderline) != 0) {
+                        const int t = std::max(1, static_cast<int>(std::lround(dec.underlineThickness)));
+                        const int y = baseline + static_cast<int>(std::lround(dec.underlinePosition));
+                        p.decor.push_back(Rect(x, y, lineW, t));
+                    }
+                    if ((cmd.textFlags & TextStrikeOut) != 0) {
+                        const int t = std::max(1, static_cast<int>(std::lround(dec.strikeoutSize)));
+                        const int y = baseline + static_cast<int>(std::lround(dec.strikeoutPosition));
+                        p.decor.push_back(Rect(x, y, lineW, t));
+                    }
+                }
+            }
+        }
+        // 竖排：每一列都从块顶重新开始（y 由 PlacedGlyph 自己带），基线不累加
+        if (!vertical) baseline += font.lineHeight();
+    }
+}
+
+// ---------------------------------------------------------------- 光栅阶段
+
+void Renderer::render(Surface& target, const DisplayList& list) {
+    std::vector<Rect> all;
+    all.reserve(1);
+    all.push_back(Rect(0, 0, target.width, target.height));
+    render(target, list, all);
+}
+
+void Renderer::render(Surface& target, const DisplayList& list, const std::vector<Rect>& regions) {
+    // 重入：同一窗口的 paint 被同步再触发一次时，后一次会就地清 prims_，
+    // 而 tile worker 正在读它。宁可少画一帧，也不要把半个序列交给线程池。
+    struct ReentryGuard {
+        bool& flag;
+        explicit ReentryGuard(bool& f) : flag(f) { flag = true; }
+        ~ReentryGuard() { flag = false; }
+    };
+    if (rendering_) return;
+    ReentryGuard reentry{rendering_};
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    const EngineConfig& cfg = engineConfig();
+    const bool gamma = cfg.gammaCorrectBlend;
+
+    prepare(list, target.format, gamma);
+    // 层必须先落像素，后面的 tile 才可能 blit 到它
+    flushPendingLayers(gamma);
+    lastPrepareMs_ = msSince(t0) - lastLayerMs_;
+
+    int tileSize = cfg.tileSize;
+    if (tileSize < 64) tileSize = 64;
+
+    const Rect targetRect(0, 0, target.width, target.height);
+    tiles_.clear();
+    for (const Rect& region : regions) {
+        const Rect rc = region.intersected(targetRect);
+        if (rc.isEmpty()) continue;
+        for (int y = rc.top(); y < rc.bottom(); y += tileSize) {
+            for (int x = rc.left(); x < rc.right(); x += tileSize) {
+                tiles_.push_back(Rect(x, y, std::min(tileSize, rc.right() - x), std::min(tileSize, rc.bottom() - y)));
+            }
+        }
+    }
+    lastTiles_ = tiles_.size();
+
+    if (tiles_.empty() || prims_.empty()) {
+        lastParallel_ = false;
+        lastRasterMs_ = msSince(t0) - lastPrepareMs_ - lastLayerMs_;
+        return;
+    }
+
+    TaskScheduler* scheduler = effectiveScheduler();
+    const int tileCount = static_cast<int>(tiles_.size());
+    const int parallelFloor = cfg.minTilesForParallel > 1 ? cfg.minTilesForParallel : 2;
+
+    if (scheduler && tileCount >= parallelFloor) {
+        lastParallel_ = true;
+        scheduler->parallelFor(tileCount, [this, &target, gamma](int i) { drawTile(target, tiles_[i], gamma); });
+    } else {
+        lastParallel_ = false;
+        for (const Rect& t : tiles_) drawTile(target, t, gamma);
+    }
+    lastRasterMs_ = msSince(t0) - lastPrepareMs_ - lastLayerMs_;
+}
+
+void Renderer::drawTile(Surface& target, const Rect& tile, bool gamma) const {
+    const Rect tileClip = tile.intersected(target.clip);
+    if (tileClip.isEmpty()) return;
+
+    for (size_t i = 0; i < prims_.size(); ++i) {
+        const Prim& p = prims_[i];
+        if (!p.ready) continue;
+
+        // 组透明：整段先合成到离屏缓冲，再整体乘 alpha；画完直接跳过这段内容
+        if (p.type == CmdType::PushOpacity) {
+            if (p.opacity < 0.999f && p.pair > i) {
+                drawGroup(target, tileClip, i + 1, p.pair, p.opacity, gamma, 0);
+                i = p.pair;
+            }
+            continue;
+        }
+        if (p.type == CmdType::PopOpacity) continue;
+
+        Surface s = target;
+        s.clip = tileClip.intersected(p.clip);
+        if (s.clip.isEmpty()) continue;
+        if (p.bounds.intersected(s.clip).isEmpty() && !(p.type == CmdType::Layer && !p.layer)) continue;
+        drawPrimClipped(p, s, tileClip, gamma);
+    }
+}
+
+void Renderer::drawPrimClipped(const Prim& p, Surface& dst, const Rect& tileClip, bool gamma) const {
+    // 图层降级：本帧这层没建成，把层内子指令就地画。
+    // 子指令是"层内局部坐标"，所以做一份把原点搬到 (rect.x, rect.y) 的表面视图，
+    // 而不是给每条指令的轮廓/字形做平移（那样等于每帧重建全部几何）。
+    if (p.type == CmdType::Layer && !p.layer) {
+        if (p.fbCount == 0) return;
+        const Rect inLayer = tileClip.translated(-p.rect.x, -p.rect.y);
+        Rect clip =
+            inLayer.intersected(Rect(0, 0, p.rect.w, p.rect.h)).intersected(p.clip.translated(-p.rect.x, -p.rect.y));
+        if (clip.isEmpty()) return;
+
+        Surface ls;
+        ls.width = p.rect.w;
+        ls.height = p.rect.h;
+        ls.stride = dst.stride;
+        ls.format = dst.format;
+        // dst 的 (rect.x, rect.y) 在它自己的缓冲里是哪一格：允许 dst 是带 ox/oy 的离屏视图
+        ls.pixels = dst.pixels + static_cast<size_t>(p.rect.y - dst.oy) * static_cast<size_t>(dst.stride) +
+                    (p.rect.x - dst.ox);
+        ls.clip = clip;  // 层内局部坐标
+
+        for (size_t i = 0; i < p.fbCount; ++i) {
+            const Prim& sp = fallbackPrims_[p.fbBegin + i];
+            if (!sp.ready) continue;
+            Surface ss = ls;
+            ss.clip = ls.clip.intersected(sp.clip);
+            if (ss.clip.isEmpty()) continue;
+            if (sp.bounds.intersected(ss.clip).isEmpty()) continue;
+            drawPrim(sp, ss, gamma);
+        }
+        return;
+    }
+
+    drawPrim(p, dst, gamma);
+}
+
+void Renderer::drawGroup(Surface& target, const Rect& tileClip, size_t begin, size_t end, float alpha, bool gamma,
+                         int depth) const {
+    if (alpha >= 0.999f || begin >= end) {
+        for (size_t i = begin; i < end; ++i) {
+            const Prim& p = prims_[i];
+            if (!p.ready) continue;
+            if (p.type == CmdType::PushOpacity) {
+                if (p.opacity < 0.999f && p.pair > i) {
+                    drawGroup(target, tileClip, i + 1, p.pair, p.opacity, gamma, depth);
+                    i = p.pair;
+                }
+                continue;
+            }
+            if (p.type == CmdType::PopOpacity) continue;
+            Surface s = target;
+            s.clip = tileClip.intersected(p.clip);
+            if (s.clip.isEmpty()) continue;
+            drawPrimClipped(p, s, tileClip, gamma);
+        }
+        return;
+    }
+
+    // 嵌套超过 4 层就别再开离屏了：直接把透明度乘进每个像素的覆盖率里（近似，
+    // 但只有"4 层组透明套在一起"这种极端写法才会走到）
+    static thread_local std::vector<std::vector<uint32_t>> bufs;
+    if (depth >= 4) {
+        for (size_t i = begin; i < end; ++i) {
+            const Prim& p = prims_[i];
+            if (!p.ready) continue;
+            if (p.type == CmdType::PushOpacity) {
+                if (p.pair > i) i = p.pair;
+                continue;
+            }
+            if (p.type == CmdType::PopOpacity) continue;
+            Surface s = target;
+            s.clip = tileClip.intersected(p.clip);
+            if (s.clip.isEmpty()) continue;
+            drawPrimClipped(p, s, tileClip, gamma);
+        }
+        return;
+    }
+
+    if (static_cast<int>(bufs.size()) <= depth) bufs.resize(static_cast<size_t>(depth) + 1);
+    std::vector<uint32_t>& buf = bufs[static_cast<size_t>(depth)];
+    const size_t need = static_cast<size_t>(tileClip.w) * static_cast<size_t>(tileClip.h);
+    if (buf.size() < need) buf.resize(need);
+    std::fill(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(need), 0u);
+
+    Surface sc;
+    sc.width = tileClip.w;
+    sc.height = tileClip.h;
+    sc.stride = tileClip.w;
+    sc.format = target.format;
+    sc.pixels = buf.data();
+    sc.ox = tileClip.x;  // 让设备坐标的指令可以直接画进这块 tile 级缓冲
+    sc.oy = tileClip.y;
+    sc.clip = tileClip;
+
+    for (size_t i = begin; i < end; ++i) {
+        const Prim& p = prims_[i];
+        if (!p.ready) continue;
+        if (p.type == CmdType::PushOpacity) {
+            if (p.opacity < 0.999f && p.pair > i) {
+                drawGroup(sc, tileClip, i + 1, p.pair, p.opacity, gamma, depth + 1);
+                i = p.pair;
+            }
+            continue;
+        }
+        if (p.type == CmdType::PopOpacity) continue;
+        Surface s = sc;
+        s.clip = tileClip.intersected(p.clip);
+        if (s.clip.isEmpty()) continue;
+        drawPrimClipped(p, s, tileClip, gamma);
+    }
+
+    // 合成：预乘色整体乘 alpha，再 source-over 到目标
+    const uint32_t a = static_cast<uint32_t>(alpha * 255.f + 0.5f);
+    if (a == 0) return;
+    for (int y = tileClip.top(); y < tileClip.bottom(); ++y) {
+        const uint32_t* src = buf.data() + static_cast<size_t>(y - tileClip.y) * static_cast<size_t>(tileClip.w);
+        uint32_t* drow = target.row(y);
+        for (int x = tileClip.left(); x < tileClip.right(); ++x) {
+            const uint32_t s = src[x - tileClip.x];
+            if ((s >> 24) == 0) continue;
+            const uint32_t sp = scalePremul(s, a);
+            drow[x] = gamma ? blendPremulLinear(drow[x], sp, 255u) : overPremultiplied(drow[x], sp);
+        }
+    }
+}
+
+void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
+    static thread_local Rasterizer raster;
+
+    const RasterBrush brush = makeBrush(p.color, s.format, gamma);
+    const ClipMask* cm = p.cm.empty() ? nullptr : &p.cm;
+    const bool grad = p.brush.isGradient();
+
+    switch (p.type) {
+    case CmdType::FillRect:
+        if (grad) {
+            raster.fillRectGradient(s, p.rect, p.brush, s.format, gamma, cm);
+        } else {
+            raster.fillRectFast(s, p.rect, brush, cm);
+        }
+        break;
+
+    case CmdType::FillRoundRect:
+    case CmdType::FillEllipse:
+    case CmdType::FillPath:
+    case CmdType::StrokeRoundRect:
+    case CmdType::StrokeEllipse:
+        if (grad) {
+            raster.fillGradient(s, p.contours, p.bounds, p.brush, s.format, gamma, cm);
+        } else {
+            raster.fill(s, p.contours, p.bounds, brush, cm);
+        }
+        break;
+
+    case CmdType::StrokeRect: {
+        const int t = thicknessOf(p.thickness);
+        const Rect& r = p.rect;
+        if (grad) {
+            raster.fillRectGradient(s, Rect(r.x, r.y, r.w, t), p.brush, s.format, gamma, cm);
+            raster.fillRectGradient(s, Rect(r.x, r.bottom() - t, r.w, t), p.brush, s.format, gamma, cm);
+            raster.fillRectGradient(s, Rect(r.x, r.y + t, t, r.h - 2 * t), p.brush, s.format, gamma, cm);
+            raster.fillRectGradient(s, Rect(r.right() - t, r.y + t, t, r.h - 2 * t), p.brush, s.format, gamma, cm);
+        } else {
+            raster.fillRectFast(s, Rect(r.x, r.y, r.w, t), brush, cm);
+            raster.fillRectFast(s, Rect(r.x, r.bottom() - t, r.w, t), brush, cm);
+            raster.fillRectFast(s, Rect(r.x, r.y + t, t, r.h - 2 * t), brush, cm);
+            raster.fillRectFast(s, Rect(r.right() - t, r.y + t, t, r.h - 2 * t), brush, cm);
+        }
+        break;
+    }
+
+    case CmdType::Line: {
+        const int t = thicknessOf(p.thickness);
+        if (p.p0.y == p.p1.y) {
+            const int x0 = std::min(p.p0.x, p.p1.x);
+            const int x1 = std::max(p.p0.x, p.p1.x);
+            raster.fillRectFast(s, Rect(x0, p.p0.y, x1 - x0, t), brush, cm);
+        } else if (p.p0.x == p.p1.x) {
+            const int y0 = std::min(p.p0.y, p.p1.y);
+            const int y1 = std::max(p.p0.y, p.p1.y);
+            raster.fillRectFast(s, Rect(p.p0.x, y0, t, y1 - y0), brush, cm);
+        } else {
+            raster.fill(s, p.contours, p.bounds, brush, cm);
+        }
+        break;
+    }
+
+    case CmdType::Text: {
+        const int atlasW = atlas_.width();
+        const uint8_t* base = atlas_.pixels().data();
+        for (const GlyphPlacement& g : p.glyphs) {
+            const uint8_t* src = base + static_cast<size_t>(g.sy) * atlasW + g.sx;
+            if (g.rot90) raster.blitCoverageRot90(s, g.x, g.y, src, g.w, g.h, atlasW, brush, cm);
+            else raster.blitCoverage(s, g.x, g.y, src, g.w, g.h, atlasW, brush, cm);
+        }
+        // 矢量彩色图层（COLR）：逐层填充，顺序即叠放顺序
+        for (const ColorLayerPlacement& cl : p.colorLayers) {
+            if (cl.brush.isGradient()) {
+                raster.fillGradient(s, cl.contours, cl.bounds, cl.brush, s.format, gamma, cm);
+            } else {
+                raster.fill(s, cl.contours, cl.bounds, makeBrush(cl.brush.color, s.format, gamma), cm);
+            }
+        }
+        // 位图字形（emoji）：像素已是预乘 BGRA，直接 over 上去
+        for (const GlyphImagePlacement& gi : p.glyphImages) {
+            if (!gi.image || gi.image->pixels.empty() || gi.dst.isEmpty()) continue;
+            const Point at(gi.dst.x, gi.dst.y);
+            if (cm) {
+                blitPremulMasked(s, gi.image->pixels.data(), gi.image->width, gi.image->height, at, gamma, *cm);
+            } else {
+                blitPremul(s, gi.image->pixels.data(), gi.image->width, gi.image->height, at, gamma);
+            }
+        }
+        // 下划线/删除线：矩形直接铺，跟字形同色
+        for (const Rect& r : p.decor) {
+            if (!r.isEmpty()) raster.fillRectFast(s, r, brush, cm);
+        }
+        break;
+    }
+
+    case CmdType::Image: {
+        if (!p.image || p.image->empty()) break;
+        blitImage(s, *p.image, p.srcRect, p.rect, p.imageAlpha, cm, p.smooth, gamma);
+        break;
+    }
+
+    case CmdType::Layer: {
+        if (!p.layer) break;
+        if (cm) {
+            blitPremulMasked(s, p.layer->pixels.data(), p.layer->w, p.layer->h, Point(p.rect.x, p.rect.y), gamma, *cm);
+        } else if (p.layer->opaque) {
+            blitOpaque(s, p.layer->pixels.data(), p.layer->w, p.layer->h, Point(p.rect.x, p.rect.y));
+        } else {
+            blitPremul(s, p.layer->pixels.data(), p.layer->w, p.layer->h, Point(p.rect.x, p.rect.y), gamma);
+        }
+        break;
+    }
+
+    default:
+        break;
+    }
+}
+
+} // namespace nui

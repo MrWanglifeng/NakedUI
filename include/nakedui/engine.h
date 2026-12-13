@@ -1,0 +1,62 @@
+// NakedUI - 引擎配置（内核）
+// 渲染策略全部走这里，可由上层在运行时调整。
+#pragma once
+
+#include <functional>
+
+namespace nui {
+
+// 任务调度器抽象：内核只依赖这个接口，线程池可替换成外部实现
+class TaskScheduler {
+public:
+    virtual ~TaskScheduler() = default;
+    virtual int workerCount() const = 0;
+    // 把 [0, count) 分派给多个线程；fn 必须线程安全
+    virtual void parallelFor(int count, const std::function<void(int)>& fn) = 0;
+};
+
+struct EngineConfig {
+    // 混合是否在线性空间做：sRGB 解码 -> 混合 -> 编码
+    // 关：8 位 sRGB 直接混合，最快；开：半透明叠加与抗锯齿边缘过渡正确，边缘/文字慢一些
+    // 注意：不透明整段填充两条路径结果相同，只有部分覆盖率像素有差异
+    bool gammaCorrectBlend = false;
+
+    // 动画时钟跟随显示器刷新率（用 DwmFlush 与合成器对齐）
+    bool followRefreshRate = true;
+
+    // tile 并行（多线程光栅化）
+    bool multithreaded = true;
+    // 工作线程数；0 = 自动（硬件线程数 - 1，至少 1）
+    int threadCount = 0;
+    // 单个任务至少包含的 tile 数，用来控制调度粒度
+    int minTilesPerTask = 2;
+    // 少于这么多 tile 就直接单线程做完：
+    // 唤醒线程池的代价（每个线程一次 park/unpark）在局部重绘时远大于收益
+    int minTilesForParallel = 4;
+    // tile 边长（设备像素）
+    int tileSize = 256;
+
+    // ---- 图层缓存预算（0 = 不限制）----
+    // 一帧里最多重建几层。冷启动时 96 层同时失效会把 150 ms 压进一帧，
+    // 限成 N 层之后：超出的层本帧降级（有旧内容就 blit 旧的，没有就当场直绘），
+    // 后续帧继续在预算内补建，画面始终正确，只是缓存晚几帧补齐。
+    int layerRebuildMaxPerFrame = 0;
+    // 一帧里建层允许花的时间（毫秒）。比"按个数"更贴合机器差异，两者可同时生效。
+    double layerRebuildBudgetMs = 0.0;
+    // 所有图层像素总和上限（字节）。新层放不下时本帧不建、走直绘。
+    // 注意：这是"防爆"阀门，别设得比整页图层总和还小，否则会退化成每帧直绘。
+    size_t layerMemoryBudgetBytes = 0;
+
+    // 注入外部调度器；为空则使用内建线程池
+    TaskScheduler* scheduler = nullptr;
+};
+
+EngineConfig& engineConfig();
+void setEngineConfig(const EngineConfig& cfg);
+
+int hardwareThreadCount();
+
+// 按当前配置解析出实际使用的调度器；返回 nullptr 表示单线程
+TaskScheduler* effectiveScheduler();
+
+} // namespace nui

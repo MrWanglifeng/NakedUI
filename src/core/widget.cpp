@@ -1,0 +1,474 @@
+#include "nakedui/widget.h"
+
+#include "nakedui/anim.h"
+#include "nakedui/layout.h"
+#include "nakedui/window.h"
+
+#include <algorithm>
+#include <atomic>
+
+namespace nui {
+
+Widget::Widget() = default;
+
+Widget::Widget(Widget* parent) {
+    if (parent) parent->addChild(this);
+}
+
+Widget::~Widget() {
+    destroyed.emit();
+    // 动画可能正指着这个控件的字段：先摘干净，否则下一帧 tick 就是悬空写
+    anim::cancelFor(this);
+    // 窗口里的焦点/鼠标抓取/悬停都是裸指针，控件一删必须先摘掉。
+    // 表格编辑框就是"有焦点 + 有鼠标抓取"的短命子控件：不摘，下一次鼠标移动
+    // 或按键会直接派发到已释放内存（表现为双击编辑后点一下就闪退）。
+    // 放在 releaseChild 之前做：这一步之后 window() 就找不到窗口了。
+    if (Window* w = window()) w->forgetWidget(this);
+    if (parent_) parent_->releaseChild(this);
+    for (Widget* c : children_) {
+        c->parent_ = nullptr;
+        delete c;
+    }
+    children_.clear();
+}
+
+// ------------------------------------------------------------------ 控件树
+
+void Widget::addChild(Widget* child) {
+    if (!child || child == this) return;
+    if (child->parent_ == this) return;
+    child->setParent(this);
+}
+
+void Widget::releaseChild(Widget* child) {
+    auto it = std::find(children_.begin(), children_.end(), child);
+    if (it == children_.end()) return;
+    // 摘链之前先把窗口里指向它的裸指针清掉：之后 child->window() 就找不到窗口了。
+    // destroyEditor 是"先 releaseChild 再 delete"，只靠 ~Widget 兜不住
+    // （那时 parent_ 已是 nullptr），窗口的 focus_ 会留下悬空指针。
+    if (child) {
+        if (Window* w = child->window()) w->forgetWidget(child);
+    }
+    children_.erase(it);
+    if (child) child->parent_ = nullptr;
+    layoutDirty_ = true;
+    update();
+}
+
+void Widget::setParent(Widget* parent) {
+    if (parent_ == parent) return;
+    if (parent_) parent_->releaseChild(this);
+    parent_ = parent;
+    if (parent_) {
+        parent_->children_.push_back(this);
+        parent_->layoutDirty_ = true;
+        parent_->update();
+    }
+}
+
+Widget* Widget::childAt(const Point& localPos) const {
+    const Point off = childOffset();
+    for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
+        Widget* c = *it;
+        if (!c->visible_) continue;
+        const Rect g = c->geo_.translated(off);
+        if (!g.contains(localPos)) continue;
+        const Point childLocal(localPos.x - g.x, localPos.y - g.y);
+        if (Widget* deep = c->childAt(childLocal)) return deep;
+        return c;
+    }
+    return nullptr;
+}
+
+Window* Widget::window() const {
+    const Widget* w = this;
+    while (w) {
+        if (w->isWindow_) return static_cast<Window*>(const_cast<Widget*>(w));
+        w = w->parent_;
+    }
+    return nullptr;
+}
+
+// -------------------------------------------------------------------- 几何
+
+void Widget::setGeometry(const Rect& r) {
+    const bool sizeChanged = (r.w != geo_.w || r.h != geo_.h);
+    const bool posChanged = (r.x != geo_.x || r.y != geo_.y);
+    if (!sizeChanged && !posChanged) return;
+
+    const Size oldSize(geo_.w, geo_.h);
+    // 老位置也要标脏：脏区是按"控件现在的矩形"算的，只标新矩形的话，
+    // 移动过的控件会在原来的位置留下一串残影（拖动 ghost 时那道拖影就是这么来的）。
+    // 必须在改 geo_ 之前取，改完 windowRect() 就是新位置了。
+    const Rect oldWindowRect = windowRect();
+    geo_ = r;
+
+    if (sizeChanged) {
+        if (layout_) {
+            layoutDirty_ = false;
+            layout_->apply(rect());
+        }
+        resizeEvent(oldSize);
+        update();
+    } else {
+        update();
+    }
+
+    if (Window* win = window()) {
+        // 阴影画在控件矩形外面，脏区照样要含它（和 update() 里同一套口径）
+        Rect vac = oldWindowRect;
+        const int e = shadowExtent();
+        if (e > 0) vac = vac.adjusted(-e, -e, -e, -e);
+        win->requestRepaint(vac);
+    }
+}
+
+void Widget::move(int x, int y) { setGeometry(Rect(x, y, geo_.w, geo_.h)); }
+
+void Widget::resize(int w, int h) { setGeometry(Rect(geo_.x, geo_.y, w, h)); }
+
+Point Widget::mapToGlobal(const Point& local) const {
+    Point r = local;
+    const Widget* w = this;
+    const Widget* root = this;
+    while (w) {
+        r.x += w->geo_.x;
+        r.y += w->geo_.y;
+        if (const Widget* par = w->parent_) {
+            const Point off = par->childOffset();  // 滚动位移只影响"显示在哪"
+            // childOffset 是给画布用的位移量（滚动时为负），所以这里是加不是减：
+            // 窗口坐标 = 各级 geo 之和 + 各级父控件的 childOffset。
+            // 写成减号会让滚过的控件偏出 2×滚动量（菜单/气泡会飘到别处）。
+            r.x += off.x;
+            r.y += off.y;
+        }
+        root = w;
+        w = w->parent_;
+    }
+    if (root && root->isWindow_) {
+        const Point origin = static_cast<const Window*>(root)->screenOrigin();
+        r.x += origin.x;
+        r.y += origin.y;
+    }
+    return r;
+}
+
+Point Widget::mapFromGlobal(const Point& global) const {
+    return global - mapToGlobal(Point(0, 0));
+}
+
+Rect Widget::globalRect() const {
+    const Point tl = mapToGlobal(Point(0, 0));
+    return Rect(tl.x, tl.y, geo_.w, geo_.h);
+}
+
+// -------------------------------------------------------------------- 状态
+
+void Widget::setVisible(bool on) {
+    if (visible_ == on) return;
+    visible_ = on;
+    if (!on && hasFocus()) {
+        if (Window* w = window()) w->setFocusWidget(nullptr);
+    }
+    update();
+}
+
+bool Widget::isEnabled() const { return enabled_ && (!parent_ || parent_->isEnabled()); }
+
+void Widget::setEnabled(bool on) {
+    if (enabled_ == on) return;
+    enabled_ = on;
+    update();
+}
+
+bool Widget::hasFocus() const {
+    const Window* w = window();
+    return w && w->focusWidget() == this;
+}
+
+void Widget::setFocus() {
+    Window* w = window();
+    if (!w) return;
+    if (!isEnabled() || !visible_) return;
+    w->setFocusWidget(this);
+}
+
+// -------------------------------------------------------------------- 尺寸
+
+Size Widget::sizeHint() const {
+    if (layout_) return layout_->sizeHint();
+    return Size(0, 0);
+}
+
+Size Widget::minimumSizeHint() const {
+    if (layout_) return layout_->minimumSize();
+    return Size(0, 0);
+}
+
+Size Widget::minimumSize() const {
+    if (hasExplicitMin_) return explicitMin_;
+    return minimumSizeHint();
+}
+
+void Widget::setMinimumSize(const Size& s) {
+    hasExplicitMin_ = true;
+    explicitMin_ = s;
+    update();
+}
+
+void Widget::setFixedSize(const Size& s) {
+    hasExplicitMin_ = true;
+    explicitMin_ = s;
+    setGeometry(Rect(geo_.x, geo_.y, s.w, s.h));
+}
+
+void Widget::updateGeometry() {
+    if (Widget* p = parent_) {
+        p->layoutDirty_ = true;  // 下次绘制树时父布局按新 sizeHint 重算
+        p->update();
+    }
+}
+
+void Widget::adjustSize() {
+    const Size s = sizeHint().expandedTo(minimumSize());
+    resize(std::max(1, s.w), std::max(1, s.h));
+}
+
+// -------------------------------------------------------------------- 绘制
+
+void Widget::update() {
+    if (Window* w = window()) {
+        // 脏区要含浮层阴影的外扩部分：阴影画在控件矩形**外面**，
+        // 只标自身矩形的话那一圈永远轮不到重画（菜单的阴影就是因此整圈不出现，
+        // 只有偶尔整窗重绘时才在角落露出一点，看着像"黑三角"）。
+        Rect wr = windowRect();
+        const int e = shadowExtent();
+        // adjusted(l,t,r,b) 的右/下是“从右/下边往里收”，要外扩就四个方向都给负值。
+        if (e > 0) wr = wr.adjusted(-e, -e, -e, -e);
+        w->requestRepaint(wr);
+    }
+}
+
+void Widget::update(const Rect& r) {
+    if (r.isEmpty()) return;
+    if (Window* w = window()) {
+        const Rect wr = windowRect();
+        w->requestRepaint(Rect(wr.x + r.x, wr.y + r.y, r.w, r.h));
+    }
+}
+
+Rect Widget::windowRect() const {
+    Point p(0, 0);
+    for (const Widget* it = this; it; it = it->parent_) {
+        p.x += it->geo_.x;
+        p.y += it->geo_.y;
+        if (const Widget* par = it->parent_) {
+            const Point off = par->childOffset();
+            p.x += off.x;
+            p.y += off.y;
+        }
+    }
+    return Rect(p.x, p.y, geo_.w, geo_.h);
+}
+
+void Widget::adoptTransient(Widget* child) {
+    if (!child || child == this) return;
+    child->parent_ = this;
+}
+
+void Widget::releaseTransient(Widget* child) {
+    if (!child) return;
+    if (child->parent_ == this) child->parent_ = nullptr;
+}
+
+void Widget::setAnimated(bool on) {
+    if (animated_ == on) return;
+    animated_ = on;
+    // 切到动画态时立刻催一帧，避免要等下一次输入才动起来
+    if (on) update();
+}
+
+void Widget::paintTree(Canvas& c) { paintTreeCulled(c, Rect()); }
+
+namespace {
+// 图层 id 全局唯一：渲染器按 id 认缓存，两个控件撞 id 会互相踩
+int nextLayerId() {
+    static std::atomic<int> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace
+
+void Widget::setLayered(bool on) {
+    if (layered_ == on) return;
+    layered_ = on;
+    if (on && layerId_ == 0) layerId_ = nextLayerId();
+    update();
+}
+
+void Widget::setOpacity(float a) {
+    const float v = a < 0.f ? 0.f : (a > 1.f ? 1.f : a);
+    if (opacity_ == v) return;
+    opacity_ = v;
+    update();
+    // 子树也被这段组透明包着，它们的像素同样变了
+    for (Widget* child : children_) child->update();
+}
+
+void Widget::setDecorPaint(const VisualPaint& p) {
+    if (decor_ == p) return;
+    decor_ = p;
+    update();
+}
+
+void Widget::setClipRadius(int r) {
+    const int v = r < 0 ? 0 : r;
+    if (clipRadius_ == v) return;
+    clipRadius_ = v;
+    update();
+}
+
+// -------------------------------------------------------------------- 样式
+
+const Theme& Widget::theme() const {
+    for (const Widget* it = this; it; it = it->parent_) {
+        if (it->themeOverride_) return *it->themeOverride_;
+    }
+    return Application::instance().theme();
+}
+
+void Widget::setThemeOverride(const Theme& t) {
+    themeOverride_ = std::make_unique<Theme>(t);
+    notifyStyleChanged();
+    update();
+}
+
+void Widget::clearThemeOverride() {
+    if (!themeOverride_) return;
+    themeOverride_.reset();
+    notifyStyleChanged();
+    update();
+}
+
+void Widget::notifyStyleChanged() {
+    for (Widget* c : children_) c->notifyStyleChanged();
+    // 主题换了，字号、内边距、最小高度都可能变 —— 只 update() 会让控件保持旧尺寸，
+    // 视觉上就是"换主题后尺寸不跟着换"。这里同时让父布局失效，下一帧按新 sizeHint 重排。
+    updateGeometry();
+    update();
+}
+
+void Widget::beginAnimating() {
+    if (animCount_++ == 0) {
+        // 动画期间内容每帧都变，图层缓存只会白付一次 blit 带宽（v0.8 基准量化过）
+        update();
+    }
+}
+
+void Widget::endAnimating() {
+    if (animCount_ <= 0) return;
+    if (--animCount_ == 0) update();
+}
+
+void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
+    if (!visible_) return;
+    if (!cull.isEmpty() && rect().intersected(cull).isEmpty()) return;  // 整棵子树不可见
+
+    if (layoutDirty_) {
+        layoutDirty_ = false;
+        if (layout_) layout_->apply(rect());
+    }
+
+    // 组透明 / 圆角裁剪：两者都是"作用在整棵子树上的视觉效果"，所以在真正干活之前
+    // 统一包一层，内部的两条绘制路径（图层 / 普通）不用各写一遍。
+    const bool wrapOpacity = opacity_ < 0.999f;
+    const bool wrapClip = clipRadius_ > 0;
+    if (wrapClip) c.clipRoundRect(rect(), clipRadius_);
+    if (wrapOpacity) c.beginOpacity(opacity_);
+
+    // 图层缓存：只有"整块都可见"才值得缓存——被裁掉一半时缓存的内容永远不完整，
+    // 每次滚动都得重建，反而更慢。半露的控件老老实实走普通路径。
+    // 另外：带组透明的控件不进图层——离屏结果本身就带 alpha，缓存后每帧再乘一次会双重衰减。
+    if (layered_ && !wrapOpacity && !isAnimating() && (cull.isEmpty() || cull.contains(rect()))) {
+        if (layerId_ == 0) layerId_ = nextLayerId();
+        if (c.beginLayer(layerId_, rect())) {
+            paint(c);
+            const Point off = childOffset();
+            for (Widget* child : children_) {
+                if (!child->visible_) continue;
+                c.save();
+                c.translate(child->geo_.x + off.x, child->geo_.y + off.y);
+                c.clipRect(child->rect());
+                child->paintTreeCulled(c, Rect());  // 层内不裁：整层本来就全在视口里
+                c.restore();
+            }
+            // 装饰层在子控件之上，且必须画进图层里（否则图层重建时装饰会消失）
+            if (decor_) {
+                VisualState st;
+                st.enabled = isEnabled();
+                st.focused = hasFocus();
+                decor_.call(c, rect(), st);
+            }
+            c.endLayer();
+            if (wrapOpacity) c.endOpacity();
+            return;
+        }
+        // 画布不支持图层（比如将来某个后端）：落回下面的普通路径
+    }
+
+    paint(c);
+
+    const Point off = childOffset();
+    for (Widget* child : children_) {
+        if (!child->visible_) continue;
+        // 视口外：连指令都不录，这是滚动视图最省的一刀
+        if (!cull.isEmpty() && child->geo_.intersected(cull).isEmpty()) continue;
+        // cull 是"本控件坐标系"里的可见区，下传前必须换算到子控件坐标系，
+        // 否则子控件会拿自己的本地 rect 跟父坐标系的 cull 比（滚动过一屏后全判不可见）
+        Rect childCull;
+        if (!cull.isEmpty()) {
+            childCull = cull.translated(-(child->geo_.x + off.x), -(child->geo_.y + off.y));
+        }
+        c.save();
+        c.translate(child->geo_.x + off.x, child->geo_.y + off.y);
+        c.clipRect(child->rect());
+        child->paintTreeCulled(c, childCull);
+        c.restore();
+    }
+
+    if (decor_) {
+        VisualState st;
+        st.enabled = isEnabled();
+        st.focused = hasFocus();
+        decor_.call(c, rect(), st);
+    }
+
+    if (wrapOpacity) c.endOpacity();
+}
+
+// -------------------------------------------------------------------- 布局
+
+void Widget::setLayout(std::unique_ptr<Layout> layout) {
+    layout_ = std::move(layout);
+    if (layout_) layout_->setOwner(this);
+    layoutDirty_ = true;
+    if (layout_) layout_->apply(rect());
+    update();
+}
+
+void Widget::relayout() {
+    layoutDirty_ = false;
+    if (layout_) layout_->apply(rect());
+    update();
+}
+
+float Widget::scaleFactor() const {
+    if (const Window* w = window()) return w->scaleFactor();
+    return static_cast<float>(Application::instance().scaleFactor());
+}
+
+int Widget::dp(int v) const {
+    const float f = static_cast<float>(v) * scaleFactor();
+    return static_cast<int>(f < 0 ? f - 0.5f : f + 0.5f);
+}
+
+} // namespace nui
