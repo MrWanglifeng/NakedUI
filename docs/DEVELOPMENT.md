@@ -1685,3 +1685,9 @@ akedui_bench --verify = 0 px differ。
 > - `RibbonBar::openCommandSearch()` 公有化转发 `openCommandPalette()`，外部入口不再依赖页签行上的搜索按钮。
 > - 注册表语义：`RibbonBar` 仍持有值成员注册表，`RibbonForm::setCommandRegistry(reg)` 只做一次性镜像，之后统一用 `commandRegistry()` 改壳里那份（`changed` 已接全条刷新）。
 > - 验证：`ribbon_test` 新增 `[10b] [11b] [32]`，`fails=0`；`treeview_test` / `dock_test` `fails=0`；`--verify` 0 / 8294400 px differ。
+
+> **2026-12-13 RibbonForm 一体化 / 布局建页建组**
+> - `RibbonForm::syncChromeMetrics()`：标题带高度 = 功能区页签行高（`tabHeight/scaleFactor` 折回逻辑像素），配合同底色与透明底边线，标题栏和功能区读起来是一条 chrome；换主题、换密度、折叠都会经 `ribbonHeightChanged` 重算。
+> - `applyLayout` 现在会建页（`addPageWithId`）、建组（`RibbonPage::addGroupWithId`）、建项（`addCommand`），布局从"只能覆盖已存在结构"变成"结构权威"；轻量项（`label:`/`spacer:`）仍然只能由宿主自己加。
+> - 自定义对话框补上 `新建页` / `新建组`，新页自带一个空组，建完进入行内改名；新命令的落点跟随当前选中的组。
+> - 验证：`ribbon_test [32][33]`、`treeview_test`、`dock_test` 全 `fails=0`，`--verify` 0 / 8294400。

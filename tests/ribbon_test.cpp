@@ -2215,6 +2215,63 @@ void testDialogFramework() {
     check(d.buttonEnabled(1), "恢复可用", "true");
 }
 
+void testLayoutCreatePageGroup() {
+    std::printf("\n[33] 布局新建页 / 新建组（R8 遗留项）\n");
+    RibbonBar bar;
+    bar.setGeometry(Rect(0, 0, 1000, 160));
+    RibbonPage* first = bar.addPage("开始");
+    const int g0 = first->addGroup("剪贴板");
+    bar.commands().add(1, "复制", IconId::Layers, "", "", "");
+    first->addCommand(g0, 1, RibbonPage::ItemSize::Medium);
+
+    // 组 id 可以直接给：撞车就退回自动 gN
+    const int gx = first->addGroupWithId("gx", "自定组");
+    check(first->groupId(gx) == "gx", "addGroupWithId 用给定 id", first->groupId(gx));
+    const int dup = first->addGroupWithId("gx", "撞车组");
+    check(dup >= 0 && first->groupId(dup) != "gx", "组 id 撞车退回自动 id", first->groupId(dup));
+    first->setGroupVisible(dup, false);
+
+    RibbonLayout lay = bar.exportLayoutModel();
+    RibbonLayoutPage np;
+    np.id = "page9";
+    np.title = "我的页";
+    RibbonLayoutGroup ng;
+    ng.id = "g9";
+    ng.title = "我的组";
+    RibbonLayoutItem li;
+    li.key = "1";
+    li.visible = true;
+    ng.items.push_back(li);
+    np.groups.push_back(ng);
+    lay.pages.push_back(np);
+
+    const int before = bar.pageCount();
+    check(bar.applyLayout(lay), "布局里没见过的页被接受", "changed");
+    check(bar.pageCount() == before + 1, "页数 +1", std::to_string(bar.pageCount()));
+    const int pi = bar.pageIndexById("page9");
+    check(pi >= 0 && pi == bar.pageCount() - 1, "新页落在布局给的末尾位置",
+          std::to_string(pi));
+    RibbonPage* npg = bar.page(pi);
+    const int ngi = npg ? npg->groupIndexById("g9") : -1;
+    check(npg && ngi >= 0, "新页上的新组建出来了", std::to_string(ngi));
+    check(npg && ngi >= 0 && npg->groupTitle(ngi) == "我的组", "组标题跟着布局",
+          npg && ngi >= 0 ? npg->groupTitle(ngi) : "-");
+    check(npg && ngi >= 0 && npg->itemCountInGroup(ngi) == 1, "组里的项挂上了",
+          npg && ngi >= 0 ? std::to_string(npg->itemCountInGroup(ngi)) : "-");
+
+    // 幂等：同一份布局再套一次不该有改动
+    check(!bar.applyLayout(lay), "重复套用无改动", "clean");
+    const RibbonLayout back = bar.exportLayoutModel();
+    bool hasNew = false;
+    for (const RibbonLayoutPage& p : back.pages) {
+        if (p.id != "page9") continue;
+        for (const RibbonLayoutGroup& g : p.groups) {
+            if (g.id == "g9" && g.title == "我的组") hasNew = true;
+        }
+    }
+    check(hasNew, "导出里带得回新页新组", "ok");
+}
+
 void testRibbonForm() {
     std::printf("\n[32] RibbonForm 整壳：标题栏/页签行两种摆放 + 共用 QAT\n");
     Window win;
@@ -2236,6 +2293,8 @@ void testRibbonForm() {
     check(titleH > 0 && ribbonH > 0, "标题栏/功能区都拿到高度",
           std::to_string(titleH) + "x" + std::to_string(ribbonH));
     check(bar->y() == titleH, "功能区紧接标题栏", std::to_string(bar->y()));
+    check(titleH == bar->tabHeight(), "标题带与页签行同高（一条 chrome）",
+          std::to_string(titleH) + " vs " + std::to_string(bar->tabHeight()));
 
     auto* ws = new Button("正文");
     form.setWorkspaceWidget(ws);
@@ -2448,6 +2507,7 @@ int main() {
     testDialogFramework();
     testCustomizeDialogWide();
     testRibbonForm();
+    testLayoutCreatePageGroup();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

@@ -226,3 +226,10 @@ R7 质量基线：`build\ut\ribbon_test.exe` 新增 `[27]` 30 条断言，整体
   - **`RibbonBar::openCommandSearch()`** 作为公有入口补上（原来只有私有的 `openCommandPalette()`），标题栏上的搜索按钮直接调它。
   - 测试：`ribbon_test` 新增 `[10b]`（共享 QAT：双向可见、几何顺排、勾选联动、注册表改图标两视图同刷、`move`、回内置不影响共享模型）、`[11b]`（画廊绑表：勾选跟表走、表禁用→画廊禁用、点条目翻的是注册表、事后绑/解绑、同一命令改名后画廊文字跟着变）、`[32]`（整壳：两种摆放的父子关系、折叠后正文跟随、注册表一次性下发后改的是壳里活表、换正文只摘不删），`fails=0`；`treeview_test` / `dock_test` 均 `fails=0`；`--verify` 0 / 8294400 px differ。
   - 语义差异（已知）：PipeUI 的 `RibbonForm` 共享一个 `RibbonCommandRegistry*`；NakedUI 的 `RibbonBar` 内还是值成员，`RibbonForm::setCommandRegistry(reg)` 因此做"一次性镜像"，之后统一用 `commandRegistry()` 拿壳里那份活表（改它即时刷全条）。
+- 2026-12-13：**RibbonForm 一体化 + R8 新建页/新建组收口**。
+  - `RibbonForm` 不再把标题栏当独立一层：`syncChromeMetrics()` 把标题带高度对齐到页签行高（设备像素按 `scaleFactor` 折回逻辑像素后交给 `TitleBar::setBarHeight`），底色都取 `resolveRibbon(theme).tabStripBg`、标题栏底边线置透明，上边两条在视觉上是一条连续 chrome；跨 DPI 与换主题都会重算。
+  - `applyLayout` 由"只调已有页/组"改为"布局即权威"：布局里的页在当前功能区找不到、也恢复不出来时按 `addPageWithId(id,title)` 建页；组找不到（id 与标题都对不上）时按 `RibbonPage::addGroupWithId(id,title)` 建组；项找不到但 key 是命令 id 时按 `addCommand(group,id,size)` 补进该组。轻量项（`label:`/`spacer:`）不凭空造。
+  - 新增 `RibbonPage::addGroupWithId(id,title)`：id 为空或与已有组撞车时保留自动 `gN`（撞车改 id 比让布局漂移更危险）。
+  - 自定义对话框底部新增 `新建页` / `新建组`：新页给 id `pageN`（全库唯一）与一个空组 `新组`，新组插在选中页末尾；两个按钮建完直接进入行内改名。左树勾选的"布局里没有的新命令"改成优先落到当前选中的组（以前固定落第一页第一个组）。
+  - 测试：`[32]` 增加"标题带与页签行同高"；新增 `[33]` 覆盖 `addGroupWithId`（含撞车回退）、布局建页建组建项、新页落在布局给定位置、重复套用零改动、导出能带回新页新组。`ribbon_test` / `treeview_test` / `dock_test` 均 `fails=0`，`--verify` 0 / 8294400。
+  - 语义变化（宿主需知）：以前"布局里没提到的组"会被忽略，现在会按布局建出来；只想改一部分布局的宿主应当传完整布局（`exportLayoutModel()` 的结果改一改），不要手写片段。

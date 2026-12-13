@@ -5,6 +5,7 @@
 #include "nakedui/window.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace nui {
 
@@ -24,14 +25,25 @@ RibbonForm::RibbonForm(Widget* parent) : Widget(parent) {
     search_ = new Button("搜索", nullptr);
     search_->clicked.connect([this] { ribbon_->openCommandSearch(); });
 
+    syncChromeMetrics();
     applyChromePlacement();
     syncChromeColor();
 
     ribbonConn_ = ribbon_->ribbonHeightChanged.connect([this](int) {
+        syncChromeMetrics();
         layoutChildren();
         updateGeometry();
         update();
     });
+}
+
+// 一体化：标题带和页签行同高、同底色、无分隔线，上边这两条看起来就是一条 chrome。
+// 页签行高是设备像素（受 DPI 缩放），TitleBar 收的是逻辑像素，所以按 scaleFactor 折回去。
+void RibbonForm::syncChromeMetrics() {
+    if (!title_ || !ribbon_) return;
+    const float s = std::max(0.5f, scaleFactor());
+    const int logical = static_cast<int>(std::lround(ribbon_->tabHeight() / s));
+    title_->setBarHeight(std::max(20, logical));
 }
 
 RibbonForm::~RibbonForm() {
@@ -97,6 +109,7 @@ void RibbonForm::resizeEvent(const Size& oldSize) {
 
 void RibbonForm::notifyStyleChanged() {
     Widget::notifyStyleChanged();
+    syncChromeMetrics();
     syncChromeColor();
     layoutChildren();
     update();
@@ -198,10 +211,14 @@ Size RibbonForm::minimumSizeHint() const {
 }
 
 void RibbonForm::paint(Canvas& c) {
-    // 整壳一块底：Ribbon 下方的工作区不再露出另一档深色。
-    // 宿主往工作区里放的控件如果自己铺色，仍然盖在这层之上。
+    // 顶部 chrome（标题带 + 功能区）铺一块底，功能区页签带自己再画一遍也是同一色，
+    // 所以两条之间不会露出任何缝；正文区铺主题 surface，子控件画在自己那一层。
     const RibbonStyle rs = resolveRibbon(theme(), ribbon_->density());
-    c.fillRect(Rect(0, 0, width(), height()), rs.tabStripBg);
+    const int titleH = title_->sizeHint().h;
+    const int ribbonH = ribbon_->height();
+    const int chromeH = std::min(height(), titleH + ribbonH);
+    c.fillRect(Rect(0, 0, width(), chromeH), rs.tabStripBg);
+    if (chromeH < height()) c.fillRect(Rect(0, chromeH, width(), height() - chromeH), theme().surface);
 }
 
 }   // namespace nui

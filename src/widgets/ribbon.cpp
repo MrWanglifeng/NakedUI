@@ -1136,6 +1136,12 @@ int RibbonPage::addGroup(const std::string& title) {
     return static_cast<int>(groups_.size()) - 1;
 }
 
+int RibbonPage::addGroupWithId(const std::string& id, const std::string& title) {
+    const int idx = addGroup(title);
+    // id 为空 / 与已有组撞车时保留自动 gN：撞车要比在布局里悄悄改 id 更安全
+    if (!id.empty() && idx >= 0 && groupIndexById(id) < 0) setGroupId(idx, id);
+    return idx;
+}
 void RibbonPage::setGroupTitle(int group, const std::string& title) {
     if (group < 0 || group >= groupCount()) return;
     if (groups_[static_cast<size_t>(group)].title == title) return;
@@ -7208,10 +7214,19 @@ bool RibbonBar::applyLayout(const RibbonLayout& layout) {
         if (!lp.visible) continue;
         int idx = pageIndexById(lp.id);
         if (idx < 0) {
-            if (!restorePage(lp.id)) continue;   // 布局里写了但本版本没这页：跳过
-            idx = pageIndexById(lp.id);
-            if (idx < 0) continue;
-            changed = true;
+            if (!restorePage(lp.id)) {
+                // 布局里有、本版本从来没这页 → 建出来（自定义对话框的「新建页」）。
+                // 以前这里直接跳过，所以新建的页永远落不到功能区上。
+                if (lp.id.empty()) continue;
+                if (!addPageWithId(lp.id, lp.title.empty() ? lp.id : lp.title)) continue;
+                idx = pageIndexById(lp.id);
+                if (idx < 0) continue;
+                changed = true;
+            } else {
+                idx = pageIndexById(lp.id);
+                if (idx < 0) continue;
+                changed = true;
+            }
         }
         if (idx != target) {
             if (movePage(idx, target)) changed = true;
@@ -7241,7 +7256,12 @@ bool RibbonBar::applyLayout(const RibbonLayout& layout) {
                     }
                 }
             }
-            if (cur < 0) continue;
+            if (cur < 0) {
+                // 布局里有、页上没这组 → 建出来（自定义对话框的「新建组」）
+                cur = pg->addGroupWithId(lg.id, lg.title.empty() ? std::string("新组") : lg.title);
+                if (cur < 0) continue;
+                changed = true;
+            }
             if (cur != static_cast<int>(gi)) {
                 if (pg->moveGroup(cur, static_cast<int>(gi))) changed = true;
             }
@@ -7257,7 +7277,20 @@ bool RibbonBar::applyLayout(const RibbonLayout& layout) {
                         break;
                     }
                 }
-                if (idx < 0) continue;
+                if (idx < 0) {
+                    // 布局里有、页上还没有这条命令 → 按布局补进这个组（新建组之后勾命令走这里）。
+                    // 轻量项（label:/spacer:）没法凭空造，跳过。
+                    int cid = 0;
+                    for (char ch : li.key) {
+                        if (ch < '0' || ch > '9') break;
+                        cid = cid * 10 + (ch - '0');
+                    }
+                    if (cid <= 0) continue;
+                    const int want = li.size < 0 ? 1 : std::min(2, std::max(0, li.size));
+                    idx = pg->addCommand(gi, cid, static_cast<RibbonPage::ItemSize>(want));
+                    if (idx < 0) continue;
+                    changed = true;
+                }
                 const int iid = pg->itemIdByIndex(idx);
                 if (pg->isItemHidden(iid) == li.visible) {
                     pg->setItemHidden(iid, !li.visible);
@@ -7788,6 +7821,8 @@ public:
         rename_->setVisible(false);
         rename_->returnPressed.connect([this] { commitRename(); });
 
+        newPage_ = makeButton("新建页", [this] { addPageDraft(); });
+        newGroup_ = makeButton("新建组", [this] { addGroupDraft(); });
         up_ = makeButton("上移", [this] { moveSelected(-1); });
         down_ = makeButton("下移", [this] { moveSelected(1); });
         remove_ = makeButton("移除", [this] { removeSelected(); });
@@ -7854,7 +7889,7 @@ public:
         f.pointSize = th.fontNormal;
         c.setFont(f);
         c.drawText(Rect(dp(12), dp(42), std::max(0, width() - dp(24)), dp(18)),
-                   "勾选 = 放到功能区上；右树选中后可上移 / 下移 / 移除，双击页或组可改名",
+                   "勾选 = 放到功能区上；右树选中后可新建页 / 新建组 / 上移 / 下移 / 移除，双击页或组可改名",
                    th.textSecondary, AlignVCenter | AlignLeft | TextClip | TextEllipsis);
     }
 
@@ -8047,14 +8082,34 @@ private:
             }
         }
         if (on && !found) {
-            // 命令是后注册的、布局里从来没有：落到第一页第一个组末尾
-            for (RibbonLayoutPage& p : draft_.pages) {
-                if (p.groups.empty()) continue;
+            // 命令是后注册的、布局里从来没有：优先落到当前选中的组（新建组之后就落那儿），
+            // 没选中组就第一页第一个组
+            RibbonLayoutGroup* target = nullptr;
+            const int node = layout_->currentId();
+            const std::string d = node ? layout_->data(node) : std::string();
+            if (!d.empty()) {
+                RibbonLayoutPage* p = findPageDraft(field(d, 1));
+                const int gi = d.rfind("P|", 0) == 0 ? -1 : std::atoi(field(d, 2).c_str());
+                if (p) {
+                    if (gi >= 0 && gi < static_cast<int>(p->groups.size())) {
+                        target = &p->groups[static_cast<size_t>(gi)];
+                    } else if (!p->groups.empty()) {
+                        target = &p->groups.front();
+                    }
+                }
+            }
+            if (!target) {
+                for (RibbonLayoutPage& p : draft_.pages) {
+                    if (p.groups.empty()) continue;
+                    target = &p.groups.front();
+                    break;
+                }
+            }
+            if (target) {
                 RibbonLayoutItem it;
                 it.key = std::to_string(cmd);
                 it.visible = true;
-                p.groups.front().items.push_back(std::move(it));
-                break;
+                target->items.push_back(std::move(it));
             }
         }
     }
@@ -8152,6 +8207,78 @@ private:
         if (d.empty()) return;
         setNodeVisible(d, false);
         refreshDraft();
+    }
+
+    // ---- 新建页 / 新建组（R8 遗留项）----
+
+    // 页 id 在全库唯一：draft 里没占、功能区里也没占
+    std::string nextPageId() const {
+        for (int n = 1;; ++n) {
+            const std::string cand = "page" + std::to_string(n);
+            bool used = false;
+            for (const RibbonLayoutPage& p : draft_.pages) {
+                if (p.id == cand) {
+                    used = true;
+                    break;
+                }
+            }
+            if (!used && bar_->pageIndexById(cand) < 0) return cand;
+        }
+    }
+
+    // 组 id 只在页内唯一：`g1`、`g2`…
+    static std::string nextGroupId(const RibbonLayoutPage& p) {
+        for (int n = 1;; ++n) {
+            const std::string cand = "g" + std::to_string(n);
+            bool used = false;
+            for (const RibbonLayoutGroup& g : p.groups) {
+                if (g.id == cand) {
+                    used = true;
+                    break;
+                }
+            }
+            if (!used) return cand;
+        }
+    }
+
+    // 当前选中节点属于哪一页（P / G / I 都认）；没选就退到第一页
+    RibbonLayoutPage* selectedPage() {
+        const int node = layout_->currentId();
+        const std::string d = node ? layout_->data(node) : std::string();
+        if (!d.empty()) {
+            if (RibbonLayoutPage* p = findPageDraft(field(d, 1))) return p;
+        }
+        return draft_.pages.empty() ? nullptr : &draft_.pages.front();
+    }
+
+    void addPageDraft() {
+        RibbonLayoutPage p;
+        p.id = nextPageId();
+        p.title = "新页";
+        // 空页在功能区上是一片空白，给一个空组撑着，用户接着勾命令就行
+        RibbonLayoutGroup g;
+        g.id = "g1";
+        g.title = "新组";
+        p.groups.push_back(std::move(g));
+        const std::string pid = p.id;
+        draft_.pages.push_back(std::move(p));
+        selKey_ = "P|" + pid;
+        refreshDraft();                       // 按 selKey_ 选中新页
+        beginRename(layout_->currentId());    // 直接进入行内改名
+    }
+
+    void addGroupDraft() {
+        RibbonLayoutPage* p = selectedPage();
+        if (!p) return;
+        RibbonLayoutGroup g;
+        g.id = nextGroupId(*p);
+        g.title = "新组";
+        p->groups.push_back(std::move(g));
+        const std::string pid = p->id;
+        const int gi = static_cast<int>(p->groups.size()) - 1;
+        selKey_ = "G|" + pid + "|" + std::to_string(gi);
+        refreshDraft();
+        beginRename(layout_->currentId());
     }
 
     void resetSelected() {
@@ -8275,7 +8402,6 @@ private:
         renameNode_ = node;
         renameKey_ = d;
         rename_->setText(layout_->text(node));
-        const int row = layout_->rowOfId(node);
         const Rect r = layout_->rowRect(node);
         const int indent = layout_->indent() * 2;
         rename_->setGeometry(Rect(layout_->x() + indent, layout_->y() + r.y - layout_->scrollY(),
@@ -8322,6 +8448,8 @@ private:
     void updateActions() {
         const std::string d = layout_->currentId() ? layout_->data(layout_->currentId()) : std::string();
         const bool has = !d.empty();
+        newPage_->setEnabled(true);
+        newGroup_->setEnabled(!draft_.pages.empty());
         up_->setEnabled(has);
         down_->setEnabled(has);
         remove_->setEnabled(has);
@@ -8346,6 +8474,10 @@ private:
         int y = treesY + treesH + dp(6);
         int x = pad;
         int bw = dp(56);
+        newPage_->setGeometry(Rect(x, y, dp(66), dp(26)));
+        x += dp(66) + dp(6);
+        newGroup_->setGeometry(Rect(x, y, dp(66), dp(26)));
+        x += dp(66) + dp(8);
         up_->setGeometry(Rect(x, y, bw, dp(26)));
         x += bw + dp(6);
         down_->setGeometry(Rect(x, y, bw, dp(26)));
@@ -8404,6 +8536,8 @@ private:
     TreeView* catalog_ = nullptr;
     TreeView* layout_ = nullptr;
     LineEdit* rename_ = nullptr;
+    Button* newPage_ = nullptr;
+    Button* newGroup_ = nullptr;
     Button* up_ = nullptr;
     Button* down_ = nullptr;
     Button* remove_ = nullptr;
@@ -8426,8 +8560,8 @@ void RibbonBar::openCustomizeDialog(const std::string& focusPageId) {
     if (!w) return;
     if (customizeDialog_) return;   // 已经在开着
     auto* dlg = new Dialog(w, "自定义功能区");
-    dlg->setMessage("左树勾选 = 把命令放到功能区上；右树选中页、组或项后可上移 / 下移 / 移除，"
-                    "双击页或组可改名，点第二列可改尺寸。「应用」只落实不关窗。");
+    dlg->setMessage("左树勾选 = 把命令放到功能区上；右树选中页、组或项后可新建页 / 新建组 / 上移 / "
+                    "下移 / 移除，双击页或组可改名，点第二列可改尺寸。「应用」只落实不关窗。");
     auto* view = new RibbonCustomizeView(this);
     if (!focusPageId.empty()) {
         // 从页签右键进来时，先把那一页选中（结构树里高亮）

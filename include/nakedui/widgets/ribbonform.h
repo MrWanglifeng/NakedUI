@@ -80,6 +80,7 @@ private:
     void applyChromePlacement();
     void layoutChildren();
     void syncChromeColor();   // 标题带 = 页签带（PipeUI 的 chromeColor 口径）
+    void syncChromeMetrics(); // 标题带高度对齐页签行：两条合成一条 chrome
 
     TitleBar* title_ = nullptr;
     RibbonBar* ribbon_ = nullptr;

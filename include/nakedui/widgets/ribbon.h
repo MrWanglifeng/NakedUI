@@ -163,6 +163,9 @@ public:
 
     // ---- 加分组 / 加项 ----
     int addGroup(const std::string& title);
+    // 指定稳定 id 建组（自定义布局的「新建组」/applyLayout 用）：id 为空或已存在时
+    // 退化成 addGroup 的自动 id；返回新组下标
+    int addGroupWithId(const std::string& id, const std::string& title);
     int groupCount() const { return static_cast<int>(groups_.size()); }
     void setGroupTitle(int group, const std::string& title);
     std::string groupTitle(int group) const;
