@@ -219,6 +219,7 @@ void Splitter::paint(Canvas& c) {
         if (r.isEmpty()) continue;
         const bool hot = (i == hoverHandle_ || i == dragHandle_);
         if (handleBg_) c.fillRect(r, hot ? t.controlHover : t.surfaceAlt);
+        if (!gripVisible_) continue;
         // 三颗小点：横分隔条画成一行点，竖分隔条画成一列点
         const int dot = dp(3);
         const Color col = hot ? t.textSecondary : t.textDisabled;

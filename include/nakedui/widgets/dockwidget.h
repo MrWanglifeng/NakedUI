@@ -77,6 +77,8 @@ public:
     Signal<> titleChanged;
 
 private:
+    friend class DockManager;
+    DockManager* owner_ = nullptr;
     std::string id_;
     std::string title_;
     int iconId_ = 0;

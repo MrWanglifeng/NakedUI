@@ -29,6 +29,7 @@ public:
     virtual void* nativeHandle() const = 0;
     virtual double scaleFactor() const = 0;
     virtual Point screenPosition() const = 0;
+    virtual Rect frameGeometry() const = 0;
     // 最小化时暂停动画，避免白烧 CPU
     virtual bool isMinimized() const = 0;
 
@@ -37,6 +38,7 @@ public:
     // 拖动、缩放、吸附、最大化过渡，靠的是"客户区铺满 + NCHITTEST 只报边框"这套做法。
     virtual void setFrameless(bool on) = 0;
     virtual bool isFrameless() const = 0;
+    virtual void setFrameBorderVisible(bool visible) { (void)visible; }
     // 进入系统拖动循环（自带 Aero Snap、贴边最大化）。必须在鼠标左键按下的过程中调用。
     virtual void startSystemMove() = 0;
     virtual void toggleMaximize() = 0;

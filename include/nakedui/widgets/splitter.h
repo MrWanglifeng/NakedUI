@@ -52,6 +52,7 @@ public:
         handleBg_ = on;
         update();
     }
+    void setGripVisible(bool visible) { gripVisible_ = visible; update(); }
     bool handleBackgroundVisible() const { return handleBg_; }
 
     std::vector<int> sizes() const;
@@ -85,7 +86,8 @@ private:
 
     Orientation orientation_ = Orientation::Horizontal;
     int handleLogical_ = 6;
-    bool handleBg_ = true;      // 分隔条底色块是否绘制
+    bool handleBg_ = true;
+    bool gripVisible_ = true;
     bool collapsible_ = false;
     std::vector<Widget*> panes_;
     std::vector<int> sizes_;         // 沿轴像素（每次布局按份额重算）

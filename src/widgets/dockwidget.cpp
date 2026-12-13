@@ -58,8 +58,7 @@ DockContainer* DockWidget::container() const {
 }
 
 DockManager* DockWidget::manager() const {
-    if (!area_) return nullptr;
-    return area_->manager();
+    return area_ ? area_->manager() : owner_;
 }
 
 void DockWidget::close() {

@@ -33,15 +33,16 @@ Splitter::Orientation toOrientation(DockSide side) {
 namespace {
 // 停靠区之间的分隔条不画底色块，只留中间三颗握把点：两侧都是有色面板，
 // 中间再压一条灰条会把分栏切成"三条边"，PipeUI 那边也是只画握把。
-Splitter* makeSplitter(Splitter::Orientation o, Widget* parent) {
+Splitter* makeSplitter(Splitter::Orientation o, Widget* parent, bool grip) {
     auto* sp = new Splitter(o, parent);
     sp->setHandleBackgroundVisible(false);
+    sp->setGripVisible(grip);
     return sp;
 }
 }  // namespace
 
 DockContainer::DockContainer(DockManager* manager, Widget* parent) : Widget(parent), manager_(manager) {
-    root_ = makeSplitter(Splitter::Orientation::Horizontal, this);
+    root_ = makeSplitter(Splitter::Orientation::Horizontal, this, splitterGripVisible_);
     addChild(root_);
     setCursor(CursorShape::Arrow);
 }
@@ -51,14 +52,20 @@ DockContainer::~DockContainer() = default;
 DockArea* DockContainer::createArea() {
     auto* area = new DockArea(manager_, this, root_);
     // 区域空了就收掉：这是"关掉最后一个面板 / 把最后一块拖走"的统一出口
-    area->becameEmpty.connect([this](DockArea* empty) { removeArea(empty); });
+    area->becameEmpty.connect([this](DockArea* empty) {
+        if (manager_) manager_->releaseAreaIfEmpty(empty);
+        else removeArea(empty);
+    });
     areaCreated.emit(area);
     return area;
 }
 
 DockArea* DockContainer::makeArea(DockWidget* dock) {
     auto* area = new DockArea(manager_, this, this);
-    area->becameEmpty.connect([this](DockArea* empty) { removeArea(empty); });
+    area->becameEmpty.connect([this](DockArea* empty) {
+        if (manager_) manager_->releaseAreaIfEmpty(empty);
+        else removeArea(empty);
+    });
     areaCreated.emit(area);
     if (dock) area->addDockWidget(dock);
     return area;
@@ -172,7 +179,7 @@ void DockContainer::placeAreaAtEdge(DockSide side, DockArea* area) {
         children.push_back(child);
     }
 
-    auto* nested = makeSplitter(innerOrientation, root_);
+    auto* nested = makeSplitter(innerOrientation, root_, splitterGripVisible_);
     root_->addWidget(nested);  // 先挂上，后面还会重排
     for (Widget* child : children) nested->addWidget(child);
     if (static_cast<int>(innerSizes.size()) == nested->count()) nested->setSizes(innerSizes);
@@ -217,17 +224,27 @@ void DockContainer::placeAreaNear(DockSide side, DockArea* ref, DockArea* area) 
     // 同向：直接插到参照区域前/后，参照区域让出一半
     if (parentSplitter->orientation() == orientation) {
         const int index = parentSplitter->indexOf(ref);
-        parentSplitter->insertWidget(before ? index : index + 1, area);
+        const int insertion = before ? index : index + 1;
+        auto sizes = parentSplitter->sizes();
+        parentSplitter->insertWidget(insertion, area);
         area->setVisible(true);
-        splitHalf(parentSplitter, ref, area);
+        if (index >= 0 && index < static_cast<int>(sizes.size()) && sizes[index] > 1) {
+            const int half = sizes[index] / 2;
+            sizes[index] -= half;
+            sizes.insert(sizes.begin() + insertion, half);
+            parentSplitter->setSizes(std::move(sizes));
+        } else {
+            splitHalf(parentSplitter, ref, area);
+        }
         return;
     }
 
     // 方向不一致：把参照区域包进一个新的分割器
     const int index = parentSplitter->indexOf(ref);
+    const auto outerSizes = parentSplitter->sizes();
     parentSplitter->removeWidget(ref);
 
-    auto* nested = makeSplitter(orientation, parentSplitter);
+    auto* nested = makeSplitter(orientation, parentSplitter, splitterGripVisible_);
     if (before) {
         nested->addWidget(area);
         nested->addWidget(ref);
@@ -236,6 +253,7 @@ void DockContainer::placeAreaNear(DockSide side, DockArea* ref, DockArea* area) 
         nested->addWidget(area);
     }
     parentSplitter->insertWidget(index, nested);
+    parentSplitter->setSizes(outerSizes);
     ref->setVisible(true);
     area->setVisible(true);
     nested->setSizes({1, 1});
@@ -268,7 +286,15 @@ void DockContainer::removeArea(DockArea* area) {
     if (manager_ && manager_->isManagedOutsideContainer(area)) return;
 
     Splitter* parent = dynamic_cast<Splitter*>(area->parent());
-    if (parent) parent->removeWidget(area);
+    if (parent) {
+        auto sizes = parent->sizes();
+        const int index = parent->indexOf(area);
+        parent->removeWidget(area);
+        if (index >= 0 && index < static_cast<int>(sizes.size())) {
+            sizes.erase(sizes.begin() + index);
+            parent->setSizes(std::move(sizes));
+        }
+    }
     area->setVisible(false);
     area->setParent(nullptr);
     if (manager_) manager_->scheduleDelete(area);
@@ -277,19 +303,35 @@ void DockContainer::removeArea(DockArea* area) {
 }
 
 void DockContainer::collapseSplitter(Splitter* splitter) {
-    if (!splitter) return;
-    Splitter* parent = dynamic_cast<Splitter*>(splitter->parent());
-    if (!parent) return;  // 根分割器保留，即使暂时空着
-    if (splitter->count() != 1) return;
+    while (splitter && splitter != root_ && splitter->count() == 0) {
+        auto* parent = dynamic_cast<Splitter*>(splitter->parent());
+        if (parent) parent->removeWidget(splitter);
+        scheduleDelete(splitter);
+        splitter = parent;
+    }
+}
 
-    Widget* only = splitter->widgetAt(0);
-    if (!only) return;
-    const int index = parent->indexOf(splitter);
-    splitter->removeWidget(only);
-    parent->insertWidget(index, only);
-    parent->setSizes(std::vector<int>());
-    splitter->setParent(nullptr);
-    if (manager_) manager_->scheduleDelete(splitter);
+bool DockContainer::containsSplitter(const Splitter* splitter) const {
+    if (!splitter) return false;
+    auto visit = [&](auto&& self, const Splitter* node) -> bool {
+        if (node == splitter) return true;
+        for (Widget* child : node->children()) {
+            if (auto* nested = dynamic_cast<Splitter*>(child); nested && self(self, nested)) return true;
+        }
+        return false;
+    };
+    return root_ && visit(visit, root_);
+}
+
+void DockContainer::setSplitterGripVisible(bool visible) {
+    splitterGripVisible_ = visible;
+    auto visit = [&](auto&& self, Splitter* node) -> void {
+        node->setGripVisible(visible);
+        for (Widget* child : node->children()) {
+            if (auto* nested = dynamic_cast<Splitter*>(child)) self(self, nested);
+        }
+    };
+    if (root_) visit(visit, root_);
 }
 
 DockAreaPlacement DockContainer::detachArea(DockArea* area) {
@@ -304,6 +346,11 @@ DockAreaPlacement DockContainer::detachArea(DockArea* area) {
         placement.index = parent->indexOf(area);
         placement.sizes = parent->sizes();
         parent->removeWidget(area);
+        if (placement.index >= 0 && placement.index < static_cast<int>(placement.sizes.size())) {
+            auto remaining = placement.sizes;
+            remaining.erase(remaining.begin() + placement.index);
+            parent->setSizes(std::move(remaining));
+        }
     }
     area->setVisible(false);
     area->setParent(nullptr);
@@ -324,7 +371,7 @@ DockAreaPlacement DockContainer::detachArea(DockArea* area) {
 void DockContainer::reattachArea(DockArea* area, const DockAreaPlacement& placement) {
     if (!area) return;
 
-    if (placement.valid() && placement.splitter) {
+    if (placement.valid() && containsSplitter(placement.splitter)) {
         Splitter* splitter = placement.splitter;
         const int index = std::clamp(placement.index, 0, splitter->count());
         splitter->insertWidget(index, area);
@@ -548,6 +595,25 @@ void DockContainer::applyDrop(const DockDropTarget& target, DockWidget* dock, Do
     addDockWidget(target.side, dock, ref);
 }
 
+void DockContainer::applyAreaDrop(const DockDropTarget& target, DockArea* area) {
+    if (!target.valid() || !area || area == target.area) return;
+    if (target.side == DockSide::Center && target.area) {
+        DockArea* destination = target.area;
+        const auto pages = area->docks();
+        DockWidget* active = area->currentDock();
+        int index = target.tabIndex < 0 ? destination->count() : target.tabIndex;
+        area->takeDockWidgets();
+        for (DockWidget* dock : pages) destination->addDockWidget(dock, index++);
+        destination->setCurrentIndex(destination->indexOf(active));
+        scheduleDelete(area);
+    } else if (target.area) {
+        placeAreaNear(target.side, target.area, area);
+    } else {
+        placeAreaAtEdge(target.side, area);
+    }
+    relayoutTree();
+}
+
 // ---------------------------------------------------------------- 预览
 
 // 落点指示器的字形（照搬 PipeUI 的 DropIndicator：实心三角 / 十字 / 叠页签）。
@@ -758,7 +824,7 @@ std::string DockContainer::saveLayout() const {
                 json k = save(sp->widgetAt(i));
                 if (!k.isNull()) kids.push_back(std::move(k));
             }
-            if (kids.empty()) return nullptr;
+            if (kids.empty() && node != root_) return nullptr;
             json sizes = json::array();
             for (int v : sp->sizes()) sizes.push_back(v);
             json j;
@@ -803,7 +869,7 @@ bool DockContainer::restoreLayout(const std::string& data) {
         scheduleDelete(root_);
         root_ = nullptr;
     }
-    root_ = makeSplitter(Splitter::Orientation::Horizontal, this);
+    root_ = makeSplitter(Splitter::Orientation::Horizontal, this, splitterGripVisible_);
     addChild(root_);
 
     // 2) 按 JSON 递归重建
@@ -812,37 +878,35 @@ bool DockContainer::restoreLayout(const std::string& data) {
         const std::string type = node["type"].get<std::string>();
         if (type == "area") {
             DockArea* area = createArea();
-            if (node.contains("docks") && node["docks"].isArray()) {
-                for (const json& dj : node["docks"]) {
-                    if (!dj.isObject()) continue;
-                    const std::string id = dj["id"].get<std::string>();
-                    const std::string title = dj["title"].get<std::string>();
-                    DockWidget* dock = manager_ ? manager_->dockWidget(id) : nullptr;
-                    if (!dock && manager_) dock = manager_->dockWidgetByTitle(title);
-                    if (dock) area->addDockWidget(dock);
+            int active = 0;
+            int position = 0;
+            const int savedIndex = node["current"].get<int>();
+            for (const json& entry : node["docks"]) {
+                if (DockWidget* dock = manager_ ? manager_->dockWidget(entry["id"].asString()) : nullptr) {
+                    if (position <= savedIndex) active = area->count();
+                    area->addDockWidget(dock);
                 }
+                ++position;
             }
             if (area->count() == 0) {
                 area->setParent(nullptr);
                 scheduleDelete(area);
                 return nullptr;
             }
-            area->setCurrentIndex(node.contains("current") ? node["current"].get<int>() : 0);
+            area->setCurrentIndex(active);
             return area;
         }
         if (type == "split") {
             const bool vertical = node.contains("orientation") && node["orientation"].get<std::string>() == "v";
             auto* sp = makeSplitter(
-                vertical ? Splitter::Orientation::Vertical : Splitter::Orientation::Horizontal, this);
-            if (node.contains("children") && node["children"].isArray()) {
-                for (const json& k : node["children"]) {
-                    if (Widget* child = build(k)) sp->addWidget(child);
-                }
-            }
+                vertical ? Splitter::Orientation::Vertical : Splitter::Orientation::Horizontal, this, splitterGripVisible_);
             std::vector<int> sizes;
-            if (node.contains("sizes") && node["sizes"].isArray()) {
-                for (const json& v : node["sizes"]) {
-                    if (v.isNumber()) sizes.push_back(static_cast<int>(v.asInt()));
+            const auto& children = node["children"];
+            const auto& savedSizes = node["sizes"];
+            for (size_t i = 0; i < children.size(); ++i) {
+                if (Widget* child = build(children[i])) {
+                    sp->addWidget(child);
+                    if (savedSizes[i].isNumber()) sizes.push_back(savedSizes[i].get<int>());
                 }
             }
             if (static_cast<int>(sizes.size()) == sp->count() && sp->count() > 0) sp->setSizes(sizes);
@@ -857,7 +921,10 @@ bool DockContainer::restoreLayout(const std::string& data) {
     };
 
     Widget* built = build(j);
-    if (!built) return false;
+    if (!built) {
+        relayoutTree();
+        return true;
+    }
 
     if (auto* sp = dynamic_cast<Splitter*>(built)) {
         root_->setParent(nullptr);

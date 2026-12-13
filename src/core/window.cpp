@@ -96,6 +96,10 @@ void Window::setVisible(bool on) {
 void Window::close() {
     if (closing_) return;
     closing_ = true;
+    if (!closeRequested()) {
+        closing_ = false;
+        return;
+    }
     aboutToClose.emit();   // 浮窗在这里把区域停回主容器（信号里还能安全改父子关系）
     hide();
     if (!Application::instance().hasVisibleWindow()) Application::instance().quit();
@@ -116,6 +120,13 @@ void Window::resize(int w, int h) {
 void Window::setFrameless(bool on) {
     frameless_ = on;
     if (impl_) impl_->setFrameless(on);
+}
+
+void Window::setFrameBorderVisible(bool visible) {
+    if (frameBorderVisible_ == visible) return;
+    frameBorderVisible_ = visible;
+    if (impl_) impl_->setFrameBorderVisible(visible);
+    update();
 }
 
 void Window::setHeadsUp(float alpha) {
@@ -174,6 +185,8 @@ void Window::setGeometry(const Rect& r) {
 void Window::centerOnScreen() {
     if (impl_) impl_->centerOnScreen();
 }
+
+Rect Window::frameGeometry() const { return impl_ ? impl_->frameGeometry() : geometry(); }
 
 Point Window::screenOrigin() const { return impl_ ? impl_->screenPosition() : Point(0, 0); }
 
@@ -523,7 +536,7 @@ void Window::framePaint(Canvas& canvas, const Size& clientSize) {
     //    所以自绘的线必须往里让出这段距离，否则会被它整条盖掉。
     //    让出的量 = 1 个逻辑像素的物理尺寸：125% 是 1px，150%/200% 是 2px。
     // 最大化时窗口贴死屏幕边，再画就多余了。
-    if (!isMaximized() && clientSize.w > 4 && clientSize.h > 4) {
+    if (frameBorderVisible_ && !isMaximized() && clientSize.w > 4 && clientSize.h > 4) {
         const int w = clientSize.w;
         const int h = clientSize.h;
         // DWM 的可见边框被 clamp 到 1 个逻辑像素，永远盖在客户区最外圈（涂的是窗口底色）。

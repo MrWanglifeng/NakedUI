@@ -195,11 +195,13 @@ public:
     Window* owner() const { return owner_; }   // 跨窗口拖放：HWND → Window*
     double scaleFactor() const override { return scale_; }
     Point screenPosition() const override;
+    Rect frameGeometry() const override;
     bool isMinimized() const override { return hwnd_ && IsIconic(hwnd_) != FALSE; }
 
     // ---- 无边框 ----
     void setFrameless(bool on) override;
     bool isFrameless() const override { return frameless_; }
+    void setFrameBorderVisible(bool visible) override;
     void applyDwmChrome();
     // 不变式自愈：无边框窗口的客户区必须与窗口矩形完全重合。任何原因（DWM 过渡、
     // 切换虚拟桌面、系统重算非客户区）把它缩进一圈，内容就会整体偏移、四角被窗口圆角
@@ -263,6 +265,7 @@ private:
     static constexpr DWORD kInitialStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 
     bool frameless_ = true;
+    bool frameBorderVisible_ = true;
     Color lastChromeBg_{};   // 上次设进 DWM 边框色的主题背景色（换主题后要跟着换）
     // 自绘标题栏的三个系统按钮（客户区坐标），NCHITTEST 用
     Rect capMin_;
@@ -424,14 +427,12 @@ void Win32WindowImpl::invalidate() {
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-// Win11 = 22H2 起每个 thick-frame 窗口上那条可见边框的厚度（默认 1 物理像素）。
-// v1.12 起客户区直接铺满窗口矩形，不再按它让位，所以只保留常量给 applyDwmChrome 用。
-constexpr DWORD kVisibleFrameBorderThickness = 37;
+void Win32WindowImpl::setFrameBorderVisible(bool visible) {
+    frameBorderVisible_ = visible;
+    applyDwmChrome();
+}
 
-// Win11 的窗口外观（圆角 / 边框色 / 可见边框厚度）走 DWM 属性。必须单独成一个函数：
-// 窗口默认就是无边框的，`setFrameless(true)` 会直接 return，那些属性就一次都设不上 ——
-// 实测回读 corner=0（DEFAULT 即 ROUND）、borderThickness=1，画面四角是圆的、边缘还有 1px 白线，
-// 就是用户说的"标题栏下方的面板带圆角""窗口切换后有一圈白边"。
+// 初始化、显示和激活窗口时都重申 DWM 外观。
 void Win32WindowImpl::applyDwmChrome() {
     if (!hwnd_) return;
 
@@ -453,24 +454,15 @@ void Win32WindowImpl::applyDwmChrome() {
     const int roundCorner = 2;            // DWMWCP_ROUND
     setAttr(hwnd_, kCornerPreference, &roundCorner, sizeof(roundCorner));
 
-    // 边框色：Win11 强制至少 1px 可见边框（设 0 会被 clamp 成 1，实测回读仍是 1）。
-    // 但这圈是**逻辑**像素，125% 是 1px、150% 就变 2px —— 窗口从 2K 拖到 4K 屏会明显变粗。
-    // 所以这里仍然涂成窗口背景色把它"藏掉"，真正的边框交给 Window::framePaint 自绘：
-    // 画布坐标是设备像素、不参与缩放，那条 1px 跨任何 DPI 都恒定为 1 个物理像素。
+    // DWMWA_COLOR_NONE 关闭描边，标题栏和内容可以铺到 DWM 裁出的外轮廓。
     const DWORD kBorderColor = 34;        // DWMWA_BORDER_COLOR
-    if (owner_) {
+    DWORD borderColor = 0xFFFFFFFE;       // DWMWA_COLOR_NONE
+    if (frameBorderVisible_ && owner_) {
         const Color bg = owner_->theme().windowBackground;
-        const DWORD cref = RGB(bg.r, bg.g, bg.b);   // COLORREF = 0x00BBGGRR
-        setAttr(hwnd_, kBorderColor, &cref, sizeof(cref));
+        borderColor = RGB(bg.r, bg.g, bg.b);
         lastChromeBg_ = bg;
-    } else {
-        const DWORD kColorNone = 0xFFFFFFFE;        // DWMWA_COLOR_NONE
-        setAttr(hwnd_, kBorderColor, &kColorNone, sizeof(kColorNone));
     }
-
-    // 可见边框厚度：Win11 22H2 起失焦/切换窗口时 DWM 会画一圈浅色描边。置 0 才是真正没有。
-    const UINT zeroThickness = 0;
-    setAttr(hwnd_, kVisibleFrameBorderThickness, &zeroThickness, sizeof(zeroThickness));
+    setAttr(hwnd_, kBorderColor, &borderColor, sizeof(borderColor));
 }
 
 void Win32WindowImpl::ensureClientMatchesWindow() {
@@ -556,6 +548,12 @@ void Win32WindowImpl::invalidateRect(const Rect& r) {
     InvalidateRect(hwnd_, &rc, FALSE);
 }
 
+Rect Win32WindowImpl::frameGeometry() const {
+    RECT bounds{};
+    if (!hwnd_ || !GetWindowRect(hwnd_, &bounds)) return {};
+    return Rect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top);
+}
+
 Point Win32WindowImpl::screenPosition() const {
     if (!hwnd_) return Point(0, 0);
     POINT pt{0, 0};
@@ -575,7 +573,7 @@ void Win32WindowImpl::paintWith(HDC dc) {
     if (!target_.valid()) return;
 
     // 主题换了要重设 DWM 边框色，否则窗口边缘会留一圈上一套主题的颜色
-    if (owner_) {
+    if (frameBorderVisible_ && owner_) {
         const Color bg = owner_->theme().windowBackground;
         if (bg.r != lastChromeBg_.r || bg.g != lastChromeBg_.g || bg.b != lastChromeBg_.b) applyDwmChrome();
     }
@@ -1020,8 +1018,9 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-        const int minW = static_cast<int>(360 * self->scale_);
-        const int minH = static_cast<int>(260 * self->scale_);
+        const Size logical = self->owner_->minimumWindowSize();
+        const int minW = std::max(1, static_cast<int>(logical.w * self->scale_));
+        const int minH = std::max(1, static_cast<int>(logical.h * self->scale_));
         RECT rc{0, 0, minW, minH};
         AdjustWindowRectEx(&rc, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)), FALSE,
                            static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)));

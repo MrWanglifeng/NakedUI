@@ -52,6 +52,9 @@ public:
                       DockSides allowed) const;
     // 把落点真正落地：dock 从 sourceArea 摘走，按 target 插进去。
     void applyDrop(const DockDropTarget& target, DockWidget* dock, DockArea* sourceArea);
+    void applyAreaDrop(const DockDropTarget& target, DockArea* area);
+    bool containsSplitter(const Splitter* splitter) const;
+    void setSplitterGripVisible(bool visible);
 
     // 拖放预览：在容器上画十字五格 + 目标格高亮（由 DockManager 的浮层调用）
     void paintDropPreview(class Canvas& c, const DockDropTarget& target, DockArea* hoverArea, bool wholeArea,
@@ -94,6 +97,7 @@ private:
 
     DockManager* manager_ = nullptr;
     Splitter* root_ = nullptr;
+    bool splitterGripVisible_ = true;
 };
 
 }  // namespace nui

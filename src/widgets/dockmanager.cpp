@@ -2,6 +2,7 @@
 
 #include "nakedui/application.h"
 #include "nakedui/canvas.h"
+#include "nakedui/icon.h"
 #include "nakedui/visual.h"
 #include "nakedui/widgets/dockarea.h"
 #include "nakedui/widgets/dockautohide.h"
@@ -13,8 +14,19 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <set>
+
+#ifdef _WIN32
+#include <windows.h>
+#include "raster/display_list_canvas.h"
+#include "raster/renderer.h"
+#endif
 
 // 布局快照用 JSON（本库自带的极简实现：src/core/json.h）。
 // 只在本文件与 dockcontainer.cpp 里出现，公共头不带任何第三方类型。
@@ -23,64 +35,331 @@
 
 namespace nui {
 
+
+// 独立逐像素透明窗，跟手窗和宿主的客户区都无需改变可见性。
+class DockDropPreview {
+public:
+    ~DockDropPreview() {
+#ifdef _WIN32
+        if (hwnd_) DestroyWindow(hwnd_);
+        if (bitmap_) DeleteObject(bitmap_);
+        if (dc_) DeleteDC(dc_);
+#endif
+    }
+
+    void hide() {
+#ifdef _WIN32
+        if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
+#endif
+    }
+
+    void show(DockContainer& container, const DockDropTarget& target, DockArea* hover,
+              bool wholeArea, DockSides allowed) {
+#ifdef _WIN32
+        const Point position = container.mapToGlobal(Point(0, 0));
+        const Rect frame(position.x, position.y, container.width(), container.height());
+        if (!snap_ && visibleAt(frame) && hover == hover_ && target.area == target_.area && target.side == target_.side &&
+            target.cell == target_.cell && target.tabIndex == target_.tabIndex) return;
+
+        snap_ = false;
+        hover_ = hover;
+        target_ = target;
+        present(container.window(), frame, container.scaleFactor(), [&](Canvas& canvas) {
+            container.paintDropPreview(canvas, target, hover, wholeArea, allowed);
+        });
+#else
+        (void)container;
+        (void)target;
+        (void)hover;
+        (void)wholeArea;
+        (void)allowed;
+#endif
+    }
+
+    void showSnap(Window* host, const Rect& zone, float scale, Color accent) {
+#ifdef _WIN32
+        const Rect frame = zone.adjusted(2, 2, -2, -2);
+        if (snap_ && visibleAt(frame)) return;
+        snap_ = true;
+        present(host, frame, scale, [&](Canvas& canvas) {
+            const Rect bounds(1, 1, frame.w - 2, frame.h - 2);
+            const int radius = static_cast<int>(8 * scale);
+            accent.a = 36;
+            canvas.fillRoundRect(bounds, radius, accent);
+            accent.a = 179;
+            canvas.strokeRoundRect(bounds, radius, accent, std::max(1, static_cast<int>(1.5f * scale)));
+        });
+#else
+        (void)host;
+        (void)zone;
+        (void)scale;
+        (void)accent;
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    bool visibleAt(const Rect& frame) const { return hwnd_ && frame == frame_ && IsWindowVisible(hwnd_); }
+
+    template <class Paint>
+    void present(Window* host, const Rect& frame, float scale, Paint paint) {
+        if (!host || !host->isShown() || frame.isEmpty()) return;
+        if (!hwnd_) {
+            hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, static_cast<HWND>(host->nativeHandle()),
+                nullptr, GetModuleHandleW(nullptr), nullptr);
+        }
+        if (!hwnd_) return;
+        if (!dc_) dc_ = CreateCompatibleDC(nullptr);
+        if (!dc_) return;
+        if (!bitmap_ || frame.w != frame_.w || frame.h != frame_.h) {
+            if (bitmap_) DeleteObject(bitmap_);
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = frame.w;
+            info.bmiHeader.biHeight = -frame.h;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            bitmap_ = CreateDIBSection(dc_, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+            pixels_ = static_cast<uint32_t*>(bits);
+        }
+        if (!bitmap_ || !pixels_) return;
+        frame_ = frame;
+
+        Surface surface = Surface::fromBuffer(pixels_, frame.w, frame.h, frame.w, PixelFormat::BGRA8);
+        std::fill_n(pixels_, static_cast<size_t>(frame.w) * frame.h, 0u);
+        DisplayList list;
+        DisplayListCanvas canvas(list, surface.clip, scale);
+        paint(canvas);
+        renderer_.render(surface, list);
+
+        HGDIOBJ previous = SelectObject(dc_, bitmap_);
+        POINT origin{0, 0};
+        POINT screen{frame.x, frame.y};
+        SIZE dimensions{frame.w, frame.h};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        if (UpdateLayeredWindow(hwnd_, nullptr, &screen, &dimensions, dc_, &origin, 0, &blend, ULW_ALPHA)) {
+            SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        SelectObject(dc_, previous);
+    }
+    bool snap_ = false;
+    HWND hwnd_ = nullptr;
+    HDC dc_ = nullptr;
+    HBITMAP bitmap_ = nullptr;
+    uint32_t* pixels_ = nullptr;
+    Rect frame_;
+    DockArea* hover_ = nullptr;
+    DockDropTarget target_;
+    Renderer renderer_;
+#endif
+};
+
 namespace {
 
-
-constexpr int kBarExtent = 28;
-
-// 落点预览：铺满容器，画十字五格（不接收输入）
-class DockDropPreview : public Widget {
-public:
-    DockDropPreview(DockManager* manager, const DockDropTarget& target, DockArea* hover, bool wholeArea,
-                    DockSides allowed)
-        : Widget(nullptr), manager_(manager), target_(target), hover_(hover), whole_(wholeArea), allowed_(allowed) {
-        setCursor(CursorShape::Arrow);
+// 浮窗
+Rect normalFrame(const Window& window) {
+#ifdef _WIN32
+    WINDOWPLACEMENT placement{};
+    placement.length = sizeof(placement);
+    HWND handle = static_cast<HWND>(window.nativeHandle());
+    if (window.isMaximized() && GetWindowPlacement(handle, &placement)) {
+        RECT r = placement.rcNormalPosition;
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+        if (GetMonitorInfoW(MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            OffsetRect(&r, monitor.rcWork.left - monitor.rcMonitor.left, monitor.rcWork.top - monitor.rcMonitor.top);
+        }
+        return Rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
     }
+#endif
+    return window.frameGeometry();
+}
+
+Rect workAreaAt(const Point& point) {
+#ifdef _WIN32
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (GetMonitorInfoW(MonitorFromPoint(POINT{point.x, point.y}, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const RECT& r = monitor.rcWork;
+        return Rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    }
+#endif
+    (void)point;
+    return {};
+}
+
+struct SnapTarget {
+    Rect frame;
+    bool top = false;
+    bool maximize = false;
+};
+
+SnapTarget snapAt(const Point& point, int band) {
+    const Rect work = workAreaAt(point);
+    if (work.isEmpty()) return {};
+    const bool left = point.x <= work.x + band;
+    const bool right = point.x >= work.x + work.w - band;
+    const bool top = point.y <= work.y + band;
+    const bool bottom = point.y >= work.y + work.h - band;
+    if (left || right) {
+        const int width = work.w / 2;
+        const int height = top || bottom ? work.h / 2 : work.h;
+        return {Rect(left ? work.x : work.x + work.w - width,
+                     bottom && !top ? work.y + work.h - height : work.y, width, height), top, false};
+    }
+    return top ? SnapTarget{work, true, true} : SnapTarget{};
+}
+
+class DockFloatCaption : public Widget {
+public:
+    DockFloatCaption(DockManager* manager, DockArea* area, Window* floating)
+        : Widget(floating), manager_(manager), area_(area), floating_(floating) {}
+
     void paint(Canvas& c) override {
-        if (manager_ && manager_->container()) {
-            manager_->container()->paintDropPreview(c, target_, hover_, whole_, allowed_);
+        const auto& colors = theme();
+        c.fillRect(rect(), colors.surfaceAlt);
+        c.fillRect(Rect(0, height() - 1, width(), 1), colors.border);
+        c.setFont(FontSpec{colors.fontFamily, colors.fontNormal, true});
+        c.drawText(Rect(dp(30), 0, std::max(0, width() - dp(224)), height()), floating_->title(),
+                   colors.textPrimary, AlignVCenter | TextEllipsis);
+        const IconId icons[] = {IconId::DockBack, IconId::Minimize,
+                                floating_->isMaximized() ? IconId::Restore : IconId::Maximize, IconId::Close};
+        for (int i = 0; i < 4; ++i) {
+            const Rect box = button(i);
+            if (i == hover_) c.fillRect(box, colors.controlHover);
+            const int size = dp(13);
+            if (auto glyph = iconGeometry(icons[i], size, std::max(1.f, size / 12.f))) {
+                c.fillPath(glyph, Point(box.x + (box.w - size) / 2, (height() - size) / 2), colors.textPrimary);
+            }
         }
     }
-    // 落点每帧都在变：预览层必须能被喂新状态（早先只在创建时拿一次，
-    // 结果整层永远按"没有落点"画，实际什么都没显示）。
-    void setState(const DockDropTarget& target, DockArea* hover, bool wholeArea) {
-        target_ = target;
-        hover_ = hover;
-        whole_ = wholeArea;
+
+    bool mousePressEvent(MouseEvent& e) override {
+        if (e.button() != MouseButton::Left) return false;
+        if (!manager_->isDragging()) moving_ = false;
+        pressed_ = true;
+        start_ = e.globalPos();
+        buttonDown_ = hit(e.pos());
+        e.accept();
+        return true;
+    }
+
+    bool mouseMoveEvent(MouseEvent& e) override {
+        if (moving_ && !manager_->isDragging()) moving_ = false;
+        if (moving_) {
+            manager_->updateDockDrag(e.globalPos());
+            return true;
+        }
+        if (pressed_ && buttonDown_ < 0 &&
+            std::abs(e.globalPos().x - start_.x) + std::abs(e.globalPos().y - start_.y) > dp(5)) {
+            moving_ = manager_->beginFloatingWindowMove(area_->currentDock(), e.globalPos());
+            if (moving_) setToolTip({});
+            return moving_;
+        }
+        hover_ = hit(e.pos());
+        const char* labels[] = {"停靠", "最小化", "最大化或还原", "关闭"};
+        setToolTip(hover_ >= 0 ? labels[hover_] : "");
+        update();
+        return hover_ >= 0;
+    }
+
+    bool mouseReleaseEvent(MouseEvent& e) override {
+        const bool moving = std::exchange(moving_, false);
+        const int pressedButton = std::exchange(buttonDown_, -1);
+        pressed_ = false;
+        if (moving) manager_->endDockDrag(e.globalPos());
+        else if (pressedButton >= 0 && pressedButton == hit(e.pos())) {
+            switch (pressedButton) {
+            case 0: manager_->redockDockArea(area_); break;
+            case 1: floating_->minimize(); break;
+            case 2: floating_->toggleMaximize(); break;
+            case 3: floating_->close(); break;
+            }
+        }
+        return moving || pressedButton >= 0;
+    }
+
+    bool mouseDoubleClickEvent(MouseEvent& e) override {
+        if (e.button() != MouseButton::Left || hit(e.pos()) >= 0) return false;
+        floating_->toggleMaximize();
+        return true;
+    }
+
+    void leaveEvent() override {
+        hover_ = -1;
         update();
     }
 
 private:
-    DockManager* manager_ = nullptr;
-    DockDropTarget target_;
-    DockArea* hover_ = nullptr;
-    bool whole_ = false;
-    DockSides allowed_ = DockSidesAll;
+    Rect button(int index) const { return Rect(width() - (4 - index) * dp(46), 0, dp(46), height()); }
+    int hit(const Point& pos) const {
+        for (int i = 0; i < 4; ++i) if (button(i).contains(pos)) return i;
+        return -1;
+    }
+    DockManager* manager_;
+    DockArea* area_;
+    Window* floating_;
+    Point start_;
+    int hover_ = -1;
+    int buttonDown_ = -1;
+    bool pressed_ = false;
+    bool moving_ = false;
 };
 
-// 浮窗：无边框，子控件（DockArea）铺满客户区
 class DockFloatWindow : public Window {
 public:
-    DockFloatWindow() { setFrameless(true); }
+    DockFloatWindow(DockManager* manager, DockArea* area, bool grouped)
+        : manager_(manager), area_(area), caption_(new DockFloatCaption(manager, area, this)),
+          titleWasVisible_(area->titleBar()->isVisible()), grouped_(grouped) {
+        setFrameless(true);
+        setFrameBorderVisible(false);
+        setMinimumWindowSize(grouped ? Size(240, 160) : Size(280, 200));
+        if (!grouped_) area->setTitleBarVisible(false);
+    }
+
+    ~DockFloatWindow() override {
+        if (area_ && titleConnection_) area_->currentChanged.disconnect(titleConnection_);
+    }
+
+    bool grouped() const { return grouped_; }
+    void setTitleConnection(int id) { titleConnection_ = id; }
+    void unbindArea() {
+        if (area_ && titleConnection_) area_->currentChanged.disconnect(titleConnection_);
+        if (area_) area_->setTitleBarVisible(titleWasVisible_);
+        area_ = nullptr;
+    }
+
+    bool closeRequested() override {
+        DockArea* area = area_;
+        if (!area) return true;
+        manager_->closeFloatingArea(area);
+        return area->count() == 0;
+    }
+
+    bool keyPressEvent(KeyEvent& e) override {
+        return manager_->keyPressEvent(e) || Window::keyPressEvent(e);
+    }
 
     void resizeEvent(const Size& oldSize) override {
         Window::resizeEvent(oldSize);
-        for (Widget* k : children()) {
-            if (k) k->setGeometry(rect());
+        const int captionHeight = std::min(height(), dp(34));
+        caption_->setGeometry(Rect(0, 0, width(), captionHeight));
+        if (area_) {
+            area_->setGeometry(Rect(0, captionHeight, width(), height() - captionHeight));
         }
     }
-};
 
-std::string modeName(DockManager::ViewMode m) {
-    switch (m) {
-    case DockManager::ViewMode::Floating:
-        return "floating";
-    case DockManager::ViewMode::AutoHidden:
-        return "autohidden";
-    default:
-        return "docked";
-    }
-}
+private:
+    DockManager* manager_;
+    DockArea* area_;
+    DockFloatCaption* caption_;
+    bool titleWasVisible_;
+    bool grouped_;
+    int titleConnection_ = 0;
+};
 
 const char* sideName(DockSide s) {
     switch (s) {
@@ -107,91 +386,74 @@ DockManager::DockManager(Widget* parent) : Widget(parent) {
     setCursor(CursorShape::Arrow);
     container_ = new DockContainer(this, this);
     addChild(container_);
+    container_->areaCreated.connect([this](DockArea* area) {
+        if (buttonFactory_) area->titleBar()->setCustomButtons(buttonFactory_(area));
+    });
 
     for (DockSide s : {DockSide::Left, DockSide::Right, DockSide::Top, DockSide::Bottom}) {
         auto* bar = new DockAutoHideBar(this, s, this);
         addChild(bar);
-        bar->activated.connect([this](DockWidget* d) {
-            if (!d) return;
-            // 再点一次同一块：收起
-            if (flyout_ && flyout_->dock() == d) {
-                closeAutoHideFlyout();
-                return;
-            }
-            openAutoHideFlyout(d);
-        });
+        bar->activated.connect([this](DockWidget* d) { openAutoHideFlyout(d); });
         bars_.push_back(bar);
     }
+    installWindowHooks();
 }
 
-DockManager::~DockManager() = default;
+DockManager::~DockManager() {
+    lifetime_.reset();
+    cleanupDrag();
+    closeAutoHideFlyout();
+    for (const auto& entry : floatWindows_) delete entry.second;
+    for (Widget* widget : pendingDelete_) delete widget;
+}
 
 // ---------------------------------------------------------------- 面板
 
 DockWidget* DockManager::addDockWidget(DockSide side, DockWidget* dock, DockArea* ref) {
-    if (!dock) return nullptr;
-    if (std::find(docks_.begin(), docks_.end(), dock) == docks_.end()) docks_.push_back(dock);
-
-    if (dock->parent() != this && !dock->parent()) addChild(dock);
-
+    if (!dock || (dock->owner_ && dock->owner_ != this)) return nullptr;
+    if (dock->area()) return dock;
+    if (!dock->id().empty() && dockWidget(dock->id()) && dockWidget(dock->id()) != dock) return nullptr;
+    if (!dock->owner_) docks_.push_back(dock);
+    dock->owner_ = this;
+    dock->closed_ = false;
+    if (!dock->parent()) addChild(dock);
     DockArea* area = container_->addDockWidget(side, dock, ref);
     modes_[dock] = ViewMode::Docked;
-    dock->setVisible(true);
-    if (area) dock->setGeometry(area->contentRect());
+    if (area) area->setCurrentIndex(area->indexOf(dock));
     layoutBars();
-    update();
     return dock;
 }
 
 void DockManager::removeDockWidget(DockWidget* dock, bool destroy) {
-    if (!dock) return;
-
-    // 浮出：先把浮窗收掉
-    if (ViewMode m = viewMode(dock); m == ViewMode::Floating) {
-        DockArea* area = dock->area();
-        if (area) {
-            if (auto it = floatWindows_.find(area); it != floatWindows_.end()) {
-                Window* w = it->second;
-                floatWindows_.erase(it);
-                if (w) {
-                    w->hide();
-                    scheduleDelete(w);
-                }
-            }
-        }
-    } else if (m == ViewMode::AutoHidden) {
-        for (DockAutoHideBar* bar : bars_) bar->removeDock(dock);
-    }
-
-    if (DockArea* area = dock->area()) area->removeDockWidget(dock, destroy);
+    if (!dock || dock->owner_ != this) return;
+    if (dragging_ == dock) cancelDockDrag();
+    DockArea* area = dock->area();
+    if (area && expandedArea_ == area) closeAutoHideFlyout();
+    if (dock == centralDock_ && destroy) setCentralDockWidget(nullptr);
+    if (area) area->removeDockWidget(dock, false);
     dock->setVisible(false);
+    dock->closed_ = true;
     modes_.erase(dock);
-
     if (destroy) {
         docks_.erase(std::remove(docks_.begin(), docks_.end(), dock), docks_.end());
+        dock->owner_ = nullptr;
+        dock->setParent(nullptr);
         scheduleDelete(dock);
+    } else {
+        dock->setParent(this);
     }
-    layoutBars();
-    update();
+    refreshAutoHideBars();
 }
 
 void DockManager::restoreDockWidget(DockWidget* dock) {
-    if (!dock) return;
-    if (std::find(docks_.begin(), docks_.end(), dock) == docks_.end()) docks_.push_back(dock);
-    dock->setVisible(true);
-    modes_[dock] = ViewMode::Docked;
-
-    if (!dock->area()) {
-        // 原位还在就按原位插回去，否则并到第一块区域 / 新建一块
-        if (auto it = placements_.find(dock); it != placements_.end() && it->second.valid()) {
-            container_->addDockWidget(DockSide::Center, dock, nullptr);
-            placements_.erase(it);
-        } else {
-            container_->addDockWidget(DockSide::Center, dock, nullptr);
-        }
+    if (!dock || dock->area()) return;
+    for (DockArea* area : container_->areas()) {
+        if (isCentralArea(area)) continue;
+        addDockWidget(DockSide::Center, dock, area);
+        return;
     }
-    layoutBars();
-    update();
+    addDockWidget(container_->isEmpty() ? DockSide::Center : DockSide::Right, dock);
+    if (dock == centralDock_) applyCentralState();
 }
 
 DockWidget* DockManager::dockWidget(const std::string& id) const {
@@ -218,67 +480,45 @@ DockArea* DockManager::dockAreaAt(const Point& globalPos) const {
 // ---------------------------------------------------------------- 中央区
 
 void DockManager::setCentralWidget(Widget* w) {
-    if (!container_) {
-        central_ = w;
-        return;
-    }
     if (!w) {
-        // 摘掉工作区：把中央面板改回普通面板（它的位置、大小都留着）
-        if (DockWidget* d = dockWidget(DockManager::CentralDockId)) {
-            d->setFeatures(DockFeature::Closable | DockFeature::Movable | DockFeature::Floatable |
-                           DockFeature::AutoHideable);
-        }
-        central_ = nullptr;
+        setCentralDockWidget(nullptr);
         return;
     }
-
-    central_ = w;
-
-    // 中央工作区是**一枚普通 DockWidget**，只是 id 固定、能力位被钉住：
-    // 这样布局快照、区域重建、页签顺序全都天然覆盖到它，不需要额外通路。
-    DockWidget* dock = dockWidget(DockManager::CentralDockId);
-    if (!dock) {
-        dock = new DockWidget(DockManager::CentralDockId, "工作区");
-        dock->setFeatures(static_cast<DockFeatures>(DockFeature::Closable));   // 只能关，不能拖、不能浮、不能收
-        if (DockArea* area = container_->firstArea()) {
-            area->addDockWidget(dock);
-            area->setCurrentIndex(area->indexOf(dock));
-        } else {
-            container_->addDockWidget(DockSide::Center, dock, nullptr);
-        }
-        if (std::find(docks_.begin(), docks_.end(), dock) == docks_.end()) docks_.push_back(dock);
-        modes_[dock] = ViewMode::Docked;
-        dock->setVisible(true);
-    }
-    if (dock->content() != w) dock->setContent(w);
-    applyCentralState();
-    layoutBars();
-    update();
+    DockWidget* dock = dockWidget(CentralDockId);
+    if (!dock) dock = addDockWidget(container_->isEmpty() ? DockSide::Center : DockSide::Right,
+                                    new DockWidget(CentralDockId, "工作区"));
+    dock->setContent(w);
+    setCentralDockWidget(dock);
 }
 
-// 中央块的"钉住"全在这一处下发：
-//   1) 能力位只留 Closable —— 拖不起来、双击不浮出、也收不进侧边条；
-//   2) 标题带上的浮动 / 自动隐藏键随能力位一起消失（PipeUI 的做法）；
-//   3) 内容区本来就是贴满的（DockArea::contentRect 不含内边距），这里不用额外处理。
+void DockManager::setCentralDockWidget(DockWidget* dock) {
+    if (dock && (dock->owner_ != this || !dock->area() || viewMode(dock) != ViewMode::Docked)) return;
+    if (dock != centralDock_) {
+        if (centralDock_) {
+            centralDock_->setFeatures(centralFeatures_);
+            if (auto* area = centralDock_->area()) area->setContentMargin(6);
+        }
+        if (dock && dock->area()->count() > 1) {
+            DockArea* previous = dock->area();
+            container_->applyAreaDrop({previous, DockSide::Right, {}, -1}, takeAreaFor(dock));
+        }
+        centralDock_ = dock;
+        centralFeatures_ = dock ? dock->features() : 0;
+    }
+    central_ = dock ? dock->content() : nullptr;
+    applyCentralState();
+}
+
 void DockManager::applyCentralState() {
-    if (!central_) return;
-    DockWidget* dock = dockWidget(DockManager::CentralDockId);
-    if (!dock) return;
-    dock->setFeatures(static_cast<DockFeatures>(DockFeature::Closable));
-    dock->setAllowedSides(DockSidesAll);
-    dock->update();
-    if (DockArea* area = dock->area()) area->update();
+    if (!centralDock_) return;
+    const auto restricted = DockFeature::Movable | DockFeature::Floatable | DockFeature::AutoHideable;
+    centralDock_->setFeatures(centralFeatures_ & ~restricted);
+    if (auto* area = centralDock_->area()) area->setContentMargin(0);
 }
 
 bool DockManager::isCentralArea(const DockArea* area) const {
-    if (!area || !central_) return false;
-    for (DockWidget* d : area->docks()) {
-        if (d && d->content() == central_) return true;
-    }
-    return false;
+    return area && centralDock_ && centralDock_->area() == area;
 }
-
-// ---------------------------------------------------------------- 视图模式
 
 DockManager::ViewMode DockManager::viewMode(const DockWidget* dock) const {
     if (!dock) return ViewMode::Docked;
@@ -290,10 +530,39 @@ bool DockManager::isFloating(const DockWidget* dock) const { return viewMode(doc
 
 bool DockManager::isAutoHidden(const DockWidget* dock) const { return viewMode(dock) == ViewMode::AutoHidden; }
 
+bool DockManager::isDockAreaFloating(const DockArea* area) const {
+    return floatWindows_.contains(const_cast<DockArea*>(area));
+}
+
 bool DockManager::isManagedOutsideContainer(const DockArea* area) const {
-    if (!area) return false;
-    if (!area->isVisible()) return true;
-    return area->window() != window();
+    return isDockAreaFloating(area) || isDockAreaAutoHidden(area);
+}
+
+bool DockManager::canFloatArea(const DockArea* area) const {
+    return area && area->count() > 0 && !isCentralArea(area) &&
+           std::ranges::all_of(area->docks(), [](const DockWidget* d) { return d->hasFeature(DockFeature::Floatable); });
+}
+
+bool DockManager::canAutoHideArea(const DockArea* area) const {
+    return area && area->count() > 0 && !isCentralArea(area) &&
+           std::ranges::all_of(area->docks(), [](const DockWidget* d) { return d->hasFeature(DockFeature::AutoHideable); });
+}
+
+void DockManager::setTitleBarButtonFactory(TitleBarButtonFactory factory) {
+    buttonFactory_ = std::move(factory);
+    for (DockArea* area : container_->areas()) {
+        area->titleBar()->setCustomButtons(buttonFactory_ ? buttonFactory_(area) : std::vector<Widget*>{});
+    }
+    for (const auto& entry : floatWindows_) {
+        entry.first->titleBar()->setCustomButtons(buttonFactory_ ? buttonFactory_(entry.first) : std::vector<Widget*>{});
+    }
+    for (const auto& group : hiddenGroups_) {
+        group.area->titleBar()->setCustomButtons(buttonFactory_ ? buttonFactory_(group.area) : std::vector<Widget*>{});
+    }
+}
+
+void DockManager::setSplitterGripVisible(bool visible) {
+    container_->setSplitterGripVisible(visible);
 }
 
 void DockManager::setViewMode(DockWidget* dock, ViewMode mode) {
@@ -319,80 +588,210 @@ DockArea* DockManager::takeAreaFor(DockWidget* dock) {
     return solo;
 }
 
+DockManager::FloatOrigin DockManager::detachWithOrigin(DockArea* area) {
+    auto* splitter = dynamic_cast<Splitter*>(area->parent());
+    FloatOrigin origin;
+    if (container_->containsSplitter(splitter)) {
+        origin.splitter = splitter;
+        origin.path = container_->nodePath(splitter);
+    }
+    const auto placement = container_->detachArea(area);
+    origin.index = placement.index;
+    origin.sizes = placement.sizes;
+    return origin;
+}
+
+DockAreaPlacement DockManager::resolveOrigin(const FloatOrigin& origin) const {
+    if (origin.index < 0) return {};
+    Splitter* splitter = origin.splitter ? origin.splitter : container_->splitterAt(origin.path);
+    return container_->containsSplitter(splitter) ? DockAreaPlacement{splitter, origin.index, origin.sizes}
+                                                   : DockAreaPlacement{};
+}
+
 void DockManager::setDockWidgetFloating(DockWidget* dock, bool on) {
-    if (!dock) return;
-    // 中央工作区钉在中间：不许浮出（PipeUI 在 floatDockArea 里挡的是同一条）
-    if (on && isCentralArea(dock->area())) return;
-    if (on) {
-        if (viewMode(dock) == ViewMode::Floating) return;
-        if (viewMode(dock) == ViewMode::AutoHidden) setDockWidgetAutoHidden(dock, false);
-
-        // 记下参照区域在原分割器里的位置：多页签场景下 solo 是新建的、根本没入树，
-        // 直接 detach 只能拿到 index=-1，停回时会被夹到最前。先把它临时插到参照区域后面再摘。
-        DockArea* refArea = dock->area();
-        auto* refParent = refArea ? dynamic_cast<Splitter*>(refArea->parent()) : nullptr;
-        const int refIndex = refParent ? refParent->indexOf(refArea) : -1;
-
-        DockArea* solo = takeAreaFor(dock);
-        if (!solo) return;
-        if (refParent && solo != refArea) {
-            refParent->insertWidget(std::clamp(refIndex + 1, 0, refParent->count()), solo);
-            solo->setVisible(true);
-        }
-        DockAreaPlacement placement = container_->detachArea(solo);
-        placements_[dock] = placement;
-        // 记下"它原来在哪一格"：路径以父分割器为锚，重启后还能找回同一格
-        FloatOrigin origin;
-        if (refParent) {
-            origin.path = container_->nodePath(refParent);
-            const int at = refParent->indexOf(solo);
-            origin.index = at >= 0 ? at : (refIndex >= 0 ? refIndex + 1 : -1);
-            origin.sizes = refParent->sizes();
-        }
-        floatOrigin_[solo] = origin;
-
-        const Point cursor = window() ? window()->mapFromGlobal(Point(0, 0)) : Point(0, 0);
-        (void)cursor;
-        // 浮窗落在松手的地方（拖出窗外的场景）；用菜单/按钮浮出时还是老样子，
-        // 落在主窗口左上再偏一点，避免完全盖住原位置。
-        Point floatPos(120, 80);
-        if (hasFloatDropPos_) {
-            // 拖拽脱出：位置已经算成"光标 - 抓取点"，即窗口左上角，不再偏移
-            floatPos = floatDropExact_ ? floatDropPos_
-                                       : Point(floatDropPos_.x - dp(60), floatDropPos_.y - dp(16));
-            hasFloatDropPos_ = false;
-            floatDropExact_ = false;
-        } else if (Window* host = window()) {
-            const Rect hr = host->geometry();
-            floatPos = Point(hr.x + dp(120), hr.y + dp(80));
-        }
-        floatArea(solo, floatPos);
-        modes_[dock] = ViewMode::Floating;
-        layoutBars();
-        update();
+    if (!dock || !dock->area()) return;
+    if (!on) {
+        if (isFloating(dock)) dockAreaBack(dock->area());
         return;
     }
+    if (isFloating(dock) || isCentralArea(dock->area()) || !dock->hasFeature(DockFeature::Floatable)) return;
+    if (isAutoHidden(dock)) restoreAutoHideDockArea(dock->area());
 
-    // 停回来
-    DockArea* area = dock->area();
-    if (!area) return;
-    if (auto it = floatWindows_.find(area); it != floatWindows_.end()) {
-        Window* w = it->second;
-        floatWindows_.erase(it);
-        area->setParent(container_);
-        if (w) {
-            w->hide();
-            scheduleDelete(w);
-        }
+    DockArea* source = dock->area();
+    auto* splitter = dynamic_cast<Splitter*>(source->parent());
+    DockArea* solo = takeAreaFor(dock);
+    if (solo != source && container_->containsSplitter(splitter)) {
+        splitter->insertWidget(splitter->indexOf(source) + 1, solo);
     }
-    DockAreaPlacement placement;
-    if (auto it = placements_.find(dock); it != placements_.end()) placement = it->second;
-    container_->reattachArea(area, placement);
-    placements_.erase(dock);
-    modes_[dock] = ViewMode::Docked;
-    dock->setVisible(true);
+    floatDockArea(solo);
+}
+
+void DockManager::floatDockArea(DockArea* area) {
+    if (!canFloatArea(area)) return;
+    if (auto shown = floatWindows_.find(area); shown != floatWindows_.end()) {
+        shown->second->raiseToFront();
+        return;
+    }
+    if (isDockAreaAutoHidden(area)) restoreAutoHideDockArea(area);
+    if (!hasPendingFloatSize_) {
+        pendingFloatSize_ = floatingSize(area, area->count() > 1);
+        hasPendingFloatSize_ = true;
+    }
+    Point pos = area->mapToGlobal(Point(0, 0));
+    if (hasFloatDropPos_) {
+        pos = floatDropPos_;
+        hasFloatDropPos_ = false;
+    }
+    floatOrigin_[area] = detachWithOrigin(area);
+    for (DockWidget* dock : area->docks()) modes_[dock] = ViewMode::Floating;
+    floatArea(area, pos, area->count() > 1 || dragWholeArea_);
     layoutBars();
-    update();
+}
+
+void DockManager::releaseFloatWindow(DockArea* area) {
+    auto it = floatWindows_.find(area);
+    if (it == floatWindows_.end()) return;
+    Window* floating = it->second;
+    floatWindows_.erase(it);
+    static_cast<DockFloatWindow*>(floating)->unbindArea();
+    area->setParent(nullptr);
+    area->setWindowContent(false);
+    floating->hide();
+    scheduleDelete(floating);
+}
+
+void DockManager::dockAreaBack(DockArea* area) {
+    if (!area || !floatWindows_.contains(area)) return;
+    releaseFloatWindow(area);
+    const auto origin = floatOrigin_.extract(area);
+    container_->reattachArea(area, origin.empty() ? DockAreaPlacement{} : resolveOrigin(origin.mapped()));
+    for (DockWidget* dock : area->docks()) modes_[dock] = ViewMode::Docked;
+    area->setCurrentIndex(area->currentIndex());
+    layoutBars();
+}
+
+void DockManager::redockDockArea(DockArea* area) {
+    if (!area || !floatWindows_.contains(area) || area->count() == 0) return;
+    if (static_cast<DockFloatWindow*>(floatWindows_.at(area))->grouped()) {
+        dockAreaBack(area);
+        return;
+    }
+    DockWidget* dock = area->currentDock();
+    releaseFloatWindow(area);
+    floatOrigin_.erase(area);
+    area->takeDockWidgets();
+    scheduleDelete(area);
+    restoreDockWidget(dock);
+}
+
+void DockManager::closeFloatingArea(DockArea* area) {
+    if (!area || !floatWindows_.contains(area)) return;
+    const auto docks = area->docks();
+    for (DockWidget* dock : docks) {
+        if (dock->hasFeature(DockFeature::Closable)) dock->close();
+    }
+}
+
+void DockManager::installWindowHooks() {
+    Window* host = window();
+    if (!host || host == closeHookHost_) return;
+    closeHookHost_ = host;
+    const std::weak_ptr<int> lifetime = lifetime_;
+    host->aboutToClose.connect([this, lifetime, host] {
+        if (lifetime.expired() || closeHookHost_ != host) return;
+        cancelDockDrag();
+        closeAutoHideFlyout();
+        for (const auto& entry : floatWindows_) entry.second->hide();
+    });
+    host->addKeyListener([this, lifetime, host](int key, int modifiers) {
+        if (lifetime.expired() || closeHookHost_ != host || host->hasModalOverlay()) return false;
+        KeyEvent event(key, modifiers, {});
+        return keyPressEvent(event);
+    });
+}
+
+Size DockManager::floatingSize(const DockArea* area, bool whole) const {
+    const int caption = dp(34);
+    const int inset = dp(7);
+    if (whole) {
+        const int width = std::clamp(area->width(), dp(320), dp(900));
+        const int height = std::clamp(area->height() + caption, dp(200), dp(720));
+        return Size(width + 2 * inset, height + inset);
+    }
+    const Size content = area->currentDock()->sizeHint();
+    return Size(std::clamp(content.w + dp(2), dp(280), dp(760)) + 2 * inset,
+                std::clamp(content.h + caption, dp(200), dp(680)) + inset);
+}
+
+void DockManager::floatArea(DockArea* area, const Point& position, bool grouped) {
+    installWindowHooks();
+    auto* floating = new DockFloatWindow(this, area, grouped);
+    floating->addKeyListener([this, floating](int key, int modifiers) {
+        if (floating->hasModalOverlay()) return false;
+        KeyEvent event(key, modifiers, {});
+        return keyPressEvent(event);
+    });
+    auto updateTitle = [floating, area] {
+        if (DockWidget* active = area->currentDock()) {
+            std::string title = active->title();
+            if (area->count() > 1) title += " 等 " + std::to_string(area->count()) + " 个面板";
+            floating->setTitle(title);
+            floating->update();
+        }
+    };
+    updateTitle();
+    floating->setTitleConnection(area->currentChanged.connect(updateTitle));
+    area->setParent(floating);
+    area->setWindowContent(true);
+    const Size extent = hasPendingFloatSize_ ? pendingFloatSize_ : floatingSize(area, area->count() > 1);
+    hasPendingFloatSize_ = false;
+    const Rect frame(position.x, position.y, extent.w, extent.h);
+    floating->setGeometry(frame);
+    floating->resizeEvent(Size(0, 0));
+    area->setVisible(true);
+    area->setCurrentIndex(area->currentIndex());
+    floatWindows_[area] = floating;
+    if (dragging_ && !dragWindow_) floating->setNoActivate(true);
+    floating->show();
+    floating->setGeometry(frame);
+#ifdef _WIN32
+    if (auto handle = static_cast<HWND>(floating->nativeHandle())) {
+        if (Window* host = window()) SetWindowLongPtrW(handle, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(host->nativeHandle()));
+        SetWindowPos(handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+#endif
+}
+
+void DockManager::floatGroup(const std::vector<DockWidget*>& group, const Rect& frame, int active, bool grouped) {
+    if (group.empty()) return;
+    DockArea* area = container_->makeArea(nullptr);
+    for (DockWidget* dock : group) {
+        area->addDockWidget(dock);
+        modes_[dock] = ViewMode::Floating;
+        dock->closed_ = false;
+    }
+    area->setCurrentIndex(active);
+    pendingFloatSize_ = Size(frame.w, frame.h);
+    hasPendingFloatSize_ = true;
+    floatArea(area, Point(frame.x, frame.y), grouped);
+}
+
+DockAutoHideBar* DockManager::barForSide(DockSide side) const {
+    for (DockAutoHideBar* bar : bars_) if (bar->side() == side) return bar;
+    return nullptr;
+}
+
+DockSide DockManager::nearestSide(DockArea* area) const {
+    if (!area || !container_->containsSplitter(dynamic_cast<Splitter*>(area->parent()))) return DockSide::Right;
+    const Rect box = area->rectInContainer();
+    const Rect host = container_->rect();
+    const int distances[] = {box.x - host.x, host.w - box.x - box.w, box.y - host.y, host.h - box.y - box.h};
+    const DockSide sides[] = {DockSide::Left, DockSide::Right, DockSide::Top, DockSide::Bottom};
+    return sides[std::min_element(std::begin(distances), std::end(distances)) - distances];
+}
+
+bool DockManager::isDockAreaAutoHidden(const DockArea* area) const {
+    return std::ranges::any_of(hiddenGroups_, [area](const HiddenGroup& group) { return group.area == area; });
 }
 
 void DockManager::setDockWidgetAutoHidden(DockWidget* dock, bool on) {
@@ -400,210 +799,158 @@ void DockManager::setDockWidgetAutoHidden(DockWidget* dock, bool on) {
 }
 
 void DockManager::setDockWidgetAutoHidden(DockWidget* dock, bool on, DockSide side) {
-    if (!dock) return;
-    if (on) {
-        // 中央工作区不收（PipeUI：toggleAutoHideDockArea 里挡的就是这一条）
-        if (isCentralArea(dock->area())) return;
-        if (viewMode(dock) == ViewMode::AutoHidden) return;
-        if (viewMode(dock) == ViewMode::Floating) setDockWidgetFloating(dock, false);
-
-        // 恢复布局时面板还没进树：先给它造一块壳，收进侧栏之后再谈收回原位
-        DockArea* area = dock->area();
-        if (!area) {
-            area = container_->makeArea(dock);
-            if (!area) return;
-        } else if (area->count() > 1) {
-            // 同组还有别的面板：只收走这一块，剩下的留在原区域里
-            if (DockArea* solo = takeAreaFor(dock)) area = solo;
-        }
-
-        if (side == DockSide::None) {
-            // 按区域在容器里的位置判断收进哪条边
-            const Rect ar = area->rectInContainer();
-            const Rect cr = container_->rect();
-            side = DockSide::Right;
-            const int dl = ar.x - cr.x;
-            const int dr = cr.x + cr.w - (ar.x + ar.w);
-            const int dt = ar.y - cr.y;
-            const int db = cr.y + cr.h - (ar.y + ar.h);
-            const int m = std::min(std::min(dl, dr), std::min(dt, db));
-            if (m == dl) side = DockSide::Left;
-            else if (m == dr) side = DockSide::Right;
-            else if (m == dt) side = DockSide::Top;
-            else side = DockSide::Bottom;
-        }
-
-        // 原位先记下来：收回时按它插回（区域这块由容器负责）
-        if (area->parent() == container_) placements_[dock] = container_->detachArea(area);
-        else area->setParent(nullptr);
-        area->setVisible(false);
-
-        dock->setVisible(false);
-        // 区域只剩这一块时直接回收（侧栏里不需要空壳）
-        if (area->count() <= 1) {
-            area->takeDockWidgets();
-            scheduleDelete(area);
-        }
-
-        DockAutoHideBar* bar = nullptr;
-        for (DockAutoHideBar* b : bars_) {
-            if (b->side() == side) bar = b;
-        }
-        if (bar) bar->addDock(dock);
-        modes_[dock] = ViewMode::AutoHidden;
-        homeSide_[dock] = side;
-        hiddenOrder_[dock] = std::to_string(hiddenOrder_.size());
-        layoutBars();
-        update();
+    if (!dock || dock->owner_ != this || (side != DockSide::None && !barForSide(side))) return;
+    if (!on) {
+        if (isAutoHidden(dock)) restoreAutoHideDockArea(dock->area());
         return;
     }
+    if (isAutoHidden(dock) || isCentralArea(dock->area()) || !dock->hasFeature(DockFeature::AutoHideable)) return;
+    if (isFloating(dock)) dockAreaBack(dock->area());
 
-    // 取消自动隐藏：停回容器（优先用记下的原位）
-    for (DockAutoHideBar* b : bars_) b->removeDock(dock);
-    if (flyout_ && flyout_->dock() == dock) closeAutoHideFlyout();
-    modes_[dock] = ViewMode::Docked;
-    dock->setVisible(true);
-    DockAreaPlacement placement;
-    if (auto it = placements_.find(dock); it != placements_.end()) placement = it->second;
-    if (placement.valid() && placement.splitter) {
-        DockArea* area = container_->makeArea(dock);
-        container_->reattachArea(area, placement);
-    } else if (auto it = homeSide_.find(dock); it != homeSide_.end() && it->second != DockSide::None) {
-        // 没有原位（恢复布局后常见）：回到它原来在的那条边，比一律塞到右边更接近用户记忆
-        container_->addDockWidget(it->second, dock, nullptr);
-    } else {
-        container_->addDockWidget(DockSide::Right, dock, nullptr);
+    DockArea* source = dock->area();
+    if (side == DockSide::None) side = nearestSide(source);
+    if (!dockSideAllowed(side, dock->allowedSides())) return;
+    auto* splitter = source ? dynamic_cast<Splitter*>(source->parent()) : nullptr;
+    DockArea* area = source ? takeAreaFor(dock) : container_->makeArea(dock);
+    if (source && area != source && container_->containsSplitter(splitter)) {
+        splitter->insertWidget(splitter->indexOf(source) + 1, area);
     }
-    placements_.erase(dock);
+    setDockAreaAutoHide(area, side);
+}
+
+void DockManager::setDockAreaAutoHide(DockArea* area, DockSide side) {
+    if (!canAutoHideArea(area) || isDockAreaAutoHidden(area)) return;
+    if (side == DockSide::None) side = nearestSide(area);
+    if (!barForSide(side) || !std::ranges::all_of(area->docks(), [side](const DockWidget* dock) {
+            return dockSideAllowed(side, dock->allowedSides());
+        })) return;
+    FloatOrigin origin;
+    if (floatWindows_.contains(area)) {
+        releaseFloatWindow(area);
+        auto previous = floatOrigin_.extract(area);
+        if (!previous.empty()) origin = std::move(previous.mapped());
+    } else {
+        origin = detachWithOrigin(area);
+    }
+    area->setParent(this);
+    area->setVisible(false);
+    for (DockWidget* dock : area->docks()) {
+        modes_[dock] = ViewMode::AutoHidden;
+        dock->setVisible(false);
+        dock->closed_ = false;
+    }
+    hiddenGroups_.push_back({area, side, 300, std::move(origin)});
+    refreshAutoHideBars();
+}
+
+void DockManager::restoreAutoHideDockArea(DockArea* area) {
+    const auto it = std::ranges::find_if(hiddenGroups_, [area](const HiddenGroup& group) { return group.area == area; });
+    if (it == hiddenGroups_.end()) return;
+    if (expandedArea_ == area) closeAutoHideFlyout();
+    const auto origin = std::move(it->origin);
+    hiddenGroups_.erase(it);
+    container_->reattachArea(area, resolveOrigin(origin));
+    for (DockWidget* dock : area->docks()) modes_[dock] = ViewMode::Docked;
+    area->setCurrentIndex(area->currentIndex());
+    refreshAutoHideBars();
+}
+
+void DockManager::refreshAutoHideBars() {
+    for (DockAutoHideBar* bar : bars_) {
+        std::vector<DockArea*> areas;
+        for (const HiddenGroup& group : hiddenGroups_) if (group.side == bar->side()) areas.push_back(group.area);
+        bar->setAreas(std::move(areas), tabMode_, labelMode_, tabOrientation_);
+    }
     layoutBars();
     update();
 }
-void DockManager::floatArea(DockArea* area, const Point& globalTopLeft) {
-    if (!area) return;
-    auto* w = new DockFloatWindow();
-    w->setTitle(area->currentDock() ? area->currentDock()->title() : std::string("浮动面板"));
-    area->setParent(w);
-    const Size hint = area->sizeHint();
-    int ww = std::max(dp(320), hint.w);
-    int wh = std::max(dp(240), hint.h);
-    if (hasPendingFloatSize_) {
-        // 拖拽起手：尺寸沿用面板当前大小，避免"先跳一下再跟手"
-        ww = std::max(dp(180), pendingFloatSize_.w);
-        wh = std::max(dp(120), pendingFloatSize_.h);
-        hasPendingFloatSize_ = false;
-    }
-    w->setGeometry(Rect(globalTopLeft.x, globalTopLeft.y, ww, wh));
-    area->setGeometry(Rect(0, 0, ww, wh));
-    // detachArea 为了防"幽灵绘制"把区域藏了；换宿主后必须重新露出来，否则浮窗里只有背景
-    area->setVisible(true);
-    // 用户按 Alt+F4 / 系统关闭：先把自己的区域停回主容器，再让窗口走销毁流程。
-    // 这条路代替了原来"每帧 animate 里轮询 isShown()"的做法（轮询仍在，只当兜底）。
-    w->aboutToClose.connect([this, area]() { dockAreaBack(area); });
-    w->show();
-    floatWindows_[area] = w;
+
+void DockManager::setAutoHideLabelMode(DockAutoHideLabelMode mode) {
+    labelMode_ = mode;
+    refreshAutoHideBars();
 }
 
-void DockManager::dockAreaBack(DockArea* area) {
-    if (!area) return;
-    area->setParent(container_);
-    // 停回原位：优先用浮出时抓的 placement（同一会话内指针还有效），
-    // 其次用树路径（快照恢复出来的浮窗走这条），最后才退到"并到根分割器末尾"。
-    DockAreaPlacement placement;
-    for (DockWidget* d : area->docks()) {
-        auto it = placements_.find(d);
-        if (it != placements_.end() && it->second.valid()) {
-            placement = it->second;
-            placements_.erase(it);
-            break;
-        }
-    }
-    if (!placement.valid()) {
-        auto fit = floatOrigin_.find(area);
-        if (fit != floatOrigin_.end() && container_) {
-            Splitter* sp = container_->splitterAt(fit->second.path);
-            if (sp) {
-                placement.splitter = sp;
-                placement.index = fit->second.index;
-                placement.sizes = fit->second.sizes;
-            }
-        }
-    }
-    floatOrigin_.erase(area);
-    container_->reattachArea(area, placement);
-    for (auto it = floatWindows_.begin(); it != floatWindows_.end();) {
-        if (it->first == area) it = floatWindows_.erase(it);
-        else ++it;
-    }
+void DockManager::setAutoHideTabOrientation(DockAutoHideTabOrientation orientation) {
+    tabOrientation_ = orientation;
+    refreshAutoHideBars();
 }
 
-// 按"一组页签"整体浮出（恢复快照用；单面板也走它）。
-// 与 setDockWidgetFloating 的差别只有一个：一组面板落在同一个浮窗里，
-// 而且坐标/当前页直接按快照给，不再用"主窗左上再偏 120,80"那套默认值。
-void DockManager::floatGroup(const std::vector<DockWidget*>& group, const Rect& globalRect, int active) {
-    if (!container_ || group.empty()) return;
-
-    DockArea* area = container_->makeArea(group.front());
-    if (!area) return;
-    for (size_t i = 1; i < group.size(); ++i) {
-        if (group[i]) area->addDockWidget(group[i]);
-    }
-    area->setCurrentIndex(active);
-
-    for (DockWidget* d : group) {
-        if (!d) continue;
-        modes_[d] = ViewMode::Floating;
-        d->setVisible(true);
-    }
-
-    floatArea(area, Point(globalRect.x, globalRect.y));
-    if (Window* win = floatWindows_[area]) {
-        win->setGeometry(globalRect);
-        area->setGeometry(Rect(0, 0, globalRect.w, globalRect.h));
-    }
-    // 快照里带回来的原位（restoreState 已写进 placements_）：转成树路径存一份，
-    // 这样"恢复快照 → 关掉浮窗"也能停回原来那一格，而不是掉到根末尾。
-    auto pit = placements_.find(group.front());
-    if (pit != placements_.end() && pit->second.valid()) {
-        FloatOrigin o;
-        o.path = container_->nodePath(pit->second.splitter);
-        o.index = pit->second.index;
-        o.sizes = pit->second.sizes;
-        floatOrigin_[area] = o;
-    }
+void DockManager::setAutoHideTabMode(DockAutoHideTabMode mode) {
+    closeAutoHideFlyout();
+    tabMode_ = mode;
+    refreshAutoHideBars();
 }
 
-// ---------------------------------------------------------------- 自动隐藏弹出
+void DockManager::setAutoHideFlyoutResizable(bool enabled) {
+    flyoutResizable_ = enabled;
+    if (flyout_) flyout_->setResizable(enabled);
+}
 
 void DockManager::openAutoHideFlyout(DockWidget* dock) {
-    if (!dock) return;
+    if (!dock || !isAutoHidden(dock)) return;
+    DockArea* area = dock->area();
+    if (flyout_ && expandedArea_ == area && flyout_->dock() == dock) return;
     closeAutoHideFlyout();
+    const auto it = std::ranges::find_if(hiddenGroups_, [area](const HiddenGroup& group) { return group.area == area; });
+    if (it == hiddenGroups_.end() || !window()) return;
 
-    DockSide side = DockSide::Left;
-    for (DockAutoHideBar* b : bars_) {
-        if (b->hasDock(dock)) side = b->side();
-    }
-    auto* fly = new DockFlyout(this, side, dock);
-    DockAutoHideBar* bar = nullptr;
-    for (DockAutoHideBar* b : bars_) {
-        if (b->side() == side) bar = b;
-    }
-    const Rect barRect = bar ? bar->geometry() : Rect(0, 0, dp(kBarExtent), height());
-    fly->open(rect(), barRect);
-    if (Window* w = window()) {
-        w->addOverlay(fly, Window::OverlayPolicy::DismissOnOutsideClick);
-    }
+    area->setCurrentIndex(area->indexOf(dock));
+    installWindowHooks();
+    auto* fly = new DockFlyout(this, it->side, area, tabMode_ == DockAutoHideTabMode::DockTabs);
+    fly->setResizable(flyoutResizable_);
     flyout_ = fly;
-    dock->setVisible(true);
+    expandedArea_ = area;
+    window()->addOverlay(fly, Window::OverlayPolicy::Sticky);
+    positionFlyout();
+    autoHideTimer_.startRepeating(140, [this] { checkAutoHideCollapse(); });
+}
+
+void DockManager::positionFlyout() {
+    if (!flyout_) return;
+    for (const HiddenGroup& group : hiddenGroups_) {
+        if (group.area != expandedArea_) continue;
+        const Point screen = container_->mapToGlobal(Point(0, 0));
+        const Point local = window()->mapFromGlobal(screen);
+        flyout_->position(Rect(local.x, local.y, container_->width(), container_->height()), group.extent);
+        break;
+    }
+}
+
+void DockManager::resizeAutoHideFlyout(int extent) {
+    for (HiddenGroup& group : hiddenGroups_) {
+        if (group.area != expandedArea_) continue;
+        const bool vertical = group.side == DockSide::Left || group.side == DockSide::Right;
+        const int available = vertical ? container_->width() : container_->height();
+        group.extent = std::clamp(static_cast<int>(std::lround(extent / scaleFactor())), 60,
+                                  std::max(60, static_cast<int>(available / scaleFactor()) - 40));
+        positionFlyout();
+        break;
+    }
+}
+
+void DockManager::checkAutoHideCollapse() {
+    if (!flyout_ || flyout_->isResizing()) return;
+    int x = 0;
+    int y = 0;
+    detail::platformCursorPos(&x, &y);
+    const Point screen(x, y);
+    DockAutoHideBar* bar = barForSide(flyout_->side());
+    if (!flyout_->rect().contains(flyout_->mapFromGlobal(screen)) &&
+        !bar->rect().contains(bar->mapFromGlobal(screen))) closeAutoHideFlyout();
 }
 
 void DockManager::closeAutoHideFlyout() {
     if (!flyout_) return;
+    autoHideTimer_.stop();
     DockFlyout* fly = flyout_;
+    DockArea* area = expandedArea_;
     flyout_ = nullptr;
-    fly->close();
-    if (DockWidget* d = fly->dock()) {
-        if (viewMode(d) == ViewMode::AutoHidden) d->setVisible(false);
-    }
+    expandedArea_ = nullptr;
+    fly->detachArea();
+    area->setParent(this);
+    area->setVisible(false);
+    for (DockWidget* dock : area->docks()) dock->setVisible(false);
+    if (auto* host = fly->window()) host->closeOverlay(fly);
 }
 
 // ---------------------------------------------------------------- 布局
@@ -630,10 +977,10 @@ void DockManager::layoutBars() {
             break;
         }
     }
-    if (anyLeft) left = dp(kBarExtent);
-    if (anyRight) right = dp(kBarExtent);
-    if (anyTop) top = dp(kBarExtent);
-    if (anyBottom) bottom = dp(kBarExtent);
+    if (anyLeft) left = barForSide(DockSide::Left)->extent();
+    if (anyRight) right = barForSide(DockSide::Right)->extent();
+    if (anyTop) top = barForSide(DockSide::Top)->extent();
+    if (anyBottom) bottom = barForSide(DockSide::Bottom)->extent();
 
     if (container_) {
         container_->setGeometry(Rect(r.x + left, r.y + top, std::max(0, r.w - left - right),
@@ -665,11 +1012,13 @@ void DockManager::paint(Canvas& c) { c.fillRect(rect(), theme().windowBackground
 
 void DockManager::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
+    installWindowHooks();
     layoutBars();
+    positionFlyout();
 }
 
 void DockManager::scheduleDelete(Widget* w) {
-    if (!w) return;
+    if (!w || std::ranges::find(pendingDelete_, w) != pendingDelete_.end()) return;
     pendingDelete_.push_back(w);
     setAnimated(true);
 }
@@ -677,26 +1026,6 @@ void DockManager::scheduleDelete(Widget* w) {
 bool DockManager::animate(double dtMs) {
     (void)dtMs;
     bool busy = false;
-
-    // 浮窗被用户关掉（Alt+F4 / 系统菜单）：把区域停回容器，别让面板跟着窗口一起消失
-    for (auto it = floatWindows_.begin(); it != floatWindows_.end();) {
-        Window* w = it->second;
-        DockArea* area = it->first;
-        if (!w || !w->isShown()) {
-            it = floatWindows_.erase(it);
-            if (area) {
-                area->setParent(container_);
-                container_->reattachArea(area, DockAreaPlacement{});
-                for (DockWidget* d : area->docks()) {
-                    if (d) modes_[d] = ViewMode::Docked;
-                }
-            }
-            if (w) pendingDelete_.push_back(w);
-            busy = true;
-            continue;
-        }
-        ++it;
-    }
 
     if (!pendingDelete_.empty()) {
         std::vector<Widget*> doomed;
@@ -712,83 +1041,49 @@ bool DockManager::animate(double dtMs) {
 // ---------------------------------------------------------------- 拖拽
 
 bool DockManager::beginDockDrag(DockWidget* dock, const Point& globalPos) {
-    if (!dock || !container_) return false;
-    if (!dock->hasFeature(DockFeature::Movable)) return false;
-    // 工作区那一组里的任何页签都不许拖走（PipeUI startDockDrag 的同一条守卫）
-    if (isCentralArea(dock->area())) return false;
-    // 已经在独立浮窗里的面板不参与"停靠拖拽"：那趟拖拽只会画落点框、窗口原地不动，
-    // 用户会以为拖不动。它该被当成窗口移动 —— 由标题带交给系统去搬
-    // （PipeUI startDockDrag 里 `if (_floating.contains(dock)) return false;` 那条）。
-    DockArea* area = dock->area();
-    if (!area) return false;
-    Window* host = window();
-    if (!host) return false;
-    if (area->window() && area->window() != container_->window()) return false;
-
+    if (!dock || !dock->area() || !window() || !dock->hasFeature(DockFeature::Movable) ||
+        isCentralArea(dock->area()) || isFloating(dock) || isAutoHidden(dock)) return false;
     cancelDockDrag();
-
     dragging_ = dock;
-    dragSourceArea_ = area;
-    dragOriginArea_ = area;
-    dragOriginIndex_ = area->indexOf(dock);
-    dragStartGlobal_ = globalPos;
-    dragHost_ = host;
-    // 起手**不脱窗**：PipeUI 的 updateDockDrag 先看"指针还在不在源页签带上"，
-    // 在带上只做页签重排提示，离开才 detachToFloatingWindow。
-    dragWindow_ = nullptr;
-    dragArea_ = nullptr;
-    dragOwnsWindow_ = false;
-    dragWindowHidden_ = false;
-    dragPollTicks_ = 0;
-    dragAnchor_ = Point(dp(80), dp(24));   // PipeUI 的 _dragWindowAnchor 初值 (80,24)
-
-    // 落点预览挂主窗，跟着指针显隐
-    preview_ = new DockDropPreview(this, DockDropTarget{}, nullptr, false, dock->allowedSides());
-    const Point c0 = host->mapFromGlobal(container_->mapToGlobal(Point(0, 0)));
-    preview_->setGeometry(Rect(c0.x, c0.y, container_->width(), container_->height()));
-    host->addOverlay(preview_, Window::OverlayPolicy::InputTransparent);
-    preview_->setVisible(false);
-
-    updateDockDrag(globalPos);
+    dragSourceArea_ = dock->area();
+    dragOriginArea_ = dragSourceArea_;
+    dragOriginIndex_ = dragSourceArea_->indexOf(dock);
+    dragOriginActive_ = dragSourceArea_->currentIndex();
+    dragHost_ = window();
+    dragAnchor_ = Point(dp(80), dp(24));
+    preview_ = std::make_unique<DockDropPreview>();
+    refreshDragTarget(globalPos);
     return true;
 }
 
-// 已经在独立浮窗里的面板：拖页签带 = 拖着整扇浮窗走（PipeUI 的「拖标题带」）。
-// 走的是同一套拖拽状态，只把 dragWindow_ 指到那扇现成的窗、dragAnchor_ 按按下点算，
-// 于是 update/refresh/end 三支全部复用；松手压在主容器上就停回去（PipeUI commitFloatingDrop）。
+bool DockManager::beginAreaDrag(DockArea* area, const Point& globalPos) {
+    if (!canFloatArea(area) || !std::ranges::all_of(area->docks(), [](const DockWidget* dock) {
+            return dock->hasFeature(DockFeature::Movable);
+        }) || !beginDockDrag(area->currentDock(), globalPos)) return false;
+    dragWholeArea_ = true;
+    const Point origin = area->mapToGlobal(Point(0, 0));
+    dragAnchor_ = Point(globalPos.x - origin.x, globalPos.y - origin.y);
+    detachDragWindow(globalPos);
+    refreshDragTarget(globalPos);
+    return isDragging();
+}
+
 bool DockManager::beginFloatingWindowMove(DockWidget* dock, const Point& globalPos) {
-    if (!dock || !container_) return false;
-    DockArea* area = dock->area();
-    if (!area) return false;
-    auto it = floatWindows_.find(area);
-    if (it == floatWindows_.end() || !it->second) return false;
-    Window* host = window();
-    if (!host) return false;
+    if (!dock || !window() || !floatWindows_.contains(dock->area())) return false;
     cancelDockDrag();
-
     dragging_ = dock;
-    dragSourceArea_ = nullptr;      // 源区域不参与"页签重排"，它整块都在跟着走
-    dragOriginArea_ = nullptr;
-    dragOriginIndex_ = -1;
-    dragStartGlobal_ = globalPos;
-    dragHost_ = host;
-    dragWindow_ = it->second;
-    dragArea_ = area;
-    dragOwnsWindow_ = false;
+    dragArea_ = dock->area();
+    dragHost_ = dragArea_->window();
+    dragWindow_ = floatWindows_.at(dragArea_);
+    dragWholeArea_ = static_cast<DockFloatWindow*>(dragWindow_)->grouped();
     dragFromFloat_ = true;
-    dragWindowHidden_ = false;
-    dragPollTicks_ = 0;
-    // 光标在窗口里的位置原样当抓取点：按下那一刻窗口不动，不会窜
-    const Rect g = dragWindow_->geometry();
-    dragAnchor_ = Point(std::max(dp(8), globalPos.x - g.x), std::max(dp(8), globalPos.y - g.y));
-
-    preview_ = new DockDropPreview(this, DockDropTarget{}, nullptr, false, dock->allowedSides());
-    const Point c0 = host->mapFromGlobal(container_->mapToGlobal(Point(0, 0)));
-    preview_->setGeometry(Rect(c0.x, c0.y, container_->width(), container_->height()));
-    host->addOverlay(preview_, Window::OverlayPolicy::InputTransparent);
-    preview_->setVisible(false);
-
-    // 浮窗本身压在指针底下，鼠标消息不会回到这里：跟手与松手都靠轮询
+    dragWindowOriginal_ = normalFrame(*dragWindow_);
+    dragWindowMaximized_ = dragWindow_->isMaximized();
+    const Rect before = dragWindow_->frameGeometry();
+    if (dragWindowMaximized_) dragWindow_->toggleMaximize();
+    const Rect frame = dragWindow_->frameGeometry();
+    dragAnchor_ = Point(std::clamp(globalPos.x - before.x, 0, frame.w), std::max(0, globalPos.y - before.y));
+    preview_ = std::make_unique<DockDropPreview>();
     startDragPolling();
     updateDockDrag(globalPos);
     return true;
@@ -815,7 +1110,7 @@ void DockManager::updateDockDrag(const Point& globalPos) {
 
     // ① 已经脱出成真窗口：整扇窗跟着光标走（抓取点压在标题带上，和 PipeUI moveDragWindowTo 一致）
     if (dragWindow_) {
-        const Rect g = dragWindow_->geometry();
+        const Rect g = dragWindow_->frameGeometry();
         const Point target(globalPos.x - dragAnchor_.x, globalPos.y - dragAnchor_.y);
         if (g.x != target.x || g.y != target.y) {
             dragWindow_->setGeometry(Rect(target.x, target.y, g.w, g.h));
@@ -831,7 +1126,7 @@ void DockManager::updateDockDrag(const Point& globalPos) {
     }
 
     // ③ 离开页签带 = 立刻脱成真浮窗，再算落点
-    detachDragWindow(globalPos);
+    if (dragWholeArea_ || dragging_->hasFeature(DockFeature::Floatable)) detachDragWindow(globalPos);
     refreshDragTarget(globalPos);
 }
 
@@ -842,7 +1137,7 @@ void DockManager::detachDragWindow(const Point& globalPos) {
     DockArea* area = dragging_->area();
     if (!area) return;
 
-    const Size keep(std::max(dp(220), area->width()), std::max(dp(160), area->height()));
+    const Size keep = floatingSize(area, dragWholeArea_);
     // 抓取点必须落在标题带上：从页签正中间抓起来时 x 可能超出窗宽，夹一夹
     // （PipeUI detachToFloatingWindow 里同一段 clamp）
     dragAnchor_.x = std::clamp(dragAnchor_.x, dp(16), std::max(dp(16), keep.w - dp(48)));
@@ -850,10 +1145,10 @@ void DockManager::detachDragWindow(const Point& globalPos) {
 
     floatDropPos_ = Point(globalPos.x - dragAnchor_.x, globalPos.y - dragAnchor_.y);
     hasFloatDropPos_ = true;
-    floatDropExact_ = true;
     pendingFloatSize_ = keep;
     hasPendingFloatSize_ = true;
-    setDockWidgetFloating(dragging_, true);
+    if (dragWholeArea_) floatDockArea(area);
+    else setDockWidgetFloating(dragging_, true);
 
     auto it = floatWindows_.find(dragging_->area());
     if (it == floatWindows_.end() || !it->second) {
@@ -864,7 +1159,6 @@ void DockManager::detachDragWindow(const Point& globalPos) {
     dragArea_ = dragging_->area();
     dragWindow_ = it->second;
     dragOwnsWindow_ = true;
-    dragWindowHidden_ = false;
     // 拖拽期间不抢激活：点它不激活，鼠标捕获还留在主窗；松手留在原处时再摘掉
     dragWindow_->setNoActivate(true);
     dragWindow_->setGeometry(Rect(globalPos.x - dragAnchor_.x, globalPos.y - dragAnchor_.y,
@@ -890,6 +1184,12 @@ void DockManager::pollDragCursor() {
         return;
     }
     ++dragPollTicks_;
+#ifdef _WIN32
+    if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
+        cancelDockDrag();
+        return;
+    }
+#endif
     int x = 0;
     int y = 0;
     detail::platformCursorPos(&x, &y);
@@ -904,402 +1204,487 @@ void DockManager::pollDragCursor() {
 }
 
 void DockManager::refreshDragTarget(const Point& globalPos) {
-    Window* w = dragHost_ ? dragHost_ : window();
-    if (!w) return;
+    if (!dragging_ || !preview_) return;
+    target_ = {};
+    hoverArea_ = nullptr;
+    dragAutoHideSide_ = DockSide::None;
+    dragAutoHideTarget_ = nullptr;
+    dragAutoHideIndex_ = -1;
+    DockSides allowed = dragging_->allowedSides();
+    if (dragWholeArea_ && dragArea_) {
+        for (DockWidget* dock : dragArea_->docks()) allowed &= dock->allowedSides();
+    }
+    for (DockAutoHideBar* bar : bars_) bar->setDropMarker(-1, false);
 
-    const Point local = container_->mapFromGlobal(globalPos);
-    const DockSides allowed = dragging_ ? dragging_->allowedSides() : DockSidesAll;
-    DockDropTarget target;
-    DockArea* hover = nullptr;
-    bool ok = container_->rect().contains(local) &&
-              container_->dropTargetAt(local, &target, &hover, dragSourceArea_, allowed);
-
-    // ---- 跨 HWND：指针跑到别的顶层窗口上 ----
-    // 只认两种落点：主容器（浮窗 → 主窗）与某个浮窗（主窗 → 浮窗 / 浮窗 → 浮窗）。
-    // 那种情况下本窗口画不了预览（预览是主窗的浮层），按 PipeUI 的做法只留跟手物，
-    // 松手时才真正合并。
-    crossFloatArea_ = nullptr;
-    crossToMain_ = false;
-    if (!ok) {
-        Window* under = detail::platformWindowAtPointBesides(
-            globalPos.x, globalPos.y, dragWindow_ ? dragWindow_->nativeHandle() : nullptr);
-        if (under == dragWindow_) under = nullptr;
-        Window* mainWin = container_->window();
-        if (under && under == mainWin && w != mainWin) {
-            // 从浮窗拖回主窗：在容器坐标系里照常算落点。
-            // 主容器可能是空的（面板全浮出去了）——那也是合法落点（"放回来"），
-            // 只是没有区域可算十字，target 留空，松手时并到根上。
-            const Point p = container_->mapFromGlobal(globalPos);
-            if (container_->rect().contains(p)) {
-                crossToMain_ = true;
-                if (container_->dropTargetAt(p, &target, &hover, dragSourceArea_, allowed)) {
-                    ok = true;
-                    target_ = target;
-                    hoverArea_ = hover;
+    const auto snap = dragWindow_ ? snapAt(globalPos, dragWindow_->dp(dragSnap_.isEmpty() ? 10 : 16)) : SnapTarget{};
+    dragSnap_ = {};
+    dragSnapMaximize_ = false;
+    if (!snap.top) {
+        for (DockAutoHideBar* bar : bars_) {
+            if (!bar->isVisible() || !dockSideAllowed(bar->side(), allowed) ||
+                !(dragWholeArea_ ? canAutoHideArea(dragArea_) : dragging_->hasFeature(DockFeature::AutoHideable))) continue;
+            const Point local = bar->mapFromGlobal(globalPos);
+            if (!bar->rect().contains(local)) continue;
+            const int cell = bar->tabAt(local);
+            dragAutoHideSide_ = bar->side();
+            dragAutoHideTarget_ = dragWholeArea_ ? nullptr : bar->areaAt(cell);
+            dragAutoHideIndex_ = cell < 0 ? bar->cellCount() : cell;
+            if (cell >= 0 && !dragAutoHideTarget_) {
+                const Rect bounds = bar->tabRect(cell);
+                const bool vertical = bar->side() == DockSide::Left || bar->side() == DockSide::Right;
+                if (vertical ? local.y >= bounds.y + bounds.h / 2 : local.x >= bounds.x + bounds.w / 2) {
+                    ++dragAutoHideIndex_;
                 }
             }
-        } else if (under && under != mainWin) {
-            for (auto& kv : floatWindows_) {
-                if (kv.second != under) continue;
-                DockArea* fa = kv.first;
-                if (!fa || fa == dragSourceArea_) break;
-                const Point p = fa->mapFromGlobal(globalPos);
-                if (!fa->rect().contains(p)) break;
-                crossFloatArea_ = fa;   // 并进这个浮窗（作为它的一页）
-                break;
-            }
+            bar->setDropMarker(dragAutoHideIndex_, !dragAutoHideTarget_);
+            break;
         }
     }
-
-    hoverArea_ = hover;
-    target_ = target;
-
-    // 跟手真窗与落点指示怎么共存：PipeUI 的指示器是独立置顶窗，压在跟手浮窗上面
-    // 也看得见；本库的预览是主窗内的浮层，真窗一盖就全瞎了。口径：
-    //   · 指针压在某块停靠区上（那儿要画十字/箭头）→ 把跟手窗收起来，只留指示；
-    //   · 指针在中央区（PipeUI 那儿本来就不摆十字）或容器空当 → 窗照旧跟手、不透明；
-    //   · 出了主容器（桌面 / 别的浮窗）→ 它就是那扇正常浮动窗口。
-    const bool inContainer = container_->rect().contains(local);
-    const bool showPreview = inContainer && !crossToMain_ && !crossFloatArea_;
-    const bool hideForPreview = (ok || hover != nullptr) || crossToMain_ || crossFloatArea_ != nullptr;
     if (dragWindow_) {
-        if (hideForPreview && !dragWindowHidden_) {
-            dragWindow_->hide();
-            dragWindowHidden_ = true;
-        } else if (!hideForPreview && dragWindowHidden_) {
-            dragWindow_->show();
-            dragWindow_->setOpacity(1.f);
-            dragWindowHidden_ = false;
-        }
+        const float opacity = dragAutoHideSide_ == DockSide::None ? .88f : .66f;
+        if (dragWindow_->opacity() != opacity) dragWindow_->setOpacity(opacity);
     }
 
-    if (preview_) {
-        // 与 PipeUI 一样：指针在容器里就把十字摆出来（没命中任何格子时各格是灰的），
-        // 命中某一格那一格才变主色并"长大"成占用块；中央区自身不参与（它不接页签）。
-        auto* layer = static_cast<DockDropPreview*>(preview_);
-        if (showPreview) {
-            layer->setState(target_, hover, false);
-            if (!preview_->isVisible()) preview_->setVisible(true);
-            preview_->update();
-        } else if (preview_->isVisible()) {
-            preview_->setVisible(false);
+    if (!snap.top && dragAutoHideSide_ == DockSide::None && dockSideAllowed(DockSide::Center, allowed)) {
+        Window* under = detail::platformWindowAtPointBesides(globalPos.x, globalPos.y,
+                                                              dragWindow_ ? dragWindow_->nativeHandle() : nullptr);
+        for (const auto& entry : floatWindows_) {
+            if (!under || under != entry.second || entry.first == dragging_->area()) continue;
+            DockArea* area = entry.first;
+            if (!area->rect().contains(area->mapFromGlobal(globalPos))) continue;
+            target_ = {area, DockSide::Center, {}, -1};
+            preview_->hide();
+            return;
         }
+    }
+    const Point local = container_->mapFromGlobal(globalPos);
+    if (dragAutoHideSide_ != DockSide::None) {
+        preview_->hide();
+        return;
+    }
+    if (!snap.top && container_->rect().contains(local)) {
+        container_->dropTargetAt(local, &target_, &hoverArea_, dragWholeArea_ ? dragSourceArea_ : nullptr, allowed);
+        if (!areaSplitting_ && target_.valid()) {
+            DockArea* area = target_.area ? target_.area : container_->firstArea();
+            if (area) target_ = {area, DockSide::Center, {}, -1};
+        }
+        if (target_.side == DockSide::Center && isCentralArea(target_.area)) target_ = {};
+    }
+    if (!target_.valid() && !snap.frame.isEmpty()) {
+        dragSnap_ = snap.frame;
+        dragSnapMaximize_ = snap.maximize;
+        preview_->showSnap(window(), snap.frame, scaleFactor(), theme().accent);
+    } else if (rect().contains(mapFromGlobal(globalPos))) {
+        preview_->show(*container_, target_, hoverArea_, dragWholeArea_, allowed);
+    } else {
+        preview_->hide();
     }
 }
 
 void DockManager::endDockDrag(const Point& globalPos) {
     if (!dragging_) return;
+    updateDockDrag(globalPos);
+    if (!dragging_) return;
     DockWidget* dock = dragging_;
-    // 先记下要处理的窗口/区域：cleanupDrag 只清拖拽状态，不销毁它们
-    Window* win = dragWindow_;
-    DockArea* source = dragArea_ ? dragArea_ : dragSourceArea_;
-    const bool owns = dragOwnsWindow_;
-    const bool fromFloat = dragFromFloat_;
-    const Point releasePos = globalPos;
-
-    // 以松手位置重算一次落点（PipeUI finishDockDrag 同样的做法）
-    updateDockDrag(releasePos);
-    const DockDropTarget target = target_;
-    const bool stillTarget = target.valid();
-    const bool toMain = crossToMain_;
-    DockArea* toFloat = crossFloatArea_;
-    const Point local = container_ ? container_->mapFromGlobal(releasePos) : Point(0, 0);
-    const bool inContainer = container_ && container_->rect().contains(local);
-
+    DockArea* source = dock->area();
+    Window* floating = dragWindow_;
+    const bool whole = dragWholeArea_;
+    const auto target = target_;
+    const Rect snap = dragSnap_;
+    const bool maximize = dragSnapMaximize_;
+    const auto landedMode = floatWindows_.contains(target.area) ? ViewMode::Floating : ViewMode::Docked;
+    const DockSide barSide = dragAutoHideSide_;
+    DockArea* merge = dragAutoHideTarget_;
+    DockArea* insertBefore = barSide == DockSide::None ? nullptr : barForSide(barSide)->areaAt(dragAutoHideIndex_);
     cleanupDrag();
 
-    if (toFloat && toFloat != source) {
-        // 并进那个浮窗：从原区域摘下来，作为目标浮窗的一页，并激活它
-        // （拖的时候这块本身就在浮窗里：先回主容器再摘，免得两个浮窗共用同一个区域）
-        if (fromFloat) setDockWidgetFloating(dock, false);
-        DockArea* from = fromFloat ? dock->area() : source;
-        if (from) from->removeDockWidget(dock);
-        toFloat->addDockWidget(dock);
-        toFloat->setCurrentIndex(toFloat->indexOf(dock));
-        modes_[dock] = ViewMode::Floating;
-        dock->setVisible(true);
-        if (Window* fw = toFloat->window()) fw->show();
-        // 原区域空了就要收掉（主树里的交给容器，浮窗自己的就关窗）
-        if (from && from != toFloat) releaseAreaIfEmpty(from);
-    } else if (toMain || stillTarget) {
-        // 停回主容器：跟手窗是本次拖出来的就先按记录的原位停回来（窗随之关掉），
-        // 再按落点摆到最终位置。
-        DockArea* back = source;
-        if (owns || fromFloat) {
-            setDockWidgetFloating(dock, false);
-            back = dock->area();
+    if (barSide != DockSide::None) {
+        if (merge && merge != source) {
+            closeAutoHideFlyout();
+            merge->addDockWidget(dock);
+            modes_[dock] = ViewMode::AutoHidden;
+            merge->setCurrentIndex(merge->indexOf(dock));
+            refreshAutoHideBars();
+            openAutoHideFlyout(dock);
+        } else {
+            if (whole) setDockAreaAutoHide(source, barSide);
+            else setDockWidgetAutoHidden(dock, true, barSide);
+            auto added = std::ranges::find_if(hiddenGroups_, [dock](const HiddenGroup& group) { return group.area == dock->area(); });
+            if (added != hiddenGroups_.end() && insertBefore && insertBefore != added->area) {
+                HiddenGroup group = std::move(*added);
+                hiddenGroups_.erase(added);
+                auto before = std::ranges::find_if(hiddenGroups_, [insertBefore](const HiddenGroup& entry) { return entry.area == insertBefore; });
+                hiddenGroups_.insert(before, std::move(group));
+                refreshAutoHideBars();
+            }
         }
-        if (stillTarget) container_->applyDrop(target, dock, back);
-        else container_->addDockWidget(DockSide::Center, dock);
-        if (back && back->docks().empty()) releaseAreaIfEmpty(back);
-    } else if (win) {
-        // 没有落点：它就是浮动窗口，留在松手的地方；去掉"不激活"让它能正常交互
-        win->setNoActivate(false);
-        if (!win->isVisible()) win->show();
-        modes_[dock] = ViewMode::Floating;
-    } else {
-        // 压根没脱出（指针一直压在页签带上，或者一离开窗口就松手）：
-        // 松手在主窗里＝什么都不做（页序已经按落点摆好），松手在窗外＝就地浮出。
-        if (!inContainer) {
-            dragAnchor_.x = std::clamp(dragAnchor_.x, dp(16), std::max(dp(16), dp(220) - dp(48)));
-            dragAnchor_.y = std::clamp(dragAnchor_.y, dp(6), dp(28));
-            floatDropPos_ = Point(releasePos.x - dragAnchor_.x, releasePos.y - dragAnchor_.y);
-            hasFloatDropPos_ = true;
-            floatDropExact_ = true;
-            setDockWidgetFloating(dock, true);
-            modes_[dock] = ViewMode::Floating;
+    } else if (target.valid() && source && target.area != source && whole) {
+        releaseFloatWindow(source);
+        floatOrigin_.erase(source);
+        for (DockWidget* page : source->docks()) modes_[page] = landedMode;
+        container_->applyAreaDrop(target, source);
+    } else if (target.valid() && source) {
+        if (floating) {
+            releaseFloatWindow(source);
+            floatOrigin_.erase(source);
         }
+        modes_[dock] = landedMode;
+        container_->applyDrop(target, dock, source);
+    } else if (floating && !snap.isEmpty()) {
+        if (maximize && !floating->isMaximized()) floating->toggleMaximize();
+        else if (!maximize) floating->setGeometry(snap);
     }
     layoutBars();
     update();
 }
 
-// 源区域空了：在树里的交给容器拆；是浮窗的就把窗口关掉（aboutToClose 会把它停回来，
-// 但这里区域已经空，停回来也是空区域，所以直接销毁窗口并把区域摘掉）。
 void DockManager::releaseAreaIfEmpty(DockArea* area) {
-    if (!area || !area->docks().empty()) return;
-    if (!container_) return;
-    bool inTree = false;
-    for (Widget* p = area->parent(); p; p = p->parent()) {
-        if (p == container_) {
-            inTree = true;
-            break;
-        }
-    }
-    if (inTree) {
-        container_->removeArea(area);
-        return;
-    }
-    for (auto it = floatWindows_.begin(); it != floatWindows_.end(); ++it) {
-        if (it->first != area) continue;
-        Window* w = it->second;
-        floatWindows_.erase(it);
+    if (!area || area->count() != 0) return;
+    if (auto it = std::ranges::find_if(hiddenGroups_, [area](const HiddenGroup& group) { return group.area == area; });
+        it != hiddenGroups_.end()) {
+        if (expandedArea_ == area) closeAutoHideFlyout();
+        hiddenGroups_.erase(it);
         area->setParent(nullptr);
-        area->setVisible(false);
+        scheduleDelete(area);
+        refreshAutoHideBars();
+    } else if (floatWindows_.contains(area)) {
+        releaseFloatWindow(area);
         floatOrigin_.erase(area);
-        if (w) {
-            w->aboutToClose = Signal<>();   // 断开回调，避免再走一遍"停回主容器"
-            w->close();
-            scheduleDelete(w);
-        }
-        return;
+        scheduleDelete(area);
+    } else {
+        container_->removeArea(area);
     }
 }
 
 void DockManager::cancelDockDrag() {
     DockWidget* dock = dragging_;
+    DockArea* origin = dragOriginArea_;
+    DockArea* floatingArea = dragArea_;
+    Window* floating = dragWindow_;
+    const int index = dragOriginIndex_;
+    const int active = dragOriginActive_;
     const bool owns = dragOwnsWindow_;
-    DockArea* originArea = dragOriginArea_;
-    const int originIndex = dragOriginIndex_;
+    const bool moved = dragFromFloat_;
+    const bool maximized = dragWindowMaximized_;
+    const Rect frame = dragWindowOriginal_;
     cleanupDrag();
-    // 本次拖出来的窗：取消就按原位停回去（PipeUI cancelDockDrag 同一套收尾）
-    if (owns && dock && viewMode(dock) == ViewMode::Floating) setDockWidgetFloating(dock, false);
-    if (owns && dock && originArea) {
-        // setDockWidgetFloating(false) 已放回原区域时只需补页序，否则先摘再插
-        DockArea* from = dock->area();
-        if (from && from != originArea) from->removeDockWidget(dock, false);
-        if (dock->area() != originArea) originArea->addDockWidget(dock, std::max(0, originIndex));
+    if (owns && floatingArea && origin) {
+        if (origin == floatingArea) {
+            dockAreaBack(floatingArea);
+        } else {
+            origin->addDockWidget(dock, index);
+            modes_[dock] = ViewMode::Docked;
+        }
+        origin->setCurrentIndex(active);
+    } else if (moved && floating) {
+        floating->setGeometry(frame);
+        if (maximized && !floating->isMaximized()) floating->toggleMaximize();
     }
 }
 
 void DockManager::cleanupDrag() {
     stopDragPolling();
-    // 藏起来的跟手窗：这里只恢复不透明度，露不露面交给 endDockDrag 的分支决定
-    if (dragWindow_ && dragWindowHidden_) dragWindow_->setOpacity(1.f);
-    if (Window* w = window()) {
-        if (preview_ && w->hasOverlay(preview_)) w->closeOverlay(preview_);
+    if (dragWindow_) {
+        dragWindow_->setOpacity(1.f);
+        dragWindow_->setNoActivate(false);
     }
-    preview_ = nullptr;
+    if (dragHost_) dragHost_->setMouseGrab(nullptr);
+    preview_.reset();
+    for (DockAutoHideBar* bar : bars_) bar->setDropMarker(-1, false);
     dragging_ = nullptr;
     dragSourceArea_ = nullptr;
     dragHost_ = nullptr;
-    crossFloatArea_ = nullptr;
-    crossToMain_ = false;
     hoverArea_ = nullptr;
-    target_ = DockDropTarget{};
-    dragArmed_ = false;
-    // 跟手窗不在这里销毁：拖完之后它可能已经是一扇正式浮窗了。
+    target_ = {};
     dragWindow_ = nullptr;
     dragArea_ = nullptr;
-    dragGrab_ = Point(0, 0);
     dragOwnsWindow_ = false;
     dragFromFloat_ = false;
-    dragWindowHidden_ = false;
+    dragWholeArea_ = false;
     dragOriginArea_ = nullptr;
     dragOriginIndex_ = -1;
-    dragPollTicks_ = 0;
+    dragOriginActive_ = -1;
+    dragAutoHideSide_ = DockSide::None;
+    dragAutoHideTarget_ = nullptr;
+    dragAutoHideIndex_ = -1;
+    dragSnap_ = {};
+    dragSnapMaximize_ = false;
+    hasFloatDropPos_ = false;
+    hasPendingFloatSize_ = false;
 }
 
 // ---------------------------------------------------------------- 持久化
 
-// 布局快照 = 一段 JSON（version 2）。
-//   {
-//     "format": "nakedui.dock", "version": 2,
-//     "central": "__central__",              // 有工作区时写它的 id
-//     "tree":   { ...DockContainer::saveLayout... },
-//     "docks":  [ {"id":"props","title":"属性","mode":"docked|floating|autohidden",
-//                  "side":"left|right|top|bottom"} ],
-//     "floating":[ {"docks":["a","b"],"active":1,"rect":[x,y,w,h]} ],
-//     "autoHide":{ "left":["project"], "right":["props"], "top":[], "bottom":[] }
-//   }
-// 相比 V1 的定长文本，这里多存了三样东西：浮窗的坐标与页签顺序、
-// 自动隐藏面板各在哪条边（以及条内顺序）、中央工作区是哪一块。
+namespace {
+
+bool integerIn(const json& value, int lo, int hi) {
+    const double number = value.asNumber();
+    return value.isNumber() && number >= lo && number <= hi && number == static_cast<int>(number);
+}
+
+bool validSizes(const json& values) {
+    return values.isArray() && std::ranges::all_of(values, [](const json& value) {
+        return integerIn(value, 0, 100000);
+    });
+}
+
+bool recordDockId(const json& value, std::set<std::string>& placed) {
+    return value.isString() && !value.asString().empty() && placed.insert(value.asString()).second;
+}
+
+bool validateTree(const json& tree, std::set<std::string>& placed) {
+    if (!tree.isObject()) return false;
+    const auto& type = tree["type"].asString();
+    if (type == "area") {
+        const auto& docks = tree["docks"];
+        return docks.isArray() && !docks.empty() && integerIn(tree["current"], 0, static_cast<int>(docks.size()) - 1) &&
+               std::ranges::all_of(docks, [&](const json& entry) { return recordDockId(entry["id"], placed); });
+    }
+    if (type != "split" || (tree["orientation"].asString() != "h" && tree["orientation"].asString() != "v")) return false;
+    const auto& children = tree["children"];
+    const auto& sizes = tree["sizes"];
+    return children.isArray() && validSizes(sizes) && sizes.size() == children.size() &&
+           std::ranges::all_of(children, [&](const json& entry) { return validateTree(entry, placed); });
+}
+
+DockSide sideFromName(const std::string& name) {
+    for (DockSide side : {DockSide::Left, DockSide::Right, DockSide::Top, DockSide::Bottom}) {
+        if (name == sideName(side)) return side;
+    }
+    return DockSide::None;
+}
+
+bool validOrigin(const json& item) {
+    if (!item.contains("origin")) return true;
+    const auto& path = item["origin"];
+    return path.isString() && path.asString().find_first_not_of("0123456789/") == std::string::npos &&
+           integerIn(item["originIndex"], -1, 100000) && validSizes(item["originSizes"]);
+}
+
+bool recordGroup(const json& group, std::set<std::string>& placed) {
+    const auto& ids = group["docks"];
+    return ids.isArray() && !ids.empty() && integerIn(group["active"], 0, static_cast<int>(ids.size()) - 1) &&
+           std::ranges::all_of(ids, [&](const json& id) { return recordDockId(id, placed); }) && validOrigin(group);
+}
+
+bool validateSnapshot(const json& snapshot) {
+    if (!snapshot.isObject() || snapshot["format"].asString() != "nakedui.dock" ||
+        !integerIn(snapshot["version"], 2, 3)) return false;
+    const int version = snapshot["version"].get<int>();
+    const auto& tree = snapshot["tree"];
+    std::set<std::string> placed;
+    if ((!tree.isNull() || version == 3) && !validateTree(tree, placed)) return false;
+    const auto& central = snapshot["central"];
+    if (!central.isNull() && (!central.isString() || (version == 3 && !placed.contains(central.asString())))) return false;
+
+    if (snapshot.contains("floating") && !snapshot["floating"].isArray()) return false;
+    for (const auto& group : snapshot["floating"]) {
+        const auto& frame = group["rect"];
+        if (!recordGroup(group, placed) || !frame.isArray() || frame.size() != 4 ||
+            !integerIn(frame[0], -1000000, 1000000) || !integerIn(frame[1], -1000000, 1000000) ||
+            !integerIn(frame[2], 1, 100000) || !integerIn(frame[3], 1, 100000) ||
+            (group.contains("maximized") && !group["maximized"].isBool()) ||
+            (group.contains("grouped") && !group["grouped"].isBool())) return false;
+    }
+    const auto& hidden = snapshot["autoHide"];
+    if (version == 2) {
+        if (!hidden.isNull() && !hidden.isObject()) return false;
+        for (const auto& entry : hidden.members()) {
+            if (sideFromName(entry.first) == DockSide::None || !entry.second.isArray() ||
+                !std::ranges::all_of(entry.second, [&](const json& id) { return recordDockId(id, placed); })) return false;
+        }
+    } else {
+        if (!hidden.isArray()) return false;
+        for (const auto& group : hidden) {
+            if (!recordGroup(group, placed) || sideFromName(group["side"].asString()) == DockSide::None ||
+                !integerIn(group["extent"], 1, 100000)) return false;
+        }
+    }
+    return true;
+}
+
+Rect keepOnScreen(Rect frame) {
+    const Rect work = workAreaAt(Point(frame.x + frame.w / 2, frame.y + frame.h / 2));
+    if (work.isEmpty()) return frame;
+    frame.w = std::min(frame.w, work.w);
+    frame.h = std::min(frame.h, work.h);
+    frame.x = std::clamp(frame.x, work.x, work.x + work.w - frame.w);
+    frame.y = std::clamp(frame.y, work.y, work.y + work.h - frame.h);
+    return frame;
+}
+
+} // namespace
+
 std::string DockManager::saveState() const {
-    json j;
-    j["format"] = "nakedui.dock";
-    j["version"] = 2;
-    if (central_) j["central"] = DockManager::CentralDockId;
+    json snapshot = json::object();
+    snapshot["format"] = "nakedui.dock";
+    snapshot["version"] = 3;
+    snapshot["tree"] = json::parse(container_->saveLayout());
+    if (centralDock_ && centralDock_->area()) snapshot["central"] = dockId(centralDock_);
 
-    if (container_) {
-        const std::string tree = container_->saveLayout();
-        if (!tree.empty()) j["tree"] = json::parse(tree, false);
-    }
-
-    json list = json::array();
-    for (DockWidget* d : docks_) {
-        if (!d) continue;
-        json e;
-        e["id"] = dockId(d);
-        e["title"] = d->title();
-        e["mode"] = modeName(viewMode(d));
-        if (isAutoHidden(d)) {
-            for (DockAutoHideBar* b : bars_) {
-                if (b && b->hasDock(d)) {
-                    e["side"] = sideName(b->side());
-                    break;
-                }
-            }
-        }
-        list.push_back(std::move(e));
-    }
-    j["docks"] = std::move(list);
-
-    json floats = json::array();
-    for (const auto& kv : floatWindows_) {
-        DockArea* area = kv.first;
-        Window* win = kv.second;
-        if (!area || !win) continue;
+    auto saveGroup = [this](DockArea* area, const FloatOrigin& origin) {
+        json group = json::object();
         json ids = json::array();
-        for (DockWidget* d : area->docks()) ids.push_back(dockId(d));
-        if (ids.empty()) continue;
-        json f;
-        f["docks"] = std::move(ids);
-        f["active"] = area->currentIndex();
-        const Rect r = win->geometry();
-        f["rect"] = json::array({r.x, r.y, r.w, r.h});
-        // 原位：浮窗关掉后停回哪一格。路径以父分割器为锚，重启后树可能重建，
-        // 所以再存一份 index 与比例，最后 restoreState 找不到路径就退到根末尾。
-        auto oit = floatOrigin_.find(area);
-        if (oit != floatOrigin_.end()) {
-            f["origin"] = oit->second.path;
-            f["originIndex"] = oit->second.index;
+        for (DockWidget* dock : area->docks()) ids.push_back(dockId(dock));
+        group["docks"] = std::move(ids);
+        group["active"] = area->currentIndex();
+        const auto placement = resolveOrigin(origin);
+        if (placement.valid()) {
+            group["origin"] = container_->nodePath(placement.splitter);
+            group["originIndex"] = placement.index;
             json sizes = json::array();
-            for (int s : oit->second.sizes) sizes.push_back(s);
-            f["originSizes"] = std::move(sizes);
+            for (int size : placement.sizes) sizes.push_back(size);
+            group["originSizes"] = std::move(sizes);
         }
-        floats.push_back(std::move(f));
-    }
-    j["floating"] = std::move(floats);
+        return group;
+    };
 
-    json bars = json::object();
-    for (DockAutoHideBar* b : bars_) {
-        if (!b) continue;
-        json arr = json::array();
-        for (DockWidget* d : b->docks()) arr.push_back(dockId(d));
-        bars[sideName(b->side())] = std::move(arr);
+    snapshot["floating"] = json::array();
+    std::set<DockArea*> saved;
+    for (DockWidget* dock : docks_) {
+        DockArea* area = dock->area();
+        const auto window = floatWindows_.find(area);
+        if (window == floatWindows_.end() || !saved.insert(area).second) continue;
+        const auto origin = floatOrigin_.find(area);
+        json group = saveGroup(area, origin == floatOrigin_.end() ? FloatOrigin{} : origin->second);
+        const Rect frame = normalFrame(*window->second);
+        group["rect"] = json::array({frame.x, frame.y, frame.w, frame.h});
+        group["maximized"] = window->second->isMaximized();
+        group["grouped"] = static_cast<DockFloatWindow*>(window->second)->grouped();
+        snapshot["floating"].push_back(std::move(group));
     }
-    j["autoHide"] = std::move(bars);
 
-    return j.dump(2);
+    snapshot["autoHide"] = json::array();
+    for (const HiddenGroup& group : hiddenGroups_) {
+        json entry = saveGroup(group.area, group.origin);
+        entry["side"] = sideName(group.side);
+        entry["extent"] = group.extent;
+        snapshot["autoHide"].push_back(std::move(entry));
+    }
+    return snapshot.dump(2);
 }
 
 bool DockManager::restoreState(const std::string& data) {
-    if (!container_ || data.empty()) return false;
-    const json j = json::parse(data, false);
-    if (j.isDiscarded() || !j.isObject()) return false;
-    if (j["format"].get<std::string>() != "nakedui.dock") return false;
-    if (j["version"].get<int>() < 2) return false;
+    const json snapshot = json::parse(data);
+    if (!validateSnapshot(snapshot)) return false;
 
-    // 0) 先把浮窗与自动隐藏全部停回容器 —— 树必须是"全停靠"状态才谈得上重建。
-    //    顺序很重要：恢复布局会先把所有面板从旧区域里摘出来，如果这时还有浮窗
-    //    握着面板，重建完它们就再也找不到家了。
-    const std::vector<DockWidget*> all = docks_;
-    for (DockWidget* d : all) {
-        if (!d) continue;
-        if (viewMode(d) == ViewMode::Floating) setDockWidgetFloating(d, false);
-        else if (viewMode(d) == ViewMode::AutoHidden) setDockWidgetAutoHidden(d, false);
+    const int version = snapshot["version"].get<int>();
+    const json& tree = snapshot["tree"];
+    const json& central = snapshot["central"];
+    cancelDockDrag();
+    closeAutoHideFlyout();
+    setCentralDockWidget(nullptr);
+
+    while (!floatWindows_.empty()) {
+        DockArea* area = floatWindows_.begin()->first;
+        releaseFloatWindow(area);
+        area->takeDockWidgets();
+        scheduleDelete(area);
     }
-    placements_.clear();
-    homeSide_.clear();
-    hiddenOrder_.clear();
+    for (HiddenGroup& group : hiddenGroups_) {
+        group.area->takeDockWidgets();
+        group.area->setParent(nullptr);
+        scheduleDelete(group.area);
+    }
+    hiddenGroups_.clear();
+    floatOrigin_.clear();
+    modes_.clear();
 
-    // 1) 停靠树
-    if (j.contains("tree") && j["tree"].isObject()) {
-        if (!container_->restoreLayout(j["tree"].dump())) return false;
+    const std::string emptyTree = R"({"type":"split","orientation":"h","sizes":[],"children":[]})";
+    container_->restoreLayout(tree.isNull() ? emptyTree : tree.dump());
+    for (DockWidget* dock : docks_) {
+        dock->closed_ = !dock->area();
+        if (dock->closed_) dock->setParent(this);
     }
 
-    // 2) 中央工作区：重建出来的区域可能是新的，能力位要重新下发一遍
-    if (central_) applyCentralState();
-
-    // 3) 自动隐藏（按快照里记的那条边）
-    auto applyAutoHide = [&](const char* sideKey, DockSide side) {
-        if (!j.contains("autoHide") || !j["autoHide"].isObject()) return;
-        const json& bars = j["autoHide"];
-        if (!bars.contains(sideKey) || !bars[sideKey].isArray()) return;
-        for (const json& idv : bars[sideKey]) {
-            if (!idv.isString()) continue;
-            if (DockWidget* d = dockWidget(idv.get<std::string>())) setDockWidgetAutoHidden(d, true, side);
+    auto restoreOrigin = [this](const json& group) {
+        FloatOrigin origin;
+        if (group.contains("origin")) {
+            origin.path = group["origin"].asString();
+            origin.index = group["originIndex"].get<int>();
+            origin.splitter = container_->splitterAt(origin.path);
+            if (!origin.splitter) origin.index = -1;
+            for (const auto& size : group["originSizes"]) origin.sizes.push_back(size.get<int>());
         }
+        return origin;
     };
-    const DockSide sides[] = {DockSide::Left, DockSide::Top, DockSide::Right, DockSide::Bottom};
-    for (DockSide side : sides) applyAutoHide(sideName(side), side);
-
-    // 4) 浮窗（含同组页签、当前页、坐标）
-    if (j.contains("floating") && j["floating"].isArray()) {
-        for (const json& f : j["floating"]) {
-            if (!f.isObject()) continue;
-            std::vector<DockWidget*> group;
-            if (f.contains("docks") && f["docks"].isArray()) {
-                for (const json& idv : f["docks"]) {
-                    if (!idv.isString()) continue;
-                    if (DockWidget* d = dockWidget(idv.get<std::string>())) group.push_back(d);
-                }
+    auto getGroup = [this](const json& group) {
+        std::vector<DockWidget*> docks;
+        int active = 0;
+        int i = 0;
+        for (const auto& id : group["docks"]) {
+            if (auto* dock = dockWidget(id.asString())) {
+                if (i <= group["active"].get<int>()) active = static_cast<int>(docks.size());
+                docks.push_back(dock);
             }
-            if (group.empty()) continue;
+            ++i;
+        }
+        return std::pair{std::move(docks), active};
+    };
 
-            Rect r(dp(120), dp(80), dp(420), dp(300));
-            if (f.contains("rect") && f["rect"].isArray() && f["rect"].size() == 4) {
-                const json& a = f["rect"];
-                if (a[0].isNumber() && a[1].isNumber() && a[2].isNumber() &&
-                    a[3].isNumber()) {
-                    r = Rect(a[0].get<int>(), a[1].get<int>(), a[2].get<int>(), a[3].get<int>());
-                }
+    for (const auto& group : snapshot["floating"]) {
+        auto [docks, active] = getGroup(group);
+        if (docks.empty()) continue;
+        const auto& r = group["rect"];
+        const Rect frame = keepOnScreen(Rect(r[0].get<int>(), r[1].get<int>(), r[2].get<int>(), r[3].get<int>()));
+        const bool grouped = group.contains("grouped") ? group["grouped"].asBool() : group["docks"].size() > 1;
+        floatGroup(docks, frame, active, grouped);
+        DockArea* area = docks.front()->area();
+        floatOrigin_[area] = restoreOrigin(group);
+        if (group["maximized"].asBool()) floatWindows_.at(area)->toggleMaximize();
+    }
+    auto hideGroup = [this](const std::vector<DockWidget*>& docks, int active, DockSide side, int extent, FloatOrigin origin) {
+        if (docks.empty()) return;
+        DockArea* area = container_->makeArea(nullptr);
+        area->setParent(this);
+        area->setVisible(false);
+        for (DockWidget* dock : docks) {
+            modes_[dock] = ViewMode::AutoHidden;
+            dock->closed_ = false;
+            area->addDockWidget(dock);
+        }
+        area->setCurrentIndex(active);
+        for (DockWidget* dock : docks) dock->setVisible(false);
+        hiddenGroups_.push_back({area, side, extent, std::move(origin)});
+    };
+    if (version == 2) {
+        for (const auto& entry : snapshot["autoHide"].members()) {
+            for (const auto& id : entry.second) {
+                if (auto* dock = dockWidget(id.asString())) hideGroup({dock}, 0, sideFromName(entry.first), 300, {});
             }
-            floatGroup(group, r, (f.contains("active") ? f["active"].get<int>() : 0));
-
-            // 原位：把这组面板停回去的那一格记下来。路径失效（树结构变了）就留空，
-            // 关浮窗时退化成"并到根分割器末尾"。
-            if (!f.contains("origin") || !f["origin"].isString()) continue;
-            const std::string path = f["origin"].get<std::string>();
-            Splitter* sp = container_->splitterAt(path);
-            if (!sp) continue;
-            DockAreaPlacement placement;
-            placement.splitter = sp;
-            placement.index = f.contains("originIndex") ? f["originIndex"].get<int>() : sp->count();
-            if (f.contains("originSizes") && f["originSizes"].isArray()) {
-                for (const json& s : f["originSizes"]) {
-                    if (s.isNumber()) placement.sizes.push_back(s.get<int>());
-                }
-            }
-            for (DockWidget* d : group) placements_[d] = placement;
+        }
+    } else {
+        for (const auto& group : snapshot["autoHide"]) {
+            auto [docks, active] = getGroup(group);
+            hideGroup(docks, active, sideFromName(group["side"].asString()), group["extent"].get<int>(), restoreOrigin(group));
         }
     }
-
-    layoutBars();
-    update();
+    setCentralDockWidget(dockWidget(central.asString()));
+    refreshAutoHideBars();
     return true;
 }
-void DockManager::addPerspective(const std::string& name) { perspectives_[name] = saveState(); }
+
+void DockManager::addPerspective(const std::string& name) {
+    if (!name.empty()) perspectives_[name] = saveState();
+}
+
+std::string DockManager::savePerspectives() const {
+    json saved = json::object();
+    for (const auto& entry : perspectives_) saved[entry.first] = json::parse(entry.second);
+    return saved.dump(2);
+}
+
+bool DockManager::restorePerspectives(const std::string& data) {
+    const json saved = json::parse(data);
+    if (!saved.isObject()) return false;
+    std::map<std::string, std::string> candidate;
+    for (const auto& entry : saved.members()) {
+        if (entry.first.empty() || !validateSnapshot(entry.second)) return false;
+        candidate.emplace(entry.first, entry.second.dump(2));
+    }
+    perspectives_ = std::move(candidate);
+    return true;
+}
 
 bool DockManager::restorePerspective(const std::string& name) {
     const auto it = perspectives_.find(name);
@@ -1316,60 +1701,37 @@ std::vector<std::string> DockManager::perspectives() const {
 
 void DockManager::removePerspective(const std::string& name) { perspectives_.erase(name); }
 
-// 存盘/读盘：只做一次 fopen，没有后台写、没有定时写（与 PipeDraw 的日志口径一致）。
 bool DockManager::saveStateToFile(const std::string& path) const {
     if (path.empty()) return false;
-    const std::string data = saveState();
-    if (data.empty()) return false;
-    FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) return false;
-    const size_t n = fwrite(data.data(), 1, data.size(), f);
-    fclose(f);
-    return n == data.size();
+    const auto destination = std::filesystem::path(std::u8string(path.begin(), path.end()));
+    auto temporary = destination;
+    temporary += ".tmp";
+    std::ofstream stream(temporary, std::ios::binary);
+    stream << saveState();
+    stream.close();
+    std::error_code ec;
+    if (stream) {
+        std::filesystem::rename(temporary, destination, ec);
+        if (!ec) return true;
+    }
+    std::filesystem::remove(temporary, ec);
+    return false;
 }
 
 bool DockManager::loadStateFromFile(const std::string& path) {
     if (path.empty()) return false;
-    FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return false;
-    std::string data;
-    char buf[4096];
-    size_t n = 0;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) data.append(buf, n);
-    fclose(f);
-    if (data.empty()) return false;
-    return restoreState(data);
+    std::ifstream stream(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
+    if (!stream) return false;
+    return restoreState(std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()));
 }
 
-// 清空布局：所有面板停回容器、摘下来隐藏，再留一块空区域。
-// 面板对象不销毁（调用方自己管生命周期），"新建窗口/重置视图"走这条路。
-// 中央工作区保留：它不是"可关掉的面板"，清布局不该把视口一起抹掉。
 void DockManager::clearLayout() {
-    if (!container_) return;
-    for (DockWidget* d : docks_) {
-        if (!d || d == central_) continue;
-        if (viewMode(d) == ViewMode::Floating) setDockWidgetFloating(d, false);
-        else if (viewMode(d) == ViewMode::AutoHidden) setDockWidgetAutoHidden(d, false);
+    cancelDockDrag();
+    closeAutoHideFlyout();
+    for (DockWidget* dock : docks_) {
+        if (dock != centralDock_) removeDockWidget(dock, false);
     }
-    for (DockWidget* d : docks_) {
-        if (!d || d == central_) continue;
-        if (DockArea* area = d->area()) {
-            area->removeDockWidget(d);
-        }
-        d->setVisible(false);
-        d->setArea(nullptr);
-        modes_[d] = ViewMode::Docked;
-    }
-    for (DockArea* a : container_->areas()) {
-        if (isCentralArea(a)) continue;
-        container_->removeArea(a);
-    }
-    placements_.clear();
-    floatOrigin_.clear();
-    homeSide_.clear();
-    hiddenOrder_.clear();
-    layoutBars();
-    update();
+    refreshAutoHideBars();
 }
 
 // ---------------------------------------------------------------- 菜单 / 键盘
@@ -1398,9 +1760,10 @@ void DockManager::showDockContextMenu(DockWidget* dock, const Point& globalPos) 
     const Point local = mapFromGlobal(globalPos);
     Menu* menu = Menu::popupAt(this, Rect(local.x, local.y, 1, 1), items);
     if (!menu) return;
-    auto* alive = menu;
-    menu->triggered.connect([this, dock, alive](int id) {
-        (void)alive;
+    const auto idForDock = dockId(dock);
+    menu->triggered.connect([this, idForDock](int id) {
+        auto* dock = dockWidget(idForDock);
+        if (!dock) return;
         switch (id) {
         case 1:
             setDockWidgetFloating(dock, !isFloating(dock));
@@ -1409,21 +1772,21 @@ void DockManager::showDockContextMenu(DockWidget* dock, const Point& globalPos) 
             setDockWidgetAutoHidden(dock, !isAutoHidden(dock));
             break;
         case 3:
-            dock->close();
+            if (dock->hasFeature(DockFeature::Closable)) dock->close();
             break;
         case 4: {
             DockArea* area = dock->area();
             if (!area) break;
             const std::vector<DockWidget*> others = area->docks();
             for (DockWidget* d : others) {
-                if (d && d != dock) d->close();
+                if (d && d != dock && d->hasFeature(DockFeature::Closable)) d->close();
             }
             break;
         }
         case 5: {
             const std::vector<DockWidget*> all = docks_;
             for (DockWidget* d : all) {
-                if (d) d->close();
+                if (d && d->hasFeature(DockFeature::Closable)) d->close();
             }
             break;
         }
@@ -1433,79 +1796,90 @@ void DockManager::showDockContextMenu(DockWidget* dock, const Point& globalPos) 
     });
 }
 
-bool DockManager::focusNextArea(int delta) {
-    if (!container_) return false;
-    const std::vector<DockArea*> list = container_->areas();
-    if (list.size() < 2) return false;
-    int cur = -1;
-    Widget* focus = window() ? window()->focusWidget() : nullptr;
-    for (size_t i = 0; i < list.size() && focus; ++i) {
-        for (Widget* p = focus; p; p = p->parent()) {
-            if (p == list[i]) {
-                cur = static_cast<int>(i);
-                break;
-            }
-        }
-        if (cur >= 0) break;
+namespace {
+
+bool containsFocus(const DockArea* area) {
+    Window* host = area->window();
+    if (!host) return false;
+#ifdef _WIN32
+    if (host->isShown() && GetForegroundWindow() != static_cast<HWND>(host->nativeHandle())) return false;
+#endif
+    for (Widget* focus = host->focusWidget(); focus; focus = focus->parent()) if (focus == area) return true;
+    return false;
+}
+
+Widget* firstFocusable(Widget* widget) {
+    if (!widget || !widget->isVisible() || !widget->isEnabled()) return nullptr;
+    if (widget->acceptsFocus()) return widget;
+    for (Widget* child : widget->children()) {
+        if (auto* target = firstFocusable(child)) return target;
     }
-    const int n = static_cast<int>(list.size());
-    const int next = ((cur < 0 ? 0 : cur) + delta + n) % n;
-    if (DockTitleBar* tb = list[static_cast<size_t>(next)]->titleBar()) tb->setFocus();
+    return nullptr;
+}
+
+} // namespace
+
+void DockManager::focusDock(DockWidget* dock) {
+    if (!dock || !dock->area()) return;
+    DockArea* area = dock->area();
+    if (isAutoHidden(dock)) openAutoHideFlyout(dock);
+    if (isFloating(dock)) dock->window()->raiseToFront();
+    area->setCurrentIndex(area->indexOf(dock));
+    if (auto* content = firstFocusable(dock->content())) content->setFocus();
+    else dock->setFocus();
+}
+
+bool DockManager::focusNextArea(int delta) {
+    const auto areas = container_->areas();
+    const int count = static_cast<int>(areas.size());
+    if (count == 0) return false;
+    const auto current = std::ranges::find_if(areas, containsFocus);
+    const int step = delta >= 0 ? 1 : -1;
+    const int index = current == areas.end() ? (step > 0 ? 0 : count - 1)
+        : (static_cast<int>(current - areas.begin()) + step + count) % count;
+    focusDock(areas[index]->currentDock());
     return true;
 }
 
 bool DockManager::focusNextDock(int delta) {
-    // PipeUI 的 Ctrl+Tab 走的是"面板级"轮换：不分区域，按 docks_ 顺序在所有
-    // 可见面板间跳，浮窗里的、自动隐藏弹出来的也算，跳过去把它那一页激活。
-    if (docks_.empty()) return false;
-
-    int count = 0;
-    for (DockWidget* d : docks_) {
-        if (d && d->isVisible()) ++count;
+    std::vector<DockWidget*> pages;
+    for (DockArea* area : container_->areas()) if (area->currentDock()) pages.push_back(area->currentDock());
+    std::set<DockArea*> included;
+    for (DockWidget* dock : docks_) {
+        const auto floating = floatWindows_.find(dock->area());
+        if (floating == floatWindows_.end() || !floating->second->isShown() || !included.insert(floating->first).second) continue;
+        const auto& group = floating->first->docks();
+        pages.insert(pages.end(), group.begin(), group.end());
     }
+    if (expandedArea_) {
+        const auto& group = expandedArea_->docks();
+        pages.insert(pages.end(), group.begin(), group.end());
+    }
+
+    const int count = static_cast<int>(pages.size());
     if (count < 2) return false;
-
-    Widget* focus = window() ? window()->focusWidget() : nullptr;
-    int cur = -1;
-    for (size_t i = 0; i < docks_.size(); ++i) {
-        DockWidget* d = docks_[i];
-        if (!d) continue;
-        for (Widget* p = focus; p; p = p->parent()) {
-            if (p == d || p == (d->area() ? static_cast<Widget*>(d->area()) : nullptr)) {
-                cur = static_cast<int>(i);
-                break;
-            }
-        }
-        if (cur >= 0) break;
-    }
-
-    const int n = static_cast<int>(docks_.size());
+    const auto current = std::ranges::find_if(pages, [](const DockWidget* dock) {
+        return dock->area()->currentDock() == dock && containsFocus(dock->area());
+    });
     const int step = delta >= 0 ? 1 : -1;
-    int idx = cur;
-    for (int guard = 0; guard < n; ++guard) {
-        idx = (idx + step + n) % n;   // cur<0 时第一次就落到 delta>0 的第 0 个 / delta<0 的最后一个
-        DockWidget* d = docks_[static_cast<size_t>(idx)];
-        if (!d || !d->isVisible()) continue;
-
-        if (isFloating(d)) {
-            if (Window* win = d->window()) win->show();
-        } else if (isAutoHidden(d)) {
-            openAutoHideFlyout(d);
-        }
-        if (DockArea* area = d->area()) {
-            const int at = area->indexOf(d);
-            if (at >= 0) area->setCurrentIndex(at);
-            if (isAutoHidden(d)) return true;   // 弹层自己吃焦点，不要抢
-            area->titleBar()->setFocus();
-        } else {
-            continue;
-        }
-        return true;
-    }
-    return false;
+    const int index = current == pages.end() ? (step > 0 ? 0 : count - 1)
+        : (static_cast<int>(current - pages.begin()) + step + count) % count;
+    focusDock(pages[index]);
+    return true;
 }
 
 bool DockManager::keyPressEvent(KeyEvent& e) {
+    if (e.key() == Key_Escape && isDragging()) {
+        cancelDockDrag();
+        e.accept();
+        return true;
+    }
+    if (e.key() == Key_Escape && flyout_) {
+        closeAutoHideFlyout();
+        e.accept();
+        return true;
+    }
+    if (!keyboardNavigation_) return false;
     if (e.key() == 0x75) {  // VK_F6
         return focusNextArea((e.modifiers() & ShiftModifier) ? -1 : 1);
     }
@@ -1513,11 +1887,6 @@ bool DockManager::keyPressEvent(KeyEvent& e) {
     if (e.key() == Key_Tab && (e.modifiers() & ControlModifier)) {
         e.accept();
         return focusNextDock((e.modifiers() & ShiftModifier) ? -1 : 1);
-    }
-    if (e.key() == Key_Escape && dragging_) {
-        cancelDockDrag();
-        e.accept();
-        return true;
     }
     return false;
 }

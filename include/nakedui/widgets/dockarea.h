@@ -52,6 +52,8 @@ public:
     Rect scrollRect(bool rightSide) const;
     void scrollBy(int delta);
     void ensureTabVisible(int index);
+    void setCustomButtons(std::vector<Widget*> buttons);
+    void resizeEvent(const Size& oldSize) override;
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
@@ -86,6 +88,8 @@ private:
     int hoverArrow_ = 0;    // -1 左箭头 / +1 右箭头 / 0 无
     bool dragging_ = false;
     bool dragToManager_ = false;   // 已经交给管理器接管（跟手浮窗 / 落点预览）
+    bool dragArea_ = false;
+    std::vector<Widget*> customButtons_;
     Point dragStart_;
 };
 
@@ -113,6 +117,8 @@ public:
     void setCurrentIndex(int index);
 
     DockTitleBar* titleBar() const { return titleBar_; }
+    void setTitleBarVisible(bool visible);
+    void setContentMargin(int margin);
     Rect contentRect() const;
 
     // 区域在容器坐标系里的矩形（跨分割器用）
@@ -129,6 +135,10 @@ public:
     Signal<> currentChanged;
 
 private:
+    friend class DockManager;
+    friend class DockTitleBar;
+    void setWindowContent(bool on);
+    void layoutTitleBar();
     void layoutDocks();
 
     DockManager* manager_ = nullptr;
@@ -136,6 +146,8 @@ private:
     DockTitleBar* titleBar_ = nullptr;
     std::vector<DockWidget*> docks_;
     int current_ = -1;
+    int contentMargin_ = 6;
+    bool windowContent_ = false;
 };
 
 }  // namespace nui

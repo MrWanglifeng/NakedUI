@@ -2,289 +2,376 @@
 
 #include "nakedui/canvas.h"
 #include "nakedui/icon.h"
-#include "nakedui/visual.h"
+#include "nakedui/widgets/dockarea.h"
 #include "nakedui/widgets/dockmanager.h"
 #include "nakedui/widgets/dockwidget.h"
 #include "nakedui/window.h"
 
+#include "platform/platform.h"
+
 #include <algorithm>
+#include <cmath>
 
 namespace nui {
-
 namespace {
 
-constexpr int kBarExtent = 28;
-constexpr int kTabExtent = 96;
-
-FontSpec barFont(const Theme& t) {
-    FontSpec f;
-    f.family = t.fontFamily;
-    f.pointSize = t.fontSmall;
-    return f;
+bool sideIsVertical(DockSide side) {
+    return side == DockSide::Left || side == DockSide::Right;
 }
 
-// 竖排文字：与 PipeUI 的 DockAutoHideSideBar 一致 —— 真转 -90°，字头朝左、自下而上读。
-// 用 Canvas 的 TextVertical：栅格化阶段就按竖排布点（早先是 TextRotate90 旋转整行，
-// 字距与基线在 90° 下会有半像素抖动；一码点一行的假竖排又顶不住长标题）。
-void drawVerticalText(Canvas& c, const Rect& box, const std::string& utf8, const Color& color, const FontSpec& f) {
-    c.setFont(f);
-    c.drawText(box, utf8, color,
-               AlignHCenter | AlignVCenter | TextEllipsis | TextClip | TextVertical);
+FontSpec labelFont(const Theme& theme) {
+    return {theme.fontFamily, theme.fontSmall, false};
 }
 
-// 弹出层标题条右侧的两个键（与 PipeUI 的 flyout 头一致）：停靠回容器 / 关闭浮出。
-Rect flyoutButtonRect(const Widget* w, bool closeButton) {
-    const int side = w->dp(22);
-    const int gap = w->dp(4);
-    const int x = closeButton ? w->width() - side - gap : w->width() - side * 2 - gap * 2;
-    return Rect(x, w->dp(3), side, side);
+void paintIcon(Canvas& c, IconId icon, const Rect& box, int size, Color color) {
+    if (PathRef path = iconGeometry(icon, size, std::max(1.f, size / 12.f))) {
+        c.fillPath(path, Point(box.x + (box.w - size) / 2, box.y + (box.h - size) / 2), color);
+    }
 }
 
-// 与标题带同一套笔与几何：路径照搬 PipeUI（dock_back / close）
-void drawFlyoutGlyph(const Widget* w, Canvas& c, IconId id, const Rect& r, const Color& fg) {
-    const int side = std::max(8, std::min(w->dp(12), std::min(r.w, r.h)));
-    const int x0 = r.x + (r.w - side) / 2;
-    const int y0 = r.y + (r.h - side) / 2;
-    const float stroke = id == IconId::DockBack ? std::max(1.f, static_cast<float>(side) / 12.f)
-                                                : std::max(1.5f, static_cast<float>(side) * 0.09f);
-    if (PathRef g = iconGeometry(id, side, stroke)) c.fillPath(g, Point(float(x0), float(y0)), fg);
+Rect headerButton(const Widget& widget, bool close) {
+    const int size = widget.dp(22);
+    const int right = widget.width() - widget.dp(5);
+    return Rect(right - size * (close ? 1 : 2) - (close ? 0 : widget.dp(4)), widget.dp(4), size, size);
 }
 
-}  // namespace
-
-// ================================================================ DockAutoHideBar
+} // namespace
 
 DockAutoHideBar::DockAutoHideBar(DockManager* manager, DockSide side, Widget* parent)
     : Widget(parent), manager_(manager), side_(side) {
-    setCursor(CursorShape::Arrow);
     setVisible(false);
 }
 
-int DockAutoHideBar::extent() const { return dp(kBarExtent); }
-
 void DockAutoHideBar::addDock(DockWidget* dock) {
-    if (!dock) return;
-    if (hasDock(dock)) return;
+    if (!dock || hasDock(dock)) return;
     docks_.push_back(dock);
-    setVisible(!docks_.empty());
+    cells_.push_back(dock);
+    setVisible(true);
     update();
 }
 
 void DockAutoHideBar::removeDock(DockWidget* dock) {
-    const auto it = std::find(docks_.begin(), docks_.end(), dock);
-    if (it == docks_.end()) return;
-    docks_.erase(it);
-    if (hover_ >= static_cast<int>(docks_.size())) hover_ = -1;
-    setVisible(!docks_.empty());
+    std::erase(docks_, dock);
+    std::erase(cells_, dock);
+    hover_ = -1;
+    setVisible(!cells_.empty());
     update();
 }
 
 bool DockAutoHideBar::hasDock(const DockWidget* dock) const {
-    return std::find(docks_.begin(), docks_.end(), dock) != docks_.end();
+    return std::ranges::find(docks_, dock) != docks_.end();
+}
+
+void DockAutoHideBar::setAreas(std::vector<DockArea*> areas, DockAutoHideTabMode mode,
+                              DockAutoHideLabelMode label, DockAutoHideTabOrientation orientation) {
+    docks_.clear();
+    cells_.clear();
+    for (DockArea* area : areas) {
+        docks_.insert(docks_.end(), area->docks().begin(), area->docks().end());
+        if (mode == DockAutoHideTabMode::DockTabs) {
+            cells_.insert(cells_.end(), area->docks().begin(), area->docks().end());
+        } else if (auto* active = area->currentDock()) {
+            cells_.push_back(active);
+        }
+    }
+    labelMode_ = label;
+    orientation_ = orientation;
+    hover_ = -1;
+    setVisible(!cells_.empty());
+    update();
+}
+
+bool DockAutoHideBar::rotated() const {
+    return orientation_ == DockAutoHideTabOrientation::Vertical ||
+           (orientation_ == DockAutoHideTabOrientation::FollowSide && sideIsVertical(side_));
+}
+
+int DockAutoHideBar::extent() const {
+    if (rotated() == sideIsVertical(side_)) return dp(28);
+    int widest = dp(28);
+    for (int i = 0; i < cellCount(); ++i) widest = std::max(widest, cellExtent(i));
+    return widest;
+}
+
+int DockAutoHideBar::cellExtent(int index) const {
+    DockWidget* dock = cells_[index];
+    const bool icon = labelMode_ != DockAutoHideLabelMode::TextOnly && dock->icon() != 0;
+    const bool label = labelMode_ != DockAutoHideLabelMode::IconOnly;
+    const int text = label ? measureTextStandalone(dock->title(), labelFont(theme()), scaleFactor()).w : 0;
+    return std::clamp(dp(14) + (icon ? dp(16) : 0) + (icon && label ? dp(5) : 0) + text, dp(28), dp(160));
 }
 
 Rect DockAutoHideBar::tabRect(int index) const {
-    if (index < 0 || index >= static_cast<int>(docks_.size())) return Rect();
-    const int step = dp(kTabExtent);
-    if (side_ == DockSide::Left || side_ == DockSide::Right) {
-        return Rect(0, index * step, width(), step);
-    }
-    return Rect(index * step, 0, step, height());
+    if (index < 0 || index >= cellCount()) return {};
+    const bool vertical = sideIsVertical(side_);
+    const bool along = vertical == rotated();
+    int start = 0;
+    for (int i = 0; i < index; ++i) start += along ? cellExtent(i) : dp(28);
+    const int length = along ? cellExtent(index) : dp(28);
+    return vertical ? Rect(0, start, width(), length) : Rect(start, 0, length, height());
 }
 
 int DockAutoHideBar::tabAt(const Point& p) const {
-    for (int i = 0; i < static_cast<int>(docks_.size()); ++i) {
-        if (tabRect(i).contains(p)) return i;
-    }
+    for (int i = 0; i < cellCount(); ++i) if (tabRect(i).contains(p)) return i;
     return -1;
 }
 
+DockArea* DockAutoHideBar::areaAt(int cell) const {
+    return cell >= 0 && cell < cellCount() ? cells_[cell]->area() : nullptr;
+}
+
+void DockAutoHideBar::setDropMarker(int cell, bool insertion) {
+    if (dropCell_ == cell && insertMarker_ == insertion) return;
+    dropCell_ = cell;
+    insertMarker_ = insertion;
+    update();
+}
+
 Size DockAutoHideBar::sizeHint() const {
-    const int want = static_cast<int>(docks_.size()) * dp(kTabExtent);
-    if (side_ == DockSide::Left || side_ == DockSide::Right) return Size(dp(kBarExtent), want);
-    return Size(want, dp(kBarExtent));
+    const Rect last = tabRect(cellCount() - 1);
+    return sideIsVertical(side_) ? Size(extent(), last.y + last.h) : Size(last.x + last.w, extent());
 }
 
 Size DockAutoHideBar::minimumSizeHint() const {
-    if (side_ == DockSide::Left || side_ == DockSide::Right) return Size(dp(kBarExtent), 0);
-    return Size(0, dp(kBarExtent));
+    return sideIsVertical(side_) ? Size(extent(), 0) : Size(0, extent());
 }
 
 void DockAutoHideBar::paint(Canvas& c) {
-    const Theme& t = theme();
+    const auto& t = theme();
+    const bool vertical = sideIsVertical(side_);
     c.fillRect(rect(), t.surfaceAlt);
-    // 与容器之间的分界
-    if (side_ == DockSide::Left) c.fillRect(Rect(width() - 1, 0, 1, height()), t.border);
-    else if (side_ == DockSide::Right) c.fillRect(Rect(0, 0, 1, height()), t.border);
-    else if (side_ == DockSide::Top) c.fillRect(Rect(0, height() - 1, width(), 1), t.border);
-    else c.fillRect(Rect(0, 0, width(), 1), t.border);
+    if (vertical) c.fillRect(Rect(side_ == DockSide::Left ? width() - 1 : 0, 0, 1, height()), t.border);
+    else c.fillRect(Rect(0, side_ == DockSide::Top ? height() - 1 : 0, width(), 1), t.border);
 
-    const FontSpec f = barFont(t);
-    for (int i = 0; i < static_cast<int>(docks_.size()); ++i) {
-        const Rect r = tabRect(i);
-        if (i == hover_) c.fillRoundRect(Rect(r.x + dp(2), r.y + dp(2), r.w - dp(4), r.h - dp(4)),
-                                         dp(t.radiusSmall), t.controlHover);
-        DockWidget* d = docks_[static_cast<size_t>(i)];
-        if (!d) continue;
-        drawVerticalText(c, Rect(r.x + dp(2), r.y + dp(6), r.w - dp(4), r.h - dp(12)), d->title(),
-                         i == hover_ ? t.textPrimary : t.textSecondary, f);
-        if (i + 1 < static_cast<int>(docks_.size())) {
-            if (side_ == DockSide::Left || side_ == DockSide::Right)
-                c.fillRect(Rect(r.x + dp(6), r.y + r.h - 1, r.w - dp(12), 1), t.border);
-            else
-                c.fillRect(Rect(r.x + r.w - 1, r.y + dp(6), 1, r.h - dp(12)), t.border);
+    c.setFont(labelFont(t));
+    for (int i = 0; i < cellCount(); ++i) {
+        const Rect cell = tabRect(i);
+        if (i == hover_ || (i == dropCell_ && !insertMarker_)) c.fillRect(cell, t.controlHover);
+        const auto* page = cells_[i];
+        const bool showIcon = labelMode_ != DockAutoHideLabelMode::TextOnly && page->icon() != 0;
+        const bool showText = labelMode_ != DockAutoHideLabelMode::IconOnly;
+        Rect label = cell.adjusted(dp(6), dp(4), -dp(6), -dp(4));
+        if (showIcon) {
+            Rect icon = label;
+            if (showText && rotated()) {
+                icon.y = label.y + label.h - dp(16);
+                icon.h = dp(16);
+                label.h = std::max(0, label.h - dp(20));
+            } else if (showText) {
+                icon.w = dp(16);
+                label.x += dp(21);
+                label.w = std::max(0, label.w - dp(21));
+            }
+            paintIcon(c, static_cast<IconId>(page->icon()), icon, dp(14), t.textSecondary);
         }
+        if (showText && !label.isEmpty()) {
+            const int flags = AlignHCenter | AlignVCenter | TextEllipsis | TextClip;
+            if (rotated()) {
+                c.save();
+                c.clipRect(label);
+                c.drawText(Rect(label.x - dp(2), label.y, label.w, label.h), page->title(), t.textPrimary,
+                           (flags & ~TextClip) | TextRotate90);
+                c.restore();
+            } else {
+                c.drawText(label, page->title(), t.textPrimary, flags);
+            }
+        }
+    }
+    if (dropCell_ >= 0 && insertMarker_) {
+        const Rect reference = tabRect(std::min(dropCell_, cellCount() - 1));
+        const int offset = dropCell_ < cellCount() ? (vertical ? reference.y : reference.x)
+            : (vertical ? reference.y + reference.h : reference.x + reference.w);
+        c.fillRect(vertical ? Rect(0, offset, width(), dp(2)) : Rect(offset, 0, dp(2), height()), t.accent);
     }
 }
 
 bool DockAutoHideBar::mousePressEvent(MouseEvent& e) {
-    if (e.button() != MouseButton::Left) return false;
-    const int i = tabAt(e.pos());
-    if (i < 0) return false;
+    const int index = tabAt(e.pos());
+    if (e.button() != MouseButton::Left || index < 0) return false;
+    activated.emit(cells_[index]);
     e.accept();
-    activated.emit(docks_[static_cast<size_t>(i)]);
+    return true;
+}
+
+bool DockAutoHideBar::mouseDoubleClickEvent(MouseEvent& e) {
+    DockArea* area = areaAt(tabAt(e.pos()));
+    if (e.button() != MouseButton::Left || !area) return false;
+    manager_->restoreAutoHideDockArea(area);
     return true;
 }
 
 bool DockAutoHideBar::mouseMoveEvent(MouseEvent& e) {
-    const int i = tabAt(e.pos());
-    if (i != hover_) {
-        hover_ = i;
+    const int index = tabAt(e.pos());
+    if (index != hover_) {
+        hover_ = index;
+        setToolTip(index >= 0 ? cells_[index]->title() : std::string{});
+        if (index >= 0 && !manager_->isDragging() && !detail::platformLeftButtonDown()) activated.emit(cells_[index]);
         update();
     }
-    return i >= 0;
+    return index >= 0;
 }
 
 void DockAutoHideBar::leaveEvent() {
-    if (hover_ != -1) {
-        hover_ = -1;
-        update();
-    }
-}
-
-// ================================================================ DockFlyout
-
-DockFlyout::DockFlyout(DockManager* manager, DockSide side, DockWidget* dock)
-    : Widget(nullptr), manager_(manager), side_(side), dock_(dock) {
-    setAnimated(true);
-    setCursor(CursorShape::Arrow);
-    if (dock_) {
-        addChild(dock_);
-        dock_->setVisible(true);
-    }
-}
-
-DockFlyout::~DockFlyout() = default;
-
-void DockFlyout::open(const Rect& clientRect, const Rect& barRect) {
-    const int w = dp(300);
-    const int h = dp(360);
-    Rect g;
-    switch (side_) {
-    case DockSide::Left:
-        g = Rect(barRect.x + barRect.w, barRect.y, w, std::max(dp(160), clientRect.h - barRect.y));
-        break;
-    case DockSide::Right:
-        g = Rect(barRect.x - w, barRect.y, w, std::max(dp(160), clientRect.h - barRect.y));
-        break;
-    case DockSide::Top:
-        g = Rect(barRect.x, barRect.y + barRect.h, std::max(dp(160), clientRect.w - barRect.x), h);
-        break;
-    default:
-        g = Rect(barRect.x, barRect.y - h, std::max(dp(160), clientRect.w - barRect.x), h);
-        break;
-    }
-    // 夹回客户区
-    g.x = std::clamp(g.x, 0, std::max(0, clientRect.w - dp(80)));
-    g.y = std::clamp(g.y, 0, std::max(0, clientRect.h - dp(80)));
-    setGeometry(g);
-    if (dock_) dock_->setGeometry(Rect(0, dp(28), g.w, std::max(0, g.h - dp(28))));
-    enter01_ = 0.f;
-    setAnimated(true);
+    hover_ = -1;
     update();
 }
 
-void DockFlyout::close() {
-    if (closing_) return;
-    closing_ = true;
-    if (Window* w = window()) {
-        if (w->hasOverlay(this)) {
-            w->closeOverlay(this);
-            return;
+DockFlyout::DockFlyout(DockManager* manager, DockSide side, DockWidget* dock)
+    : manager_(manager), side_(side), directDock_(dock) {
+    if (dock) addChild(dock);
+}
+
+DockFlyout::DockFlyout(DockManager* manager, DockSide side, DockArea* area, bool single)
+    : manager_(manager), side_(side), area_(area), single_(single), titleWasVisible_(area->titleBar()->isVisible()) {
+    addChild(area);
+    area->setVisible(true);
+    if (single_) area->setTitleBarVisible(false);
+}
+
+DockFlyout::~DockFlyout() {
+    if (manager_ && manager_->flyout_ == this) {
+        manager_->flyout_ = nullptr;
+        manager_->expandedArea_ = nullptr;
+        manager_->autoHideTimer_.stop();
+        if (area_) {
+            DockArea* area = area_;
+            detachArea();
+            area->setParent(manager_);
+            area->setVisible(false);
         }
     }
-    // 没有挂成浮层（不该发生）：直接从父控件摘掉
-    if (dock_) dock_->setVisible(false);
-    if (parent()) parent()->releaseChild(this);
+}
+
+DockWidget* DockFlyout::dock() const {
+    return area_ ? area_->currentDock() : directDock_;
+}
+
+void DockFlyout::detachArea() {
+    if (!area_) return;
+    area_->setTitleBarVisible(titleWasVisible_);
+    area_->setParent(nullptr);
+    area_ = nullptr;
+}
+
+bool DockFlyout::vertical() const { return sideIsVertical(side_); }
+
+void DockFlyout::position(const Rect& container, int extent) {
+    const int limit = vertical() ? container.w : container.h;
+    const int size = std::clamp(dp(extent), 0, std::max(0, limit - dp(40)));
+    target_ = container;
+    if (vertical()) {
+        target_.w = size;
+        if (side_ == DockSide::Right) target_.x += container.w - size;
+    } else {
+        target_.h = size;
+        if (side_ == DockSide::Bottom) target_.y += container.h - size;
+    }
+    if (!animatedIn_) setAnimated(true);
+    setGeometry(target_);
+}
+
+void DockFlyout::open(const Rect& client, const Rect& bar) {
+    Rect available = client;
+    switch (side_) {
+    case DockSide::Left: available.x += bar.w; available.w -= bar.w; break;
+    case DockSide::Right: available.w -= bar.w; break;
+    case DockSide::Top: available.y += bar.h; available.h -= bar.h; break;
+    case DockSide::Bottom: available.h -= bar.h; break;
+    default: break;
+    }
+    position(available, 300);
+    setVisible(true);
+}
+
+void DockFlyout::close() {
+    if (manager_ && manager_->flyout_ == this) manager_->closeAutoHideFlyout();
+    else setVisible(false);
+}
+
+Rect DockFlyout::resizeGrip() const {
+    const int grab = dp(5);
+    if (vertical()) return Rect(side_ == DockSide::Left ? width() - grab : 0, 0, grab, height());
+    return Rect(0, side_ == DockSide::Top ? height() - grab : 0, width(), grab);
+}
+
+void DockFlyout::paint(Canvas& c) {
+    const auto& t = theme();
+    c.fillRect(rect(), t.surface);
+    c.strokeRect(rect(), t.border, 1);
+    c.fillRect(Rect(1, 1, std::max(0, width() - 2), dp(30)), t.surfaceAlt);
+    c.setFont(labelFont(t));
+    c.drawText(Rect(dp(8), 0, std::max(0, width() - dp(60)), dp(30)), dock() ? dock()->title() : "",
+               t.textPrimary, AlignVCenter | TextEllipsis);
+    paintIcon(c, IconId::DockBack, headerButton(*this, false), dp(12), t.textPrimary);
+    paintIcon(c, IconId::Close, headerButton(*this, true), dp(12), t.textPrimary);
 }
 
 void DockFlyout::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
-    if (dock_) {
-        dock_->setGeometry(Rect(0, dp(28), width(), std::max(0, height() - dp(28))));
-        dock_->updateGeometry();
-    }
-}
-
-void DockFlyout::paint(Canvas& c) {
-    const Theme& t = theme();
-    const float k = std::clamp(enter01_, 0.f, 1.f);
-    Color bg = t.surface;
-    bg.a = static_cast<uint8_t>(static_cast<float>(bg.a) * k);
-    c.fillRect(rect(), bg);
-    c.strokeRoundRect(Rect(0, 0, width(), height()), 0, t.borderStrong, 1);
-
-    // 顶部小标题条：标题 + 停靠回容器 / 关闭浮出（与 PipeUI 的 flyout 头同两个键）
-    const Rect head(0, 0, width(), dp(28));
-    c.fillRect(head, t.surfaceAlt);
-    c.fillRect(Rect(0, head.h - 1, width(), 1), t.border);
-    c.setFont(barFont(t));
-    c.drawText(Rect(dp(10), 0, std::max(1, width() - dp(56)), head.h), dock_ ? dock_->title() : std::string(),
-               t.textPrimary, AlignLeft | AlignVCenter | TextEllipsis);
-
-    drawFlyoutGlyph(this, c, IconId::DockBack, flyoutButtonRect(this, false), t.textSecondary);
-    drawFlyoutGlyph(this, c, IconId::Close, flyoutButtonRect(this, true), t.textSecondary);
+    const int border = dp(5);
+    const Rect content(border, dp(30), std::max(0, width() - 2 * border), std::max(0, height() - dp(30) - border));
+    if (area_) area_->setGeometry(content);
+    else if (directDock_) directDock_->setGeometry(content);
 }
 
 bool DockFlyout::mousePressEvent(MouseEvent& e) {
     if (e.button() != MouseButton::Left) return false;
-    // 停靠回容器：取消自动隐藏，面板停回原来的容器位置
-    if (flyoutButtonRect(this, false).contains(e.pos())) {
-        if (manager_ && dock_) manager_->setDockWidgetAutoHidden(dock_, false);
-        e.accept();
+    if (resizable_ && resizeGrip().contains(e.pos())) {
+        resizing_ = true;
+        resizeStart_ = e.globalPos();
+        startExtent_ = vertical() ? width() : height();
+        if (Window* host = window()) host->setMouseGrab(this);
         return true;
     }
-    // 关闭：只收掉这扇浮出，面板继续留在侧栏里（与 Esc 同义）
-    if (flyoutButtonRect(this, true).contains(e.pos())) {
+    if (headerButton(*this, false).contains(e.pos())) {
+        if (area_) manager_->restoreAutoHideDockArea(area_);
+        else if (directDock_) manager_->setDockWidgetAutoHidden(directDock_, false);
+        return true;
+    }
+    if (headerButton(*this, true).contains(e.pos())) {
+        const std::vector<DockWidget*> pages = single_ || !area_ ? std::vector<DockWidget*>{dock()} : area_->docks();
         close();
-        e.accept();
+        for (DockWidget* page : pages) if (page && page->hasFeature(DockFeature::Closable)) page->close();
         return true;
     }
     return false;
 }
 
 bool DockFlyout::mouseMoveEvent(MouseEvent& e) {
-    (void)e;
-    return false;
-}
-
-bool DockFlyout::keyPressEvent(KeyEvent& e) {
-    if (e.key() == Key_Escape) {
-        close();
-        e.accept();
-        return true;
-    }
-    return false;
-}
-
-bool DockFlyout::animate(double dtMs) {
-    if (enter01_ >= 1.f) {
-        setAnimated(false);
-        return false;
-    }
-    enter01_ = std::min(1.f, enter01_ + static_cast<float>(dtMs) / 120.f);
-    update();
+    setCursor(resizable_ && (resizing_ || resizeGrip().contains(e.pos()))
+        ? (vertical() ? CursorShape::SizeWE : CursorShape::SizeNS) : CursorShape::Arrow);
+    if (!resizing_) return false;
+    int delta = vertical() ? e.globalPos().x - resizeStart_.x : e.globalPos().y - resizeStart_.y;
+    if (side_ == DockSide::Right || side_ == DockSide::Bottom) delta = -delta;
+    manager_->resizeAutoHideFlyout(startExtent_ + delta);
     return true;
 }
 
-}  // namespace nui
+bool DockFlyout::mouseReleaseEvent(MouseEvent&) {
+    if (!resizing_) return false;
+    resizing_ = false;
+    if (Window* host = window()) host->setMouseGrab(nullptr);
+    return true;
+}
+
+bool DockFlyout::keyPressEvent(KeyEvent& e) {
+    if (e.key() != Key_Escape) return false;
+    close();
+    return true;
+}
+
+bool DockFlyout::animate(double dtMs) {
+    progress_ = std::min(1.f, progress_ + static_cast<float>(dtMs / 140.0));
+    const int offset = static_cast<int>((1.f - progress_) * (vertical() ? target_.w : target_.h));
+    Rect frame = target_;
+    if (side_ == DockSide::Left) frame.x -= offset;
+    else if (side_ == DockSide::Right) frame.x += offset;
+    else if (side_ == DockSide::Top) frame.y -= offset;
+    else frame.y += offset;
+    setGeometry(frame);
+    animatedIn_ = progress_ >= 1.f;
+    if (animatedIn_) setAnimated(false);
+    return !animatedIn_;
+}
+
+} // namespace nui

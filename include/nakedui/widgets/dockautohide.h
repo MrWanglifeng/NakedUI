@@ -15,6 +15,7 @@
 namespace nui {
 
 class DockManager;
+class DockArea;
 class DockWidget;
 
 class DockAutoHideBar : public Widget {
@@ -32,12 +33,18 @@ public:
 
     Rect tabRect(int index) const;
     int tabAt(const Point& p) const;
+    int cellCount() const { return static_cast<int>(cells_.size()); }
+    DockArea* areaAt(int cell) const;
+    void setAreas(std::vector<DockArea*> areas, DockAutoHideTabMode mode,
+                  DockAutoHideLabelMode label, DockAutoHideTabOrientation orientation);
+    void setDropMarker(int cell, bool insertion);
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
     void paint(Canvas& c) override;
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
+    bool mouseDoubleClickEvent(MouseEvent& e) override;
     void leaveEvent() override;
 
     // 点标签：请求管理器弹出
@@ -47,16 +54,28 @@ private:
     DockManager* manager_ = nullptr;
     DockSide side_ = DockSide::Left;
     std::vector<DockWidget*> docks_;
+    std::vector<DockWidget*> cells_;
+    DockAutoHideLabelMode labelMode_ = DockAutoHideLabelMode::IconAndText;
+    DockAutoHideTabOrientation orientation_ = DockAutoHideTabOrientation::FollowSide;
+    bool rotated() const;
+    int cellExtent(int index) const;
     int hover_ = -1;
+    int dropCell_ = -1;
+    bool insertMarker_ = false;
 };
 
 // 自动隐藏面板的弹出层：同一个 DockWidget 临时搬进来显示。
 class DockFlyout : public Widget {
 public:
     DockFlyout(DockManager* manager, DockSide side, DockWidget* dock);
+    DockFlyout(DockManager* manager, DockSide side, DockArea* area, bool single);
     ~DockFlyout() override;
+    void position(const Rect& container, int extent);
+    void setResizable(bool enabled) { resizable_ = enabled; }
+    bool isResizing() const { return resizing_; }
+    void detachArea();
 
-    DockWidget* dock() const { return dock_; }
+    DockWidget* dock() const;
     DockSide side() const { return side_; }
 
     void open(const Rect& clientRect, const Rect& barRect);
@@ -66,6 +85,7 @@ public:
     void resizeEvent(const Size& oldSize) override;
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
+    bool mouseReleaseEvent(MouseEvent& e) override;
     bool keyPressEvent(KeyEvent& e) override;
     bool animate(double dtMs) override;
     bool acceptsFocus() const override { return true; }
@@ -73,9 +93,19 @@ public:
 private:
     DockManager* manager_ = nullptr;
     DockSide side_ = DockSide::Left;
-    DockWidget* dock_ = nullptr;
-    float enter01_ = 0.f;
-    bool closing_ = false;
+    Rect resizeGrip() const;
+    bool vertical() const;
+    DockArea* area_ = nullptr;
+    DockWidget* directDock_ = nullptr;
+    bool single_ = true;
+    bool titleWasVisible_ = true;
+    bool resizable_ = true;
+    bool resizing_ = false;
+    bool animatedIn_ = false;
+    float progress_ = 0.f;
+    Point resizeStart_;
+    int startExtent_ = 0;
+    Rect target_;
 };
 
 }  // namespace nui

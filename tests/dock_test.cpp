@@ -211,8 +211,8 @@ void testJsonSnapshot() {
     mgr->setDockWidgetAutoHidden(hidden, true);
 
     const std::string state = mgr->saveState();
-    check(state.find("\"format\": \"nakedui.dock\"") != std::string::npos, "快照是 JSON v2", "");
-    check(state.find("\"version\": 2") != std::string::npos, "版本号 = 2", "");
+    check(state.find("\"format\": \"nakedui.dock\"") != std::string::npos, "快照是 NakedUI JSON", "");
+    check(state.find("\"version\": 3") != std::string::npos, "版本号 = 3", "");
     check(state.find("\"floating\"") != std::string::npos, "写了浮窗段", "");
     check(state.find("\"autoHide\"") != std::string::npos, "写了自动隐藏段", "");
 
@@ -308,6 +308,12 @@ void testFloating() {
     check(a->area() && a->area()->isVisible(), "浮出的区域可见", "");
     check(a->isVisible(), "浮出的面板可见", "");
     check(a->area()->geometry().w > 0 && a->area()->geometry().h > 0, "浮出的区域有尺寸", "");
+    const Rect single = a->area()->geometry();
+    const Rect floatClient = a->window()->rect();
+    check(single.x == 0 && single.right() == floatClient.right() && single.bottom() == floatClient.bottom(),
+          "单面板浮窗正文贴合窗口三边", "");
+    check(a->area()->contentRect() == a->area()->rect() && a->geometry() == a->area()->rect(),
+          "单面板内容铺满标题栏以下区域", "");
 
     // 多页签区域里浮出其中一个：停回要挨着原区域，不能插到最前
     DockWidget* c = makeDock(mgr, "c", "C");
@@ -485,11 +491,13 @@ void testShortcutsAndFiles() {
     mgr->setDockWidgetFloating(b, false);
     check(mgr->container()->saveLayout() == layoutBefore, "停回后布局逐字相同", "");
 
-    // 关浮窗等价于停回：走 aboutToClose 回调，不靠每帧轮询
+    // PipeUI 的关闭与停靠是两条不同的操作。
     mgr->setDockWidgetFloating(b, true);
     Window* fw = b->window();
     if (fw) fw->close();
-    check(b->area() != nullptr && b->window() == &win, "关浮窗后停回主窗", "");
+    check(!b->area() && b->isClosed() && !fw->isShown(), "关浮窗后面板关闭", "");
+    b->toggleView(true);
+    check(b->area() && b->window() == &win && !b->isClosed(), "关闭的面板能重新打开", "");
 }
 
 // ---------------------------------------------------------------- 10. 跨窗口拖拽
@@ -511,7 +519,7 @@ void testCrossWindowDrag() {
     Window* fw = b->window();
     check(fw != nullptr && fw != &win, "浮窗起来了", "");
     if (!fw) return;
-    const Rect fr = fw->geometry();
+    const Rect fr = fw->frameGeometry();
     const Point inFloat(fr.x + fr.w / 2, fr.y + fr.h / 2);
 
     // 主窗 → 浮窗：拖到浮窗中间，应该并成浮窗的一页
@@ -525,13 +533,103 @@ void testCrossWindowDrag() {
     // 浮窗 → 主窗：PipeUI 里浮窗面板的页签带拖动就是"拖整扇浮窗"（beginDockDrag 会拒收），
     // 松手压在主容器上才停回去；所以这里走 beginFloatingWindowMove。
     win.raiseToFront();
-    const Rect wr = win.geometry();
     const Point inMain = mgr->mapToGlobal(Point(mgr->width() / 2, mgr->height() - 8));
     check(!mgr->beginDockDrag(a, inFloat), "浮窗面板不走停靠拖拽", "");
     check(mgr->beginFloatingWindowMove(a, inFloat), "浮窗拖动起手", "");
     mgr->updateDockDrag(inMain);
     mgr->endDockDrag(inMain);
     check(a->window() == &win, "浮窗面板拖回主窗", "");
+}
+
+void testGroupLifecycleAndSnapshots() {
+    std::printf("\n[11] 整组浮动、自动隐藏与快照兼容\n");
+    Window win;
+    win.setGeometry(Rect(50, 50, 1050, 720));
+    win.show();
+    auto* manager = new DockManager(&win);
+    manager->setGeometry(Rect(0, 0, 1050, 720));
+    DockWidget* a = manager->addDockWidget(DockSide::Left, makeDock(manager, "a", "Layers"));
+    DockWidget* b = manager->addDockWidget(DockSide::Center, makeDock(manager, "b", "Browser"), a->area());
+    DockWidget* c = manager->addDockWidget(DockSide::Right, makeDock(manager, "c", "Canvas"));
+    DockArea* group = a->area();
+    Widget* content = a->content();
+    group->setCurrentIndex(1);
+    group->setContentMargin(9);
+    const int dockedMargin = group->contentRect().x;
+    const std::string initial = manager->container()->saveLayout();
+    manager->floatDockArea(group);
+    check(a->area() == group && b->area() == group && group->currentDock() == b,
+          "整组浮出保留区域、当前页与顺序", "");
+    check(a->content() == content && manager->isFloating(a) && manager->isFloating(b),
+          "整组浮出保留内容对象", "");
+    const Rect groupTabs = group->titleBar()->geometry();
+    check(groupTabs == Rect(0, 0, group->width(), groupTabs.h) &&
+          group->contentRect() == Rect(0, groupTabs.h, group->width(), group->height() - groupTabs.h),
+          "整组浮窗页签带和正文共享完整客户区宽度", "");
+    manager->redockDockArea(group);
+    check(manager->container()->saveLayout() == initial, "整组停回恢复原分割位置与比例", "");
+    check(group->contentRect().x == dockedMargin, "整组停回恢复原内容边距", "");
+
+    manager->setDockAreaAutoHide(group, DockSide::Bottom);
+    check(manager->isAutoHidden(a) && manager->isAutoHidden(b) && !a->isVisible() && !b->isVisible(),
+          "组自动隐藏保留两页", "");
+    manager->setAutoHideTabMode(DockAutoHideTabMode::AreaTabs);
+    manager->openAutoHideFlyout(b);
+    manager->resizeAutoHideFlyout(manager->dp(245));
+    check(group->isVisible() && group->currentDock() == b, "弹出整组，切到对应页", "");
+    manager->closeAutoHideFlyout();
+    const std::string hidden = manager->saveState();
+    check(hidden.find("\"extent\": 245") != std::string::npos, "快照记录弹出尺寸", "");
+    manager->restoreAutoHideDockArea(group);
+    check(manager->restoreState(hidden), "恢复整组隐藏的 v3 快照", "");
+    check(manager->isAutoHidden(a) && a->area() == b->area() && a->area()->currentDock() == b,
+          "组、页序与当前页从快照还原", "");
+    check(a->content() == content, "快照恢复保留内容对象", "");
+
+    const std::string beforeInvalid = manager->saveState();
+    const std::string duplicate = R"({"format":"nakedui.dock","version":3,"tree":{"type":"area","current":0,"docks":[{"id":"a"},{"id":"a"}]},"autoHide":[]})";
+    const std::string future = R"({"format":"nakedui.dock","version":4})";
+    const std::string brokenTree = R"({"format":"nakedui.dock","version":3,"tree":{"type":"split","orientation":"v","sizes":[1],"children":[{"type":"other"}]},"autoHide":[]})";
+    check(!manager->restoreState(duplicate) && !manager->restoreState(future) && !manager->restoreState(brokenTree),
+          "重复放置、未知版本、损坏子树都拒绝", "");
+    check(manager->saveState() == beforeInvalid, "拒绝快照时保留整个当前布局", "");
+
+    const std::string legacy = R"({"format":"nakedui.dock","version":2,"tree":{"type":"area","current":0,"docks":[{"id":"c"},{"id":"removed"}]},"floating":[],"autoHide":{"left":["a","b"]}})";
+    check(manager->restoreState(legacy), "旧版 v2 可读，未注册面板按 ID 跳过", "");
+    check(manager->isAutoHidden(a) && manager->isAutoHidden(b) && a->area() != b->area() &&
+          c->area() && c->area()->count() == 1, "旧版单面板恢复成各自独立组", "");
+
+    manager->addPerspective("布局一");
+    const auto perspectives = manager->savePerspectives();
+    manager->removePerspective("布局一");
+    check(manager->restorePerspectives(perspectives) && manager->restorePerspective("布局一"),
+          "透视可导出、读回和应用", "");
+
+    manager->restoreAutoHideDockArea(a->area());
+    manager->restoreAutoHideDockArea(b->area());
+    a->area()->addDockWidget(b);
+    group = a->area();
+    a->setFeatures(DockFeature::Movable | DockFeature::Floatable | DockFeature::AutoHideable);
+    manager->floatDockArea(group);
+    Window* floating = a->window();
+    if (floating && floating != &win) floating->close();
+    check(b->isClosed() && !a->isClosed() && a->window() == floating && floating->isShown(),
+          "整组关闭保留不可关闭页和窗口", "");
+    const Point start = group->mapToGlobal(Point(22, 15));
+    check(manager->beginFloatingWindowMove(a, start), "开始移动保留的浮窗", "");
+    const Rect original = floating->frameGeometry();
+    manager->updateDockDrag(Point(start.x + 50, start.y + 32));
+    manager->cancelDockDrag();
+    check(floating->frameGeometry() == original && !manager->isDragging(), "取消拖动恢复已有浮窗位置", "");
+    const auto remaining = manager->saveState();
+    check(manager->restoreState(remaining) && manager->isFloating(a), "剩一页的浮窗组可恢复", "");
+    DockArea* restoredGroup = a->area();
+    manager->redockDockArea(restoredGroup);
+    check(a->area() == restoredGroup && !manager->isFloating(a), "剩一页的组仍以整组方式停回", "");
+    manager->floatDockArea(restoredGroup);
+    floating = a->window();
+    win.close();
+    check(!floating->isShown(), "关闭主窗口时隐藏从属浮窗", "");
 }
 
 }  // namespace
@@ -550,6 +648,7 @@ int main() {
     testToast();
     testShortcutsAndFiles();
     testCrossWindowDrag();
+    testGroupLifecycleAndSnapshots();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

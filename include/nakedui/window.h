@@ -46,6 +46,9 @@ public:
     void setGeometry(const Rect& r) override;
     void centerOnScreen();
     Point screenOrigin() const;
+    Rect frameGeometry() const;  // global coordinates in physical pixels
+    void setMinimumWindowSize(const Size& logicalSize) { minimumWindowSize_ = logicalSize; }
+    Size minimumWindowSize() const { return minimumWindowSize_; }
 
     void* nativeHandle() const;
     float scaleFactor() const override;
@@ -194,7 +197,13 @@ public:
     // 动画帧驱动：返回 true 表示还需要下一帧
     bool frameTick(double dtMs);
 
+protected:
+    virtual bool closeRequested() { return true; }
+    void setFrameBorderVisible(bool visible);
+
 private:
+    Size minimumWindowSize_{360, 260};
+    bool frameBorderVisible_ = true;
     Widget* dispatchMouseTo(Widget* target, const Point& windowPos, MouseAction action, MouseButton button, int buttons,
                             int wheelDelta, int modifiers);
     void updateHover(const Point& windowPos);

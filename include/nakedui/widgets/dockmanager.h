@@ -20,6 +20,8 @@
 #include "nakedui/widget.h"
 
 #include <map>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,6 +35,7 @@ class DockAutoHideBar;
 
 class DockFlyout;
 class Window;
+class DockDropPreview;
 
 class DockManager : public Widget {
 public:
@@ -65,6 +68,7 @@ public:
     // ---- 中央工作区 ----
     // 中央块钉住：别的面板不能并进来，它自己也不能被拖走（PipeUI 的 centralDockArea）
     void setCentralWidget(Widget* w);
+    void setCentralDockWidget(DockWidget* dock);
     Widget* centralWidget() const { return central_; }
     bool isCentralArea(const DockArea* area) const;
 
@@ -79,6 +83,31 @@ public:
     bool isFloating(const DockWidget* dock) const;
     bool isAutoHidden(const DockWidget* dock) const;
     bool isManagedOutsideContainer(const DockArea* area) const;
+    bool canFloatArea(const DockArea* area) const;
+    bool canAutoHideArea(const DockArea* area) const;
+    void floatDockArea(DockArea* area);
+    void redockDockArea(DockArea* area);
+    void closeFloatingArea(DockArea* area);
+    void setDockAreaAutoHide(DockArea* area, DockSide side = DockSide::None);
+    void restoreAutoHideDockArea(DockArea* area);
+    bool isDockAreaAutoHidden(const DockArea* area) const;
+
+    using TitleBarButtonFactory = std::function<std::vector<Widget*>(DockArea*)>;
+    void setTitleBarButtonFactory(TitleBarButtonFactory factory);
+    void setSplitterGripVisible(bool visible);
+    void setAreaSplittingEnabled(bool enabled) { areaSplitting_ = enabled; }
+    void setKeyboardNavigationEnabled(bool enabled) { keyboardNavigation_ = enabled; }
+    void setAutoHideLabelMode(DockAutoHideLabelMode mode);
+    void setAutoHideTabOrientation(DockAutoHideTabOrientation orientation);
+    void setAutoHideTabMode(DockAutoHideTabMode mode);
+    void setAutoHideFlyoutResizable(bool enabled);
+    bool isDockAreaFloating(const DockArea* area) const;
+    DockAutoHideLabelMode autoHideLabelMode() const { return labelMode_; }
+    DockAutoHideTabOrientation autoHideTabOrientation() const { return tabOrientation_; }
+    DockAutoHideTabMode autoHideTabMode() const { return tabMode_; }
+    bool autoHideFlyoutResizable() const { return flyoutResizable_; }
+    bool areaSplittingEnabled() const { return areaSplitting_; }
+    bool keyboardNavigationEnabled() const { return keyboardNavigation_; }
 
     // ---- 拖拽 ----
     // 拖拽起手（PipeUI DockManager::startDockDrag 的同一套语义）：
@@ -90,6 +119,7 @@ public:
     // 返回 false 表示这次不该走"停靠拖拽"——面板已经在独立浮窗里（PipeUI 同一处守卫），
     // 调用方应当改走 beginFloatingWindowMove（拖着整扇浮窗走）。
     bool beginDockDrag(DockWidget* dock, const Point& globalPos);
+    bool beginAreaDrag(DockArea* area, const Point& globalPos);
     // 浮窗被拖着走：窗口跟着光标，每帧在主窗口里试落点；松手压到主容器上就停回去。
     bool beginFloatingWindowMove(DockWidget* dock, const Point& globalPos);
     void updateDockDrag(const Point& globalPos);
@@ -109,6 +139,8 @@ public:
     bool restorePerspective(const std::string& name);
     std::vector<std::string> perspectives() const;
     void removePerspective(const std::string& name);
+    std::string savePerspectives() const;
+    bool restorePerspectives(const std::string& data);
 
     // ---- 右键菜单 / 键盘 ----
     void showDockContextMenu(DockWidget* dock, const Point& globalPos);
@@ -123,6 +155,7 @@ public:
     // 自动隐藏面板的弹出层（同一时刻只有一个）
     void openAutoHideFlyout(DockWidget* dock);
     void closeAutoHideFlyout();
+    void resizeAutoHideFlyout(int extent);
 
     // ---- Widget ----
     Size sizeHint() const override;
@@ -132,15 +165,25 @@ public:
     bool keyPressEvent(KeyEvent& e) override;
 
 private:
+    friend class DockContainer;
+    friend class DockFlyout;
     void layoutBars();
+    void installWindowHooks();
+    void focusDock(DockWidget* dock);
     DockArea* takeAreaFor(DockWidget* dock);   // 把面板"就地"变成一块独立区域（必要时）
-    void floatArea(DockArea* area, const Point& globalTopLeft);
+    void floatArea(DockArea* area, const Point& globalTopLeft, bool grouped);
+    Size floatingSize(const DockArea* area, bool whole) const;
     // 恢复浮窗时按"一组页签"整体浮出（单面板也走它，只是 group 只有一个）
-    void floatGroup(const std::vector<DockWidget*>& group, const Rect& globalRect, int active);
+    void floatGroup(const std::vector<DockWidget*>& group, const Rect& globalRect, int active, bool grouped);
     // 中央块的能力位与能力按钮统一在这儿下发（换区域、恢复布局之后都要再走一遍）
     void applyCentralState();
     void dockAreaBack(DockArea* area);
-    void collectWidgets(Widget* w);
+    void releaseFloatWindow(DockArea* area);
+    void refreshAutoHideBars();
+    void positionFlyout();
+    void checkAutoHideCollapse();
+    DockSide nearestSide(DockArea* area) const;
+    DockAutoHideBar* barForSide(DockSide side) const;
     void cleanupDrag();
     void releaseAreaIfEmpty(DockArea* area);   // 拖空之后收掉源区域（树里拆 / 浮窗关掉）
 
@@ -154,40 +197,65 @@ private:
 
     // 浮出前它所在的那一格（重启后靠它把面板停回原位）
     struct FloatOrigin {
+        Splitter* splitter = nullptr;
         std::string path;        // 父分割器在树里的下标路径，根为 ""
         int index = -1;          // 插回父分割器的位置
         std::vector<int> sizes;  // 父分割器的分配比例
     };
+    FloatOrigin detachWithOrigin(DockArea* area);
+    DockAreaPlacement resolveOrigin(const FloatOrigin& origin) const;
+    struct HiddenGroup {
+        DockArea* area;
+        DockSide side;
+        int extent;
+        FloatOrigin origin;
+    };
 
     DockContainer* container_ = nullptr;
     Widget* central_ = nullptr;
+    DockWidget* centralDock_ = nullptr;
+    DockFeatures centralFeatures_ = 0;
     std::vector<DockWidget*> docks_;
     std::vector<DockAutoHideBar*> bars_;
     std::vector<Widget*> pendingDelete_;
 
     std::map<DockWidget*, ViewMode> modes_;
-    std::map<DockWidget*, DockAreaPlacement> placements_;
     std::map<DockArea*, Window*> floatWindows_;
     std::map<DockArea*, FloatOrigin> floatOrigin_;   // 浮出前的原位（树路径 + 索引 + 比例）
-    std::map<DockWidget*, std::string> hiddenOrder_;  // 自动隐藏条的排列顺序（保留插入序）
-    std::map<DockWidget*, DockSide> homeSide_;        // 自动隐藏前在哪条边（恢复时靠它）
+    std::vector<HiddenGroup> hiddenGroups_;
+    Timer autoHideTimer_;
+    DockArea* expandedArea_ = nullptr;
+    DockAutoHideLabelMode labelMode_ = DockAutoHideLabelMode::IconAndText;
+    DockAutoHideTabOrientation tabOrientation_ = DockAutoHideTabOrientation::FollowSide;
+    DockAutoHideTabMode tabMode_ = DockAutoHideTabMode::DockTabs;
+    bool flyoutResizable_ = true;
+    bool areaSplitting_ = true;
+    bool keyboardNavigation_ = true;
+    TitleBarButtonFactory buttonFactory_;
+    std::shared_ptr<int> lifetime_ = std::make_shared<int>(0);
+    Window* closeHookHost_ = nullptr;
 
     std::map<std::string, std::string> perspectives_;
 
     // 拖拽状态
     DockWidget* dragging_ = nullptr;
     DockArea* dragSourceArea_ = nullptr;
-    Point dragStartGlobal_;
-    bool dragArmed_ = false;      // 还没超过阈值
     // 拖拽跟手的是"真浮窗"（PipeUI detachToFloatingWindow 那套）：
     // 起手就把这块区域脱成一扇普通顶层窗口，内容、外框、圆角、阴影全是真的，
     // 松手有落点就停回去，没落点就留在原地当浮动面板。
     Window* dragWindow_ = nullptr;
     DockArea* dragArea_ = nullptr;     // dragWindow_ 里装的那块区域
-    Point dragGrab_;                   // 光标在窗口里的抓取点（窗口跟着它移动）
     bool dragOwnsWindow_ = false;      // 这扇窗是不是本次拖拽新建的
     bool dragFromFloat_ = false;       // 这趟拖的是"已经浮在独立窗口里的面板"（松手要停回去）
-    bool dragWindowHidden_ = false;    // 当前是否为了露出落点指示而藏起来
+    bool dragWholeArea_ = false;
+    int dragOriginActive_ = -1;
+    Rect dragWindowOriginal_;
+    bool dragWindowMaximized_ = false;
+    DockSide dragAutoHideSide_ = DockSide::None;
+    DockArea* dragAutoHideTarget_ = nullptr;
+    int dragAutoHideIndex_ = -1;
+    Rect dragSnap_;
+    bool dragSnapMaximize_ = false;
     // PipeUI 的 16ms 轮询：脱成真窗之后鼠标消息未必还落在主窗（新窗压在指针底下、
     // 捕获也可能丢），只靠 mouseMove 会出现"拖着拖着不跟手"。轮询光标 + 左键状态，
     // 跟手和"松手"都从轮询里来，跟手就一定不会断。
@@ -197,18 +265,15 @@ private:
     Point dragAnchor_ = Point(80, 24);
     DockArea* dragOriginArea_ = nullptr;   // Esc 取消要放回的地方
     int dragOriginIndex_ = -1;
-    Widget* preview_ = nullptr;
+    std::unique_ptr<DockDropPreview> preview_;
     DockArea* hoverArea_ = nullptr;
     DockDropTarget target_;
     // 跨 HWND：拖拽可能落在另一个顶层窗口上（浮窗 ←→ 主窗）
     Window* dragHost_ = nullptr;         // 起手时的宿主窗口（ghost 画在这里）
-    DockArea* crossFloatArea_ = nullptr;  // 指针停在某个浮窗的区域上 → 并进那个浮窗
-    bool crossToMain_ = false;            // 指针停在主窗口上 → 并回主容器
     // 拖到容器外松手时的落点（屏幕坐标）：浮窗就落在手松开的地方，
     // 而不是永远弹回"主窗左上偏 120,80"那个固定位置。
     Point floatDropPos_;
     bool hasFloatDropPos_ = false;
-    bool floatDropExact_ = false;   // 拖拽脱出：floatDropPos_ 就是窗口左上角，不要再偏移
     // 拖拽起手时的"按原尺寸浮出"：浮窗尺寸保持被拖面板的当前大小，
     // 否则会先弹成 sizeHint 再跟手，看着是跳一下。
     Size pendingFloatSize_;

@@ -129,6 +129,10 @@ DockSide dockCellHit(const DockCells& cells, const Point& pos, DockSides allowed
 Rect dockOccupancyRect(const Rect& host, DockSide side, bool containerLevel);
 
 // 树节点类型（持久化用）
+enum class DockAutoHideLabelMode { IconAndText, TextOnly, IconOnly };
+enum class DockAutoHideTabOrientation { FollowSide, Horizontal, Vertical };
+enum class DockAutoHideTabMode { AreaTabs, DockTabs };
+
 enum class DockNodeType { None, Area, Split };
 
 }  // namespace nui
