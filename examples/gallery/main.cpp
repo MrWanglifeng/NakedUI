@@ -2251,6 +2251,57 @@ void buildUi(Window* win) {
     groupCardLayout->addWidget(groupRow);
     rootLayout->addWidget(groupCard);
 
+    // ---- 折叠：Expander 是"能收起的 GroupBox"，AccordionMenu 是一列互斥折叠段 ----
+    auto* collapseCard = new Panel(root);
+    collapseCard->setBackground(theme().surface);
+    collapseCard->setBorderColor(theme().border);
+    auto* collapseLayout = new Layout(Layout::Vertical, Margins(20, 14, 20, 14), 10);
+    collapseCard->setLayout(std::unique_ptr<Layout>(collapseLayout));
+
+    auto* collapseHeader = new Widget(collapseCard);
+    auto* collapseHeaderLayout = new Layout(Layout::Horizontal, Margins(0), 8);
+    collapseHeader->setLayout(std::unique_ptr<Layout>(collapseHeaderLayout));
+    auto* collapseTitle = makeLabel("折叠 · Expander / AccordionMenu", 11, theme().textPrimary, collapseHeader);
+    collapseTitle->setBold(true);
+    collapseHeaderLayout->addWidget(collapseTitle);
+    collapseHeaderLayout->addStretch(1);
+    auto* collapseHint = makeLabel("点标题带 / 空格 / 回车切换；手风琴默认互斥，可关", 9, theme().textDisabled,
+                                  collapseHeader);
+    collapseHeaderLayout->addWidget(collapseHint);
+    collapseLayout->addWidget(collapseHeader);
+
+    auto* collapseRow = new Widget(collapseCard);
+    auto* collapseRowLayout = new Layout(Layout::Horizontal, Margins(0), 14);
+    collapseRow->setLayout(std::unique_ptr<Layout>(collapseRowLayout));
+
+    auto* accordion = new AccordionMenu(collapseRow);
+    accordion->addSection("常规");
+    accordion->section(0)->addContentWidget(new Button("单位  毫米"));
+    accordion->section(0)->addContentWidget(new Button("精度  0.01"));
+    accordion->addSection("显示");
+    accordion->section(1)->addContentWidget(new Button("栅格  显示"));
+    accordion->section(1)->addContentWidget(new Button("捕捉  开启"));
+    accordion->addSection("输出");
+    accordion->section(2)->addContentWidget(new Button("格式  PDF"));
+
+    auto* expanderColumn = new Widget(collapseRow);
+    auto* expanderLayout = new Layout(Layout::Vertical, Margins(0), 10);
+    expanderColumn->setLayout(std::unique_ptr<Layout>(expanderLayout));
+    auto* cardExpander = new Expander("图层（展开）", expanderColumn);
+    cardExpander->addContentWidget(new Button("墙线"));
+    cardExpander->addContentWidget(new Button("标注"));
+    auto* frameExpander = new Expander("高级（收起，点我）", expanderColumn);
+    frameExpander->setLook(GroupBoxLook::Frame);
+    frameExpander->addContentWidget(new Button("缓存  512 MB"));
+    frameExpander->setExpanded(false);
+    expanderLayout->addWidget(cardExpander);
+    expanderLayout->addWidget(frameExpander);
+
+    collapseRowLayout->addWidget(accordion, 1);
+    collapseRowLayout->addWidget(expanderColumn, 1);
+    collapseLayout->addWidget(collapseRow);
+    rootLayout->addWidget(collapseCard);
+
     // ---- 页脚 ----
     auto* footerRow = new Widget(root);
     footerRow->setLayout(std::unique_ptr<Layout>(new Layout(Layout::Horizontal, Margins(0), 8)));

@@ -61,10 +61,16 @@ public:
 
     Signal<> titleChanged;
 
-private:
+protected:
     int titleRowHeight() const;    // 标题一行的高度（设备像素）
     int bandHeightPx() const;      // 标题区总高：Card = 标题行 + 上下留白；Frame = 标题行
     int contentPadPx() const;
+    // 绘制时标题带占的高度。Expander 收起时让整张卡都是标题带（标题垂直居中）。
+    virtual int paintBandHeightPx() const { return bandHeightPx(); }
+    // 标题右侧要给别的元素留出的宽度（设备像素）。Expander 的折叠箭头占这里。
+    virtual int titleTrailingRoomPx() const { return 0; }
+
+private:
     bool updateContentMargins();   // 返回边距是否变了
 
     std::string title_;

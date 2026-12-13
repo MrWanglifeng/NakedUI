@@ -192,16 +192,18 @@ void GroupBox::paint(Canvas& c) {
     const Rect r = rect();
     const bool card = (look_ == GroupBoxLook::Card);
 
-    const int bandH = bandHeightPx();
+    const int bandH = paintBandHeightPx();
     const int titleH = titleRowHeight();
     Rect titleRect;
     if (card) {
         int left = r.x + dp(s.titlePadX);
         if (accentVisible_) left += dp(s.accentWidth) + dp(s.accentGap);
-        titleRect = Rect(left, r.y, std::max(0, r.right() - dp(s.titlePadX) - left), bandH);
+        const int right = r.right() - dp(s.titlePadX) - titleTrailingRoomPx();
+        titleRect = Rect(left, r.y, std::max(0, right - left), bandH);
     } else {
+        const int right = r.right() - dp(s.titlePadX) - titleTrailingRoomPx();
         titleRect = Rect(r.x + dp(s.titlePadX), r.y + dp(s.contentPad),
-                         std::max(0, r.w - dp(s.titlePadX) * 2), titleH);
+                         std::max(0, right - (r.x + dp(s.titlePadX))), titleH);
     }
 
     VisualState st;

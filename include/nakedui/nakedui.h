@@ -43,6 +43,7 @@
 #include "widgets/dialog.h"
 #include "widgets/filterpanel.h"
 #include "widgets/groupbox.h"
+#include "widgets/expander.h"
 #include "widgets/image.h"
 #include "widgets/label.h"
 #include "widgets/lineedit.h"
