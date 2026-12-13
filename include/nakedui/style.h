@@ -578,8 +578,115 @@ struct GroupBoxStyle {
     bool operator!=(const GroupBoxStyle& o) const { return !(*this == o); }
 };
 
+// 清单底板（ContentPanel）：树/列表/表格的圆角容器。底板色与卡片同色，
+// 靠描边勾出"井"，子控件按同一圆角裁掉四角。
+struct ContentPanelStyle {
+    Color background;
+    Color border;
+    int radius = 8;
+    int borderWidth = 1;
+    int padding = 4;      // 内容留白（dp）：让子控件的直角落在圆角里面
+    VisualPaint shape;    // 接管整块底板
+
+    bool operator==(const ContentPanelStyle& o) const {
+        return background == o.background && border == o.border && radius == o.radius &&
+               borderWidth == o.borderWidth && padding == o.padding && shape == o.shape;
+    }
+    bool operator!=(const ContentPanelStyle& o) const { return !(*this == o); }
+};
+
+// 分段控件（SegmentedControl）：一条轨道 + N 个等分段落，选中段落是一块滑块。
+// 段不建子控件 —— 一段就是一次绘制 + 一个矩形命中（与 TabWidget / Toolbar 同一套取舍）。
+struct SegmentedStyle {
+    Color track;          // 轨道底
+    Color trackDisabled;  // 禁用轨道
+    Color trackBorder;    // 轨道描边（透明 = 不描边）
+    Color thumb;          // 选中段滑块
+    Color thumbBorder;    // 滑块描边（透明 = 不描边）
+    Color bgHover;        // 未选中段悬停
+    Color bgPressed;      // 未选中段按下
+    Color text;           // 未选中文字
+    Color textHover;      // 未选中段悬停文字
+    Color textSelected;   // 选中文字
+    Color textDisabled;
+    Color focusRing;
+    int height = 28;      // 整条高度（dp）
+    int padding = 2;      // 轨道内边距：滑块与轨道边缘的留白
+    int radius = 7;       // 轨道圆角
+    int thumbRadius = 5;  // 滑块圆角
+    int padX = 10;        // 段内左右留白
+    int fontPt = 10;
+    int borderWidth = 1;
+    VisualPaint decor;    // 滑块画完后追加
+
+    bool operator==(const SegmentedStyle& o) const {
+        return track == o.track && trackDisabled == o.trackDisabled && trackBorder == o.trackBorder &&
+               thumb == o.thumb &&
+               thumbBorder == o.thumbBorder && bgHover == o.bgHover && bgPressed == o.bgPressed &&
+               text == o.text && textHover == o.textHover && textSelected == o.textSelected &&
+               textDisabled == o.textDisabled &&
+               focusRing == o.focusRing && height == o.height && padding == o.padding &&
+               radius == o.radius && thumbRadius == o.thumbRadius && padX == o.padX &&
+               fontPt == o.fontPt && borderWidth == o.borderWidth && decor == o.decor;
+    }
+    bool operator!=(const SegmentedStyle& o) const { return !(*this == o); }
+};
+
+// 面包屑：一段文字（可点）+ 段间 V 形箭头。宽度不够时从左边折进"…"。
+struct BreadcrumbStyle {
+    Color text;
+    Color textHover;
+    Color textCurrent;    // 最后一段（当前目录）常驻加重
+    Color textDisabled;
+    Color bgHover;        // 段悬停底
+    Color bgPressed;
+    Color separator;      // 箭头
+    Color focusRing;
+    int height = 26;      // 整条高度
+    int padX = 6;         // 段内左右留白
+    int gap = 2;          // 段与箭头之间
+    int fontSize = 9;
+    int iconSize = 12;    // 箭头尺寸
+    int radius = 4;       // 段悬停底圆角
+    int overflowWidth = 22;  // "…" 段宽度
+
+    bool operator==(const BreadcrumbStyle& o) const {
+        return text == o.text && textHover == o.textHover && textCurrent == o.textCurrent &&
+               textDisabled == o.textDisabled && bgHover == o.bgHover && bgPressed == o.bgPressed &&
+               separator == o.separator && focusRing == o.focusRing && height == o.height &&
+               padX == o.padX && gap == o.gap && fontSize == o.fontSize && iconSize == o.iconSize &&
+               radius == o.radius && overflowWidth == o.overflowWidth;
+    }
+    bool operator!=(const BreadcrumbStyle& o) const { return !(*this == o); }
+};
+
+// 状态条：底部一条底板 + 左边一个临时消息槽 + 右侧常驻槽位。
+struct StatusBarStyle {
+    Color background;
+    Color border;      // 顶边那条线（透明 = 无线）
+    Color text;
+    Color textDisabled;
+    int height = 26;
+    int padX = 10;
+    int gap = 10;
+    int fontPt = 9;
+    int borderWidth = 1;
+    VisualPaint shape;
+
+    bool operator==(const StatusBarStyle& o) const {
+        return background == o.background && border == o.border && text == o.text &&
+               textDisabled == o.textDisabled && height == o.height && padX == o.padX && gap == o.gap &&
+               fontPt == o.fontPt && borderWidth == o.borderWidth && shape == o.shape;
+    }
+    bool operator!=(const StatusBarStyle& o) const { return !(*this == o); }
+};
+
 ButtonStyle resolveButton(const Theme& t, ButtonVariant v);
 LabelStyle resolveLabel(const Theme& t, bool bold = false, bool muted = false);
+ContentPanelStyle resolveContentPanel(const Theme& t);
+SegmentedStyle resolveSegmented(const Theme& t);
+BreadcrumbStyle resolveBreadcrumb(const Theme& t);
+StatusBarStyle resolveStatusBar(const Theme& t);
 PanelStyle resolvePanel(const Theme& t);
 GroupBoxStyle resolveGroupBox(const Theme& t, GroupBoxLook look = GroupBoxLook::Frame);
 LineEditStyle resolveLineEdit(const Theme& t);

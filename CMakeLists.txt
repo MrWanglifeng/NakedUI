@@ -67,6 +67,10 @@ add_library(nakedui STATIC
     src/widgets/filterpanel.cpp
     src/widgets/groupbox.cpp
     src/widgets/expander.cpp
+    src/widgets/contentpanel.cpp
+    src/widgets/segmented.cpp
+    src/widgets/statusbar.cpp
+    src/widgets/breadcrumb.cpp
     src/widgets/image.cpp
     src/widgets/label.cpp
     src/widgets/lineedit.cpp
@@ -546,6 +550,19 @@ else()
     target_compile_options(expander_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
 
+# ---------------------------------------------------------------- 容器与导航件验收
+foreach(nav_test contentpanel segmented statusbar breadcrumb)
+    add_executable(${nav_test}_test tests/${nav_test}_test.cpp)
+    target_link_libraries(${nav_test}_test PRIVATE nakedui nkfont)
+    target_include_directories(${nav_test}_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set_target_properties(${nav_test}_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
+    if(MSVC)
+        target_compile_options(${nav_test}_test PRIVATE /W4 /utf-8)
+    else()
+        target_compile_options(${nav_test}_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    endif()
+endforeach()
+
 # ---------------------------------------------------------------- 文本渲染样例（人眼验收）
 if(WIN32)
     add_executable(text_render_demo tests/text_render_demo.cpp)
@@ -584,4 +601,9 @@ if(MINGW)
     target_link_options(colorpicker_test PRIVATE -static)
     target_link_options(groupbox_test PRIVATE -static)
     target_link_options(expander_test PRIVATE -static)
+    target_link_options(contentpanel_test PRIVATE -static)
+    target_link_options(segmented_test PRIVATE -static)
+    target_link_options(statusbar_test PRIVATE -static)
+    target_link_options(breadcrumb_test PRIVATE -static)
 endif()
+

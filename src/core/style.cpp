@@ -2,6 +2,8 @@
 
 #include "nakedui/color_util.h"
 
+#include <algorithm>
+
 namespace nui {
 
 ButtonStyle resolveButton(const Theme& t, ButtonVariant v) {
@@ -435,5 +437,73 @@ MenuStyle resolveMenu(const Theme& t) {
     return s;
 }
 
+ContentPanelStyle resolveContentPanel(const Theme& t) {
+    ContentPanelStyle s;
+    s.background = t.surface;
+    s.border = t.border;
+    s.radius = t.radius;
+    s.borderWidth = t.borderWidth;
+    s.padding = 4;
+    return s;
+}
+
+SegmentedStyle resolveSegmented(const Theme& t) {
+    SegmentedStyle s;
+    s.track = t.surfaceAlt;
+    s.trackDisabled = t.surface;
+    s.trackBorder = t.border;
+    s.thumb = t.controlBg;
+    s.thumbBorder = t.borderStrong;
+    s.bgHover = t.controlHover;
+    s.bgPressed = t.controlPressed;
+    s.text = t.textSecondary;
+    s.textHover = t.textPrimary;
+    s.textSelected = t.textPrimary;
+    s.textDisabled = t.textDisabled;
+    s.focusRing = t.focusRing;
+    s.height = 28;
+    s.padding = 2;
+    s.radius = t.radius - 1;
+    s.thumbRadius = t.radius - 2;
+    s.padX = 10;
+    s.fontPt = t.fontNormal;
+    s.borderWidth = t.borderWidth;
+    return s;
+}
+
+BreadcrumbStyle resolveBreadcrumb(const Theme& t) {
+    BreadcrumbStyle s;
+    s.text = t.textSecondary;
+    s.textHover = t.textPrimary;
+    s.textCurrent = t.textPrimary;
+    s.textDisabled = t.textDisabled;
+    s.bgHover = t.controlHover;
+    s.bgPressed = t.controlPressed;
+    s.separator = t.textDisabled;
+    s.focusRing = t.focusRing;
+    s.height = 26;
+    s.padX = 6;
+    s.gap = 2;
+    s.fontSize = std::max(8, t.fontNormal - 1);
+    s.iconSize = 12;
+    s.radius = 4;
+    s.overflowWidth = 22;
+    return s;
+}
+
+StatusBarStyle resolveStatusBar(const Theme& t) {
+    StatusBarStyle s;
+    s.background = t.surfaceAlt;
+    s.border = t.border;
+    s.text = t.textSecondary;
+    s.textDisabled = t.textDisabled;
+    s.height = 26;
+    s.padX = 10;
+    s.gap = 10;
+    s.fontPt = std::max(8, t.fontNormal - 1);
+    s.borderWidth = t.borderWidth;
+    return s;
+}
 
 } // namespace nui
+

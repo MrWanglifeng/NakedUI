@@ -2302,6 +2302,88 @@ void buildUi(Window* win) {
     collapseLayout->addWidget(collapseRow);
     rootLayout->addWidget(collapseCard);
 
+    // ---- 容器与导航：ContentPanel / SegmentedControl / BreadcrumbBar / StatusBar ----
+    auto* navCard = new Panel(root);
+    navCard->setBackground(theme().surface);
+    navCard->setBorderColor(theme().border);
+    auto* navLayout = new Layout(Layout::Vertical, Margins(20, 14, 20, 14), 10);
+    navCard->setLayout(std::unique_ptr<Layout>(navLayout));
+
+    auto* navHeader = new Widget(navCard);
+    auto* navHeaderLayout = new Layout(Layout::Horizontal, Margins(0), 8);
+    navHeader->setLayout(std::unique_ptr<Layout>(navHeaderLayout));
+    auto* navTitle = makeLabel("容器与导航 · ContentPanel / SegmentedControl / BreadcrumbBar / StatusBar", 11,
+                               theme().textPrimary, navHeader);
+    navTitle->setBold(true);
+    navHeaderLayout->addWidget(navTitle);
+    navHeaderLayout->addStretch(1);
+    auto* navHint = makeLabel("面包屑点段跳转、双击进编辑；状态栏左右槽位按 sizeHint 摆位", 9, theme().textDisabled,
+                              navHeader);
+    navHeaderLayout->addWidget(navHint);
+    navLayout->addWidget(navHeader);
+
+    auto* navRow = new Widget(navCard);
+    auto* navRowLayout = new Layout(Layout::Horizontal, Margins(0), 14);
+    navRow->setLayout(std::unique_ptr<Layout>(navRowLayout));
+
+    // 左列：分段控件 + 面包屑 + 内容面板
+    auto* navLeft = new Widget(navRow);
+    auto* navLeftLayout = new Layout(Layout::Vertical, Margins(0), 10);
+    navLeft->setLayout(std::unique_ptr<Layout>(navLeftLayout));
+
+    auto* seg = new SegmentedControl(navLeft);
+    seg->addItem("单页");
+    seg->addItem("连续");
+    seg->addItem("对开");
+    seg->setCurrentIndex(1);
+    navLeftLayout->addWidget(seg);
+
+    auto* segEcho = makeLabel("currentIndex = 1（连续）", 9, theme().textSecondary, navLeft);
+    navLeftLayout->addWidget(segEcho);
+    seg->currentChanged.connect([segEcho](int i) {
+        static const char* names[] = {"单页", "连续", "对开"};
+        segEcho->setText("currentIndex = " + std::to_string(i) + "（" +
+                         (i >= 0 && i < 3 ? names[i] : "未选") + "）");
+    });
+
+    auto* crumb = new BreadcrumbBar(navLeft);
+    crumb->setPath("D:/QtProject/NakedUI/docs/HANDOFF.md");
+    navLeftLayout->addWidget(crumb);
+
+    auto* crumbEcho = makeLabel("点任意一段 → pathActivated；双击 → editRequested", 9, theme().textDisabled, navLeft);
+    navLeftLayout->addWidget(crumbEcho);
+    crumb->pathActivated.connect([crumbEcho](std::string p) {
+        crumbEcho->setText("已激活：" + (p.empty() ? std::string("（根条目）") : p));
+    });
+    crumb->editRequested.connect([crumbEcho]() { crumbEcho->setText("editRequested：这里可以换成可编辑输入框"); });
+
+    auto* navPanel = new ContentPanel(navLeft);
+    navPanel->addContentWidget(new Button("面板内：对齐与边距由 ContentPanel 统一给"));
+    navPanel->addContentWidget(new Button("圆角裁剪贴着面板走，子控件不外溢"));
+    navLeftLayout->addWidget(navPanel);
+
+    // 右列：状态栏 + flush 内容面板
+    auto* navRight = new Widget(navRow);
+    auto* navRightLayout = new Layout(Layout::Vertical, Margins(0), 10);
+    navRight->setLayout(std::unique_ptr<Layout>(navRightLayout));
+
+    auto* navBar = new StatusBar(navRight);
+    navBar->showMessage("已连接 · 8 个对象已选中");
+    navBar->addPermanentWidget(new Button("100%"));
+    navBar->addPermanentWidget(new Button("毫米"));
+    navRightLayout->addWidget(navBar);
+
+    auto* flushPanel = new ContentPanel(navRight);
+    flushPanel->setContentPadding(0);
+    flushPanel->setContentRadius(0);
+    flushPanel->addContentWidget(new Button("contentPadding(0) + contentRadius(0)：铺满、不裁角"));
+    navRightLayout->addWidget(flushPanel);
+
+    navRowLayout->addWidget(navLeft, 3);
+    navRowLayout->addWidget(navRight, 2);
+    navLayout->addWidget(navRow);
+    rootLayout->addWidget(navCard);
+
     // ---- 页脚 ----
     auto* footerRow = new Widget(root);
     footerRow->setLayout(std::unique_ptr<Layout>(new Layout(Layout::Horizontal, Margins(0), 8)));
@@ -2343,6 +2425,7 @@ int runApp() {
 } // namespace
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) { return runApp(); }
+
 
 
 
