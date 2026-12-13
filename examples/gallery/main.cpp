@@ -2124,6 +2124,50 @@ void buildUi(Window* win) {
     lowerLayout->addWidget(makeStyleCard(nullptr), 1);
     rootLayout->addWidget(lower, 3);
 
+    // ---- 多行纯文本：行号 / 软换行 / 撤销 / 输入法，全在一个控件里 ----
+    auto* noteCard = new Panel(root);
+    noteCard->setBackground(theme().surface);
+    noteCard->setBorderColor(theme().border);
+    auto* noteLayout = new Layout(Layout::Vertical, Margins(20, 14, 20, 14), 8);
+    noteCard->setLayout(std::unique_ptr<Layout>(noteLayout));
+
+    auto* noteHeader = new Widget(noteCard);
+    auto* noteHeaderLayout = new Layout(Layout::Horizontal, Margins(0), 8);
+    noteHeader->setLayout(std::unique_ptr<Layout>(noteHeaderLayout));
+    auto* noteTitle = makeLabel("多行纯文本 · PlainTextEdit", 11, theme().textPrimary, noteHeader);
+    noteTitle->setBold(true);
+    noteHeaderLayout->addWidget(noteTitle);
+    noteHeaderLayout->addStretch(1);
+    auto* noteHint = makeLabel("行号 / 软换行 / Ctrl+Z 撤销 / 输入法", 9, theme().textDisabled, noteHeader);
+    noteHeaderLayout->addWidget(noteHint);
+    noteLayout->addWidget(noteHeader);
+
+    auto* notes = new PlainTextEdit(noteCard);
+    notes->setLineNumbersVisible(true);
+    notes->setMaxLength(20000);
+    notes->setPlaceholder("备注、脚本片段、日志都放这里；Ctrl+Z 撤销，Shift+Tab 反缩进");
+    notes->setMinimumSize(Size(0, 160));
+    notes->setPlainText(
+        "// 管道单线图备注\n"
+        "管段 DN150 走 3 号轴，焊缝编号 W-001 ~ W-014。\n"
+        "批次：2026-12 第 2 批，检验：RT 抽检 20%。\n"
+        "这一行故意写得很长，用来验证软换行：在窄窗口里应当自动折成多行，行号栏只标逻辑行号，不跟着折。");
+    noteLayout->addWidget(notes);
+
+    auto* noteState = makeLabel("就绪", 9, theme().textDisabled, noteCard);
+    noteLayout->addWidget(noteState);
+    notes->textChanged.connect([noteState, notes](const std::string&) {
+        noteState->setText("行数 " + std::to_string(notes->lineCount()) + " · 视觉行 " +
+                           std::to_string(notes->visualLineCount()) + " · 字节 " +
+                           std::to_string(notes->byteLength()));
+    });
+    notes->cursorPositionChanged.connect(
+        [noteState, notes](int) { noteState->setText("行数 " + std::to_string(notes->lineCount()) + " · 视觉行 " +
+                                                     std::to_string(notes->visualLineCount()) + " · 光标字节 " +
+                                                     std::to_string(notes->cursorPosition())); });
+
+    rootLayout->addWidget(noteCard);
+
     // ---- 页脚 ----
     auto* footerRow = new Widget(root);
     footerRow->setLayout(std::unique_ptr<Layout>(new Layout(Layout::Horizontal, Margins(0), 8)));

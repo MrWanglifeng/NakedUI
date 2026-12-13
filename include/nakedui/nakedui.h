@@ -46,6 +46,7 @@
 #include "widgets/lineedit.h"
 #include "widgets/menu.h"
 #include "widgets/panel.h"
+#include "widgets/plaintextedit.h"
 #include "widgets/progressbar.h"
 #include "widgets/ribbon.h"
 #include "widgets/ribbonform.h"
