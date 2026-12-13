@@ -1671,7 +1671,7 @@ void testLayoutOverride() {
     RibbonLayout L;
     L.version = 1;
     L.baseVersion = 1;
-    L.pages = {{idC, "C", true, {}}, {idA, "A", true, {}}, {idB, "B", true, {}}};
+    L.pages = {{idC, "C", true, {}, {}}, {idA, "A", true, {}, {}}, {idB, "B", true, {}, {}}};
     check(bar.applyLayout(L), "换序有改动", "true");
     check(bar.pageId(0) == idC && bar.pageId(2) == idB, "顺序变成 C A B", bar.pageId(0) + "," + bar.pageId(2));
 
@@ -1862,6 +1862,197 @@ void testCustomizeMode() {
     check(true, "无窗口开对话框不崩", "ok");
 }
 
+void testGroupItemLayout() {
+    std::printf("\n[26] 组/项级布局差量\n");
+    TestBar bar;
+    RibbonPage* p = bar.addPage("主页");
+    sizeBar(bar, 900);
+    p->setGeometry(bar.pageRect());
+    const int g0 = p->addGroup("文件");
+    p->addLargeButton(g0, 1, "新建", IconId::Plus);
+    p->addLargeButton(g0, 2, "打开", IconId::Open);
+    const int g1 = p->addGroup("编辑");
+    p->addLargeButton(g1, 3, "撤销", IconId::Undo);
+
+    const Rect r0 = p->groupRect(0);
+    const Rect r1 = p->groupRect(1);
+    check(!r0.isEmpty() && !r1.isEmpty() && r1.x > r0.x, "两组建好",
+          std::to_string(r0.x) + "/" + std::to_string(r1.x));
+
+    // 隐藏整组：宽度归零，后面的组补位
+    p->setGroupVisible(0, false);
+    p->setGeometry(bar.pageRect());
+    check(!p->groupVisible(0), "组可见性记下", "false");
+    const Rect h1 = p->groupRect(1);
+    check(h1.x == r0.x, "隐藏组不占位，下一组补位",
+          std::to_string(h1.x) + " vs " + std::to_string(r0.x));
+    p->setGroupVisible(0, true);
+    p->setGeometry(bar.pageRect());
+    check(p->groupVisible(0) && p->groupRect(1).x > p->groupRect(0).x, "恢复组回到原位", "1");
+
+    // 隐藏单项：同组剩余项重排，不出现空洞
+    const int id2 = p->itemIdByIndex(1);
+    p->setItemHidden(id2, true);
+    p->setGeometry(bar.pageRect());
+    check(p->isItemHidden(id2), "项隐藏记下", "true");
+    check(p->itemRect(1).isEmpty(), "隐藏项不占矩形", "empty");
+    p->setItemHidden(id2, false);
+    p->setGeometry(bar.pageRect());
+    check(!p->itemRect(1).isEmpty(), "恢复项有矩形", "ok");
+
+    // 尺寸档
+    const int id1 = p->itemIdByIndex(0);
+    p->setItemSize(id1, RibbonPage::ItemSize::Small);
+    p->setGeometry(bar.pageRect());
+    check(p->itemSize(id1) == RibbonPage::ItemSize::Small, "尺寸变小", "Small");
+    p->setItemSize(id1, RibbonPage::ItemSize::Large);
+    check(p->itemSize(id1) == RibbonPage::ItemSize::Large, "尺寸复原", "Large");
+
+    // 组换序
+    check(p->moveGroup(0, 1), "组换序成", "true");
+    check(p->groupTitle(0) == "编辑" && p->groupTitle(1) == "文件", "组顺序对调",
+          p->groupTitle(0) + "," + p->groupTitle(1));
+    check(p->itemCountInGroup(0) == 1 && p->itemCountInGroup(1) == 2, "组区间跟着走",
+          std::to_string(p->itemCountInGroup(0)) + "/" + std::to_string(p->itemCountInGroup(1)));
+
+    // 导出 / 应用往返（文本 + JSON）
+    p->setGroupVisible(1, false);
+    p->setItemHidden(p->itemIdByIndex(0), true);
+    const RibbonLayout L = bar.exportLayoutModel();
+    check(!L.pages.empty() && L.pages[0].groups.size() == 2, "导出带两组",
+          std::to_string(L.pages.empty() ? 0 : static_cast<int>(L.pages[0].groups.size())));
+    const std::string txt = bar.layoutToText(L);
+    const RibbonLayout T = bar.layoutFromText(txt);
+    check(T.pages.size() == 1 && T.pages[0].groups.size() == 2, "文本往返组数",
+          std::to_string(T.pages.empty() ? 0 : static_cast<int>(T.pages[0].groups.size())));
+    check(!T.pages[0].groups[1].visible, "文本往返组隐藏", "false");
+    check(!T.pages[0].groups[0].items[0].visible, "文本往返项隐藏", "false");
+    const std::string js = bar.layoutToJson(L);
+    const RibbonLayout J = bar.layoutFromJson(js);
+    check(J.pages.size() == 1 && J.pages[0].groups.size() == 2, "JSON 往返组数",
+          std::to_string(J.pages.empty() ? 0 : static_cast<int>(J.pages[0].groups.size())));
+    check(!J.pages[0].groups[1].visible && !J.pages[0].groups[0].items[0].visible,
+          "JSON 往返组/项隐藏", "ok");
+
+    // 手动还原后再套回导出：状态应完全一致
+    p->setGroupVisible(1, true);
+    p->setItemHidden(p->itemIdByIndex(0), false);
+    check(bar.applyLayout(L), "套回差量有改动", "true");
+    check(!p->groupVisible(1), "套回后组仍隐藏", "false");
+    check(p->isItemHidden(p->itemIdByIndex(0)), "套回后项仍隐藏", "true");
+    check(p->groupTitle(0) == "编辑", "套回后组序不变", p->groupTitle(0));
+}
+
+void testItemDetails() {
+    std::printf("\n[27] 项层细节（R7）\n");
+    TestBar bar;
+    RibbonPage* p = bar.addPage("主页");
+    sizeBar(bar, 900);
+    p->setGeometry(bar.pageRect());
+    const int g0 = p->addGroup("文件");
+    const int iB1 = p->addLargeButton(g0, 101, "新建", IconId::Plus);
+    const int iB2 = p->addLargeButton(g0, 102, "打开", IconId::Open);
+    const int iChk = p->addLargeCheck(g0, 103, "网格");
+    const int iLab = p->addLabel(g0, "提示文字");
+    const int iSp = p->addSpacer(g0, 20);
+    p->setGeometry(bar.pageRect());
+    const int b1 = p->itemIdByIndex(iB1), b2 = p->itemIdByIndex(iB2);
+    const int chk = p->itemIdByIndex(iChk);
+
+    // 标签/空档：有矩形、有宽度、不接点击
+    check(iLab > 0 && iSp > iLab, "标签与空档建出来", std::to_string(iLab) + "/" + std::to_string(iSp));
+    check(!p->itemRect(iLab).isEmpty() && p->itemRect(iLab).w > 0, "标签占宽",
+          std::to_string(p->itemRect(iLab).w));
+    check(p->itemRect(iSp).w >= 20, "空档宽不小于 20px", std::to_string(p->itemRect(iSp).w));
+
+    // Auto：宽时按大项，挤窄了自动降档或折组（不出现超宽）
+    p->setItemSize(b1, RibbonPage::ItemSize::Auto);
+    p->setGeometry(bar.pageRect());
+    check(p->itemSize(b1) == RibbonPage::ItemSize::Auto, "Auto 记下", "auto");
+    const Rect wide = p->itemRect(iB1);
+    sizeBar(bar, 140);
+    p->setGeometry(bar.pageRect());
+    const Rect narrow = p->itemRect(iB1);
+    check(!narrow.isEmpty() ? (narrow.w <= wide.w) : true, "窄时 Auto 降档或折组",
+          std::to_string(wide.w) + "x" + std::to_string(wide.h) + " -> " + std::to_string(narrow.w) +
+              "x" + std::to_string(narrow.h));
+    sizeBar(bar, 900);
+    p->setGeometry(bar.pageRect());
+
+    // 外框四件
+    check(!p->itemBorderVisible(b2), "外框默认关", "false");
+    p->setItemBorderVisible(b2, true);
+    p->setItemBorderWidth(b2, 1);
+    p->setItemBorderColor(b2, Color(255, 0, 0, 255));
+    p->setItemBorderRadius(b2, 4);
+    check(p->itemBorderVisible(b2) && p->itemBorderWidth(b2) == 1 && p->itemBorderRadius(b2) == 4,
+          "外框四件回读", "ok");
+    p->setItemBorderRadius(b2, -1);
+    check(p->itemBorderRadius(b2) == -1, "半径 -1 跟随档位", "-1");
+
+    // 三态：Partially 只能业务层设；点击在 未选↔选中 之间走并清掉半选
+    check(p->itemCheckState(chk) == RibbonPage::CheckState::Unchecked, "初始未选", "0");
+    p->setItemCheckState(chk, RibbonPage::CheckState::Partially);
+    check(p->itemCheckState(chk) == RibbonPage::CheckState::Partially, "半选记下", "2");
+    click(p, Point(p->itemRect(iChk).x + p->itemRect(iChk).w / 2, p->itemRect(iChk).y + p->itemRect(iChk).h / 2));
+    check(p->itemCheckState(chk) == RibbonPage::CheckState::Checked, "点一下变选中（半选清掉）", "1");
+    click(p, Point(p->itemRect(iChk).x + p->itemRect(iChk).w / 2, p->itemRect(iChk).y + p->itemRect(iChk).h / 2));
+    check(p->itemCheckState(chk) == RibbonPage::CheckState::Unchecked, "再点回未选", "0");
+
+    // 菜单弹出前回调：RibbonBar 直通、空回调即清除
+    check(!p->hasItemMenuAboutToShow(b2), "默认无回调", "false");
+    p->setItemMenuAboutToShow(b2, [](std::vector<MenuItem>& ms) {
+        MenuItem mi;
+        mi.label = "注入项";
+        mi.id = 9999;
+        ms.push_back(mi);
+    });
+    check(p->hasItemMenuAboutToShow(b2), "回调记下", "true");
+    check(bar.setMenuAboutToShow(b2, std::function<void(std::vector<MenuItem>&)>()),
+          "RibbonBar 直通找得到项", "true");
+    check(!p->hasItemMenuAboutToShow(b2), "空回调即清除", "false");
+    check(!bar.setMenuAboutToShow(424242, [](std::vector<MenuItem>&) {}), "不存在的 id 返回 false", "false");
+
+    // 组图标 / 折叠组 active
+    p->setGroupIcon(g0, IconId::Folder);
+    check(p->groupIcon(g0) == IconId::Folder, "组图标记下", "folder");
+    check(!p->isCollapsedGroupActive(g0), "折叠组默认不 active", "false");
+    p->setCollapsedGroupActive(g0, true);
+    check(p->isCollapsedGroupActive(g0), "折叠组 active 记下", "true");
+
+    // 画廊条目：可用性可改、勾选可查
+    std::vector<RibbonGalleryEntry> es(2);
+    es[0].id = 201;
+    es[0].text = "红";
+    es[1].id = 202;
+    es[1].text = "绿";
+    p->addGallery(g0, es, 0, 4);
+    p->setGeometry(bar.pageRect());
+    const int galIdx = p->itemCount() - 1;
+    check(p->galleryEntryCount(galIdx) == 2, "画廊两条", "2");
+    check(p->galleryEntryEnabled(galIdx, 201), "画廊条目默认可用", "true");
+    p->setGalleryEntryEnabled(galIdx, 201, false);
+    check(!p->galleryEntryEnabled(galIdx, 201), "画廊条目可禁用", "false");
+    p->setGalleryEntryChecked(galIdx, 202, true);
+    check(p->galleryEntryChecked(galIdx, 202), "画廊勾选查询", "true");
+
+    // resetGroup / resetItem：改乱后按默认布局复位
+    bar.markDefaultLayout();
+    p->setGroupVisible(g0, false);
+    p->setItemHidden(p->itemIdByIndex(iB1), true);
+    p->setItemSize(p->itemIdByIndex(iB2), RibbonPage::ItemSize::Small);
+    const std::string pageId = bar.pageId(0);
+    const std::string groupId = p->groupId(g0);
+    check(bar.resetGroup(pageId, groupId), "resetGroup 有改动", "true");
+    check(p->groupVisible(g0), "组可见性复位", "true");
+    check(!p->isItemHidden(p->itemIdByIndex(iB1)), "组内项可见性复位", "false");
+    check(p->itemSize(p->itemIdByIndex(iB2)) == RibbonPage::ItemSize::Large,
+          "组内项尺寸复位", std::to_string(static_cast<int>(p->itemSize(p->itemIdByIndex(iB2)))));
+    p->setItemHidden(p->itemIdByIndex(iB1), true);
+    check(bar.resetItem(p->itemIdByIndex(iB1)), "resetItem 有改动", "true");
+    check(!p->isItemHidden(p->itemIdByIndex(iB1)), "单项复位", "false");
+    check(!bar.resetItem(424242), "resetItem 未知 id 返回 false", "false");
+}
 int main() {
     setFontEngine(&g_stubFont);
     std::printf("NakedUI Ribbon test\n");
@@ -1893,6 +2084,8 @@ int main() {
     testTabRowSlotsAndQat();
     testLayoutOverride();
     testCustomizeMode();
+    testGroupItemLayout();
+    testItemDetails();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

@@ -109,9 +109,9 @@
 
 ### R5 · 布局模型与覆盖（v1.65，最大一批）
 - [x] A3 `RibbonLayout` + `applyLayout` + 文本读写（`layoutToText/layoutFromText`）；JSON 读写留到 R6 前补（`json.h`）
-- [x] A5 默认布局 + 覆盖模型（页顺序 / 隐藏 / 标题 / `baseVersion`）；组与项级的差量随 R6 对话框补
+- [x] A5 默认布局 + 覆盖模型（页顺序 / 隐藏 / 标题 / `baseVersion`）；组/项级差量见 R6.5
 - [x] A5 覆盖迁移 + 「新命令」组（`baseVersion < layoutVersion` 或 0 时把注册表新增命令追加进末页）
-- [x] A6 JSON 读写（新 `json.h`，零依赖）+ `applyLayoutJson` + `markDefaultLayout` / `resetLayout` / `resetPage`；文件/资源载入由宿主自己做（库里不碰磁盘）；`resetGroup` / `resetItem` 等组/项级差量落地后再补
+- [x] A6 JSON 读写（新 `json.h`，零依赖）+ `applyLayoutJson` + `markDefaultLayout` / `resetLayout` / `resetPage`；文件/资源载入由宿主自己做（库里不碰磁盘）；组/项级差量见 R6.5（`resetGroup`/`resetItem` 仍未做）
 - [x] **导入改成不销毁页对象**：`applyLayout` 走 `closePage/restorePage/movePage`，宿主手里的 `RibbonPage*` 不悬空
 - [x] A4 稳定 `groupId`（自动 `gN`，可 `setGroupId` 去重）/ `itemKey`（重复项 `#2`）
 - [x] A7 槽位表（不需要了）：导入改成就地改之后没有"重建"这个动作，R4 的页签行槽位控件全程不被摘除，宿主手里的指针不会失效
@@ -120,19 +120,31 @@
 
 ### R6 · 自定义（不含拖拽）（v1.66）
 - [x] B18 自定义模式视觉层：`setCustomizeMode` / `customizeModeChanged` / `groupCustomizeRequested(pageId, groupId)`；组虚线外框（自绘 dash）+ 左上角六点把手；模式下吞掉命令点击，避免误触
-- [x] B19 自定义对话框（第一版）：`openCustomizeDialog(focusPageId)`，正文是自绘的两栏（左=按 category 的命令清单，右=页→组→项结构树），页行可勾选显隐，点「应用」才把草稿并进 `RibbonLayout` 走 `applyLayout`；「取消」丢弃。组/项的可勾选等布局模型长出组/项级差量后再开
+- [x] B19 自定义对话框（第一版）：`openCustomizeDialog(focusPageId)`，正文是自绘的两栏（左=按 category 的命令清单，右=页→组→项结构树），页行可勾选显隐，点「应用」才把草稿并进 `RibbonLayout` 走 `applyLayout`；「取消」丢弃。组/项勾选已在 R6.5 补上（尺寸档留到 R7）
 - [ ] 就地拖拽（F-03）**不做**，只在文档里留接口位
 
+### R6.5 · 组/项级差量（v1.66 补）
+- [x] R5 遗留 A5：`RibbonLayoutGroup{id,title,visible,items}` + `RibbonLayoutItem{key,visible,size}` 进模型，`exportLayoutModel` / `applyLayout` 全接
+- [x] 组级 API：`setGroupVisible` / `groupVisible` / `moveGroup(from,to)`；隐藏组宽 0、`hiddenGroup_` 置位、组矩形清空，后面的组自动补位
+- [x] 项级 API：`setItemHidden` / `isItemHidden` / `setItemSize` / `itemSize`（三档在 Large/Medium/Small 的 button/toggle 间换 kind，画廊/分隔条/真控件不吃尺寸）
+- [x] 布局对隐藏的响应：`groupWidthPx` 与列构造跳过 `Item::hidden`，宽度与定位循环跳过不可见组
+- [x] 序列化：文本行加 `  group id=… title=… visible=… items="key:vis:size|…"`；JSON 的 `groups` 从字符串数组升成对象数组（解析仍兼容旧字符串条目）
+- [x] 对话框接草稿：组行/项行都有勾选框，`hiddenGroups_` / `hiddenItems_`（键为 `页|组`、`页|项key`），点「应用」才落盘；尺寸档暂不进对话框（留给 C5 的 Auto 三档一起做）
+- [ ] `resetGroup` / `resetItem`（单组/单项回默认）——等 C5 尺寸档定稿一起补
+
 ### R7 · 项层细节（v1.67）
-- [ ] C1 组图标
-- [ ] C2 折叠组 active 底色
-- [ ] C3 组流式排版 API 收口
-- [ ] C4 Label / Spacer 项
-- [ ] C5 Auto 三档降级（含 iconOnly）
-- [ ] C7 项边框四件
-- [ ] C9 菜单 `menuAboutToShow`
-- [ ] C10 勾选三态
-- [ ] C11 画廊条目与注册表双向同步 + `showPopup()`
+- [x] C1 组图标：`setGroupIcon/groupIcon`；折叠组名按钮里画在组名上方（高度不够自动让位）
+- [x] C2 折叠组 active 底色：`setCollapsedGroupActive/isCollapsedGroupActive`，用 `btnBgChecked` 铺一层，与 hover 互斥
+- [x] C3 组流式排版：按 PipeUI 口径**不做 `setFlowMode`**——组面板（`openGroupPanel` 另排一套 entries）已覆盖同一诉求，且不会打乱页面主布局的列模型
+- [x] C4 Label / Spacer：`addLabel/addSpacer`；页内唯一负 id（`nextLightId`）；`itemKey` 用 `label:文本` / `spacer:宽` 并带 `#n` 去重，布局导出/导入/差量复位都认
+- [x] C5 Auto 两档：`ItemSize::Auto`；宽时按 Large、放不下切 Small，Small 也放不下就折组（PipeUI 现版已取消"仅图标"档，不做第三档）
+- [x] C7 项边框四件：`setItemBorderVisible/Color/Width/Radius`（默认关、radius -1 跟随档位圆角），绘制在项内容之后
+- [x] C9 菜单弹前回调：`setItemMenuAboutToShow/hasItemMenuAboutToShow`，`openItemMenu` 传**可变副本**给回调；`RibbonBar::setMenuAboutToShow(id, cb)` 跨页直通，空 `std::function` 清除
+- [x] C10 勾选三态：`CheckState{Unchecked,Checked,Partially}`；Partially 只由业务层设、画成框内横杠；点击在未选↔选中之间走（半选点一下=变全选）
+- [x] C11 画廊：条目加 `enabled`；`showGalleryPopup`、`setGalleryEntryEnabled/galleryEntryEnabled/galleryEntryChecked`；动画后置（R8）
+- [x] 追加：`resetGroup(pageId, groupId)` / `resetItem(itemId)` 按 `markDefaultLayout()` 记下的默认布局做子树复位
+
+R7 质量基线：`build\ut\ribbon_test.exe` 新增 `[27]` 30 条断言，整体 `fails=0`；`nakedui_bench --verify` 仍 `0 / 8294400 px differ`（新绘制全部 opt-in，默认观感不变）。
 
 ### R8 · 动画与形态（v1.68）
 - [ ] D1 折叠动画
@@ -182,3 +194,22 @@
 - B19：`openCustomizeDialog(focusPageId)` 用现成的 `Dialog`（模态浮层）承载一个自绘 `RibbonCustomizeView`：左栏命令清单按 `RibbonCommand::category` 分组（只读），右栏页→组→项结构树，页行带勾选框；勾选只落在草稿（`std::set<std::string> hidden_`），点「应用」才构造 `RibbonLayout` 并 `applyLayout`，「取消」直接扔掉。页签右键的「自定义此页…」已经接到这里，会顺带把那页选中。没有窗口时调用只返回，不崩（有用例兜底）。
 - 质量基线：零告警、`ribbon_test` fails=0（`[25]` 12 条断言）、`--verify` 0/8294400。
 - R6 剩余：对话框里的组/项勾选与尺寸档位（依赖组/项级差量）、自定义模式下的"组把手拖动"按约定不做。**本轮只改了 `ribbon.h` / `ribbon.cpp` / `tests/ribbon_test.cpp` / `docs/RIBBON_GAP.md`**，没有动其他模块。
+- 2026-12-13（续）：**组/项级差量收口（R6.5，R5 的遗留部分）**。模型侧 `RibbonLayoutGroup` 长出 `id/title/visible/items`，`RibbonLayoutItem` 是 `key/visible/size`；页级 API 补齐 `setGroupVisible` / `groupVisible` / `moveGroup` / `setItemHidden` / `isItemHidden` / `setItemSize` / `itemSize`。语义按 PipeUI 口径定：
+  - 隐藏组**不占宽**：`ensureLayout` 里宽度与 `compactW` 置 0、`hiddenGroup_` 置位、`groupRects_`/`collapsedRects_` 清空，后面的组直接补位（测试验了第二组 x 从 180 回到 14）。
+  - 隐藏项**不出矩形**：`groupWidthPx` 与列构造都跳过 `Item::hidden`，组内剩余项重排没有空洞。
+  - 尺寸档只对 button/toggle 生效，在 Large/Medium/Small 之间换 `Kind`；画廊、分隔条、`Kind::Widget` 原样不动。
+  - `moveGroup` 先按组把项拆成桶再按新组序拼回去，组区间天然连续，不用再 `normalizeGroups`。
+  - `applyLayout` 的组级匹配先按 `groupId`，找不到再按标题兜底（兼容手写的旧布局文件）；组的顺序用 `moveGroup` 就地换，不重建。
+  - 序列化：文本每个页行后面跟 `  group …` 子行；JSON 的 `groups` 从 `["标题"]` 升成 `[{id,title,visible,items:[{key,visible,size}]}]`，解析同时认旧字符串条目，老文件不会读崩。
+  - 自定义对话框：组行、项行都开了勾选框，草稿是 `hidden_ / hiddenGroups_ / hiddenItems_` 三份 set，键分别是 `页`、`页|组`、`页|项key`；「应用」时把它们投影到 `exportLayoutModel()` 的结果上再 `applyLayout`。尺寸档没进对话框——它跟 C5 的 Auto 三档是同一件事，留到 R7 一起做。
+- 质量基线：零告警、`ribbon_test` fails=0（新增 `[26]` 21 条断言：隐藏组补位/隐藏项无空洞/尺寸三档/组换序/文本与 JSON 双往返/套回一致）、`--verify` 0/8294400。**本轮仍只改 `ribbon.h` / `ribbon.cpp` / `tests/ribbon_test.cpp` / `docs/RIBBON_GAP.md`。**
+- 备注（踩坑）：`layoutFromText` 里判 `  group` 前缀一开始写成 `line.rfind("group ", 0) == 2`——`rfind(s, 0)` 只匹配位置 0，永远不等于 2，组行全被静默丢掉，表现成"文本往返组数 0"还顺带越界读崩。现在改成 `line.compare(0, 8, "  group ") == 0`。
+
+- 2026-12-13：**R7 收口（项层细节）**。C1/C2/C4/C5/C7/C9/C10/C11 全部落地，C3 判定为"不做 `setFlowMode`"（组面板已经用另排一套 entries 覆盖了窄宽下的流式展开，再造一个同组控件换行会打乱列模型）。
+  - C5 只做两档：宽时 large、放不下切 small、small 也放不下就折组——对齐 PipeUI 现版（其注释明确取消了"仅图标"档：只剩图标既难认也不好点）。
+  - C4 的轻量项必须有自己的 id：`addLabel/addSpacer` 一开始都用 `id=0`，`setItemHidden(0)` 会一次命中页面上所有标签。现在用 `nextLightId()` 给页内唯一负 id，`itemKey` 合成 `label:文本` / `spacer:宽` 并带 `#n`，布局导出/套回/`resetItem` 都能对上。
+  - C10 的点击语义按 Qt 口径：`Partially` 是独立态（内部 `checked=true` 且 `partial=true`），点一下要变**全选**而不是取消，因此判定用 `checked && !partial`。
+  - C9 给回调的是 `menu` 的**可变副本**，宿主随便改，页面里的静态数组不被污染；回调清空后菜单直接不弹。
+  - C11 只做"条目 enabled + showGalleryPopup + 查询接口"，条目与注册表的自动双向绑定留给宿主显式同步（注册表没有 action 对象可挂，强绑会把 `RibbonCommand` 撑成第二个模型）。
+  - 追加 `resetGroup(pageId, groupId)` / `resetItem(itemId)`：按 `markDefaultLayout()` 的快照做子树复位，不重建页对象。
+- R7 质量基线：`ribbon_test` fails=0（新增 `[27]` 30 条断言），`--verify` 0 / 8294400 px differ（新绘制全部 opt-in，默认观感逐像素不变）。**本轮仍只改 `ribbon.h` / `ribbon.cpp` / `tests/ribbon_test.cpp` / `docs/RIBBON_GAP.md`。**

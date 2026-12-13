@@ -24,6 +24,7 @@
 #include "nakedui/widget.h"
 #include "nakedui/widgets/menu.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,7 @@ struct RibbonGalleryEntry {
     IconId icon = IconId::None;
     std::string section;   // 展开网格里的小节名（同名归一节）；空串 = 不建小节
     bool checked = false;
+    bool enabled = true;
 };
 
 // ---------------------------------------------------------------- 命令注册表
@@ -125,7 +127,10 @@ enum class RibbonOverflowMode {
 // 一页：若干分组，每组里若干项。所有几何都按当前宽度现算（与 Toolbar 一样靠缓存失效）
 class RibbonPage : public Widget {
 public:
-    enum class ItemSize { Small, Medium, Large };
+    // Auto（C5）：页宽不够时整组从 Large 降到 Small；页面统一决策，不逐项乱跳。
+    enum class ItemSize { Small, Medium, Large, Auto };
+    // 勾选三态（C10）：Partially 只由宿主设置，点击仍在未选↔选中之间走。
+    enum class CheckState { Unchecked, Checked, Partially };
 
     explicit RibbonPage(Widget* parent = nullptr);
 
@@ -177,6 +182,43 @@ public:
     int addSeparator(int group);
     int addWidget(int group, Widget* w);   // 真控件：接管所有权，页面只摆几何
 
+    // ---- C4：轻量项 ----
+    // Label：一行说明文字，跟着小按钮列的行高走，不吃点击；
+    // Spacer：定宽占位（像素），用来把后面的项推到右边。
+    int addLabel(int group, const std::string& text);
+    int addSpacer(int group, int widthPx);
+
+    // ---- C1：组图标 ----
+    // 折叠成组名按钮时画在文字上方；组面板标题左侧也会用。
+    void setGroupIcon(int group, IconId icon);
+    IconId groupIcon(int group) const;
+
+    // ---- C2：折叠组"面板打开中"高亮 ----
+    // 只改底色，不动几何；面板关掉时记得拨回来（openGroupPanel 自己会管）。
+    void setCollapsedGroupActive(int group, bool on);
+    bool isCollapsedGroupActive(int group) const;
+
+    // ---- C7：项外框（四件）----
+    // 默认关闭：Ribbon 的常态是"无边框平面块 + hover/checked 才有底色"。
+    void setItemBorderVisible(int id, bool on);
+    bool itemBorderVisible(int id) const;
+    void setItemBorderColor(int id, Color color);
+    Color itemBorderColor(int id) const;
+    void setItemBorderWidth(int id, int px);
+    int itemBorderWidth(int id) const;
+    void setItemBorderRadius(int id, int radiusPx);   // -1 = 跟随档位圆角
+    int itemBorderRadius(int id) const;
+
+    // ---- C10：勾选三态 ----
+    void setItemCheckState(int id, CheckState state);
+    CheckState itemCheckState(int id) const;
+
+    // ---- C9：菜单弹前回调 ----
+    // 下拉菜单每次弹出前调一次，宿主按当前文档状态改 enabled / checked / text。
+    // 返回空 = 不接管，用静态度量。
+    void setItemMenuAboutToShow(int id, std::function<void(std::vector<MenuItem>&)> cb);
+    bool hasItemMenuAboutToShow(int id) const;
+
     // 画廊：首屏显示 visibleItems 条（0 = 按密度自动，最多列数×行数），
     // 右侧「展开」按钮弹出完整网格（columns <= 0 时按 4 列算）。
     int addGallery(int group, const std::vector<RibbonGalleryEntry>& entries, int visibleItems = 0,
@@ -184,6 +226,10 @@ public:
     void setGalleryColumns(int itemIndex, int columns);
     void setGalleryEntryChecked(int itemIndex, int entryId, bool on);
     int galleryEntryCount(int itemIndex) const;
+    void showGalleryPopup(int itemIndex);                       // 展开画廊弹层（等价 PipeUI showPopup）
+    void setGalleryEntryEnabled(int itemIndex, int entryId, bool on);
+    bool galleryEntryEnabled(int itemIndex, int entryId) const;
+    bool galleryEntryChecked(int itemIndex, int entryId) const;
 
     // ---- 命令注册表（可选）----
     // 设了表以后用 addCommand：文本 / 图标 / 勾选 / 可用状态都从表里取，
@@ -196,6 +242,15 @@ public:
     // ---- 下拉按钮（PipeUI RibbonDropDownButton / SplitButton）----
     // 整颗按钮弹菜单；setItemSplit(true) 后只有右侧那个小箭头区弹菜单，
     // 点主体照旧发 clicked（SplitButton 的两段行为）。
+    // ---- 组/项级布局覆盖（R5 续）----
+    void setGroupVisible(int group, bool on);
+    bool groupVisible(int group) const;
+    bool moveGroup(int from, int to);
+    void setItemHidden(int id, bool on);
+    bool isItemHidden(int id) const;
+    void setItemSize(int id, ItemSize size);
+    ItemSize itemSize(int id) const;             // 非按钮类项返回 Small（仅作占位）
+
     // ---- C8 运行时重排 ----
     bool moveItem(int fromIndex, int toIndex);            // 页内/跨组移动（保持组区间连续）
     int detachItem(int id);                               // 摘下，返回句柄；-1 = 没有
@@ -326,7 +381,7 @@ public:
 private:
     friend class RibbonChipPopup;
 
-    enum class Kind { LargeButton, LargeToggle, MediumButton, MediumToggle, SmallButton, SmallToggle, Separator, Widget, Gallery };
+    enum class Kind { LargeButton, LargeToggle, MediumButton, MediumToggle, SmallButton, SmallToggle, Separator, Widget, Gallery, Label, Spacer };
     struct Item {
         Kind kind = Kind::SmallButton;
         int id = 0;
@@ -336,14 +391,25 @@ private:
         IconId icon = IconId::None;
         bool enabled = true;
         bool checked = false;
+        bool partial = false;                      // 三态里的"部分选中"（C10）
         Widget* widget = nullptr;
         std::vector<RibbonGalleryEntry> entries;   // Gallery
         int visible = 0;                           // Gallery：首屏条数（0 = 自动，最多 6）
         int columns = 0;                           // Gallery：展开网格列数（0 = 4）
         int baseFirst = 0;                         // Gallery：首屏第一条的下标（导轨上/下翻页用）
         bool checkBox = false;                     // 勾选项（RibbonCheckBox）
+        bool hidden = false;                       // 布局覆盖：隐藏（不占位、不画、不可点）
         std::vector<MenuItem> menu;                // 非空 = 下拉按钮
         bool split = false;                        // true = 只有箭头区弹菜单
+        bool autoSize = false;                     // C5：页面可把 Large 降到 Small
+        int spacerW = 0;                           // Spacer 的固定宽度
+        // C7：项外框四件
+        bool borderOn = false;
+        Color borderColor;                         // a == 0 时取主题 border
+        int borderWidth = 1;
+        int borderRadius = -1;                     // -1 = 跟随档位圆角
+        // C9：弹前回调
+        std::function<void(std::vector<MenuItem>&)> menuHook;
     };
     struct Group {
         std::string title;
@@ -352,6 +418,8 @@ private:
         int count = 0;
         bool userCollapsed = false;   // 用户手动折叠
         std::string key;              // 稳定组标识（布局覆盖用）
+        bool visible = true;          // 布局覆盖：整组隐藏（宽算 0）
+        IconId icon = IconId::None;   // C1：组图标
     };
 
     static bool isToggle(Kind k) { return k == Kind::LargeToggle || k == Kind::MediumToggle || k == Kind::SmallToggle; }
@@ -366,6 +434,8 @@ private:
     bool largeAsSmall() const;             // 大项当中项画：Compact 密度 或 样式把 largeW 收成 0
     int indexOfId(int id) const;
     int append(int group, Item it);
+    // C5：Auto 项按页面当前档位解析出的实际形态（autoSmall_ 只由 ensureLayout 改）
+    Kind fitKind(const Item& it) const;
     int currentIcon(int which) const;      // which: 0=大 1=小
     int naturalWidth() const;              // 全部组一字排开的宽度（sizeHint 用）
     int foldedWidth(const Group& g) const; // 折叠成组名按钮时的宽
@@ -382,6 +452,8 @@ private:
     void activateEntry(int index, int entryId);
     void updateHover(int index);
     int smallTextWidth(const Item& it) const;
+    int labelWidthPx(const Item& it) const;   // C4：说明文字列宽
+    int nextLightId() const;                  // C4：标签/空档的页内唯一负 id
     int itemWidthPx(const Item& it) const;
     // 下拉箭头的位置跟"按钮实际形状"走（PipeUI RibbonDropDownButton::effectiveArrowPlacement）：
     // 宽松三行里的大项底部有一条空带 → 箭头做底部横带；其余一律右侧竖条。
@@ -429,6 +501,9 @@ private:
     int pressedGroupBtn_ = -1;
     int pressedArrow_ = 0;     // -1 左 / +1 右 / 0 无
     int pressedChip_ = -1;
+    int activeCollapsedGroup_ = -1;   // C2：面板打开中的折叠组（只影响底色）
+    mutable bool autoSmall_ = false;  // C5：当前页 Auto 项按 Small 排（ensureLayout 决定）
+    mutable bool measureAutoLarge_ = false;  // 量宽期间临时置位：这次按大档量
 
     // 缓存：宽高一变就重排（换密度/字号会改高度，所以两侧都要盯）
     mutable std::vector<Rect> rects_;
@@ -483,11 +558,25 @@ struct RibbonAppearance {
 // 只描述"哪些页、按什么顺序、页里有哪些组"，不存像素。baseVersion 是生成这份布局时
 // 的功能区版本；导入时版本落后就把"注册表里有、布局里没有"的命令收进「新命令」组，
 // 免得升级后新功能在自定义布局里彻底消失。
+struct RibbonLayoutItem {
+    std::string key;        // 命令 id，重复项带 #2
+    bool visible = true;
+    int size = -1;          // 0=Small 1=Medium 2=Large；-1 = 不指定
+};
+
+struct RibbonLayoutGroup {
+    std::string id;         // 稳定组 id（gN）
+    std::string title;
+    bool visible = true;
+    std::vector<RibbonLayoutItem> items;
+};
+
 struct RibbonLayoutPage {
     std::string id;
     std::string title;
     bool visible = true;
-    std::vector<std::string> groupTitles;
+    std::vector<std::string> groupTitles;   // 兼容旧的只记标题
+    std::vector<RibbonLayoutGroup> groups;  // 组级覆盖（顺序 / 隐藏 / 项）
 };
 
 struct RibbonLayout {
@@ -656,6 +745,13 @@ public:
     void markDefaultLayout();                        // 把当前布局记成"默认"，给 resetLayout 用
     bool resetLayout();                              // 回到默认布局
     bool resetPage(const std::string& id);           // 只复位一页（标题/可见/位置）
+    // 只复位一页里的一个组（可见性 + 组内各项的隐藏/尺寸），页/组顺序不动
+    bool resetGroup(const std::string& pageId, const std::string& groupId);
+    // 只复位一个项（隐藏/尺寸）。itemId 是全库唯一的项 id，跨页找
+    bool resetItem(int itemId);
+    // 项下拉菜单弹出前的回调直通（等价 PipeUI 的 QMenu::aboutToShow）；
+    // 传空 std::function 即清除。id 不存于任何页时返回 false。
+    bool setMenuAboutToShow(int itemId, std::function<void(std::vector<MenuItem>&)> cb);
     std::string layoutToText(const RibbonLayout& layout) const;
     RibbonLayout layoutFromText(const std::string& text) const;
     Signal<bool> layoutOverrideChanged;
