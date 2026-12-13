@@ -3,7 +3,7 @@
 > 这份文档只回答两件事：**下一步做什么、即将实现的部件长什么样**。
 > 能力总览、尾项全表、已完成部件的已知缺陷，见 `docs/OVERVIEW.md`。
 >
-> 基线：2026-12-13，`master`（含同事的 TreeView 高级档 `2fc0524`、`PlainTextEdit`、Popover + 取色系与 `GroupBox` / `CardGroupBox`）。接手前先跑一遍第五节的命令，确认基线是绿的。
+> 基线：2026-12-13，`master`（含同事的 TreeView 高级档 `2fc0524`、`PlainTextEdit`、Popover + 取色系、`GroupBox` / `CardGroupBox`、`Expander` / `AccordionMenu`，以及本轮 `ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`）。接手前先跑一遍第五节的命令，确认基线是绿的。
 
 ## 一、当前进度判断
 
@@ -14,9 +14,10 @@
 - **`Popover` + 取色系**：已落地（见 §4.3），四件套 + 浮层基座，单测 78 条全绿。
 - **`GroupBox` / `CardGroupBox`**：已落地（见 §4.4），一个控件两种外观（Frame / Card），单测 63 条全绿。
 - **`Expander` / `AccordionMenu`**：已落地（见 §4.7），折叠段落 + 互斥手风琴，单测 90 条全绿。
-- **真正的空白**：容器与导航件剩下的（`SegmentedControl` / `BreadcrumbBar` / `StatusBar` / `ContentPanel`）、`effects`、i18n。UIA 代码已就位但按用户决定挂起。
+- **容器与导航件**：已落地（见 §4.8），`ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` 四件，单测 40 + 59 + 41 + 56 条全绿。
+- **真正的空白**：`effects`、i18n、控件级动画编排；`Sidebar` / `NavigationBar` / `CommandLinkButton` 一类还没有。UIA 代码已就位但按用户决定挂起。
 
-所以下一步主线是 **容器与导航件剩下的部分**（`SegmentedControl` / `BreadcrumbBar` / `StatusBar` / `ContentPanel`），之后是 Ribbon 集成面与 Dock 尾项。
+所以下一步主线是 **Dock 尾项与 Ribbon 集成面**（队列见第三节），容器与导航这一档已经收口。
 
 ## 二、刚合入的 TreeView 高级档（接手要点）
 
@@ -39,7 +40,7 @@
 
 ## 三、后续排队（按价值）
 
-1. **容器与导航件**（当前主线）—— `SegmentedControl` / `BreadcrumbBar` / `StatusBar` / `ContentPanel`。（`GroupBox` / `CardGroupBox` 见 §4.4，`Expander` / `AccordionMenu` 见 §4.7，均已完成。）
+1. **容器与导航件** —— 已完成（`GroupBox` / `CardGroupBox` 见 §4.4，`Expander` / `AccordionMenu` 见 §4.7，`ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` 见 §4.8）。
 2. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。只剩两条要拍板：浮窗是否改"带系统标题栏"、落点预览是否改置顶分层窗；另加一次落点偏移实测。清单见 `OVERVIEW.md` §4.2。
 3. **Ribbon 集成面** —— `effects` 消费方、`setRole` 发信号、批量灌命令入口、`applyLayout` 差量节流。
 4. **UIA 收口** —— provider 已写好（TreeView + Ribbon），差的是回归测试；按用户决定最后处理，和 i18n 一批。`PlainTextEdit` / 取色系的 UIA 也并进这一批。
@@ -114,7 +115,7 @@
 
 **回归口径**：`groupbox_test`（63 条）覆盖两种外观的主题取色、内容边距与 `contentPadding` 覆盖（含 0）、子控件摆放与改尺寸、嵌套（卡片里放 Frame）、`contentRadius = radius - pad`、`sizeHint` / `minimumSizeHint`、`setStyle` 覆盖不被 `notifyStyleChanged` 丢掉、`titleChanged` 只在真变时发、四类绘制冒烟（Frame / Card / 关强调条 / 空标题 / 禁用 / 铺满）。
 
-**还没接的**：`ContentPanel`（清单底板）还没做；分组框没有可勾选标题（`checkable`）与标题栏按钮槽位；标题带右侧没留通用按钮槽（`Expander` 的折叠箭头是直接覆盖 `titleTrailingRoomPx()` 实现的，见 §4.7）。
+**还没接的**：分组框没有可勾选标题（`checkable`）与标题栏按钮槽位；标题带右侧没留通用按钮槽（`Expander` 的折叠箭头是直接覆盖 `titleTrailingRoomPx()` 实现的，见 §4.7）。清单底板用 §4.8 的 `ContentPanel`。
 
 ### 4.7 Expander / AccordionMenu（已完成，留作回归口径）
 
@@ -134,6 +135,27 @@
 **回归口径**：`expander_test`（90 条）覆盖默认态与显隐、收起后 `sizeHint` 只剩标题带、子项可见性、点标题带切换 / 点内容区不切换 / 按下拖出取消 / 右键忽略 / 禁用忽略、空格 / 回车 / ← / →、箭头开关与绘制指令数、Frame 收起高度、Accordion 首段展开 / 互斥 / `-1` 全收 / 越界忽略 / 关互斥多开 / 信号次数与值、段位置与宽度、段间距、展开段下方的段下移、`contentPadding(0)` 仍让开标题带。
 
 **还没接的**：水平方向折叠（PipeUI 有 `orientation`）没做；没有折叠动画；`AccordionMenu` 的对齐 PipeUI 侧栏档（rail 折叠、density、阴影、段内命令按钮、段图标）没做——要做等于重开一套侧栏件，别顺手加。
+
+### 4.8 ContentPanel / SegmentedControl / BreadcrumbBar / StatusBar（已完成，留作回归口径）
+
+四个部件共用一套"Style 结构 + `resolve*` 函数"的取色口径（`style.h` 新增 `ContentPanelStyle` / `SegmentedStyle` / `BreadcrumbStyle` / `StatusBarStyle`，`style.cpp` 里四个 `resolve` 取 `theme` 的 surface / surfaceAlt / border / borderStrong / controlBg / controlHover / controlPressed / textPrimary / textSecondary / textDisabled / focusRing / accent / radius / borderWidth / fontNormal，小字号统一 `max(8, fontNormal-1)`）：
+
+- **`ContentPanel`**：清单底板的统一实现，不再靠 `Panel` + 手写边距。自带一条纵向 `Layout`；`contentPadding`（`-1` 跟样式，默认 4dp）写进 `layout()->margins()` 后 `relayout()`；`contentRadius`（默认 `theme.radius`）通过 `Widget::setClipRadius()` 生效，绘制与子控件裁剪共用同一条圆角路径。`sizeHint = max(layout hint, 120×28 dp)`（布局 hint 已含边距，不重复加）。`notifyStyleChanged` 只在没有显式样式时置脏，`setStyle` 不会被主题变化冲掉。
+- **`SegmentedControl`**：段**不建子控件**，纯"矩形命中 + 自绘"，因此没有 `AbstractItemListWidget` 那层开销。段宽按边界均分（`x0 + w*i/n`，余数落最后一段），滑块就是当前段矩形。交互：按下记段、同段松开才切换（拖出取消）、`mouseMove` 只改悬停 + 手型光标、`Left/Right/Home/End` 走键盘、禁用忽略；鼠标点出的焦点 `setFocusVisible(false)`。`paint` 顺序固定：轨道 → 未选中段 hover/pressed 底 → 滑块 + 描边 + `decor` → 轨道描边（压最上，段与段之间的分隔线靠它）→ 段文字 → 焦点环套在滑块外。`insertItem` 在选中段之前插入时选中自动后移（`if (current_ >= index) ++current_`）。
+- **`StatusBar`**：**不用 Layout**（水平 Layout 会把没有 stretch 的槽位平均拉开）。左右两组槽位按各自 `sizeHint` 手动摆：右侧从右往左、左侧从左往右，垂直居中、间隔 `gap`；`rightAreaX()` / `messageRect()` 暴露几何给宿主断言。`showMessage` 非空时左侧常驻槽整体隐藏、`clearMessage` 恢复（几何始终照摆，不因显隐重排）；`addWidget` / `addPermanentWidget` / `removeWidget`（只摘不删）。
+- **`BreadcrumbBar`**：`setPath` 归一化 `\`→`/`、按 `/` 拆非空段、逐段累计拼接（Windows `C:/Users`、POSIX `/usr/local` 都保留前导分隔符），根条目默认"此电脑"、路径是空串、`setRootEntryVisible(false)` 可关。`relayout()` 先按实测文字宽算总宽，放不下就找最小的 `firstVisible_` 让"「…」+ 箭头 + 末尾若干段"塞得下（至少留最后一段）；「…」用三个 `fillRoundRect` 小圆点画（库里没有省略号图标），点它 `Menu::popupAt` 列出被折掉的段。点段发 `pathActivated(累计路径)`（根条目发空串），双击任意处或点空白发 `editRequested`。**不接受焦点**（键盘进不去，`paint` 里的焦点环分支走不到）。
+
+**几条实现口径，改之前先看**：
+
+- 四个 `resolve*` 必须留在 `namespace nui` 内。最初用脚本追加到文件末尾（闭合括号之后）会报"`XxxStyle` does not name a type"，一报就是四条。
+- `SegmentedControl` 的 `insertItem` 语义是"保持原选中项"，不是"永远让选中后移"：往选中位置**之后**插入时 `current_` 不变，写测试时别把期望值写反。
+- `StatusBar` 的槽位是手动摆的，`setGeometry` 之后必须 `relayoutSlots()`；不要为了省事改成 Layout，否则右侧槽位会被拉宽。
+- `BreadcrumbBar` 的 `crumbCount()` **含根条目**：`C:/Users/Administrator/Documents` 是 5 段（根 + `C:` + `Users` + `Administrator` + `Documents`），写断言时最容易数错。
+- `Menu::popupAt` 在没有窗口时返回 `nullptr`（已有守卫），面包屑在离屏测试里点「…」不会崩。
+
+**回归口径**：`contentpanel_test`（40 条）覆盖默认/覆盖边距与圆角、子控件摆放、`sizeHint`、显式样式不被主题冲掉、`shape` 接管底板；`segmented_test`（59 条）覆盖增删改段、选中信号只发一次、边界均分与余数、点击/拖出/键盘/禁用、绘制指令数；`statusbar_test`（41 条）覆盖左右槽位坐标、消息显隐、`removeWidget` 只摘不删、`sizeHint`、绘制；`breadcrumb_test`（56 条）覆盖拆段与累计路径（Windows / POSIX / 反斜杠归一）、根条目开关、宽窗全显、窄窗折叠与「…」命中、点段激活、双击/点空白 `editRequested`、显式样式。
+
+**还没接的**：`SegmentedControl` 每段图标 / 独立禁用 / Badge；`StatusBar::addSeparator()`；`BreadcrumbBar` 不支持键盘与可编辑输入框（只发 `editRequested`，控件的落地由宿主做）；`ContentPanel` 不提供内建滚动（要滚动套 `ScrollArea`）。
 
 ### 4.5 Ribbon UIA + i18n
 
@@ -166,6 +188,10 @@ cd D:\QtProject\NakedUI
 .\build\ut\colorpicker_test.exe
 .\build\ut\groupbox_test.exe
 .\build\ut\expander_test.exe
+.\build\ut\contentpanel_test.exe
+.\build\ut\segmented_test.exe
+.\build\ut\statusbar_test.exe
+.\build\ut\breadcrumb_test.exe
 
 # 4. 看一眼示例（gallery 全量巡航；treeview_demo 是树的高级档专项）
 .\build\gallery.exe

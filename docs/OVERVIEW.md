@@ -12,8 +12,8 @@
 |---|---|
 | 自有代码 | 约 5.21 万行 / 181 个文件（`src` + `include`） |
 | 字体子模块 `nkfont` | 约 1.53 万行 / 69 个文件（自研 TTF/TTC 解析，唯一真源） |
-| 控件 | 42 个（37 个公共头，含 6 个 Dock 部件） |
-| 测试 | 35 套单测 + 渲染基线 `bench` + 三个示例（`gallery`、`dock_demo`、`treeview_demo`） |
+| 控件 | 46 个（41 个公共头，含 6 个 Dock 部件） |
+| 测试 | 40 套单测 + 渲染基线 `bench` + 三个示例（`gallery`、`dock_demo`、`treeview_demo`） |
 | 依赖 | **零第三方**：JSON、SVG、PNG 解码、字体解析、排序算法全部自研 |
 | 产物 | 全静态 exe，`exe + assets\` 拷走即跑，无运行时 DLL |
 
@@ -53,9 +53,9 @@
 | 资源 | SVG 路径解析（91 个字形 / 266 条路径，供 51 个 `IconId` 取用）、PNG 解码、位图、九宫格 |
 | 支撑设施 | `nui::Timer`（对象化定时器，一次性/周期、析构自停）、`json.h`、`sort.h`（8 种排序 + 比较器）、`anim.h`/`easing.h` |
 
-### 3.2 控件（42 个）
+### 3.2 控件（46 个）
 
-`Panel` `Label` `Button`（含 `ButtonVariant`）`CheckBox` / `RadioButton` `ComboBox` `Slider` `LineEdit`（IME/选区/撤销/复制粘贴）`PlainTextEdit`（多行/行号/软换行/撤销/IME）`SpinBox` `Switch` `ProgressBar` `Splitter` `Toolbar` `Menu` `Popover` `GroupBox` / `CardGroupBox` `Expander` / `AccordionMenu` `ScrollArea` `ScrollView` `VirtualList` `TableView` `TabWidget` `TitleBar` `Image` `Toast` `Dialog` `FilterPanel` `TreeView` `RibbonBar` / `RibbonPage` / `RibbonForm`，取色四件 `ColorButton` / `ColorEditor` / `ColorPickerPanel` / `ColorPickerPopup`，以及 Dock 六件 `DockTypes` `DockWidget` `DockArea` `DockContainer` `DockManager` `DockAutoHide`。
+`Panel` `Label` `Button`（含 `ButtonVariant`）`CheckBox` / `RadioButton` `ComboBox` `Slider` `LineEdit`（IME/选区/撤销/复制粘贴）`PlainTextEdit`（多行/行号/软换行/撤销/IME）`SpinBox` `Switch` `ProgressBar` `Splitter` `Toolbar` `Menu` `Popover` `GroupBox` / `CardGroupBox` `Expander` / `AccordionMenu` `ContentPanel` `SegmentedControl` `BreadcrumbBar` `StatusBar` `ScrollArea` `ScrollView` `VirtualList` `TableView` `TabWidget` `TitleBar` `Image` `Toast` `Dialog` `FilterPanel` `TreeView` `RibbonBar` / `RibbonPage` / `RibbonForm`，取色四件 `ColorButton` / `ColorEditor` / `ColorPickerPanel` / `ColorPickerPopup`，以及 Dock 六件 `DockTypes` `DockWidget` `DockArea` `DockContainer` `DockManager` `DockAutoHide`。
 
 关键部件的档位：
 
@@ -67,6 +67,10 @@
 - **Popover**：非模态浮层容器，内容可以是任意控件（`Menu` 只能是一列文字）。定位复用 `placeOverlay`（放不下翻转、再放不下夹紧），点外 / Esc 由 `Window` 的 `OverlayPolicy::DismissOnOutsideClick` 统一关闭，Tab 在浮层内部循环、不出到主树；卡片外观复用 `MenuStyle`，不新增 Style 结构。
 - **GroupBox / CardGroupBox**：一个控件两种外观——`Frame`（只有描边，标题在框内左上，底板透明，能叠在任何背景上）与 `Card`（卡片底 + 顶部标题带 + 左侧强调条 + 外框，即原 PipeUI `CardGroupBox` 的样子）。`CardGroupBox` 是固定 `Card` 的子类，`title` / `setTitle` / `isAccentVisible` / `contentPadding` / `contentRect` / `contentRadius` / `addContentWidget` / `contentLayout` 与原 API 同名同义。标题带高度按字体行高实测（换长标题不撑高，带省略号），内容区上边距自动跳过标题带；`setContentPadding(0)` 是"内容铺满"，标题仍让开。`sizeHint` 把标题宽度也算进最小宽度。
 - **Expander / AccordionMenu**：`Expander` 是"能收起的 GroupBox"，直接复用 `Frame` / `Card` 两套外观，不另开折叠头样式。标题带右侧折叠箭头（`ChevronUp/Down`，1.8px 描边不糊成实心），点标题带 / 空格 / 回车切换、左收右展；收起后 `sizeHint` 只剩标题带（Card 外观下整张卡都是标题带、标题垂直居中），内容整棵子树 `setVisible(false)`；`contentPadding` / `contentRect` 与 GroupBox 同义，`setContentPadding(0)` 照样让开标题带。鼠标点出的焦点不画环，键盘焦点在标题带下沿画 2dp 强调线。不做动画（折叠即时生效，靠 `updateGeometry` 让父布局按新 `sizeHint` 重排）。`AccordionMenu` 是一列 `Expander` 段：首段默认展开、默认互斥（`setAutoCollapseSections(false)` 可多开），`expandedSection()` 返回最后展开段、`-1` 表示全收，`setSectionLook` 在 Card / Frame 之间整体切换；段各自按 `sizeHint` 摆放、剩余空间留白，不用 Layout 均分（否则段会被拉高）。
+- **ContentPanel**：清单类内容的统一底板，自带纵向 `Layout`。`contentPadding`（`-1` 跟样式，默认 4dp）直接写进布局边距并重排；`contentRadius`（默认取 `theme.radius`）走 `Widget::setClipRadius()`，绘制与子控件裁剪共用同一条圆角路径，子控件不会溢出圆角。`setStyle` 的 `shape` 非空时整块底板交给外观回调接管；没有显式样式时主题变化才刷新，`setStyle` 不会被主题冲掉。
+- **SegmentedControl**：分段不建子控件，纯"矩形命中 + 自绘"。段宽按边界均分（余数落最后一段），滑块就是当前段矩形；点击按下记段、同段松开才切换，拖出取消；`Left/Right/Home/End` 键盘切换、鼠标点出的焦点不画环；`setCurrentIndex` 只在真的变了才发 `currentChanged`，`-1` 表示不选。`insertItem` 在选中段之前插入时选中自动后移。
+- **BreadcrumbBar**：`setPath` 归一化 `\`→`/` 并按段累计拼接（Windows `C:/Users`、POSIX `/usr/local` 都保留前导分隔符），根条目默认"此电脑"可关。宽度不够时从左边折进「…」菜单，至少保留末段；点段发 `pathActivated(累计路径)`（根条目发空串），双击任意处或点空白发 `editRequested`。单段文字实测宽度决定排布，末段用 `textCurrent` 高亮。
+- **StatusBar**：不用 Layout，左右两组槽位按各自 `sizeHint` 手动摆位（右侧从右往左），垂直居中、间隔统一。`showMessage` 显示期间左侧常驻槽隐藏、`clearMessage` 恢复；`addWidget` / `addPermanentWidget` / `removeWidget`（只摘不删）。`sizeHint` 宽 = 消息区 160dp + 右侧槽宽，高 26dp，顶部 1dp 分隔线。
 - **取色系**：`ColorPickerPanel`（饱和度/明度板 + 色相条 + 透明度条 + 16 格预设）、`ColorEditor`（RGB / HSV / Hex / Alpha 四种输入互相同步）、`ColorPickerPopup`（Panel + Editor 装进 Popover）、`ColorButton`（色块 + Hex + 下拉箭头）。HSV↔RGB 全网格往返最大通道误差 0；拖动时只脏色板/色相条/透明度条；出口永远是一个 `Color`（直通 alpha，不做预乘）；色相在灰阶/纯黑上保留上一次的值，不会拖回明度时跳回红。
 - **Dialog**：卡片式布局，`OverlayPolicy::Modal`，`setCardWidth` / `setCardMaxHeight` / `setBodyMinHeight` / `setBodyScrollable` / `buttonAt` / `setButtonEnabled` / `cardSize`。
 - **Dock**：分割树、四步落点（容器四边条 + 区域十字 + 页签插入光标）、页签拖拽浮出与拖回、整组浮出（拖标题带 / 拖页签组）、浮窗停回原位（记父分割器路径 + 索引 + 比例）、跟手窗透明度（拖动 0.88 / 收进自动隐藏边 0.66）、拖拽中抑制 tooltip、Esc 取消、Flyout 四边自动隐藏、页签溢出改滚动键、JSON v2 快照、命名视角（perspective）、真中央块、Toast 抬到模态之上、F6 区域轮换与 Ctrl+Tab 面板轮换、跨窗口（主窗 ↔ 浮窗）拖拽。
@@ -113,9 +117,6 @@
 
 | 优先 | 缺什么 | 说明 |
 |---|---|---|
-| P1 | `ContentPanel` | 清单类内容的统一底板（树/列表/表格放在里面，圆角裁子控件） |
-| P1 | `SegmentedControl` | 视图切换（单页/连续/双页） |
-| P1 | `BreadcrumbBar` / `StatusBar` | 路径条、状态条 |
 | P2 | `CommandLinkButton` / `CommandGroup` | 向导、引导卡 |
 | P3 | `Sidebar` / `NavigationBar` / `DockSidebar` / `DocumentTabs` | 与 Dock 标签化打通 |
 | P3 | `LoadingSpinner` / `StatusBadge` / `NotificationBadge` / `IconWidget` / `ResizeGrip` / `RoundedFocusFrame` | 零碎但便宜，可打包一个版本 |
@@ -168,6 +169,10 @@
 | 文字 | gamma 校正默认关闭 | 已实现（`EngineOptions::gammaCorrectBlend`，rasterizer 有 gamma 表），默认 `false`；深底浅字是否默认开启待定 |
 | 文字 | 竖排尚未接进控件 | `Canvas::drawTextRotated` 已有且测试通过，但全库没有控件调用它；`Label` 不支持竖排 |
 | gallery | "项目"/"设置"按钮留着点击计数器 | 调试残留，可删 |
+| SegmentedControl | 每段只有文字 | 没有图标 / 每段独立禁用 / Badge；需要时再扩 `items_` 结构 |
+| StatusBar | 没有 `addSeparator()` | 槽位之间只能靠控件自带间距分隔 |
+| BreadcrumbBar | 不接受焦点 | 键盘进不去，「…」折叠菜单只能鼠标点 |
+| ContentPanel | 裁剪依赖圆角半径 | `setContentRadius(0)` 时子控件可越界绘制，flush 场景由调用方保证不越界 |
 
 复核记录（2026-12-13，逐条对着代码与单测查过）：
 
@@ -177,6 +182,7 @@
 - 2026-12-13 补 `Popover` + 取色系后：34 套里 33 套绿，仍只有 `treeview_uia_test` 红；`--verify` 仍 0 px differ。
 - 2026-12-13 补 `GroupBox` / `CardGroupBox` 后：35 套里 34 套绿，仍只有 `treeview_uia_test` 红；`--verify` 仍 0 px differ。
 - 2026-12-13 补 `Expander` / `AccordionMenu` 后：36 套里 35 套绿，仍只有 `treeview_uia_test` 红；`--verify` 仍 0 px differ。
+- 2026-12-13 补 `ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` 后：40 套里 39 套绿，仍只有 `treeview_uia_test` 红（挂起项）；`--verify` 仍 0 px differ。
 - 旧清单里 Dock 的 7 条（透明度、Esc、浮窗原位、整组浮动、拖拽 tooltip、键盘轮换、页签溢出）已在代码里实现，本次从尾项清单移除，改列在 §4.2 的"已解决"里。
 - `replaceAll` 的"列号越界"是显式守卫，从缺陷表移除。
 - gamma 校正早已实现（默认关闭），旧说法"未定档"不准确，已改写。
@@ -188,11 +194,11 @@
 cd D:\QtProject\NakedUI
 & "D:\CppToolchain\Ninja_V1.13.2\ninja.exe" -C build      # 零告警：-Wall -Wextra
 .\build\nakedui_bench.exe --verify                        # 期望 0 / 8294400 px differ, max delta = 0
-.\build\ut\ribbon_test.exe                                # 35 套单测，除 treeview_uia_test 外全部 fails=0
+.\build\ut\ribbon_test.exe                                # 40 套单测，除 treeview_uia_test 外全部 fails=0
 ```
 
-- 单测清单（36 套）：`layout` `json` `undo` `scroll` `table_model` `table_view` `tabwidget` `progressbar` `switch` `spinbox` `splitter` `toolbar` `ribbon` `treeview` `treeview_uia` `dock` `lineedit` `plaintext_edit` `colorpicker` `groupbox` `expander`，以及字体与文本 14 套（`font_*` `text_*` `bidi_text` `vertical_text` `variable_axis` `color_glyph` `subpixel`）。
-- `treeview_uia_test` 当前在本机红（`ElementFromHandle` 取不到根片段），**不计入验收**，UIA 整体挂到最后处理；其余 34 套必须全绿。
+- 单测清单（40 套）：`layout` `json` `undo` `scroll` `table_model` `table_view` `tabwidget` `progressbar` `switch` `spinbox` `splitter` `toolbar` `ribbon` `treeview` `treeview_uia` `dock` `lineedit` `plaintext_edit` `colorpicker` `groupbox` `expander` `contentpanel` `segmented` `statusbar` `breadcrumb`，以及字体与文本 14 套（`font_*` `text_*` `bidi_text` `vertical_text` `variable_axis` `color_glyph` `subpixel`）。
+- `treeview_uia_test` 当前在本机红（`ElementFromHandle` 取不到根片段），**不计入验收**，UIA 整体挂到最后处理；其余 39 套必须全绿。
 - `--verify` 里 `pixel diff vs flat : 9939 / 8294400 (max delta 2)` 是图层/平面两条路径的已知舍入差，**不是验收项**；只看 `单线程/多线程 0 px differ`。
 - 视觉类改动必须截图比对，且要声明 DPI 感知、等 ≥1s、放大 8–12 倍看细节、用 `GetPixel` 读具体 RGB——只看放大图会被抗锯齿骗过去。
 - 悬停类测试必须"移过去 → 移开 2–3px → 再移回"，光标原地不动不会产生 `WM_MOUSEMOVE`。
@@ -202,14 +208,14 @@ cd D:\QtProject\NakedUI
 | 路径 | 内容 |
 |---|---|
 | `include/nakedui/` | 公共头：几何、颜色、画布、信号、主题、`timer.h`（header-only 定时器）、控件 |
-| `include/nakedui/widgets/` | 37 个控件头 |
+| `include/nakedui/widgets/` | 41 个控件头 |
 | `src/core/` | 控件树、布局、样式、事件、浮层、`tree_model` / `tree_proxy_model`、json、sort |
 | `src/raster/` | 光栅器、Surface、tile 调度、图层缓存 |
 | `src/text/` | 排版、字形缓存、TTF 引擎适配、双向/竖排 |
 | `src/widgets/` | 控件实现（`ribbon.cpp` 8,979 行最大；`tableview.cpp` 2,093、`dockmanager.cpp` 1,962；TreeView 拆成 `treeview.cpp` + `treeview_paint/cells/interaction/state.cpp`） |
 | `src/platform/win32/` | 窗口过程、消息循环、DPI、DWM、上屏、`win32_uia.cpp`（UI Automation provider） |
 | `nkfont/` | 自研 TTF/TTC 解析子模块 |
-| `tests/` | 36 套单测 |
+| `tests/` | 40 套单测 |
 | `bench/` | 渲染演示与像素基线 |
 | `examples/` | `gallery`（全控件巡航）、`dock_demo`（Dock 专项） |
 | `assets/` | 图标、字体、图片资源 |
@@ -233,3 +239,4 @@ git show 7e48f88:docs/DOCK_REVIEW.md
 ```
 
 `docs/` 现在只剩 `OVERVIEW.md`、`HANDOFF.md` 和 `images/`。此前散落在 `docs/` 下的 7 个 Dock 调试脚本（`dbgdrag.ps1`、`dragshot.ps1`、`dropoutside.ps1`、`droprepro.ps1`、`dropsequence.ps1`、`floatback.ps1`、`shot.ps1`）已删除，需要时同样从 `git show 7e48f88:docs/<name>` 取回。
+
