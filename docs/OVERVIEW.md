@@ -217,3 +217,5 @@ cd D:\QtProject\NakedUI
 git show 7e48f88:docs/DEVELOPMENT.md
 git show 7e48f88:docs/DOCK_REVIEW.md
 ```
+
+`docs/` 现在只剩 `OVERVIEW.md`、`HANDOFF.md` 和 `images/`。此前散落在 `docs/` 下的 7 个 Dock 调试脚本（`dbgdrag.ps1`、`dragshot.ps1`、`dropoutside.ps1`、`droprepro.ps1`、`dropsequence.ps1`、`floatback.ps1`、`shot.ps1`）已删除，需要时同样从 `git show 7e48f88:docs/<name>` 取回。
