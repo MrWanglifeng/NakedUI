@@ -385,6 +385,7 @@ private:
     int itemWidthPx(const Item& it) const;
     // 下拉箭头的位置跟"按钮实际形状"走（PipeUI RibbonDropDownButton::effectiveArrowPlacement）：
     // 宽松三行里的大项底部有一条空带 → 箭头做底部横带；其余一律右侧竖条。
+    Rect itemMenuRectAt(int index) const;
     bool bottomArrow(Kind k) const;
     int arrowStripW() const;              // 右侧竖条的宽（小/中项口径）
     int arrowStripW(Kind k) const;        // 按档位取：大项的竖条更窄，别把文字挤走

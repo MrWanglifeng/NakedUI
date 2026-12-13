@@ -960,6 +960,69 @@ void testQuickSourceAndLauncher() {
     check(win.topOverlay() == nullptr, "双击把已开的面板收掉，不再叠一个", "true");
 }
 
+void testSplitHover() {
+    std::printf("\n[Split] 下拉按钮悬停范围\n");
+    for (const bool bottom : {false, true}) {
+        TestBar bar;
+        if (bottom) bar.setDensity(RibbonDensity::Loose);
+        RibbonPage* page = bar.addPage("开始");
+        RibbonStyle style = page->style();
+        style.btnBgHover = Color::fromHex(0x19AC68);
+        style.btnBgPressed = Color::fromHex(0x946B34);
+        page->setStyle(style);
+        sizeBar(bar, 650);
+        page->setGeometry(bar.pageRect());
+        const int group = page->addGroup("命令");
+        if (bottom) page->addLargeButton(group, 7, "下拉", IconId::Layers);
+        else page->addSmallButton(group, 7, "下拉", IconId::Layers);
+        page->setItemMenu(7, {MenuItem{"选项", 1, true, false, false, {}}});
+        page->setItemSplit(7, true);
+
+        const Rect button = page->itemRect(0);
+        const Rect arrow = page->itemMenuRect(7);
+        const int pad = page->dp(1);
+        const Rect base = button.adjusted(pad, pad, pad, pad);
+        const Rect main = bottom ? Rect::fromLTRB(base.x, base.y, base.right(), arrow.y)
+                                 : Rect::fromLTRB(base.x, base.y, arrow.x, base.bottom());
+        auto paintedBackground = [&](Color color) {
+            DisplayList list;
+            DisplayListCanvas canvas(list, page->rect(), 1.f);
+            page->paint(canvas);
+            Rect result;
+            for (const DrawCmd& cmd : list.cmds) {
+                if (cmd.type == CmdType::FillRoundRect && cmd.color == color) {
+                    result = result.united(cmd.rect.intersected(cmd.clip));
+                }
+            }
+            return result;
+        };
+        const Point mainPoint(main.x + main.w / 2, main.y + main.h / 2);
+        const Point arrowPoint(arrow.x + arrow.w / 2, arrow.y + arrow.h / 2);
+        MouseEvent inMain = move(mainPoint);
+        page->mouseMoveEvent(inMain);
+        expectRect(bottom ? "底部箭头：主体悬停只亮上半区" : "右侧箭头：主体悬停只亮左半区",
+                   paintedBackground(style.btnBgHover), main);
+
+        MouseEvent down = press(mainPoint);
+        page->mousePressEvent(down);
+        expectRect("分裂按钮主体按下也只绘制主体", paintedBackground(style.btnBgPressed), main);
+        MouseEvent up = release(mainPoint);
+        page->mouseReleaseEvent(up);
+
+        MouseEvent inArrow = move(arrowPoint);
+        page->mouseMoveEvent(inArrow);
+        expectRect("从主体移到箭头时只亮箭头区", paintedBackground(style.btnBgHover), base.intersected(arrow));
+        page->leaveEvent();
+        check(paintedBackground(style.btnBgHover).isEmpty(), "移出后悬停清除", "");
+
+        page->setItemSplit(7, false);
+        page->mouseMoveEvent(inArrow);
+        expectRect("普通下拉从箭头悬停时整颗亮", paintedBackground(style.btnBgHover), base);
+        page->setItemEnabled(7, false);
+        check(paintedBackground(style.btnBgHover).isEmpty(), "禁用后悬停立即清除", "");
+    }
+}
+
 // ---- 17. 带下拉按钮的列宽 / 箭头区 / 滚动箭头归属 ----
 void testSplitColumns() {
     std::printf("\n[17] 带下拉按钮与滚动箭头\n");
@@ -1818,6 +1881,7 @@ int main() {
     testMenuScroll();
     testAltAndMenuRow();
     testQuickSourceAndLauncher();
+    testSplitHover();
     testSplitColumns();
     testPageIdsAndOps();
     testKeyboardNavigation();

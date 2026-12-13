@@ -1463,19 +1463,21 @@ int RibbonPage::menuTailW(const Item& it) const {
 }
 
 Rect RibbonPage::itemMenuRect(int id) const {
-    const int i = indexOfId(id);
-    if (i < 0) return Rect();
-    ensureLayout();
+    return itemMenuRectAt(indexOfId(id));
+}
+
+Rect RibbonPage::itemMenuRectAt(int i) const {
+    if (i < 0 || i >= itemCount()) return Rect();
     const Item& it = items_[static_cast<size_t>(i)];
     if (it.menu.empty()) return Rect();
-    const Rect ir = rects_[static_cast<size_t>(i)];
+    const Rect ir = itemRect(i);
     if (ir.isEmpty()) return Rect();
     if (bottomArrow(it.kind)) {
         // 底带同样抬一档（16 / 18），三行态里那颗箭头才有点按得住的面积
-        const int hh = std::min(std::max(dp(16), ir.h / 3), ir.h >= dp(40) ? dp(18) : dp(16));
+        const int hh = std::min(ir.h, std::min(std::max(dp(16), ir.h / 3), ir.h >= dp(40) ? dp(18) : dp(16)));
         return Rect(ir.x, ir.bottom() - hh, ir.w, hh);
     }
-    const int side = arrowStripW(it.kind);
+    const int side = std::min(ir.w, arrowStripW(it.kind));
     return Rect(ir.right() - side, ir.y, side, ir.h);
 }
 
@@ -3024,38 +3026,32 @@ void RibbonPage::paint(Canvas& c) {
         }
 
         const bool hov = en && hovered_ == i;
-        // SplitButton 是两颗按钮：主体 + 箭头区。PipeUI 的 RibbonDropDownButton 里
-        // 主区底色只在 `_mainHovered && !_arrowHovered` 时给，箭头那颗子按钮自己亮自己那块
-        // —— 于是"鼠标在箭头上一按整个按钮全亮"是错的，两半要各亮各的。
-        const bool arrowHov = hov && hoveredMenu_ == i && it.split;
+        const Rect menuRect = itemMenuRectAt(i);
+        const bool split = it.split && !menuRect.isEmpty();
+        const bool arrowHov = split && hov && hoveredMenu_ == i;
         const bool press = en && pressed_ == i;
+
+        // 主体和箭头使用同一个圆角外形，分别裁到自己的命中区。
+        const Rect inset = ir.adjusted(dp(1), dp(1), dp(1), dp(1));
+        const Rect background = inset.isEmpty() ? ir : inset;
+        const Rect mainRegion = !split ? ir
+            : bottomArrow(it.kind) ? Rect::fromLTRB(ir.x, ir.y, ir.right(), menuRect.y)
+                                   : Rect::fromLTRB(ir.x, ir.y, menuRect.x, ir.bottom());
+        auto paintBackground = [&](Color color, const Rect& region) {
+            if (color.a == 0 || region.isEmpty()) return;
+            if (split) {
+                c.save();
+                c.clipRect(region);
+            }
+            c.fillRoundRect(background, cornerRadiusFor(it.kind, ir.h), color);
+            if (split) c.restore();
+        };
         Color bg(0, 0, 0, 0);
         if (press) bg = s.btnBgPressed;
         else if (it.checked) bg = s.btnBgChecked;
         else if (hov && !arrowHov) bg = s.btnBgHover;
-        if (bg.a > 0) {
-            // PipeUI：按钮底板是 rect().adjusted(1,1,-1,-1)（四边各内缩 1），
-            // 半径按尺寸档现算；这样相邻两行按钮的缝隙正好是 1+1+rowGap 里的留白。
-            const Rect br = ir.adjusted(dp(1), dp(1), dp(1), dp(1));
-            c.fillRoundRect(br.w > 0 && br.h > 0 ? br : ir, cornerRadiusFor(it.kind, ir.h), bg);
-        }
-        if (arrowHov) {
-            // 箭头区只亮它自己那块：把整颗按钮的圆角底板裁到箭头区再填一遍，
-            // 靠外的两个圆角留着（看起来还是同一颗按钮的右/下半），靠里那条被切齐，
-            // 正好跟 hover 时那条分隔线重合。
-            const Rect mr = itemMenuRect(it.id);
-            const Rect br = ir.adjusted(dp(1), dp(1), dp(1), dp(1));
-            const Rect base = (br.w > 0 && br.h > 0) ? br : ir;
-            if (!mr.isEmpty()) {
-                c.save();
-                if (bottomArrow(it.kind))
-                    c.clipRect(Rect(base.x, mr.y, base.w, std::max(0, base.bottom() - mr.y)));
-                else
-                    c.clipRect(Rect(mr.x, base.y, std::max(0, base.right() - mr.x), base.h));
-                c.fillRoundRect(base, cornerRadiusFor(it.kind, ir.h), s.btnBgHover);
-                c.restore();
-            }
-        }
+        paintBackground(bg, mainRegion);
+        if (arrowHov && !press) paintBackground(s.btnBgHover, menuRect);
 
         const Color ic = !en ? s.textDisabled : (it.checked ? s.tabIndicator : s.icon);
         const bool hasIcon = it.icon != IconId::None;
@@ -3073,8 +3069,8 @@ void RibbonPage::paint(Canvas& c) {
                 const Rect b(left + (boxW - bs) / 2, top + (boxH - bs) / 2, bs, bs);
                 VisualState vs;
                 vs.enabled = en;
-                vs.hovered = en && hov;
-                vs.hover01 = (en && hov) ? 1.f : 0.f;
+            vs.hovered = hov && !arrowHov;
+            vs.hover01 = vs.hovered ? 1.f : 0.f;
                 paintCheckVisual(c, b, theme(), cs, vs, it.checked ? 1.f : 0.f, false, CheckShape::Box,
                                  std::string(), Rect(), 0);
                 return;
@@ -3103,7 +3099,7 @@ void RibbonPage::paint(Canvas& c) {
             const int totalH = iconBox + gap + textH;
             // 宽松档的大项箭头是**底部横带**，它会从下面吃掉一段：整块必须让开这条带，
             // 否则高度一收紧，文字下沿就压进箭头带里（"文本与下拉按钮重叠"）。
-            const int bandH = (!it.menu.empty() && bottomArrow(it.kind)) ? itemMenuRect(it.id).h : 0;
+            const int bandH = bottomArrow(it.kind) ? menuRect.h : 0;
             const int availH = std::max(1, ir.h - bandH);
             const int top = ir.y + std::max(0, (availH - totalH) / 2) + dp(1);   // +1dp 光学补偿
             // 两行档里的大项也带"右侧竖条"箭头：图标与文字都要让开那一条，
@@ -3141,7 +3137,7 @@ void RibbonPage::paint(Canvas& c) {
         // 下拉按钮的箭头（大小项同一套画法，位置由 itemMenuRect 给）：
         // 底部横带 or 右侧竖条，取决于这颗按钮落在哪种布局档里。
         if (!it.menu.empty() && (it.enabled || !en)) {
-            const Rect mr = itemMenuRect(it.id);
+            const Rect& mr = menuRect;
             if (!mr.isEmpty()) {
                 const int lw2 = std::max(1, visualStroke(c, 1));
                 const Color ch = en ? s.groupTitle : s.textDisabled;
@@ -3407,7 +3403,7 @@ bool RibbonPage::mouseMoveEvent(MouseEvent& e) {
     if (idx >= 0 && idx < itemCount()) {
         const Item& hi = items_[static_cast<size_t>(idx)];
         if (hi.split && !hi.menu.empty()) {
-            const Rect mr = itemMenuRect(hi.id);
+            const Rect mr = itemMenuRectAt(idx);
             if (!mr.isEmpty() && mr.contains(p)) menuHover = idx;
         }
     }
@@ -3529,19 +3525,11 @@ bool RibbonPage::mousePressEvent(MouseEvent& e) {
     }
     if (hit >= 0 && interactive(hit)) {
         const Item& it = items_[static_cast<size_t>(hit)];
-        // SplitButton：只有右侧箭头区弹菜单，点主体照旧走 clicked
-        if (!it.menu.empty() && (it.split || !itemMenuRect(it.id).isEmpty())) {
-            const Rect mr = itemMenuRect(it.id);
-            if (!mr.isEmpty() && mr.contains(p)) {
-                openItemMenu(hit);
-                e.accept();
-                return true;
-            }
-            if (!it.split) {
-                openItemMenu(hit);
-                e.accept();
-                return true;
-            }
+        // 分裂按钮的箭头区弹菜单，普通下拉的整个按钮弹菜单。
+        if (!it.menu.empty() && (!it.split || itemMenuRectAt(hit).contains(p))) {
+            openItemMenu(hit);
+            e.accept();
+            return true;
         }
         pressed_ = hit;
         update();
@@ -3711,7 +3699,7 @@ void RibbonPage::openItemMenu(int index) {
     if (index < 0 || index >= itemCount()) return;
     const Item& it = items_[static_cast<size_t>(index)];
     if (it.menu.empty() || !window()) return;
-    const Rect lr = itemMenuRect(it.id);
+    const Rect lr = itemMenuRectAt(index);
     const Rect base = lr.isEmpty() ? itemRect(index) : lr;
     if (base.isEmpty()) return;
     const Rect wr = windowRect();
