@@ -10,48 +10,11 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# ---------------------------------------------------------------- 自研字体解析库
-# third_party/nfont 是独立模块（外部工程 D:\QtProject\NakedFont 的同步副本）：
-# 只做 TTF 解析与轮廓展开，只依赖标准库，不含任何 UI / 平台代码，可单独编译测试。
-add_library(nakedfont STATIC
-    third_party/nfont/src/sfnt.cpp
-    third_party/nfont/src/cmap.cpp
-    third_party/nfont/src/glyf.cpp
-    third_party/nfont/src/outline.cpp
-    third_party/nfont/src/face.cpp
-    third_party/nfont/src/cff.cpp
-    third_party/nfont/src/gpos.cpp
-    third_party/nfont/src/var.cpp
-    third_party/nfont/src/cache.cpp
-    third_party/nfont/src/fallback.cpp
-    third_party/nfont/src/color.cpp
-    third_party/nfont/src/subset.cpp
-    third_party/nfont/src/mapped_file.cpp
-    third_party/nfont/src/embolden.cpp
-    third_party/nfont/src/gsub_data.cpp
-    third_party/nfont/src/gdef_data.cpp
-    third_party/nfont/src/bidi.cpp
-    third_party/nfont/src/linebreak.cpp
-    third_party/nfont/src/shape.cpp
-    third_party/nfont/src/position.cpp
-    third_party/nfont/src/subset_cff.cpp
-    third_party/nfont/src/instance.cpp
-    third_party/nfont/src/colrv1.cpp
-    third_party/nfont/src/bitmap.cpp
-    third_party/nfont/src/bitmap_decode.cpp
-    third_party/nfont/src/hint.cpp
-)
-
-target_include_directories(nakedfont
-    PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nfont/include
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nfont/src
-)
-
-if(MSVC)
-    target_compile_options(nakedfont PRIVATE /W4 /utf-8)
-else()
-    target_compile_options(nakedfont PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+# ---------------------------------------------------------------- 自研字体解析库 nkfont
+# nkfont 是主工程里的独立子模块（不是第三方依赖）：只做 TTF/TTC 解析与轮廓展开，
+# 只依赖标准库，不含任何 UI / 平台代码。源码只有这一份——主工程 add_subdirectory 进来
+# 只编静态库；要跑它自己的单测就单独配置：cmake -S nkfont -B build-nfont
+add_subdirectory(nkfont)
 
 # ---------------------------------------------------------------- 静态库
 add_library(nakedui STATIC
@@ -141,7 +104,7 @@ if(WIN32)
 endif()
 
 # 字体解析库由内核侧 TtfFontEngine 使用；头文件目录随 PUBLIC 一起带出去
-target_link_libraries(nakedui PRIVATE nakedfont)
+target_link_libraries(nakedui PRIVATE nkfont)
 
 if(MSVC)
     target_compile_options(nakedui PRIVATE /W4 /utf-8)
@@ -343,9 +306,8 @@ else()
 endif()
 
 add_executable(variable_axis_test tests/variable_axis_test.cpp)
-target_link_libraries(variable_axis_test PRIVATE nakedui)
-target_include_directories(variable_axis_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
-                                                     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nfont/include)
+target_link_libraries(variable_axis_test PRIVATE nakedui nkfont)
+target_include_directories(variable_axis_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set_target_properties(variable_axis_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
 if(MSVC)
     target_compile_options(variable_axis_test PRIVATE /W4 /utf-8)
@@ -387,7 +349,7 @@ endif()
 # 只在 Windows 上有意义：对比 GDI 引擎与自研 TTF 引擎的度量、advance、轮廓包围盒。
 if(WIN32)
     add_executable(font_engine_test tests/font_engine_test.cpp)
-    target_link_libraries(font_engine_test PRIVATE nakedui nakedfont)
+    target_link_libraries(font_engine_test PRIVATE nakedui nkfont)
     target_include_directories(font_engine_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     set_target_properties(font_engine_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
     if(MSVC)
@@ -400,7 +362,7 @@ endif()
 # ---------------------------------------------------------------- 彩色/位图字形像素级验收
 if(WIN32)
     add_executable(color_glyph_test tests/color_glyph_test.cpp)
-    target_link_libraries(color_glyph_test PRIVATE nakedui nakedfont)
+    target_link_libraries(color_glyph_test PRIVATE nakedui nkfont)
     target_include_directories(color_glyph_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     set_target_properties(color_glyph_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
     if(MSVC)
@@ -413,7 +375,7 @@ endif()
 # ---------------------------------------------------------------- 族名评分与回退验收（#47）
 if(WIN32)
     add_executable(font_match_test tests/font_match_test.cpp)
-    target_link_libraries(font_match_test PRIVATE nakedui nakedfont)
+    target_link_libraries(font_match_test PRIVATE nakedui nkfont)
     target_include_directories(font_match_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     set_target_properties(font_match_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
     if(MSVC)
@@ -426,7 +388,7 @@ endif()
 # ---------------------------------------------------------------- script/language/features 上抛验收（#52）
 if(WIN32)
     add_executable(font_feature_test tests/font_feature_test.cpp)
-    target_link_libraries(font_feature_test PRIVATE nakedui nakedfont)
+    target_link_libraries(font_feature_test PRIVATE nakedui nkfont)
     target_include_directories(font_feature_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     set_target_properties(font_feature_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
     if(MSVC)
@@ -439,7 +401,7 @@ endif()
 # ---------------------------------------------------------------- 小字 hinting 验收（2A + 2B）
 if(WIN32)
     add_executable(font_hint_test tests/font_hint_test.cpp)
-    target_link_libraries(font_hint_test PRIVATE nakedui nakedfont)
+    target_link_libraries(font_hint_test PRIVATE nakedui nkfont)
     target_include_directories(font_hint_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     set_target_properties(font_hint_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
     if(MSVC)
@@ -452,7 +414,7 @@ endif()
 # ---------------------------------------------------------------- GDI vs nfont 同字号对照（人工看图）
 if(WIN32)
     add_executable(gdi_nfont_compare tests/gdi_nfont_compare.cpp)
-    target_link_libraries(gdi_nfont_compare PRIVATE nakedui nakedfont gdi32 user32)
+    target_link_libraries(gdi_nfont_compare PRIVATE nakedui nkfont gdi32 user32)
     target_include_directories(gdi_nfont_compare PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     set_target_properties(gdi_nfont_compare PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
     if(MSVC)
@@ -465,7 +427,7 @@ endif()
 # ---------------------------------------------------------------- 任意角度文本（斜排）验收
 if(WIN32)
     add_executable(text_rotate_test tests/text_rotate_test.cpp)
-    target_link_libraries(text_rotate_test PRIVATE nakedui nakedfont)
+    target_link_libraries(text_rotate_test PRIVATE nakedui nkfont)
     target_include_directories(text_rotate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     set_target_properties(text_rotate_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
     if(MSVC)
@@ -477,7 +439,7 @@ endif()
 
 # ---------------------------------------------------------------- 字体目录扫描验收
 add_executable(font_catalog_test tests/font_catalog_test.cpp)
-target_link_libraries(font_catalog_test PRIVATE nakedui nakedfont)
+target_link_libraries(font_catalog_test PRIVATE nakedui nkfont)
 target_include_directories(font_catalog_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set_target_properties(font_catalog_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
 if(MSVC)
@@ -488,7 +450,7 @@ endif()
 
 # ---------------------------------------------------------------- LineEdit 接入排版内核验收
 add_executable(lineedit_test tests/lineedit_test.cpp)
-target_link_libraries(lineedit_test PRIVATE nakedui nakedfont)
+target_link_libraries(lineedit_test PRIVATE nakedui nkfont)
 target_include_directories(lineedit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set_target_properties(lineedit_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
 if(MSVC)
@@ -500,7 +462,7 @@ endif()
 # ---------------------------------------------------------------- 文本渲染样例（人眼验收）
 if(WIN32)
     add_executable(text_render_demo tests/text_render_demo.cpp)
-    target_link_libraries(text_render_demo PRIVATE nakedui nakedfont)
+    target_link_libraries(text_render_demo PRIVATE nakedui nkfont)
     target_include_directories(text_render_demo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     set_target_properties(text_render_demo PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
     if(MSVC)

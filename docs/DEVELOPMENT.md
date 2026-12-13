@@ -9,7 +9,7 @@
 
 自研内核的 C++20 通用 UI 框架。**只调用系统 API，内核不含任何平台头文件。**
 
-> 依赖口径（v1.60 起）：**零第三方依赖**。`third_party/nfont` 是自己写的字体子模块（与作者另一个工程 `D:\QtProject\NakedFont` 手工同步）；Dock 快照用的 JSON 也是自研的 `src/core/json.h`（`nui::Json`，够用即止：建对象/数组、按 key 取、遍历、`dump(2)`、容错解析不抛异常）。公共头 `include/nakedui/*` 不含平台头，也不含任何外部类型。
+> 依赖口径（v1.60 起）：**零第三方依赖**。`nkfont` 是自己写的字体子模块（模块就在仓库内，是唯一真源）；Dock 快照用的 JSON 也是自研的 `src/core/json.h`（`nui::Json`，够用即止：建对象/数组、按 key 取、遍历、`dump(2)`、容错解析不抛异常）。公共头 `include/nakedui/*` 不含平台头，也不含任何外部类型。
 
 设计参照 Qt 的骨架 —— 保留模式控件树、绘图接口抽象、盒式布局、信号槽、浮层链 —— 但去掉了 moc、元对象系统、QML、QStyle 和样式表。
 
@@ -1317,7 +1317,7 @@ PipeUI 的 `RibbonPage::relayout` 是一趟 `for (组序) setGeometry(x, ...)`�
 - **圆角用档位标称行高，不用拉伸后实际高度**：`cornerRadiusFor` 原来按按钮实际高度封顶，同一页里 3 行一列算出 ~2.5px、2 行一列算出 4px，看着大小不一。改成 large→`contentHeight`、medium→`max(smallRowHeight, contentHeight/2)`、small→`smallRowHeight`，factor 1.0/0.72/0.50、heightFactor 0.25/0.16/0.14。
 - **快速访问栏尾部「▾」**：`quickAccessDropRect()` = QAT 末项后 `spacing + 2 + n*quickItemWidth() + 2`，两段线画小三角；点击弹 `RibbonChipPopup`（标题"快速访问栏"），选中回发 `quickAccessClicked`。`tabRect()` 的 `lead` 要把这块宽算进去，否则页签居中会偏。
 - **页签行右端放大镜**：`commandSearchRect()` 贴在折叠箭头左侧，绘制 = `strokeEllipse` + 斜柄；点击走 `openCommandPalette()`（遍历三页所有项，条目文本 `页名 · 项文本`，选中切页并 `activateIndex`）。`tabRect()` 的 `rightReserve` 要计入它。
-- **独立试台工程**：`D:\QtProject\RibbonLab`（链 `build\libnakedui.a` + `libnakedfont.a`，不编译 examples/tests），三页功能区 + 五个密度档位按钮 + 回显行，专用来对照 PipeUI 看视觉差异。
+- **独立试台工程**：`D:\QtProject\RibbonLab`（链 `build\libnakedui.a` + `build\nkfont\libnkfont.a`，不编译 examples/tests），三页功能区 + 五个密度档位按钮 + 回显行，专用来对照 PipeUI 看视觉差异。
 
 
 ## 4.20 命令注册表、KeyTip 徽标、下拉/拆分、菜单滚动（v1.46）
@@ -1520,10 +1520,10 @@ akedui_bench --verify = 0 px differ。
 - **持久化 JSON v2**：`saveState()` 产出 `{"format":"nakedui.dock","version":2,...}`，`restoreState` 拒绝 version < 2。用**自研** `src/core/json.h`（`nui::Json`：null/bool/number/string/array/object，对象保插入顺序、数字整值按整数打印、`dump(2)` 带缩进、解析失败只返回 discarded 绝不抛、深度上限 64），只在 `dockcontainer.cpp` / `dockmanager.cpp` 两个 TU 里 include，公共头对外只有 `std::string` 边界。中途试过 nlohmann/json 3.11.3 单头（920KB / 24,765 行），核对完“只用到 5 个操作”后删掉，回归零依赖。
 - **连带改的公共层**：`Window` 加 `OverlayPolicy::Modal`、Tab 焦点链（`focusChain` / `focusNext` / `collectFocusables`）、未处理键沿祖先链冒泡、模态关闭后焦点回填、`raiseOverlay`；`Widget` 加 `virtual bool overlayAboveModal()`；`Splitter` 加 `insertWidget` / `removeWidget` / `indexOf`（树要按位插拔）。
 - **渲染与线程加固**：`ThreadPool` 重写（剩余任务项计数、嵌套 `parallelFor` 串行降级、每项就地吞异常、`job_` 归零进锁）；`Renderer` 加重入保护（`rendering_` + RAII `ReentryGuard`）。起因是浮窗那条"堆块越界"崩溃，按原条件已无法复现，是否要给 Surface 补 epoch 仍未定（见 `DOCK_REVIEW.md` P0-1）。
-- **字体引擎双路径**：内核只认 `FontEngine` 接口。**默认走自研 `TtfFontEngine`**（`third_party/nfont` 直接解析 TTF/TTC），设 `NAKEDUI_FONT_ENGINE=gdi` 才回退 `Win32FontEngine`。度量口径 `em = round(pt*scale*96/72)`，`ascent` / `lineHeight` / `advance` 全按 `unitsPerEm` 折算；`font_engine_test` 拿 GDI 做 A/B（4 族 × 3 字号 × 4 字重组合 × 110 码位 = 4848 字形，advance 超差 9 个、最大 3px）。族名 → 文件留在平台层注入，内核不碰注册表；`third_party/nfont` 保持独立静态库目标 `nakedfont`，手工同步自 `D:\QtProject\NakedFont`。
+- **字体引擎双路径**：内核只认 `FontEngine` 接口。**默认走自研 `TtfFontEngine`**（`nkfont` 直接解析 TTF/TTC），设 `NAKEDUI_FONT_ENGINE=gdi` 才回退 `Win32FontEngine`。度量口径 `em = round(pt*scale*96/72)`，`ascent` / `lineHeight` / `advance` 全按 `unitsPerEm` 折算；`font_engine_test` 拿 GDI 做 A/B（4 族 × 3 字号 × 4 字重组合 × 110 码位 = 4848 字形，advance 超差 9 个、最大 3px）。族名 → 文件留在平台层注入，内核不碰注册表；`nkfont/` 保持独立静态库目标 `nkfont`，源码就在仓库内，可单独 `cmake -S nkfont` 配置跑单测。
 - **文本层扩维**：`layoutTextVertical`（竖排）、BiDi + 行尾禁则、`textLineAt` / `hitTestText` / `caretX` / `caretRect` / `selectionRects`、布局缓存（`setLayoutCacheCapacity`，实测排版 15.6x）、`subsetFontForText`、下划线/删除线度量（`FontEngine::decoration`）。`text_decoration_test` 截至本记录还有 7 条未过（折算位置/粗细 + 一处"居中时左侧留白处不应有线"），正在修。
 - **新增测试与示例**：`dock_test`、`vertical_text_test`、`bidi_text_test`、`text_caret_test`、`text_cache_test`、`text_decoration_test`、`font_engine_test`、`color_glyph_test`、`font_catalog_test`、`variable_axis_test`、`json_test`；示例新增 `examples/dock_demo`，`tests/text_render_demo.cpp` 做渲染演示。`build.ps1` 目标数 28（3 个可执行 + 24 套单测 + 1 个渲染演示）。
-- **依赖口径**：**零第三方依赖**。`third_party/nfont` 与 `src/core/json.h` 都是自研代码；`third_party/` 这个目录名只是为了和主库解耦（nfont 有独立静态库目标 `nakedfont`，能单独跑单测），不代表它是别人的代码。公共头不带任何外部类型。
+- **依赖口径**：**零第三方依赖**。`nkfont/` 与 `src/core/json.h` 都是自研代码；把它放成一个单独目录只是为了和主库解耦（有独立静态库目标 `nkfont`，能单独跑单测），不代表它是别人的代码。公共头不带任何外部类型。
 
 ---
 
@@ -1533,7 +1533,7 @@ akedui_bench --verify = 0 px differ。
 > §5.1 是 Table 的历史设计记录（已收口），§5.2 是横切债务（仍然有效，本节不重复），§5.3 是已拍板"不做"的项。
 > 写法固定为"PipeUI 有什么 → NakedUI 现在有什么 → 落地要点"；验收统一是 `build.ps1` 零告警 + `--verify` 0 differ + 相关单测 `fails=0`（再补一条断言更好）。
 
-现状基线（2026-12-13，v1.60）：36,902 行自有代码（`src` + `include`，150 文件）+ 9,885 行字体子模块（`third_party/nfont`，48 文件），30 个控件，24 套单测 + 1 个渲染演示，Ribbon 到 v1.58、Dock 与字体引擎到 v1.60。
+现状基线（2026-12-13，v1.60）：36,902 行自有代码（`src` + `include`，150 文件）+ 9,885 行字体子模块（`nkfont`，48 文件），30 个控件，24 套单测 + 1 个渲染演示，Ribbon 到 v1.58、Dock 与字体引擎到 v1.60。
 
 ### 10.1 Ribbon：与 PipeUI 的剩余差集
 
@@ -1600,7 +1600,7 @@ akedui_bench --verify = 0 px differ。
 | 模块 | PipeUI | NakedUI 现状 | 缺口 |
 |---|---|---|---|
 | `dock` | `DockManager` / `DockWidget` / `DockAreaWidget` / `DockSplitter` / `DockAreaTitleBar` / `DockTitleBarButton` / `DockTypes` / `DockExport` | **已落地**：6 个部件 + 分割树 + 四步落点 + JSON v2 快照 + Flyout 自动隐藏 + 真中央块 | 尾项见 `DOCK_REVIEW.md`：`P1-3` 浮窗关闭只靠轮询、`P1-4` 恢复快照后浮窗无原位、`P2-1` 页签 tooltip、`P2-2` `setTitle` 不刷新标题带、`R2` 跨 HWND 拖拽、`R5` 竖排逐字堆、`R6` 页签溢出无下拉、`R8` 键盘导航三条、`clearLayout`/`collectWidgets` 只有声明 |
-| `text` / 字体 | PipeUI 靠 Qt/GDI 字体 | `TtfFontEngine` + `third_party/nfont`（GPOS、CFF、可变字体、彩色字形、子集化、回退链），默认走自研引擎 | 缺 `drawTextRotated`（竖排只能逐字堆）、`text_decoration_test` 7 条未过 |
+| `text` / 字体 | PipeUI 靠 Qt/GDI 字体 | `TtfFontEngine` + `nkfont`（GPOS、CFF、可变字体、彩色字形、子集化、回退链），默认走自研引擎 | 缺 `drawTextRotated`（竖排只能逐字堆）、`text_decoration_test` 7 条未过 |
 | `dialog` | `Dialog` / `AboutDialog` / `ColorPickerDialog` / `FileExplorerDialog` / `ShellFileIconProvider` / `ToastNotifier` / `Dialogs` | `Dialog`（含 `OverlayPolicy::Modal`）、`Toast` 已有 | 缺 `AboutDialog`、`FileExplorerDialog`（含系统图标）、常用 `Dialogs` 集合；`ColorPickerDialog` 依赖取色系 |
 | `effects` | `GlowEffect` / `WidgetEffects` / `SurfaceEffects` / `NumericTicker` / `RowSweep` / `DropHighlight` / `EffectSpecRegistry` | **0** | 整块缺。先做 `WidgetEffects` 的 hover/按下浮起，其余按需 |
 | `animation` | `WidgetAnimator` / `WidgetAnimation` / `WidgetAnimationManager` | 有 tween 内核（`anim.h` / `easing.h`），无控件级编排 | 缺"并行/链式动画 + 暂停恢复 + 目标销毁自动摘除" |

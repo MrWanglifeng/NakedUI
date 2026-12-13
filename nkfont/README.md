@@ -1,13 +1,14 @@
-# NakedFont
+# nkfont（NakedUI 自研字体子模块）
 
-NakedUI 的字体解析模块。**独立工程**，不 include 任何 `nakedui/*` 头、不链接任何 NakedUI 目标，
-只依赖 C++17 标准库，可以单独编译、单独测试，主项目还在开发也不会互相干扰。
+NakedUI 的字体解析模块，以 `nkfont/` 子目录的形式放在主工程里：**独立子模块**，不 include 任何 `nakedui/*` 头、
+不链接任何 NakedUI 目标，只依赖 C++17 标准库。主工程 `add_subdirectory(nkfont)` 只编静态库；
+要单独编译、单独测试就自己配一份 `build-nfont`，两边共用同一份源码，不存在"同步副本"。
 
 定位很明确：把现在走 GDI 的那一段（`CreateFontIndirectW` → `GetGlyphIndicesW` → `GetGlyphOutlineW`）
 换成自己解析 TTF 字节，为跨平台留出唯一入口。**不做**文字排版（shaping），那是上层的事。
 
 ```
-NakedFont/
+nkfont/
 ├── include/nfont/
 │   ├── types.h        Point / Vertex / Contour / GlyphOutline / Segment
 │   ├── face.h         Face：加载、度量、cmap、advance、轮廓、kern
@@ -31,30 +32,51 @@ NakedFont/
 
 ```powershell
 $env:Path = "D:\CppToolchain\mingw64_V16.1.0\bin;D:\CppToolchain\Ninja_V1.13.2;" + $env:Path
-D:\CppToolchain\CMake_V4.3.2\bin\cmake.exe -S D:\QtProject\NakedFont -B D:\QtProject\NakedFont\build -G Ninja `
+D:\CppToolchain\CMake_V4.3.2\bin\cmake.exe -S D:\QtProject\NakedUI\nkfont -B D:\QtProject\NakedUI\build-nfont -G Ninja `
   -DCMAKE_BUILD_TYPE=Release `
   -DCMAKE_CXX_COMPILER=D:/CppToolchain/mingw64_V16.1.0/bin/g++.exe `
   -DCMAKE_MAKE_PROGRAM=D:/CppToolchain/Ninja_V1.13.2/ninja.exe
-D:\CppToolchain\CMake_V4.3.2\bin\cmake.exe --build D:\QtProject\NakedFont\build
+D:\CppToolchain\CMake_V4.3.2\bin\cmake.exe --build D:\QtProject\NakedUI\build-nfont
 ```
 
-产物：静态库 `libnakedfont.a` + 三个 exe。MSVC 下同样能编（CMakeLists 里按编译器切 `/W4 /utf-8` 和 `-Wall -Wextra -Wpedantic`）。
+产物：静态库 `libnkfont.a` + 自测/工具 exe（`NKFONT_BUILD_TESTS=OFF` 时只出静态库）。MSVC 下同样能编（CMakeLists 里按编译器切 `/W4 /utf-8` 和 `-Wall -Wextra -Wpedantic`）。
 
 ## 三个工具
 
 ```powershell
 # 字体体检：度量、cmap 覆盖、逐码位的 gid/advance/bbox/点数，可导出 SVG 目视
-build\nfont_probe.exe C:\Windows\Fonts\msyh.ttc --face 0 --chars "ABC中文" --svg out.svg
+build-nfont\nfont_probe.exe C:\Windows\Fonts\msyh.ttc --face 0 --chars "ABC中文" --svg out.svg
 
 # 鲁棒性回归：扫一整个目录，逐 face 采样展开轮廓，统计失败与最大点数
-build\nfont_sweep.exe C:\Windows\Fonts 200
+build-nfont\nfont_sweep.exe C:\Windows\Fonts 200
 
 # 交叉验证：同一字形，GDI 报的 gid / advance / 黑框必须和我们一致
-build\nfont_gdi_compare.exe C:\Windows\Fonts
+build-nfont\nfont_gdi_compare.exe C:\Windows\Fonts
 
 # 断言测试
-build\nfont_test.exe
+build-nfont\nfont_test.exe
 ```
+
+## 畸形字体与 sanitizer
+
+字体是不可信输入，`tests/nfont_robust.cpp` 专测"坏字节不崩"：
+
+```powershell
+build-nfont\nfont_robust.exe          # Release 版，10 组用例
+tools\asan_build.bat            # clang-cl + ASAN/UBSAN 重编到 build-asan\
+build-asan\nfont_robust.exe
+build-asan\nfont_test.exe
+```
+
+覆盖：128 档截断、800 次随机字节翻转、表目录 offset/length 破坏、`maxp.numGlyphs=0xFFFF`、
+`numTables=0xFFFF`、全部 tag 归零、`loca` 偏移越界、复合字形自引用（`_cycle.ttf`）、
+sbix strike 数与偏移越界、COLR v1 记录数写成 1600 万。
+
+MinGW GCC 16.1 不带 `libasan`/`libubsan`，所以 sanitizer 走 clang-cl：脚本用 `vswhere` 那套
+`vcvars64.bat` 起环境，并强制 `VCToolsVersion=14.44.35207`（VS 18 自带的 14.52 STL 要求 Clang ≥ 22，
+我们只有 Clang 20，会直接 `static_assert` 拦下来）。运行 exe 时要把
+`D:\CppToolchain\LLVM_V20.1.0\lib\clang\20\lib\windows` 加进 `PATH`，否则缺
+`clang_rt.asan_dynamic-x86_64.dll`。
 
 ## 实测数据（本机 Windows 字体全量）
 
@@ -85,7 +107,8 @@ build\nfont_test.exe
 - **TrueType hinting**：不实现。NakedUI 现有链路是 16× 垂直超采样 + 图集，视觉上够用；
   真需要再从 `gasp`/`prep` 那套指令解释器做起，那是另一个一万行的活。
 - **可变字体实例**：`fvar` 只用来打标志（`isVariable()`），不做轴插值。
-- **彩色字形**：`COLR/CPAL/CBDT/sbix` 只打标志（`hasColor()`），不出彩图。
+- **彩色字形**：`COLR v0/v1`、`CPAL`、`sbix`/`CBDT` 位图都能解析；位图的 PNG 解码不在库内，
+  通过 `nfont::setPngDecoder()` 注入（`Face::bitmapImage()` 直接给预乘像素），JPEG/TIFF 位图明确拒绝。
 - **shaping**：没有 kerning 之外的排版。连字、复杂文种、双向文本都要接 HarfBuzz + SheenBidi，
   接口上留的是"`kern` 表 + 单码位 → gid"这一层，换实现不影响上层。
 

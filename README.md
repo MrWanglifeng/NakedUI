@@ -29,7 +29,7 @@
 - 组透明 `beginOpacity/endOpacity` 走 tile 级离屏合成，内部重叠不互相透出
 - 线性 / 径向渐变画刷（最多 4 个色标）、圆角裁剪遮罩（按尺寸缓存，与位置无关）
 
-### 字体与文本（`third_party/nfont`，自研）
+### 字体与文本（`nkfont`，自研）
 
 - SFNT 解析：`glyf` / `CFF` / `CFF2` / `COLR v0–v1` / `sbix` / `CBDT` / `GSUB` / `GPOS` / `GDEF` / `fvar` / 子集化
 - 排版：script / language / feature 上抛、双向文本（bidi）、断行、竖排、任意角度斜排（`drawTextRotated`，按轮廓重光栅化）、变体轴实例
@@ -135,7 +135,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
 }
 ```
 
-链接时只需要 `nakedui` 加上 `nakedfont`，系统库是 `user32 gdi32 dwmapi imm32`。
+链接时只需要 `nakedui` 加上 `nkfont`，系统库是 `user32 gdi32 dwmapi imm32`。
 
 ## 目录结构
 
@@ -157,7 +157,7 @@ src/svg/             path 解析、扁平化、描边转填充
 src/widgets/         全部控件（ribbon / dock / tableview / toolbar ...）
 src/platform/win32/  Win32 平台层：窗口、上屏、字体轮廓、输入法
 src/backend/         字体目录扫描等后端
-third_party/nfont/   自研 TTF 字体子模块（只依赖标准库）
+nkfont/   自研 TTF 字体子模块（只依赖标准库）
 examples/            gallery（控件画廊）、dock_demo（停靠系统）
 tests/               29 套单测
 bench/               内核基准

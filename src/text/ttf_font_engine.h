@@ -1,4 +1,4 @@
-// NakedUI 内核：纯 TTF 字体引擎（基于 third_party/nfont，不再经过 GDI）
+// NakedUI 内核：纯 TTF 字体引擎（于于 third_party/nfont，不再经过 GDI）
 //
 // 平台侧只需要提供一件事：族名 → 候选字体文件路径（Windows 走注册表）。
 // 其余（族名→face、码位→字形、设计单位→设备像素、轮廓展开）全部在这里做，

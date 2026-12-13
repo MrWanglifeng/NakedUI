@@ -6,7 +6,7 @@
 | 引擎 | 源文件 | 说明 |
 | --- | --- | --- |
 | `win32::Win32FontEngine` | `src/backend/win32/win32_font.cpp` | 原有路径：GDI `GetGlyphOutlineW` 取网格拟合后的轮廓 |
-| `nui::TtfFontEngine` | `src/text/ttf_font_engine.cpp` | 自研路径：`third_party/nfont` 直接解析 TTF/TTC |
+| `nui::TtfFontEngine` | `src/text/ttf_font_engine.cpp` | 自研路径：`nkfont` 直接解析 TTF/TTC |
 
 ## 切换方式
 
@@ -25,7 +25,7 @@ $env:NAKEDUI_FONT_ENGINE = 'gdi'; .\build\gallery.exe   # 回退到 GDI 做 A/B 
 widgets / renderer / glyph_atlas          内核
         │
         ├── FontEngine（纯接口，不含 windows.h）
-        │        ├── TtfFontEngine ──► third_party/nfont（只依赖标准库）
+        │        ├── TtfFontEngine ──► nkfont（只依赖标准库）
         │        │        └── FontFileResolver：族名 → 字体文件（注入）
         │        └── Win32FontEngine ──► GDI
         └── 注入点：src/platform/win32/win32_backend.cpp（平台层，允许 windows.h）
@@ -58,26 +58,37 @@ GDI 会在整像素网格上再拟合一次（同一字号下 tmHeight 可能比
 度量、advance、轮廓包围盒。当前结果：4848 个字形，advance 超差 9 个（最大 3px），
 断言 1030 条全通过（2026-12-13 实测；此前记的 97 条是更早一轮的子集）。
 
-## 与 NakedFont 工程的同步（自研，不是第三方）
+## 模块归属：`nkfont/`（自研，不是第三方）
 
-`third_party/nfont` 是**自研子模块**（作者另一个工程 `D:\QtProject\NakedFont` 的**手工同步副本**，不是第三方依赖）：
-新能力先在外面（有独立的 probe / sweep / gdi_compare 工具和单测）做稳，验证过再复制回来。
+`nkfont/` 是**主工程里的独立子模块**，不是别人的代码，也不是外部同步副本：
+
+- 源码只有这一份，仓库即真源。历史上它曾放在 `nkfont` 并靠手工 `Copy-Item`
+  从外部工程 `D:\QtProject\NakedFont` 同步，结果漏同步过一个 `hint.cpp`；现在外部目录只作为
+  历史工作区，仓库里的 `nkfont/` 才是唯一真源。
+- 两种构建方式共用同一份源码：
+  - 主工程 `add_subdirectory(nkfont)`：只编静态库 `nkfont`，测试与工具默认不编；
+  - 单独构建：`cmake -S nkfont -B build-nfont`，默认把单测和 probe/sweep 等工具一起编出来。
 
 ```powershell
-Copy-Item D:\QtProject\NakedFont\include\nfont\*.h  D:\QtProject\NakedUI\third_party\nfont\include\nfont\ -Force
-Copy-Item D:\QtProject\NakedFont\src\*.h            D:\QtProject\NakedUI\third_party\nfont\src\ -Force
-Copy-Item D:\QtProject\NakedFont\src\*.cpp          D:\QtProject\NakedUI\third_party\nfont\src\ -Force
+# 单独跑模块自测（不碰主库）
+cmake -S nkfont -B build-nfont -G Ninja
+cmake --build build-nfont
+.\build-nfont\nfont_test.exe    # 226 条断言
+.\build-nfont\nfont_hint.exe    # 30 条断言
 ```
 
-复制完必须重跑 `font_engine_test`：外部改了 `advanceWidth`/`glyphIndex`/`outline` 的语义，
-这里立刻会红。
+主库改过 `nkfont` 之后必须重跑 `font_engine_test`：`advanceWidth`/`glyphIndex`/`outline`
+的语义一变，这里立刻会红。
 
 ### 目录归属（已定）
 
-- `third_party/nfont` **保持独立静态库目标** `nakedfont`，每个 `.cpp` 在 `CMakeLists.txt` 里逐条列出，
-  不搬进 `src/text/`。理由：它是可以单独 `cmake` 起来跑单测的模块，搬进主库后就只能靠主库构建验证；
-  主库这一侧只通过 `nfont/*.h` 的公开头依赖它（`target_link_libraries(nakedui PRIVATE nakedfont)`）。
-- 与主库共用的解码器不进 nfont：`bitmap_decode.cpp` 只留 `setPngDecoder()` 钩子，
+- `nkfont` **保持独立静态库目标** `nkfont`，不合并进 `nakedui`，每个 `.cpp` 在
+  `nkfont/CMakeLists.txt` 里逐条列出。理由：它是可以单独 `cmake` 起来跑单测的模块，
+  合并后就只能靠主库构建验证；主库这一侧只通过 `nfont/*.h` 公开头依赖它
+  （`target_link_libraries(nakedui PRIVATE nkfont)`）。
+- 目录名是 `nkfont`，头文件前缀仍是 `<nfont/...>`、命名空间仍是 `nfont`：改的是工程归属，
+  不是 API。
+- 与主库共用的解码器不进 nkfont：`bitmap_decode.cpp` 只留 `setPngDecoder()` 钩子，
   真正解码仍是内核的 `png::decodePng`（避免同一份 PNG 代码存在两个版本）。
 - 平台相关的东西按"内核不碰平台"分布：注册表查字体在 `src/backend/win32/`，
   目录扫描（mac/Linux，也顺手覆盖 Windows 用户字体目录）在 `src/backend/`，二者都只产出路径。
@@ -142,7 +153,7 @@ Copy-Item D:\QtProject\NakedFont\src\*.cpp          D:\QtProject\NakedUI\third_p
 解码器由使用方注入，内核这一侧直接复用已有的 `nui::png::decodePng`：
 
 ```cpp
-// nfont 侧（third_party/nfont/include/nfont/color.h）
+// nfont 侧（nkfont/include/nfont/color.h）
 using PngDecodeFn = bool (*)(const uint8_t*, size_t, int& w, int& h, std::vector<uint32_t>&, std::string*);
 void setPngDecoder(PngDecodeFn);
 bool Face::bitmapImage(gid, preferPpem, BitmapImage&, std::string* detail) const;
@@ -276,7 +287,7 @@ FaceFormat f = TtfFontEngine::format(id);   // 只读表目录，几十微秒
 
 ## v0.9：COLR v1 精确化（含三个解析缺陷修正）
 
-之前 v1 Paint 树其实**从来没真正跑起来**：`third_party/nfont/src/color.cpp` 里只解析了 COLR 的 v0
+之前 v1 Paint 树其实**从来没真正跑起来**：`nkfont/src/color.cpp` 里只解析了 COLR 的 v0
 前半段，`paintIndex` 一直是空的，所以所有 emoji 都在走 v0 图层表（纯色叠层）。把解析补齐之后又暴露出
 两个读字段的错位，一并修掉：
 
