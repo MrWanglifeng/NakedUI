@@ -68,14 +68,26 @@ bool ScrollView::barNeeded(bool vertical) const {
     if (p == BarPolicy::AlwaysOn) return true;
     // 用"没扣条"的整幅判：内容比这个控件本身还大，就必须有条
     const Size cs = contentSize();
-    const int extent = vertical ? height() : width();
+    const int top = contentTopInset();
+    const int bodyHeight = height() - top;
+    if (top > 0 && placement_ == BarPlacement::Reserved) {
+        // 固定表头压缩了内容区。预留竖条后才溢出的列也要能横向滚到。
+        const int reserve = barReserveThickness() + barMargin();
+        bool v = policyV_ == BarPolicy::AlwaysOn || (policyV_ == BarPolicy::AsNeeded && cs.h > bodyHeight);
+        const bool h = policyH_ == BarPolicy::AlwaysOn ||
+                       (policyH_ == BarPolicy::AsNeeded && cs.w > width() - (v ? reserve : 0));
+        v = v || (policyV_ == BarPolicy::AsNeeded && cs.h > bodyHeight - (h ? reserve : 0));
+        return vertical ? v : h;
+    }
+    const int extent = vertical ? bodyHeight : width();
     const int content = vertical ? cs.h : cs.w;
     return content > extent;
 }
 
 Rect ScrollView::viewport() const {
     int w = width();
-    int h = height();
+    const int top = contentTopInset();
+    int h = height() - top;
     //   Reserved：把条子那条边让出去，条子永远在控件内、压在内容外，窗口再小也挤不掉它
     //   Overlay ：不预留，条子浮在最外一圈内容上
     // 判"要不要让"要问 contentSize()，而 TableView/ScrollArea 的 contentSize() 又会问视口宽度：
@@ -88,7 +100,7 @@ Rect ScrollView::viewport() const {
         if (nv) w -= barReserveThickness() + barMargin();
         if (nh) h -= barReserveThickness() + barMargin();
     }
-    return Rect(0, 0, std::max(1, w), std::max(1, h));
+    return Rect(0, top, std::max(1, w), std::max(1, h));
 }
 
 int ScrollView::maximumScrollY() const { return std::max(0, contentSize().h - viewport().h); }
@@ -190,13 +202,13 @@ void ScrollView::layoutBars() {
     // 竖条：是否出现完全由策略 + 内容高度决定，不看内容宽度 —— 内容再宽也挤不掉它
     v_.visible = barNeeded(true);
     v_.scrollable = maximumScrollY() > 0;
-    v_.track = Rect(width() - res - m, m, res, std::max(1, height() - m * 2));
+    v_.track = Rect(width() - res - m, vp.y + m, res, std::max(1, height() - vp.y - m * 2));
     v_.thumb = Rect();
-    v_.zone = Rect(width() - zoneW, 0, zoneW, height());
+    v_.zone = Rect(width() - zoneW, vp.y, zoneW, height() - vp.y);
     if (v_.visible) {
         const int trackH = v_.track.h;
         int thumbH = static_cast<int>(static_cast<double>(trackH) * vp.h / std::max(1, cs.h));
-        thumbH = std::max(minThumbLength(), std::min(trackH, thumbH));
+        thumbH = std::min(trackH, std::max(minThumbLength(), thumbH));
         const int maxY = maximumScrollY();
         const int pos = maxY > 0 ? static_cast<int>(static_cast<double>(trackH - thumbH) * scrollY_ / maxY) : 0;
         // 细滑块在预留格子里居中：加宽时向两侧长，不带着内容一起挪
@@ -214,7 +226,7 @@ void ScrollView::layoutBars() {
     if (h_.visible) {
         const int trackW = h_.track.w;
         int thumbW = static_cast<int>(static_cast<double>(trackW) * vp.w / std::max(1, cs.w));
-        thumbW = std::max(minThumbLength(), std::min(trackW, thumbW));
+        thumbW = std::min(trackW, std::max(minThumbLength(), thumbW));
         const int maxX = maximumScrollX();
         const int pos = maxX > 0 ? static_cast<int>(static_cast<double>(trackW - thumbW) * scrollX_ / maxX) : 0;
         const int py = h_.track.y + (res - bw) / 2;
@@ -308,8 +320,9 @@ void ScrollView::paintTreeCulled(Canvas& c, const Rect& cull) {
 
     c.save();
     c.clipRect(view);
-    c.translate(-scrollX_, -scrollY_);
-    paintContent(c, view.translated(scrollX_, scrollY_));
+    const Point offset = childOffset();
+    c.translate(offset.x, offset.y);
+    paintContent(c, view.translated(-offset.x, -offset.y));
     c.restore();
 
     layoutBars();
@@ -360,7 +373,7 @@ bool ScrollView::mousePressEvent(MouseEvent& e) {
         return true;
     }
     if (v_.visible && v_.zone.contains(p)) {
-        const int page = viewport().h - dpOf(*this, 40);
+        const int page = std::max(1, viewport().h - dpOf(*this, 40));
         scrollBy(0, p.y < v_.thumb.y ? -page : page);
         e.accept();
         return true;
@@ -374,7 +387,7 @@ bool ScrollView::mousePressEvent(MouseEvent& e) {
         return true;
     }
     if (h_.visible && h_.zone.contains(p)) {
-        const int page = viewport().w - dpOf(*this, 40);
+        const int page = std::max(1, viewport().w - dpOf(*this, 40));
         scrollBy(p.x < h_.thumb.x ? -page : page, 0);
         e.accept();
         return true;
@@ -482,7 +495,7 @@ Widget* ScrollView::childAt(const Point& localPos) const {
     // 靠近边缘的格内容点不动。
     if (barZoneSteals(localPos)) return const_cast<ScrollView*>(this);
     if (!viewport().contains(localPos)) return nullptr;  // 滚动条 / 视口外：不给内容
-    return hitTestContent(Point(localPos.x + scrollX_, localPos.y + scrollY_));
+    return hitTestContent(localPos - childOffset());
 }
 
 bool ScrollView::barZoneSteals(const Point& localPos) const {

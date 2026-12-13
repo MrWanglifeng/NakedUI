@@ -323,6 +323,10 @@ public:
     IconId itemIcon(int index) const;
     int itemIdByIndex(int index) const;
     bool itemCheckedByIndex(int index) const;
+    CheckState itemCheckStateByIndex(int index) const;
+    bool itemAccessible(int index) const;
+    bool itemAccessibleEnabled(int index) const;
+    bool itemAccessibleToggle(int index) const;
     void activateIndex(int index);   // 等价于用鼠标点了这一项
     void setItemToolTip(int id, const std::string& tip);
 
@@ -395,6 +399,7 @@ public:
 
 private:
     friend class RibbonChipPopup;
+    friend class RibbonBar;
 
     enum class Kind { LargeButton, LargeToggle, MediumButton, MediumToggle, SmallButton, SmallToggle, Separator, Widget, Gallery, Label, Spacer };
     struct Item {
@@ -402,6 +407,7 @@ private:
         int id = 0;
         int group = 0;
         std::string text;
+        std::string layoutKey;
         std::string tooltip;
         IconId icon = IconId::None;
         bool enabled = true;
@@ -449,6 +455,7 @@ private:
     bool largeAsSmall() const;             // 大项当中项画：Compact 密度 或 样式把 largeW 收成 0
     int indexOfId(int id) const;
     int append(int group, Item it);
+    bool applyItemOrder(int group, const std::vector<std::string>& keys);
     // C5：Auto 项按页面当前档位解析出的实际形态（autoSmall_ 只由 ensureLayout 改）
     Kind fitKind(const Item& it) const;
     int currentIcon(int which) const;      // which: 0=大 1=小

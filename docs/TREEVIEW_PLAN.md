@@ -6,6 +6,8 @@
 > 验收口径：`ninja -C build` 零告警 → `treeview_test` / `ribbon_test` / `dock_test` 末行 `fails=0` → `nakedui_bench --verify` 输出 `0 / 8294400 px differ`。每个新能力至少补一条断言。
 >
 > 编号规则：`A/B/C/D/E + 序号`，与需求讨论时的清单一致（新增 **B10**、**C6**）。动工时把表里的 `[ ]` 改成 `[x]`。
+>
+> 实施结果见末节。下文的现状、批次及工具链路径记录了开发基线。
 
 ---
 
@@ -49,49 +51,49 @@
 
 | # | 缺口 | 现状 | 落地要点 | 成本 | 批次 |
 |---|---|---|---|---|---|
-| [ ] A1 | 惰性加载子节点 | `childCount` 必须同步、立即返回；几十万节点必卡 | 加 `hasChildren(id)` / `fetchChildren(id)` / `isLazy(id)`，默认实现走 `childCount`，老模型不改一行。展开未拉过的节点时先 `fetchChildren`，再 `changed` | 中 | 3 |
-| [ ] A2 | 过滤 / 排序代理 | 无 | `FilterTreeModel`（谓词 + "有子孙命中的祖先保留并自动展开"）、`SortTreeModel`（按列或自定义比较，只排同层）。两者都是包一层 `TreeModel*`，id 原样透传 | 中 | 2 |
-| [ ] A3 | 结构变更细粒度通知 | 任何 `changed` 都整树 `rebuild()`，O(n) | 加 `nodeInserted(parentId, index)` / `nodeRemoved(parentId, index)`；视图增量插删 `rows_`（插在父节点最后一个可见后代之后；父收起时忽略） | 中 | 3 |
-| [ ] A4 | 每列视觉差异 | 只有第 0 列有图标，其余列统一色、统一字体 | Model 加 `cellIcon(id,col)` / `cellForeground(id,col)` / `cellBackground(id,col)` / `cellFont(id,col)`，全部带默认实现 | 小 | 1 |
+| [x] A1 | 惰性加载子节点 | `childCount` 必须同步、立即返回；几十万节点必卡 | 加 `hasChildren(id)` / `fetchChildren(id)` / `isLazy(id)`，默认实现走 `childCount`，老模型不改一行。展开未拉过的节点时先 `fetchChildren`，再 `changed` | 中 | 3 |
+| [x] A2 | 过滤 / 排序代理 | 无 | `FilterTreeModel`（谓词 + "有子孙命中的祖先保留并自动展开"）、`SortTreeModel`（按列或自定义比较，只排同层）。两者都是包一层 `TreeModel*`，id 原样透传 | 中 | 2 |
+| [x] A3 | 结构变更细粒度通知 | 任何 `changed` 都整树 `rebuild()`，O(n) | 加 `nodeInserted(parentId, index)` / `nodeRemoved(parentId, index)`；视图增量插删 `rows_`（插在父节点最后一个可见后代之后；父收起时忽略） | 中 | 3 |
+| [x] A4 | 每列视觉差异 | 只有第 0 列有图标，其余列统一色、统一字体 | Model 加 `cellIcon(id,col)` / `cellForeground(id,col)` / `cellBackground(id,col)` / `cellFont(id,col)`，全部带默认实现 | 小 | 1 |
 
 ### B 组 · 交互
 
 | # | 缺口 | 现状 | 落地要点 | 成本 | 批次 |
 |---|---|---|---|---|---|
-| [ ] B1 | 多选 | 只有单选 `currentId` | `SelectionMode{Single,Multi,Extended}` + `selectedIds()` + `selectionChanged`；`current` 是焦点行，`selection` 是集合，两者分离。Ctrl 点选、Shift 连选、Ctrl+A、可选橡皮筋框选 | 中 | 2 |
-| [ ] B2 | 列头 | 列宽只能代码写死，没有标题、没有排序入口 | 自绘表头行：标题、点击排序（接 A2）、拖拽调宽、双击自适应、右键显示/隐藏列。表头高度进 `viewport()` 计算 | 大 | 2 |
-| [ ] B3 | 列宽拖拽 | 无 | 列边界 ±4dp 命中 → 拖动改 `colWidthLogical_`；双击按内容量宽（用 `Font` 度量最长单元格）。可独立于 B2 先做 | 小 | 1 |
-| [ ] B4 | 行内编辑框架 | 使用方各自手搓浮层 `LineEdit`（对话框、Ribbon 页签改名各一份） | `setEditable` / `editItem(id,col)` / `commitEdit` / `cancelEdit` + `editCommitted(id,col,text)`；Enter 提交、Esc 取消、失焦提交（`LineEdit` 没有"编辑完成"信号，用 `focusOutEvent`，参考 `TabRenameEdit`）。**与 B10 共用浮层宿主** | 中 | 2 |
-| [ ] B5 | 右键菜单 | 无 | `contextMenuRequested(id, col, 屏幕点)`；可附内建默认菜单（展开全部 / 折叠全部 / 重命名） | 小 | 1 |
-| [ ] B6 | 键盘补全 | 只有方向 / 翻页 / 空格 | type-ahead 前缀跳转（500ms 缓冲）、Ctrl+A、Shift+↑↓ 扩选、`*` 展开同级、`+`/`-` 展开折叠、F2 编辑 | 小 | 1 |
-| [ ] B7 | 拖拽换序 / 改父 | 无 | 拖到行间 = 换序（画插入线），拖到行上 = 成为子节点；带禁止落点判定与 `nodeMoved(id, newParent, index)`。**此条要先拍板**：Ribbon 那轮明确不做"就地拖拽"，树这条是另一件事，不要默认沿用 | 大 | 4 |
-| [ ] B8 | 截断提示 | 文字省略后看不到全文 | 悬停时把该单元格全文 `setToolTip`；`observePointerMove` 里按行列重算 | 小 | 1 |
-| [ ] B9 | 点击行为细化 | 单击行首只选中，双击空白无动作 | 双击空白折叠全部、单击已展开节点的箭头收起子树、点勾选框不改变 `current`（对齐资源管理器） | 小 | 1 |
-| [ ] B10 | 单元格内嵌**真控件** | 完全没有：TreeView 只有 `drawText` / `drawIcon`，没有任何控件挂载接口 | 见 2.1 专节 | 大 | 2（与 B4 合并） |
+| [x] B1 | 多选 | 只有单选 `currentId` | `SelectionMode{Single,Multi,Extended}` + `selectedIds()` + `selectionChanged`；`current` 是焦点行，`selection` 是集合，两者分离。Ctrl 点选、Shift 连选、Ctrl+A、可选橡皮筋框选 | 中 | 2 |
+| [x] B2 | 列头 | 列宽只能代码写死，没有标题、没有排序入口 | 自绘表头行：标题、点击排序（接 A2）、拖拽调宽、双击自适应、右键显示/隐藏列。表头高度进 `viewport()` 计算 | 大 | 2 |
+| [x] B3 | 列宽拖拽 | 无 | 列边界 ±4dp 命中 → 拖动改 `colWidthLogical_`；双击按内容量宽（用 `Font` 度量最长单元格）。可独立于 B2 先做 | 小 | 1 |
+| [x] B4 | 行内编辑框架 | 使用方各自手搓浮层 `LineEdit`（对话框、Ribbon 页签改名各一份） | `setEditable` / `editItem(id,col)` / `commitEdit` / `cancelEdit` + `editCommitted(id,col,text)`；Enter 提交、Esc 取消、失焦提交（`LineEdit` 没有"编辑完成"信号，用 `focusOutEvent`，参考 `TabRenameEdit`）。**与 B10 共用浮层宿主** | 中 | 2 |
+| [x] B5 | 右键菜单 | 无 | `contextMenuRequested(id, col, 屏幕点)`；可附内建默认菜单（展开全部 / 折叠全部 / 重命名） | 小 | 1 |
+| [x] B6 | 键盘补全 | 只有方向 / 翻页 / 空格 | type-ahead 前缀跳转（500ms 缓冲）、Ctrl+A、Shift+↑↓ 扩选、`*` 展开同级、`+`/`-` 展开折叠、F2 编辑 | 小 | 1 |
+| [x] B7 | 拖拽换序 / 改父 | 无 | 拖到行间 = 换序（画插入线），拖到行上 = 成为子节点；带禁止落点判定与 `nodeMoved(id, newParent, index)`。**此条要先拍板**：Ribbon 那轮明确不做"就地拖拽"，树这条是另一件事，不要默认沿用 | 大 | 4 |
+| [x] B8 | 截断提示 | 文字省略后看不到全文 | 悬停时把该单元格全文 `setToolTip`；`observePointerMove` 里按行列重算 | 小 | 1 |
+| [x] B9 | 点击行为细化 | 单击行首只选中，双击空白无动作 | 双击空白折叠全部、单击已展开节点的箭头收起子树、点勾选框不改变 `current`（对齐资源管理器） | 小 | 1 |
+| [x] B10 | 单元格内嵌**真控件** | 完全没有：TreeView 只有 `drawText` / `drawIcon`，没有任何控件挂载接口 | 见 2.1 专节 | 大 | 2（与 B4 合并） |
 
 ### C 组 · 渲染与规模
 
 | # | 缺口 | 现状 | 落地要点 | 成本 | 批次 |
 |---|---|---|---|---|---|
-| [ ] C1 | 增量摊平 / 真虚拟化 | 全量摊平，`rows_` 是 O(n) 内存，结构变化整表重建 | 两条路选一：① 做 A3 后增量维护 `rows_`；② 改成"索引树 + 可见区间二分"。10 万节点以下第一条够用 | 大 | 3 |
-| [ ] C2 | 可变行高 | 固定行高是核心约定 | `rowHeightProvider(id)` + 前缀和 + 二分命中。会推翻不变式 1，改动面覆盖 `rowRect` / `rowAtContentY` / 滚动定位 / 全部行几何用例 | 大 | 4 |
-| [ ] C3 | 层级引导线与交替底色 | 无 | 纯绘制：每层一条竖虚线 + 斑马纹，跟随 `depths_` | 小 | 1 |
-| [ ] C4 | 网格线 / 列分隔线 | 无 | 纯绘制，颜色取主题分隔线 | 小 | 1 |
-| [ ] C5 | 结构变化后滚动保位 | `rebuild()` 后滚动位置会跳 | 记录重建前的首行 id，重建后回定位；`current` 不可见时滚进视口 | 小 | 1 |
-| [ ] C6 | 单元格**伪控件**片 | 无 | 进度条、胶囊标签、开关、迷你按钮这类"只要样子、不吃焦点"的装饰：`setCellDecorator(col, fn)`，绘制时回调 `fn(Canvas&, const Rect&, id)`；点击仍走 `cellClicked`。不建控件、无生命周期、与全虚拟化兼容 | 小 | 1 |
+| [x] C1 | 增量摊平 / 真虚拟化 | 全量摊平，`rows_` 是 O(n) 内存，结构变化整表重建 | 两条路选一：① 做 A3 后增量维护 `rows_`；② 改成"索引树 + 可见区间二分"。10 万节点以下第一条够用 | 大 | 3 |
+| [x] C2 | 可变行高 | 固定行高是核心约定 | `rowHeightProvider(id)` + 前缀和 + 二分命中。会推翻不变式 1，改动面覆盖 `rowRect` / `rowAtContentY` / 滚动定位 / 全部行几何用例 | 大 | 4 |
+| [x] C3 | 层级引导线与交替底色 | 无 | 纯绘制：每层一条竖虚线 + 斑马纹，跟随 `depths_` | 小 | 1 |
+| [x] C4 | 网格线 / 列分隔线 | 无 | 纯绘制，颜色取主题分隔线 | 小 | 1 |
+| [x] C5 | 结构变化后滚动保位 | `rebuild()` 后滚动位置会跳 | 记录重建前的首行 id，重建后回定位；`current` 不可见时滚进视口 | 小 | 1 |
+| [x] C6 | 单元格**伪控件**片 | 无 | 进度条、胶囊标签、开关、迷你按钮这类"只要样子、不吃焦点"的装饰：`setCellDecorator(col, fn)`，绘制时回调 `fn(Canvas&, const Rect&, id)`；点击仍走 `cellClicked`。不建控件、无生命周期、与全虚拟化兼容 | 小 | 1 |
 
 ### D 组 · 状态与平台
 
 | # | 缺口 | 现状 | 落地要点 | 成本 | 批次 |
 |---|---|---|---|---|---|
-| [ ] D1 | 状态持久化 | 无 | `saveState()` / `restoreState()` 导出展开集合、列宽、列隐藏、滚动位置、选中；再给 `toJson/fromJson`（复用自研 `json.h`，不引三方） | 小 | 1 |
-| [ ] D2 | UIA provider | 无（Ribbon 的 B20 同样缺） | 与 Ribbon 无障碍一批做，单独做树价值不大 | 大 | 独立 |
+| [x] D1 | 状态持久化 | 无 | `saveState()` / `restoreState()` 导出展开集合、列宽、列隐藏、滚动位置、选中；再给 `toJson/fromJson`（复用自研 `json.h`，不引三方） | 小 | 1 |
+| [x] D2 | UIA provider | 无（Ribbon 的 B20 同样缺） | 与 Ribbon 无障碍一批做，单独做树价值不大 | 大 | 独立 |
 
 ### E 组 · 与现有功能联动
 
 | # | 缺口 | 现状 | 落地要点 | 成本 | 批次 |
 |---|---|---|---|---|---|
-| [ ] E1 | 自定义对话框布局树支持拖拽换序 | 对话框左树只能勾选、改名 | B7 做完直接复用。注意：这是之前明确"不还原 PipeUI 目录树拖放"的部分，开工前要重新拍板 | 中 | 4 |
+| [x] E1 | 自定义对话框布局树支持拖拽换序 | 对话框左树只能勾选、改名 | B7 做完直接复用。注意：这是之前明确"不还原 PipeUI 目录树拖放"的部分，开工前要重新拍板 | 中 | 4 |
 
 ### 2.1 B4 + B10：单元格浮层宿主（本轮最关键的设计）
 
@@ -186,3 +188,36 @@ void removeCellWidget(int id, int col);
 - 动画（展开/折叠过渡、选中滑动）、特效、i18n 文案外置——用户已明确"最后再说"。
 - Ribbon 自定义模式下的"就地拖拽"（与树无关，别顺手做了）。
 - PipeUI 目录树的"可拖出 + 布局树接收拖放"——E1 若要开，需重新拍板。
+
+## 八、实现说明
+
+- **A1–A4**。外部模型能发布单节点插入、删除或整批 `changed`。细粒度通知在数据提交后发出，移除使用旧下标。惰性模型在 `fetchChildren` 完成后发布结构通知，`setAllExpanded(true)` 只展开已加载的分支。过滤保留命中路径并展开其祖先，取消过滤后恢复原来的折叠设置。排序按同级稳定排序，代理保留节点 id。过滤或排序生效时禁用对应代理的手动换序。
+- **B1–B10**。表头、行内编辑、默认右键菜单、框选、拖拽和装饰线按需启用。表头列宽支持拖动和双击量宽。编辑器在内置模型上写回文本，外部模型由调用方处理 `editCommitted`。可见真控件与编辑器使用同一个裁剪和命中区域。复用工厂实例时传入绑定函数，为新 id 更新控件数据。框选可从空白起拖，也可在行内按住 Alt 起拖。
+- **C1–C6**。普通增删和分支展开只替换受影响的可见行，必要时更新后续行号。没有可变行高提供函数时仍用除法命中。可变行高用前缀和二分，重排时优先保留首行及行内偏移。绘制只访问视口内的行。
+- **D1–D2**。状态对象可通过自研 JSON 往返，按模型的稳定 id 恢复。Win32 UI Automation 通过 HWND 提供 TreeView 节点及 Ribbon 的页签、组和命令，支持名称、角色、状态、屏幕位置、键盘焦点和相应操作。客户端查询经过窗口消息转到 UI 线程。[Microsoft UI Automation 服务器端提供程序](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-serversideprovider)
+- **E1**。Ribbon 自定义对话框右树可拖动页、组及命令调整各自的同级顺序。「应用」将草稿写入实际功能区，重复命令的布局标识随原命令移动。命令目录维持勾选入口。
+
+### 单元格工厂示例
+
+```cpp
+tree.setCellWidgetFactory(
+    [&](int id, int col) -> nui::Widget* {
+        return col == 1 ? new nui::Button(tree.text(id, col)) : nullptr;
+    },
+    [&](nui::Widget& widget, int id, int col) {
+        auto* button = dynamic_cast<nui::Button*>(&widget);
+        if (!button || col != 1) return false;
+        button->setText(tree.text(id, col));
+        return true;
+    });
+```
+
+工厂和绑定函数在 UI 线程上执行。绑定函数只更新实例数据，避免在绑定时修改树结构。列宽、高度和缩进 API 使用逻辑像素，`rowRect` 和 `cellRect` 使用内容坐标。转换到控件坐标时加上 `childOffset()`。
+
+### 验证入口
+
+`treeview_test` 覆盖代理、惰性加载、十万节点增删、可变行高、拖拽、编辑、状态往返和一万行控件回收。 `ribbon_test` 通过对话框的实际鼠标分发验证草稿和应用。Windows 下的 `treeview_uia_test` 由独立 COM 客户端线程通过真实 HWND 验证模式、焦点和屏幕坐标。
+
+本机 MinGW GCC 16.1 Release 干净构建完成，零告警。MinGW 和 MSVC 的 TreeView、Ribbon、Dock、ScrollView、TableView 及 UIA 测试均为 `fails=0`，像素基线均为 `0 / 8294400 px differ`。十万节点用例记录打开树、末尾追加和删除的本机耗时，一万行滚动用例创建了 5 个工厂实例。
+
+构建和像素日志位于 `build/treeview-mingw-release.log`、`build/treeview-msvc-final.log` 和 `build/treeview-bench-*-final.log`。MinGW 与 MSVC 的测试日志分别位于 `build/mingw-release/ut` 和 `build/ut`。

@@ -1,0 +1,450 @@
+// NakedUI - TreeView 列布局、表头及可见内容绘制
+#include "nakedui/widgets/treeview.h"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <utility>
+
+namespace nui {
+
+namespace {
+constexpr int kChevronLogical = 14;
+constexpr int kCheckLogical = 13;
+constexpr int kIconLogical = 16;
+constexpr int kCellPadLogical = 6;
+constexpr int kHeaderMinColumnLogical = 24;
+constexpr int kMaxLogicalSize = 100000;
+}
+
+int TreeView::columnCount() const { return model_->columnCount(); }
+
+void TreeView::setColumnWidth(int col, int logicalPx) {
+    if (col < 0) return;
+    const size_t index = static_cast<size_t>(col);
+    if (colWidthLogical_.size() <= index) colWidthLogical_.resize(index + 1);
+    logicalPx = std::clamp(logicalPx, 0, kMaxLogicalSize);
+    if (colWidthLogical_[index] == logicalPx) return;
+    colWidthLogical_[index] = logicalPx;
+    refreshLayout();
+}
+
+int TreeView::columnWidth(int col) const {
+    return col >= 0 && static_cast<size_t>(col) < colWidthLogical_.size()
+               ? dp(colWidthLogical_[static_cast<size_t>(col)]) : 0;
+}
+
+void TreeView::setHeaderVisible(bool on) {
+    if (headerVisible_ == on) return;
+    headerVisible_ = on;
+    clearCellToolTip();
+    refreshLayout();
+}
+
+void TreeView::setHeaderHeight(int logicalPx) {
+    headerLogical_ = std::clamp(logicalPx, 14, kMaxLogicalSize);
+    refreshLayout();
+}
+
+int TreeView::headerHeight() const {
+    return headerVisible_ ? std::clamp(dp(headerLogical_), 0, std::max(0, height() - 1)) : 0;
+}
+
+void TreeView::setColumnTitle(int col, std::string title) {
+    if (col < 0) return;
+    const size_t index = static_cast<size_t>(col);
+    if (columnTitles_.size() <= index) columnTitles_.resize(index + 1);
+    columnTitles_[index] = std::move(title);
+    update();
+}
+
+std::string_view TreeView::columnTitle(int col) const {
+    return col >= 0 && static_cast<size_t>(col) < columnTitles_.size()
+               ? std::string_view(columnTitles_[static_cast<size_t>(col)]) : std::string_view{};
+}
+
+void TreeView::setColumnHidden(int col, bool hidden) {
+    if (col < 0 || col >= columnCount() || hidden == isColumnHidden(col)) return;
+    if (hidden) {
+        int remaining = 0;
+        for (int i = 0; i < columnCount(); ++i) {
+            if (i != col && !isColumnHidden(i)) ++remaining;
+        }
+        if (remaining == 0) return;
+        hiddenColumns_.insert(col);
+    } else {
+        hiddenColumns_.erase(col);
+    }
+    clearCellToolTip();
+    refreshLayout();
+}
+
+void TreeView::setSortingEnabled(bool on) {
+    if (sortingEnabled_ == on) return;
+    sortingEnabled_ = on;
+    if (!on) ordered_.sortByColumn(-1);
+    update();
+}
+
+void TreeView::sortByColumn(int col, bool ascending) {
+    ordered_.sortByColumn(col, ascending);
+    update();
+}
+
+void TreeView::setCellDecorator(int col, CellDecorator decorator) {
+    if (col < 0) return;
+    if (decorator) decorators_.insert_or_assign(col, std::move(decorator));
+    else decorators_.erase(col);
+    clearCellToolTip();
+    update();
+}
+
+void TreeView::setAlternatingRowColors(bool on) {
+    if (alternatingRows_ == on) return;
+    alternatingRows_ = on;
+    update();
+}
+
+void TreeView::setRootDecorationLines(bool on) {
+    if (rootLines_ == on) return;
+    rootLines_ = on;
+    update();
+}
+
+void TreeView::setGridLines(bool horizontal, bool vertical) {
+    if (horizontalGrid_ == horizontal && verticalGrid_ == vertical) return;
+    horizontalGrid_ = horizontal;
+    verticalGrid_ = vertical;
+    update();
+}
+
+std::vector<int> TreeView::columnWidths() const {
+    const int count = std::max(0, columnCount());
+    std::vector<int> widths(static_cast<size_t>(count));
+    int fixed = 0;
+    int stretches = 0;
+    for (int col = 0; col < count; ++col) {
+        if (isColumnHidden(col)) continue;
+        const int width = columnWidth(col);
+        widths[static_cast<size_t>(col)] = width;
+        fixed += width;
+        if (width == 0) ++stretches;
+    }
+    if (stretches != 0) {
+        const int minimum = headerVisible_ ? dp(kHeaderMinColumnLogical) : 0;
+        const int stretchSpace = std::max(stretches * minimum, viewport().w - fixed);
+        const int each = stretchSpace / stretches;
+        int extra = stretchSpace % stretches;
+        for (int col = 0; col < count; ++col) {
+            int& width = widths[static_cast<size_t>(col)];
+            if (width != 0 || isColumnHidden(col)) continue;
+            width = each;
+            if (extra > 0) {
+                ++width;
+                --extra;
+            }
+        }
+    }
+    return widths;
+}
+
+int TreeView::columnAtX(int x, const std::vector<int>& widths) const {
+    if (x < 0) return -1;
+    for (size_t col = 0; col < widths.size(); ++col) {
+        if (x < widths[col]) return static_cast<int>(col);
+        x -= widths[col];
+    }
+    return -1;
+}
+
+int TreeView::columnBoundaryAt(const Point& local) const {
+    if (!columnResizeEnabled_ || (!headerContains(local) && !viewport().contains(local))) return -1;
+    const int contentX = local.x + scrollX();
+    const auto widths = columnWidths();
+    int edge = 0;
+    int result = -1;
+    int best = dp(4) + 1;
+    for (size_t col = 0; col < widths.size(); ++col) {
+        if (widths[col] == 0) continue;
+        edge += widths[col];
+        const int distance = std::abs(contentX - edge);
+        if (distance < best) {
+            result = static_cast<int>(col);
+            best = distance;
+        }
+    }
+    return result;
+}
+
+TreeView::RowGeom TreeView::geomOfRow(int row, const std::vector<int>& widths, int viewWidth) const {
+    RowGeom geom;
+    const int top = rowTop(row);
+    const int height = rowHeightAt(row);
+    const int id = idAtRow(row);
+    geom.depth = rows_[static_cast<size_t>(row)].depth;
+    geom.cells.reserve(widths.size());
+
+    int left = 0;
+    for (int width : widths) {
+        geom.cells.emplace_back(left, top, width, height);
+        left += width;
+    }
+    geom.row = Rect(0, top, std::max(viewWidth, left), height);
+
+    const int chevron = dp(kChevronLogical);
+    const int x = dp(kCellPadLogical) + geom.depth * indent();
+    geom.chevron = Rect(x, top + (height - chevron) / 2, chevron, chevron);
+    geom.labelX = x + dp(kChevronLogical + 2);
+    if (model_->checkable(id)) {
+        const int box = dp(kCheckLogical);
+        geom.check = Rect(geom.labelX, top + (height - box) / 2, box, box);
+        geom.labelX += box + dp(kCellPadLogical);
+    }
+    return geom;
+}
+
+Rect TreeView::labelRect(const RowGeom& geom, int id, int col) const {
+    const Rect& cell = geom.cells[static_cast<size_t>(col)];
+    int x = col == 0 ? geom.labelX : cell.x + dp(kCellPadLogical);
+    if (model_->cellIcon(id, col) != IconId::None) x += dp(kIconLogical + 4);
+    return Rect(x, cell.y, std::max(0, cell.right() - x - dp(kCellPadLogical)), cell.h);
+}
+
+Rect TreeView::cellRect(int id, int col) const {
+    const int row = rowOfId(id);
+    if (row < 0 || col < 0 || col >= columnCount() || isColumnHidden(col)) return {};
+    const auto widths = columnWidths();
+    const auto end = widths.begin() + col;
+    return Rect(std::accumulate(widths.begin(), end, 0), rowTop(row), *end, rowHeightAt(row));
+}
+
+FontSpec TreeView::defaultFont() const {
+    FontSpec font;
+    font.family = theme().fontFamily;
+    font.pointSize = theme().fontNormal;
+    return font;
+}
+
+void TreeView::resizeColumnToContents(int col) {
+    if (col < 0 || col >= columnCount() || isColumnHidden(col)) return;
+    auto font = defaultFont();
+    const float scale = std::max(0.01f, scaleFactor());
+    const int pad = dp(kCellPadLogical) * 2;
+    font.bold = true;
+    int widest = headerVisible_
+        ? measureTextStandalone(std::string(columnTitle(col)), font, scale).w + pad + dp(14) : 0;
+    font.bold = false;
+
+    std::vector<std::pair<int, int>> pending;
+    for (int i = model_->rootCount() - 1; i >= 0; --i) pending.emplace_back(model_->childAt(0, i), 0);
+    while (!pending.empty()) {
+        const auto [id, depth] = pending.back();
+        pending.pop_back();
+        if (id == 0) continue;
+        const auto cellFont = model_->cellFont(id, col);
+        int width = measureTextStandalone(std::string(model_->cellText(id, col)),
+                                          cellFont ? *cellFont : font, scale).w + pad;
+        if (col == 0) {
+            width += depth * indent() + dp(kChevronLogical + 2);
+            if (model_->checkable(id)) width += dp(kCheckLogical) + dp(kCellPadLogical);
+        }
+        if (model_->cellIcon(id, col) != IconId::None) width += dp(kIconLogical + 4);
+        widest = std::max(widest, width);
+        for (int i = model_->childCount(id) - 1; i >= 0; --i) pending.emplace_back(model_->childAt(id, i), depth + 1);
+    }
+    const int logical = static_cast<int>(std::min(static_cast<float>(kMaxLogicalSize),
+                                                  std::ceil(static_cast<float>(widest) / scale)));
+    setColumnWidth(col, std::max(kHeaderMinColumnLogical, logical));
+}
+
+bool TreeView::headerContains(const Point& local) const {
+    return local.y >= 0 && local.y < headerHeight() && local.x >= 0 && local.x < viewport().w;
+}
+
+void TreeView::paint(Canvas& c) {
+    ScrollView::paint(c);
+    const int height = headerHeight();
+    if (height <= 0) return;
+    const Theme& th = theme();
+    const int width = viewport().w;
+    const auto widths = columnWidths();
+    auto font = defaultFont();
+    font.bold = true;
+    c.save();
+    c.clipRect(Rect(0, 0, width, height));
+    c.fillRect(Rect(0, 0, width, height), th.controlBg);
+    c.setFont(font);
+    int x = -scrollX();
+    for (size_t col = 0; col < widths.size(); ++col) {
+        const int w = widths[col];
+        const Rect cell(x, 0, w, height);
+        x += w;
+        if (w <= 0 || x <= 0 || cell.x >= width) continue;
+        c.save();
+        c.clipRect(cell);
+        if (static_cast<int>(col) == headerPressColumn_) c.fillRect(cell, th.controlPressed);
+        const bool sorted = ordered_.sortColumn() == static_cast<int>(col);
+        const int padding = dp(kCellPadLogical);
+        const Rect label(cell.x + padding, 0, std::max(0, w - padding * 2 - (sorted ? dp(12) : 0)), height);
+        c.drawText(label, std::string(columnTitle(static_cast<int>(col))), th.textPrimary,
+                   AlignLeft | AlignVCenter | TextClip | TextEllipsis);
+        if (sorted) {
+            const int cx = cell.right() - dp(10);
+            const int cy = height / 2;
+            const int side = ordered_.ascending() ? 1 : -1;
+            const Point arrow[] = {Point(cx - dp(3), cy + side * dp(2)), Point(cx, cy - side * dp(2)),
+                                   Point(cx + dp(3), cy + side * dp(2))};
+            c.drawPolyline(arrow, 3, th.textSecondary, 1);
+        }
+        c.fillRect(Rect(cell.right() - 1, 0, 1, height), th.border);
+        c.restore();
+    }
+    c.fillRect(Rect(0, height - 1, width, 1), th.borderStrong);
+    c.restore();
+}
+
+void TreeView::paintTreeColumn(Canvas& c, const RowGeom& geom, int id, bool selected) {
+    const Theme& th = theme();
+    if (rootLines_) {
+        const int dash = std::max(1, dp(2));
+        const int padding = dp(kCellPadLogical) + geom.chevron.w / 2;
+        for (int level = 0; level < geom.depth; ++level) {
+            const int x = padding + level * indent();
+            if (x >= geom.cells[0].right()) break;
+            for (int y = geom.row.y; y < geom.row.bottom(); y += dash * 2) {
+                c.fillRect(Rect(x, y, 1, std::min(dash, geom.row.bottom() - y)), th.borderStrong);
+            }
+        }
+    }
+    if (model_->hasChildren(id)) {
+        const int cx = geom.chevron.x + geom.chevron.w / 2;
+        const int cy = geom.chevron.y + geom.chevron.h / 2;
+        if (isOpen(id)) {
+            const Point points[] = {Point(cx - dp(3), cy - dp(2)), Point(cx + dp(3), cy - dp(2)),
+                                    Point(cx, cy + dp(2))};
+            c.drawPolyline(points, 3, selected ? th.textPrimary : th.textSecondary, 1);
+        } else {
+            const Point points[] = {Point(cx - dp(2), cy - dp(3)), Point(cx + dp(2), cy),
+                                    Point(cx - dp(2), cy + dp(3))};
+            c.drawPolyline(points, 3, selected ? th.textPrimary : th.textSecondary, 1);
+        }
+    }
+    if (geom.check.isEmpty()) return;
+    const CheckState state = checkState(id);
+    if (state == CheckState::Unchecked) {
+        c.strokeRoundRect(geom.check, dp(2), th.borderStrong);
+        return;
+    }
+    c.fillRoundRect(geom.check, dp(2), th.accent);
+    const int cx = geom.check.x + geom.check.w / 2;
+    const int cy = geom.check.y + geom.check.h / 2;
+    if (state == CheckState::Checked) {
+        const Point points[] = {Point(cx - dp(3), cy), Point(cx - dp(1), cy + dp(3)),
+                                Point(cx + dp(4), cy - dp(3))};
+        c.drawPolyline(points, 3, th.textOnAccent, 2);
+    } else {
+        c.fillRect(Rect(cx - dp(3), cy - dp(1), dp(7), dp(2)), th.textOnAccent);
+    }
+}
+
+void TreeView::paintCell(Canvas& c, const RowGeom& geom, int id, int col, bool selected,
+                         bool hovered, const FontSpec& font) {
+    const Rect cell = geom.cells[static_cast<size_t>(col)];
+    const Theme& th = theme();
+    c.save();
+    c.clipRect(cell);
+    if (!selected && !hovered) {
+        if (const auto background = model_->cellBackground(id, col)) c.fillRect(cell, *background);
+    }
+    if (col == 0) paintTreeColumn(c, geom, id, selected);
+    const bool dim = model_->nodeDim(id);
+    const auto foreground = model_->cellForeground(id, col);
+    const Color fg = foreground.value_or(dim ? th.textDisabled : th.textPrimary);
+    const auto icon = model_->cellIcon(id, col);
+    if (icon != IconId::None) {
+        const int size = dp(kIconLogical);
+        const int x = col == 0 ? geom.labelX : cell.x + dp(kCellPadLogical);
+        if (const PathRef path = iconGeometry(icon, size, std::max(1.f, static_cast<float>(size) / 12.f))) {
+            const int y = cell.y + (cell.h - size) / 2;
+            c.fillPath(path, Point(x, y), fg);
+        }
+    }
+
+    const auto decorator = decorators_.find(col);
+    const Rect label = labelRect(geom, id, col);
+    if (!label.isEmpty() && editing_ != CellKey{id, col} && !cellWidget(id, col)) {
+        const auto cellFont = model_->cellFont(id, col);
+        c.setFont(cellFont ? *cellFont : font);
+        if (decorator != decorators_.end()) {
+            c.save();
+            c.clipRect(label);
+            decorator->second(c, label, id);
+            c.restore();
+        } else {
+            const int align = col == 0 ? AlignLeft : model_->columnAlign(col) & (AlignHCenter | AlignRight);
+            c.drawText(label, std::string(model_->cellText(id, col)), fg,
+                       AlignVCenter | align | TextClip | TextEllipsis);
+        }
+    }
+    if (verticalGrid_) c.fillRect(Rect(cell.right() - 1, cell.y, 1, cell.h), th.border);
+    c.restore();
+}
+
+void TreeView::paintContent(Canvas& c, const Rect& view) {
+    const Theme& th = theme();
+    const FontSpec font = defaultFont();
+    const int viewWidth = viewport().w;
+    c.setFont(font);
+    if (rows_.empty()) {
+        c.drawText(Rect(dp(8), dp(6), std::max(0, viewWidth - dp(16)), rowHeight()), emptyText_, th.textDisabled,
+                   AlignVCenter | AlignLeft | TextClip);
+    } else {
+        const auto widths = columnWidths();
+        const auto [first, end] = visibleRows(view);
+        for (int row = first; row < end; ++row) {
+            const int id = idAtRow(row);
+            const auto geom = geomOfRow(row, widths, viewWidth);
+            const bool selected = isSelected(id);
+            const bool hovered = row == hoverRow_;
+            if (selected) c.fillRect(geom.row, th.selection);
+            else if (hovered) c.fillRect(geom.row, th.controlHover);
+            else if (alternatingRows_ && row % 2 != 0) {
+                c.fillRect(geom.row, Color::lerp(th.surface, th.controlHover, 0.35f));
+            }
+            for (size_t col = 0; col < geom.cells.size(); ++col) {
+                if (!geom.cells[col].intersected(view).isEmpty()) {
+                    paintCell(c, geom, id, static_cast<int>(col), selected, hovered, font);
+                }
+            }
+            if (horizontalGrid_) c.fillRect(Rect(0, geom.row.bottom() - 1, geom.row.w, 1), th.border);
+            if (id == current_ && hasFocus()) {
+                c.strokeRect(Rect(geom.row.x, geom.row.y, std::max(0, geom.row.w - 1),
+                                  std::max(0, geom.row.h - 1)), th.focusRing);
+            }
+        }
+    }
+
+    paintChildrenInView(c, view, nullptr);
+    paintDragIndicator(c, std::max(viewWidth, contentSize().w));
+}
+
+void TreeView::paintDragIndicator(Canvas& c, int width) {
+    if (dropTarget_) {
+        const auto& target = *dropTarget_;
+        const int y = target.row < 0 ? rowTop(visibleRowCount()) : rowTop(target.row);
+        if (target.onRow) {
+            const Rect rect(1, y + 1, std::max(1, width - 2), std::max(1, rowHeightAt(target.row) - 2));
+            c.fillRect(rect, theme().accent.withAlpha(44));
+            c.strokeRect(rect, theme().accent, std::max(1, dp(2)));
+        } else {
+            const int lineY = target.after && target.row >= 0 ? rowTop(subtreeEnd(target.row)) : y;
+            c.fillRect(Rect(0, lineY - (target.after ? 1 : 0), width, std::max(1, dp(2))), theme().accent);
+        }
+    }
+    if (rubberBandActive_ && !rubberRect_.isEmpty()) {
+        c.fillRect(rubberRect_, theme().accent.withAlpha(36));
+        c.strokeRect(rubberRect_, theme().accent);
+    }
+}
+
+}   // namespace nui

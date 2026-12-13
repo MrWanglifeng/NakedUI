@@ -1,300 +1,504 @@
-// NakedUI - 树视图实现（视图层：模型给数据，这里只算几何 / 画画 / 收事件）
+// NakedUI - TreeView 模型投影、行几何、展开与选择
 #include "nakedui/widgets/treeview.h"
 
-#include "nakedui/vector_tree_model.h"
+#include "nakedui/widgets/lineedit.h"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace nui {
 
 namespace {
-constexpr int kChevronLogical = 14;
-constexpr int kCheckLogical = 13;
-constexpr int kIconLogical = 16;
-constexpr int kPadLeftLogical = 6;
-constexpr int kPadRightLogical = 6;
-constexpr int kCellPadLogical = 6;
-}   // namespace
+constexpr int kMaxExtent = std::numeric_limits<int>::max() / 2;
+constexpr int kMaxLogicalSize = 100000;
+}
 
-TreeView::TreeView(Widget* parent) : ScrollView(parent) {
-    // 树不横向滚：长文字走省略号，比一条横条更好用
-    setHorizontalScrollBarPolicy(BarPolicy::AlwaysOff);
-    owned_ = std::make_unique<VectorTreeModel>();
+TreeView::TreeView(Widget* parent)
+    : ScrollView(parent), owned_(std::make_unique<VectorTreeModel>()) {
+    ordered_.changed.connect([this] { onStructureChanged(); });
+    ordered_.nodeInserted.connect([this](int parentId, int index) { onChildInserted(parentId, index); });
+    ordered_.nodeRemoved.connect([this](int parentId, int index) { onChildRemoved(parentId, index); });
+    ordered_.nodeChanged.connect([this](int id) { onNodeChanged(id); });
+    ordered_.checkChanged.connect([this](int id, bool on) { checkChanged.emit(id, on); });
     setModel(nullptr);
 }
 
-// ------------------------------------------------------------------ 模型接线
+TreeView::~TreeView() = default;
 
-void TreeView::setModel(TreeModel* m) {
-    if (model_ && changedConn_) model_->changed.disconnect(changedConn_);
-    if (model_ && nodeConn_) model_->nodeChanged.disconnect(nodeConn_);
-    if (model_ && checkConn_) model_->checkChanged.disconnect(checkConn_);
-    changedConn_ = nodeConn_ = checkConn_ = 0;
-
-    external_ = m;
-    if (!external_ && !owned_) owned_ = std::make_unique<VectorTreeModel>();
-    model_ = external_ ? external_ : owned_.get();
-
-    changedConn_ = model_->changed.connect([this] { onStructureChanged(); });
-    nodeConn_ = model_->nodeChanged.connect([this](int id) { onNodeChanged(id); });
-    checkConn_ = model_->checkChanged.connect([this](int id, bool on) { checkChanged.emit(id, on); });
-
-    // 内置模型时才谈"勾选档"：外部模型自己决定每个节点可不可勾
-    if (usingDefaultModel()) {
+void TreeView::setModel(TreeModel* model) {
+    if (model == model_) return;
+    cancelEdit();
+    resetDrag();
+    clearFactoryWidgets();
+    explicitWidgets_.clear();
+    collapsed_.clear();
+    openedLazy_.clear();
+    selectionAnchor_ = 0;
+    setSelection(0, {}, false);
+    if (!model) {
         owned_->setCheckAggregation(checkMode_ == CheckMode::TriState);
         owned_->setAllCheckable(checkMode_ != CheckMode::None);
     }
-
-    collapsed_.clear();
-    current_ = 0;
-    hoverRow_ = -1;
-    onStructureChanged();
+    TreeModel* const source = model ? model : owned_.get();
+    if (ordered_.sourceModel() == source) onStructureChanged();
+    else {
+        ++modelRevision_;
+        ordered_.setSourceModel(source);
+    }
+    setScrollOffset(0, 0);
+    refreshLayout();
 }
-
-void TreeView::onStructureChanged() {
-    if (current_ != 0 && model_->indexOf(current_) < 0) current_ = 0;
-    rebuild();
-    updateGeometry();
-    update();
-}
-
-void TreeView::onNodeChanged(int id) {
-    (void)id;
-    update();
-}
-
-// ------------------------------------------------------------------ 结构（内置模型）
 
 int TreeView::addNode(int parentId, const std::string& text) {
     return insertNode(parentId, -1, text);
 }
 
 int TreeView::insertNode(int parentId, int index, const std::string& text) {
-    if (!owned_ || !usingDefaultModel()) return 0;
+    if (!usingDefaultModel()) return 0;
     const int id = owned_->insertNode(parentId, index, text);
     if (id != 0 && checkMode_ != CheckMode::None) owned_->setCheckable(id, true);
     return id;
 }
 
-bool TreeView::removeNode(int id) {
-    if (!owned_ || !usingDefaultModel()) return false;
-    return owned_->removeNode(id);
-}
+bool TreeView::removeNode(int id) { return usingDefaultModel() && owned_->removeNode(id); }
 
 void TreeView::clear() {
-    if (!owned_ || !usingDefaultModel()) return;
+    if (!usingDefaultModel()) return;
     owned_->clear();
-    collapsed_.clear();
-    current_ = 0;
-    hoverRow_ = -1;
     setScrollOffset(0, 0);
 }
 
-int TreeView::nodeCount() const {
-    const VectorTreeModel* v = defaultModel();
-    return v ? v->nodeCount() : 0;
-}
-
-bool TreeView::contains(int id) const { return id != 0 && model_ && model_->indexOf(id) >= 0; }
-
-int TreeView::parentOf(int id) const { return model_ ? model_->parentOf(id) : 0; }
-
-int TreeView::childCount(int id) const { return model_ ? model_->childCount(id) : 0; }
-
-int TreeView::childIdAt(int id, int index) const { return model_ ? model_->childAt(id, index) : 0; }
+int TreeView::nodeCount() const { return usingDefaultModel() ? owned_->nodeCount() : 0; }
+bool TreeView::contains(int id) const { return model_->contains(id); }
+int TreeView::parentOf(int id) const { return model_->parentOf(id); }
+int TreeView::childCount(int id) const { return model_->childCount(id); }
+int TreeView::childIdAt(int id, int index) const { return model_->childAt(id, index); }
 
 int TreeView::depthOf(int id) const {
-    int d = 0;
-    int cur = id;
-    while (cur != 0 && d < 64) {
-        const int p = model_->parentOf(cur);
-        if (p == 0) break;
-        ++d;
-        cur = p;
-    }
-    return d;
+    const int row = rowOfId(id);
+    if (row >= 0) return rows_[static_cast<size_t>(row)].depth;
+    int depth = 0;
+    for (int parent = parentOf(id); parent != 0; parent = parentOf(parent)) ++depth;
+    return depth;
 }
 
 void TreeView::setText(int id, const std::string& text, int col) {
-    if (!owned_ || !usingDefaultModel()) return;
-    owned_->setText(id, text, col);
+    if (usingDefaultModel()) owned_->setText(id, text, col);
 }
 
 std::string TreeView::text(int id, int col) const {
-    const VectorTreeModel* v = defaultModel();
-    if (!v || !usingDefaultModel()) return {};
-    return std::string(v->cellText(id, col));
+    return std::string(model_->cellText(id, col));
 }
 
 void TreeView::setIcon(int id, IconId icon) {
-    if (!owned_ || !usingDefaultModel()) return;
-    owned_->setIcon(id, icon);
+    if (usingDefaultModel()) owned_->setIcon(id, icon);
 }
 
-IconId TreeView::icon(int id) const {
-    const VectorTreeModel* v = defaultModel();
-    return v ? v->nodeIcon(id) : IconId::None;
-}
+IconId TreeView::icon(int id) const { return model_->nodeIcon(id); }
 
 void TreeView::setData(int id, const std::string& data) {
-    if (!owned_ || !usingDefaultModel()) return;
-    owned_->setData(id, data);
+    if (usingDefaultModel()) owned_->setData(id, data);
 }
 
 std::string TreeView::data(int id) const {
-    const VectorTreeModel* v = defaultModel();
-    return v ? v->data(id) : std::string();
+    return usingDefaultModel() ? owned_->data(id) : std::string();
 }
 
 void TreeView::setDim(int id, bool dim) {
-    if (!owned_ || !usingDefaultModel()) return;
-    owned_->setDim(id, dim);
+    if (usingDefaultModel()) owned_->setDim(id, dim);
 }
 
-bool TreeView::isDim(int id) const {
-    const VectorTreeModel* v = defaultModel();
-    return v && v->nodeDim(id);
+bool TreeView::isDim(int id) const { return model_->nodeDim(id); }
+
+void TreeView::setCheckMode(CheckMode mode) {
+    if (checkMode_ == mode) return;
+    checkMode_ = mode;
+    if (usingDefaultModel()) {
+        owned_->setCheckAggregation(mode == CheckMode::TriState);
+        owned_->setAllCheckable(mode != CheckMode::None);
+    }
+    refreshLayout();
 }
 
-// ------------------------------------------------------------------ 列
-
-void TreeView::setColumnWidth(int col, int logicalPx) {
-    if (col < 0) return;
-    if (static_cast<int>(colWidthLogical_.size()) <= col) colWidthLogical_.resize(static_cast<size_t>(col) + 1, 0);
-    logicalPx = std::max(0, logicalPx);
-    if (colWidthLogical_[static_cast<size_t>(col)] == logicalPx) return;
-    colWidthLogical_[static_cast<size_t>(col)] = logicalPx;
-    update();
-}
-
-int TreeView::columnWidth(int col) const {
-    if (col < 0 || col >= static_cast<int>(colWidthLogical_.size())) return 0;
-    return dp(colWidthLogical_[static_cast<size_t>(col)]);
-}
-
-int TreeView::columnCount() const { return model_ ? model_->columnCount() : 1; }
-
-// ------------------------------------------------------------------ 展开
-
-void TreeView::setExpanded(int id, bool on) {
-    if (!contains(id)) return;
-    auto it = std::find(collapsed_.begin(), collapsed_.end(), id);
-    const bool wasExpanded = it == collapsed_.end();
-    if (wasExpanded == on) return;
-    if (on) {
-        collapsed_.erase(it);
+void TreeView::setCheckState(int id, CheckState state) {
+    if (!model_->checkable(id)) return;
+    if (usingDefaultModel()) {
+        const int value = state == CheckState::Checked ? 1 : (state == CheckState::Partial ? 2 : 0);
+        owned_->setCheckState(id, value);
     } else {
-        collapsed_.push_back(id);
+        model_->setChecked(id, state == CheckState::Checked);
     }
-    rebuild();
-    updateGeometry();
-    update();
-    expandedChanged.emit(id, on);
-}
-
-bool TreeView::isExpanded(int id) const {
-    if (!contains(id) || model_->childCount(id) == 0) return false;
-    return std::find(collapsed_.begin(), collapsed_.end(), id) == collapsed_.end();
-}
-
-void TreeView::setAllExpanded(bool on) {
-    collapsed_.clear();
-    if (!on) {
-        std::vector<int> stack;
-        for (int i = model_->rootCount() - 1; i >= 0; --i) stack.push_back(model_->childAt(0, i));
-        while (!stack.empty()) {
-            const int id = stack.back();
-            stack.pop_back();
-            if (id == 0) continue;
-            const int cc = model_->childCount(id);
-            if (cc > 0) collapsed_.push_back(id);
-            for (int i = cc - 1; i >= 0; --i) stack.push_back(model_->childAt(id, i));
-        }
-    }
-    rebuild();
-    updateGeometry();
-    update();
-}
-
-// ------------------------------------------------------------------ 勾选
-
-void TreeView::setCheckMode(CheckMode m) {
-    if (checkMode_ == m) return;
-    checkMode_ = m;
-    if (usingDefaultModel() && owned_) {
-        owned_->setCheckAggregation(m == CheckMode::TriState);
-        owned_->setAllCheckable(m != CheckMode::None);
-    }
-    update();
-}
-
-void TreeView::setCheckState(int id, CheckState st) {
-    if (!model_ || !model_->checkable(id)) return;
-    if (usingDefaultModel() && owned_) {
-        owned_->setCheckState(id, st == CheckState::Checked ? 1 : (st == CheckState::Partial ? 2 : 0));
-        return;
-    }
-    model_->setChecked(id, st == CheckState::Checked);
 }
 
 TreeView::CheckState TreeView::checkState(int id) const {
-    if (!model_ || !model_->checkable(id)) return CheckState::Unchecked;
+    if (!model_->checkable(id)) return CheckState::Unchecked;
     if (model_->indeterminate(id)) return CheckState::Partial;
     return model_->checked(id) ? CheckState::Checked : CheckState::Unchecked;
 }
 
-// ------------------------------------------------------------------ 选择
+void TreeView::toggleCheck(int id) {
+    model_->setChecked(id, checkState(id) != CheckState::Checked);
+}
 
-void TreeView::setCurrentId(int id) {
-    if (id != 0 && !contains(id)) return;
-    if (current_ == id) return;
-    current_ = id;
-    if (id != 0) {
-        const int row = rowOfId(id);
-        if (row >= 0) scrollRowIntoView(row);
+// 展开状态只存例外。未知子树默认收起；过滤代理要求展开的路径优先显示。
+bool TreeView::isOpen(int id) const {
+    return model_->wantsExpanded(id) ||
+           (!collapsed_.contains(id) && (!model_->isLazy(id) || openedLazy_.contains(id)));
+}
+
+bool TreeView::isExpanded(int id) const {
+    return contains(id) && model_->hasChildren(id) && isOpen(id);
+}
+
+void TreeView::setExpanded(int id, bool on) {
+    if (!contains(id) || (!on && model_->wantsExpanded(id))) return;
+    if (on == isOpen(id)) return;
+    if (on) {
+        collapsed_.erase(id);
+        if (model_->isLazy(id)) {
+            openedLazy_.insert(id);
+            model_->fetchChildren(id);
+        }
+    } else {
+        collapsed_.insert(id);
+        openedLazy_.erase(id);
     }
+    if (contains(id)) {
+        reflowBranch(id);
+        expandedChanged.emit(id, on);
+    }
+}
+
+void TreeView::setAllExpanded(bool on) {
+    const ViewAnchor anchor = viewAnchor();
+    collapsed_.clear();
+    if (!on) {
+        openedLazy_.clear();
+        std::vector<int> stack;
+        for (int i = 0; i < model_->rootCount(); ++i) stack.push_back(model_->childAt(0, i));
+        while (!stack.empty()) {
+            const int id = stack.back();
+            stack.pop_back();
+            if (id == 0) continue;
+            if (model_->hasChildren(id)) collapsed_.insert(id);
+            for (int i = 0, count = model_->childCount(id); i < count; ++i) {
+                stack.push_back(model_->childAt(id, i));
+            }
+        }
+    }
+    rebuild();
+    finishStructure(anchor, false);
+}
+
+void TreeView::reflowBranch(int id) {
+    const int row = rowOfId(id);
+    if (row < 0) return;
+    const ViewAnchor anchor = viewAnchor();
+    std::vector<Row> replacement;
+    if (isOpen(id)) appendChildren(id, rows_[static_cast<size_t>(row)].depth + 1, replacement);
+    replaceRows(row + 1, subtreeEnd(row), replacement);
+    finishStructure(anchor, false);
+}
+
+// 已知孩子只从模型读取一次。未展开节点既不枚举孩子，也不调用 fetchChildren。
+void TreeView::appendBranch(int id, int depth, std::vector<Row>& into) const {
+    if (!id) return;
+    into.push_back({id, depth, logicalHeightFor(id)});
+    if (!isOpen(id)) return;
+
+    struct Frame {
+        int id;
+        int depth;
+        int next;
+        int count;
+    };
+    const int count = model_->childCount(id);
+    if (count == 0) return;
+    std::vector<Frame> stack{{id, depth, 0, count}};
+    while (!stack.empty()) {
+        auto& frame = stack.back();
+        if (frame.next == frame.count) {
+            stack.pop_back();
+            continue;
+        }
+        const int child = model_->childAt(frame.id, frame.next++);
+        if (child == 0) continue;
+        const int childDepth = frame.depth + 1;
+        into.push_back({child, childDepth, logicalHeightFor(child)});
+        if (!isOpen(child)) continue;
+        const int childCount = model_->childCount(child);
+        if (childCount > 0) stack.push_back({child, childDepth, 0, childCount});
+    }
+}
+
+void TreeView::appendChildren(int parent, int depth, std::vector<Row>& into) const {
+    const int count = parent == 0 ? model_->rootCount() : model_->childCount(parent);
+    for (int i = 0; i < count; ++i) appendBranch(model_->childAt(parent, i), depth, into);
+}
+
+void TreeView::rebuild() {
+    rows_.clear();
+    rows_.reserve(static_cast<size_t>(model_->rootCount()));
+    appendChildren(0, 0, rows_);
+    rowIndex_.clear();
+    rowIndex_.reserve(rows_.size());
+    reindexRows(0);
+}
+
+void TreeView::replaceRows(int first, int end, const std::vector<Row>& replacement) {
+    for (int i = first; i < end; ++i) rowIndex_.erase(idAtRow(i));
+    rows_.erase(rows_.begin() + first, rows_.begin() + end);
+    rows_.insert(rows_.begin() + first, replacement.begin(), replacement.end());
+    reindexRows(first);
+}
+
+void TreeView::reindexRows(int first) {
+    for (int i = first; i < visibleRowCount(); ++i) rowIndex_[idAtRow(i)] = i;
+    updateRowTops(first);
+}
+
+int TreeView::subtreeEnd(int row) const {
+    const int depth = rows_[static_cast<size_t>(row)].depth;
+    int end = row + 1;
+    while (end < visibleRowCount() && rows_[static_cast<size_t>(end)].depth > depth) ++end;
+    return end;
+}
+
+int TreeView::insertionRow(int parentRow, int previousSibling) const {
+    if (previousSibling == 0) return parentRow + 1;
+    const int previousRow = rowOfId(previousSibling);
+    return previousRow < 0 ? -1 : subtreeEnd(previousRow);
+}
+
+void TreeView::onStructureChanged() {
+    const ViewAnchor anchor = viewAnchor();
+    if (columnCount() > 0) {
+        bool allHidden = true;
+        for (int col = 0; col < columnCount(); ++col) allHidden = allHidden && isColumnHidden(col);
+        if (allHidden) hiddenColumns_.erase(0);
+    }
+    rebuild();
+    finishStructure(anchor, true);
+}
+
+void TreeView::onChildInserted(int parent, int index) {
+    const int parentRow = rowOfId(parent);
+    if (parent != 0 && (parentRow < 0 || !isOpen(parent))) {
+        update();  // 被折叠的父节点可能需要显示箭头
+        structureChanged.emit();
+        return;
+    }
+    const int id = model_->childAt(parent, index);
+    const int first = insertionRow(parentRow, index == 0 ? 0 : model_->childAt(parent, index - 1));
+    if (!id || first < 0) {
+        onStructureChanged();
+        return;
+    }
+    const ViewAnchor anchor = viewAnchor();
+    const int depth = parentRow < 0 ? 0 : rows_[static_cast<size_t>(parentRow)].depth + 1;
+    std::vector<Row> replacement;
+    appendBranch(id, depth, replacement);
+    replaceRows(first, first, replacement);
+    finishStructure(anchor, false);
+}
+
+void TreeView::onChildRemoved(int parent, int index) {
+    const ViewAnchor anchor = viewAnchor();
+    const int parentRow = rowOfId(parent);
+    const bool hadVisibleChildren = parentRow >= 0 && parentRow + 1 < visibleRowCount() &&
+        rows_[static_cast<size_t>(parentRow + 1)].depth > rows_[static_cast<size_t>(parentRow)].depth;
+    if (parent == 0 || hadVisibleChildren) {
+        const int first = insertionRow(parentRow, index == 0 ? 0 : model_->childAt(parent, index - 1));
+        if (first >= 0 && first < visibleRowCount() && !model_->contains(idAtRow(first))) {
+            replaceRows(first, subtreeEnd(first), {});
+        } else {
+            rebuild();
+        }
+    }
+    finishStructure(anchor, true);
+}
+
+void TreeView::onNodeChanged(int id) {
+    const int row = rowOfId(id);
+    if (row < 0) return;
+    if (rowHeightProvider_) {
+        auto& item = rows_[static_cast<size_t>(row)];
+        const int height = logicalHeightFor(id);
+        if (height != item.heightLogical) {
+            const ViewAnchor anchor = viewAnchor();
+            item.heightLogical = height;
+            updateRowTops(row);
+            restoreAnchor(anchor);
+        }
+    }
+    refreshCellWidgets(id);
     update();
-    currentChanged.emit(id);
+}
+
+int TreeView::visibleAncestor(int id) const {
+    for (; id != 0; id = parentOf(id)) {
+        if (rowOfId(id) >= 0) return id;
+    }
+    return 0;
+}
+
+TreeView::ViewAnchor TreeView::viewAnchor() const {
+    const int row = rowAtContentY(scrollY());
+    const int currentRow = rowOfId(current_);
+    const auto [first, end] = visibleRows(contentViewport());
+    return {idAtRow(row), row, row < 0 ? 0 : scrollY() - rowTop(row),
+            currentRow >= first && currentRow < end};
+}
+
+void TreeView::restoreAnchor(const ViewAnchor& anchor) {
+    int row = rowOfId(visibleAncestor(anchor.id));
+    if (row < 0 && anchor.row >= 0) row = std::min(anchor.row, visibleRowCount() - 1);
+    const int y = row < 0 ? scrollY() :
+        rowTop(row) + std::clamp(anchor.offset, 0, std::max(0, rowHeightAt(row) - 1));
+    setScrollOffset(scrollX(), y);
+}
+
+void TreeView::finishStructure(const ViewAnchor& anchor, bool prune) {
+    const int oldCurrent = current_;
+    bool selectionDidChange = false;
+    if (prune) {
+        const auto removed = [this](int id) { return !model_->retainsId(id); };
+        std::erase_if(collapsed_, removed);
+        std::erase_if(openedLazy_, removed);
+        selectionDidChange = std::erase_if(selected_, removed) != 0;
+        if (removed(selectionAnchor_)) selectionAnchor_ = 0;
+        if (dragId_ != 0 && removed(dragId_)) resetDrag();
+        pruneCellWidgets();
+    }
+    if (current_ != 0 && rowOfId(current_) < 0) {
+        current_ = visibleAncestor(current_);
+        if (selectionMode_ == SelectionMode::Single && selected_.erase(oldCurrent) != 0) {
+            if (current_ != 0) selected_.insert(current_);
+            selectionDidChange = true;
+        }
+    }
+    hoverRow_ = -1;
+    dropTarget_.reset();
+    clearCellToolTip();
+    restoreAnchor(anchor);
+    if (anchor.currentWasOnscreen) {
+        const int row = rowOfId(current_);
+        if (row >= 0 && rowRect(current_).intersected(contentViewport()).isEmpty()) scrollRowIntoView(row);
+    }
+    refreshLayout();
+    if (oldCurrent != current_) currentChanged.emit(current_);
+    if (selectionDidChange) selectionChanged.emit();
+    structureChanged.emit();
 }
 
 int TreeView::rowOfId(int id) const {
-    for (size_t i = 0; i < rows_.size(); ++i) {
-        if (rows_[i] == id) return static_cast<int>(i);
-    }
-    return -1;
+    const auto it = rowIndex_.find(id);
+    return it == rowIndex_.end() ? -1 : it->second;
 }
 
 int TreeView::idAtRow(int row) const {
-    if (row < 0 || row >= static_cast<int>(rows_.size())) return 0;
-    return rows_[static_cast<size_t>(row)];
+    return row >= 0 && row < visibleRowCount() ? rows_[static_cast<size_t>(row)].id : 0;
 }
 
 Rect TreeView::rowRect(int id) const {
     const int row = rowOfId(id);
-    if (row < 0) return Rect();
-    const int rh = rowHeight();
-    return Rect(0, row * rh, std::max(1, width()), rh);
+    if (row < 0) return {};
+    return Rect(0, rowTop(row), std::max(viewport().w, contentSize().w), rowHeightAt(row));
 }
 
-// ------------------------------------------------------------------ 度量
+int TreeView::idAt(const Point& localPos) const {
+    return viewport().contains(localPos) ? idAtRow(rowAtContentY(toContent(localPos).y)) : 0;
+}
+
+int TreeView::rowTop(int row) const {
+    if (rowHeightProvider_) return rowTops_[static_cast<size_t>(row)];
+    return static_cast<int>(std::min(static_cast<long long>(row) * rowHeight(), static_cast<long long>(kMaxExtent)));
+}
+
+int TreeView::rowHeightAt(int row) const {
+    return rowHeightProvider_ ? rowTop(row + 1) - rowTop(row) : rowHeight();
+}
+
+int TreeView::rowAtContentY(int y) const {
+    if (rows_.empty() || y < 0 || y >= rowTop(visibleRowCount())) return -1;
+    if (!rowHeightProvider_) return y / rowHeight();
+    return static_cast<int>(std::upper_bound(rowTops_.begin(), rowTops_.end(), y) - rowTops_.begin()) - 1;
+}
+
+std::pair<int, int> TreeView::visibleRows(const Rect& view) const {
+    if (view.isEmpty() || rows_.empty()) return {0, 0};
+    const int first = rowAtContentY(std::max(0, view.y));
+    if (first < 0) return {0, 0};
+    const int last = rowAtContentY(std::min(view.bottom(), rowTop(visibleRowCount())) - 1);
+    return {first, last + 1};
+}
+
+Rect TreeView::contentViewport() const {
+    const Rect vp = viewport();
+    return Rect(scrollX(), scrollY(), vp.w, vp.h);
+}
+
+void TreeView::scrollRowIntoView(int row) {
+    if (row < 0) return;
+    // 垂直定位行，不因为选行而把已经横滚的列拉回到最左端。
+    ensureVisible(Rect(scrollX(), rowTop(row), 1, rowHeightAt(row)));
+}
+
+void TreeView::scrollToId(int id) { scrollRowIntoView(rowOfId(id)); }
 
 void TreeView::setRowHeight(int logicalPx) {
-    logicalPx = std::max(14, logicalPx);
-    if (logicalPx == rowLogical_) return;
+    logicalPx = std::clamp(logicalPx, 14, kMaxLogicalSize);
+    if (rowLogical_ == logicalPx) return;
+    const ViewAnchor anchor = viewAnchor();
     rowLogical_ = logicalPx;
-    updateGeometry();
-    setScrollOffset(scrollX(), scrollY());
-    update();
+    updateRowTops(0);
+    restoreAnchor(anchor);
+    refreshLayout();
 }
 
-int TreeView::rowHeight() const { return dp(rowLogical_); }
+int TreeView::rowHeight() const { return std::max(1, dp(rowLogical_)); }
+
+void TreeView::setRowHeightProvider(RowHeightProvider provider) {
+    const ViewAnchor anchor = viewAnchor();
+    rowHeightProvider_ = std::move(provider);
+    for (Row& row : rows_) row.heightLogical = logicalHeightFor(row.id);
+    updateRowTops(0);
+    restoreAnchor(anchor);
+    refreshLayout();
+}
+
+void TreeView::invalidateRowHeights() {
+    if (!rowHeightProvider_) return;
+    const ViewAnchor anchor = viewAnchor();
+    for (Row& row : rows_) row.heightLogical = logicalHeightFor(row.id);
+    updateRowTops(0);
+    restoreAnchor(anchor);
+    refreshLayout();
+}
+
+int TreeView::logicalHeightFor(int id) const {
+    return rowHeightProvider_ ? std::clamp(rowHeightProvider_(id), 0, kMaxLogicalSize) : 0;
+}
+
+void TreeView::updateRowTops(int first) {
+    if (!rowHeightProvider_) {
+        rowTops_.clear();
+        return;
+    }
+    rowTops_.resize(rows_.size() + 1);
+    for (int row = first; row < visibleRowCount(); ++row) {
+        const int logical = rows_[static_cast<size_t>(row)].heightLogical;
+        const int height = logical > 0 ? std::max(1, dp(logical)) : rowHeight();
+        rowTops_[static_cast<size_t>(row) + 1] = std::min(kMaxExtent, rowTop(row) + height);
+    }
+}
 
 void TreeView::setIndent(int logicalPx) {
-    logicalPx = std::max(8, logicalPx);
-    if (logicalPx == indentLogical_) return;
+    logicalPx = std::clamp(logicalPx, 8, kMaxLogicalSize);
+    if (indentLogical_ == logicalPx) return;
     indentLogical_ = logicalPx;
-    update();
+    refreshLayout();
 }
 
 int TreeView::indent() const { return dp(indentLogical_); }
@@ -307,367 +511,126 @@ void TreeView::setEmptyText(const std::string& text) {
 Size TreeView::sizeHint() const { return Size(dp(240), dp(240)); }
 
 Size TreeView::contentSize() const {
-    const int h = static_cast<int>(rows_.size()) * rowHeight() + dp(4);
-    return Size(std::max(1, width()), std::max(0, h));
+    int w = 0;
+    for (int col = 0; col < columnCount(); ++col) {
+        if (isColumnHidden(col)) continue;
+        int width = columnWidth(col);
+        if (width == 0 && headerVisible_) width = dp(24);
+        w = std::min(kMaxExtent, w + width);
+    }
+    return Size(std::max(1, w), rowTop(visibleRowCount()) + dp(4));
 }
 
-// ------------------------------------------------------------------ 内部
+void TreeView::refreshLayout() {
+    setScrollOffset(scrollX(), scrollY());
+    layoutCellWidgets();
+    update();
+}
 
-void TreeView::rebuild() {
-    rows_.clear();
-    depths_.clear();
-    if (!model_) return;
-    struct Task {
-        int id;
-        int depth;
-    };
-    std::vector<Task> st;
-    for (int i = model_->rootCount() - 1; i >= 0; --i) st.push_back(Task{model_->childAt(0, i), 0});
-    while (!st.empty()) {
-        const Task t = st.back();
-        st.pop_back();
-        if (t.id == 0) continue;
-        rows_.push_back(t.id);
-        depths_.push_back(t.depth);
-        if (!isExpanded(t.id)) continue;
-        for (int i = model_->childCount(t.id) - 1; i >= 0; --i) {
-            st.push_back(Task{model_->childAt(t.id, i), t.depth + 1});
-        }
+void TreeView::notifyStyleChanged() {
+    ScrollView::notifyStyleChanged();
+    updateRowTops(0);
+    refreshLayout();
+}
+
+void TreeView::onViewportResized() { layoutCellWidgets(); }
+void TreeView::onScrollChanged() { layoutCellWidgets(); }
+
+void TreeView::setSelection(int current, std::set<int> ids, bool scroll) {
+    const bool currentDidChange = current_ != current;
+    const bool selectionDidChange = selected_ != ids;
+    current_ = current;
+    selected_ = std::move(ids);
+    if (scroll && currentDidChange) scrollToId(current);
+    if (currentDidChange || selectionDidChange) update();
+    if (currentDidChange) currentChanged.emit(current_);
+    if (selectionDidChange) selectionChanged.emit();
+}
+
+void TreeView::setCurrentId(int id) {
+    if (id != 0 && !contains(id)) return;
+    if (selectionMode_ == SelectionMode::Single) {
+        selectionAnchor_ = id;
+        setSelection(id, id == 0 ? std::set<int>{} : std::set<int>{id}, true);
+    } else if (current_ != id) {
+        current_ = id;
+        scrollToId(id);
+        update();
+        currentChanged.emit(id);
     }
 }
 
-int TreeView::rowAtContentY(int y) const {
-    const int rh = rowHeight();
-    if (rh <= 0 || y < 0) return -1;
-    const int row = y / rh;
-    if (row >= static_cast<int>(rows_.size())) return -1;
-    return row;
-}
-
-std::vector<int> TreeView::columnWidths(const Rect& view) const {
-    const int n = std::max(1, columnCount());
-    std::vector<int> w(static_cast<size_t>(n), 0);
-    int used = 0;
-    int stretch = -1;
-    for (int c = 0; c < n; ++c) {
-        const int logical = c < static_cast<int>(colWidthLogical_.size())
-                                ? colWidthLogical_[static_cast<size_t>(c)]
-                                : 0;
-        if (logical > 0) {
-            w[static_cast<size_t>(c)] = dp(logical);
-            used += w[static_cast<size_t>(c)];
-        } else if (stretch < 0) {
-            stretch = c;
-        }
+void TreeView::setSelectionMode(SelectionMode mode) {
+    if (selectionMode_ == mode) return;
+    selectionMode_ = mode;
+    if (mode == SelectionMode::Single) {
+        const int id = current_ != 0 ? current_ : (selected_.empty() ? 0 : *selected_.begin());
+        setCurrentId(id);
     }
-    if (stretch >= 0) w[static_cast<size_t>(stretch)] = std::max(0, view.w - used);
-    return w;
 }
 
-int TreeView::columnAtX(int x, const Rect& contentView) const {
-    const std::vector<int> w = columnWidths(contentView);
-    int left = 0;
-    for (size_t c = 0; c < w.size(); ++c) {
-        if (x >= left && x < left + w[c]) return static_cast<int>(c);
-        left += w[c];
+std::vector<int> TreeView::selectedIds() const { return {selected_.begin(), selected_.end()}; }
+
+void TreeView::setSelectedIds(const std::vector<int>& ids) {
+    std::set<int> selection;
+    int first = 0;
+    for (int id : ids) {
+        if (!contains(id)) continue;
+        if (first == 0) first = id;
+        selection.insert(id);
+        if (selectionMode_ == SelectionMode::Single) break;
     }
-    return static_cast<int>(w.size()) - 1;
+    selectionAnchor_ = first;
+    setSelection(selectionMode_ == SelectionMode::Single ? first : current_, std::move(selection), false);
 }
 
-TreeView::RowGeom TreeView::geomOfRow(int row, const Rect& view) const {
-    RowGeom g;
-    const int rh = rowHeight();
-    const int w = std::max(0, view.w);
-    g.row = Rect(0, row * rh, w, rh);
-    g.depth = row >= 0 && row < static_cast<int>(depths_.size()) ? depths_[static_cast<size_t>(row)] : 0;
-
-    const std::vector<int> cw = columnWidths(view);
-    g.cells.resize(cw.size());
-    int left = 0;
-    for (size_t c = 0; c < cw.size(); ++c) {
-        g.cells[c] = Rect(left, g.row.y, cw[c], rh);
-        left += cw[c];
-    }
-
-    const int col0 = cw.empty() ? w : cw[0];
-    const int x0 = dp(kPadLeftLogical) + g.depth * indent();
-    const int cs = dp(kChevronLogical);
-    g.chevron = Rect(x0, g.row.y + (rh - cs) / 2, cs, cs);
-    int x = x0 + dp(kChevronLogical + 2);
-    const int id = row >= 0 && row < static_cast<int>(rows_.size()) ? rows_[static_cast<size_t>(row)] : 0;
-    if (id != 0 && model_->checkable(id)) {
-        const int cb = dp(kCheckLogical);
-        g.check = Rect(x, g.row.y + (rh - cb) / 2, cb, cb);
-        x += cb + dp(6);
-    }
-    if (id != 0 && model_->nodeIcon(id) != IconId::None) x += dp(kIconLogical + 4);
-    g.textX = x;
-    if (!g.cells.empty()) {
-        g.cells[0] = Rect(0, g.row.y, col0, rh);
-    }
-    return g;
-}
-
-void TreeView::scrollRowIntoView(int row) {
-    if (row < 0) return;
-    const int rh = rowHeight();
-    ensureVisible(Rect(0, row * rh, 1, rh));
-}
-
-void TreeView::moveCurrent(int delta) {
-    const int n = static_cast<int>(rows_.size());
-    if (n == 0) return;
-    int row = rowOfId(current_);
-    if (row < 0) row = delta >= 0 ? -1 : n;
-    row = std::clamp(row + delta, 0, n - 1);
-    setCurrentId(rows_[static_cast<size_t>(row)]);
-}
-
-// ------------------------------------------------------------------ 绘制
-
-void TreeView::paintContent(Canvas& c, const Rect& view) {
-    const Theme& th = theme();
-    const int rh = rowHeight();
-    const int n = static_cast<int>(rows_.size());
-    FontSpec f;
-    f.family = th.fontFamily;
-    f.pointSize = th.fontNormal;
-    c.setFont(f);
-
-    if (n == 0) {
-        c.drawText(Rect(dp(8), dp(6), std::max(0, view.w - dp(16)), rh), emptyText_, th.textDisabled,
-                   AlignVCenter | AlignLeft | TextClip);
+void TreeView::setIdSelected(int id, bool on) {
+    if (!contains(id) || isSelected(id) == on) return;
+    if (selectionMode_ == SelectionMode::Single) {
+        setCurrentId(on ? id : 0);
         return;
     }
-
-    const std::vector<int> cw = columnWidths(view);
-    const int first = std::max(0, view.y / std::max(1, rh));
-    const int last = std::min(n - 1, (view.bottom() - 1) / std::max(1, rh));
-    for (int row = first; row <= last; ++row) {
-        const int id = rows_[static_cast<size_t>(row)];
-        const RowGeom g = geomOfRow(row, view);
-        const bool sel = id == current_;
-        if (sel) c.fillRect(g.row, th.selection);
-        else if (row == hoverRow_) c.fillRect(g.row, th.controlHover);
-
-        const int cc = model_->childCount(id);
-        if (cc > 0) {
-            const int cx = g.chevron.x + g.chevron.w / 2;
-            const int cy = g.chevron.y + g.chevron.h / 2;
-            Point pts[3];
-            if (isExpanded(id)) {
-                pts[0] = Point(cx - dp(3), cy - dp(2));
-                pts[1] = Point(cx + dp(3), cy - dp(2));
-                pts[2] = Point(cx, cy + dp(2));
-            } else {
-                pts[0] = Point(cx - dp(2), cy - dp(3));
-                pts[1] = Point(cx + dp(2), cy);
-                pts[2] = Point(cx - dp(2), cy + dp(3));
-            }
-            c.drawPolyline(pts, 3, sel ? th.textPrimary : th.textSecondary, 1);
-        }
-
-        if (model_->checkable(id)) {
-            const CheckState st = checkState(id);
-            if (st == CheckState::Unchecked) {
-                c.strokeRoundRect(g.check, dp(2), th.borderStrong);
-            } else {
-                c.fillRoundRect(g.check, dp(2), th.accent);
-                const int cx = g.check.x + g.check.w / 2;
-                const int cy = g.check.y + g.check.h / 2;
-                if (st == CheckState::Checked) {
-                    Point pts[3] = {Point(cx - dp(3), cy),
-                                    Point(cx - dp(1), cy + dp(3)),
-                                    Point(cx + dp(4), cy - dp(3))};
-                    c.drawPolyline(pts, 3, th.textOnAccent, 2);
-                } else {
-                    c.fillRect(Rect(cx - dp(3), cy - dp(1), dp(7), dp(2)), th.textOnAccent);
-                }
-            }
-        }
-
-        const bool dim = model_->nodeDim(id);
-        const IconId ic = model_->nodeIcon(id);
-        if (ic != IconId::None) {
-            const int ip = dp(kIconLogical);
-            const Rect at(g.textX - dp(kIconLogical + 4), g.row.y + (rh - ip) / 2, ip, ip);
-            if (const PathRef path = iconGeometry(ic, ip, std::max(1.f, ip / 12.f))) {
-                c.fillPath(path, Point(static_cast<float>(at.x), static_cast<float>(at.y)),
-                           dim ? th.textDisabled : (sel ? th.textPrimary : th.textSecondary));
-            }
-        }
-
-        const Color fg = dim ? th.textDisabled : th.textPrimary;
-        // 第 0 列（树列）
-        if (!g.cells.empty()) {
-            const Rect tr(g.textX, g.row.y, std::max(0, g.cells[0].right() - g.textX - dp(kPadRightLogical)), rh);
-            c.drawText(tr, std::string(model_->cellText(id, 0)), fg,
-                       AlignVCenter | AlignLeft | TextClip | TextEllipsis);
-        }
-        // 其余列：从各自矩形左内边距开始，对齐由 Model 给
-        for (size_t col = 1; col < g.cells.size() && col < static_cast<size_t>(cw.size()); ++col) {
-            if (cw[col] <= 0) continue;
-            const Rect cell(g.cells[col].x + dp(kCellPadLogical), g.row.y,
-                            std::max(0, cw[col] - dp(kCellPadLogical) - dp(kPadRightLogical)), rh);
-            const int align = model_->columnAlign(static_cast<int>(col));
-            c.drawText(cell, std::string(model_->cellText(id, static_cast<int>(col))), fg,
-                       AlignVCenter | (align & (AlignHCenter | AlignRight)) | TextClip | TextEllipsis);
-        }
-
-        if (sel && hasFocus()) {
-            c.strokeRect(Rect(g.row.x, g.row.y, std::max(0, g.row.w - 1), std::max(0, g.row.h - 1)), th.focusRing);
-        }
-    }
+    if (on) selected_.insert(id);
+    else selected_.erase(id);
+    update();
+    selectionChanged.emit();
 }
 
-// ------------------------------------------------------------------ 交互
-
-bool TreeView::mousePressEvent(MouseEvent& e) {
-    if (ScrollView::mousePressEvent(e)) return true;   // 滚动条优先
-    if (e.button() != MouseButton::Left) return false;
-    const Point lp = e.pos();
-    const int row = rowAtContentY(lp.y + scrollY());
-    if (row < 0) return false;
-    const int id = rows_[static_cast<size_t>(row)];
-    const Rect view(scrollX(), scrollY(), viewport().w, viewport().h);
-    const RowGeom g = geomOfRow(row, view);
-    const Point cp(lp.x + scrollX(), lp.y + scrollY());
-    const int col = columnAtX(cp.x, view);
-
-    if (col > 0) {
+void TreeView::selectRow(int row, int modifiers, bool click) {
+    const int id = idAtRow(row);
+    if (!id) return;
+    const bool ctrl = (modifiers & ControlModifier) != 0;
+    const bool shift = (modifiers & ShiftModifier) != 0;
+    if (selectionMode_ == SelectionMode::Single) {
         setCurrentId(id);
-        cellClicked.emit(id, col);
-        e.accept();
-        return true;
+        return;
     }
-    if (model_->childCount(id) > 0 && g.chevron.contains(cp)) {
-        setExpanded(id, !isExpanded(id));
-        e.accept();
-        return true;
-    }
-    if (model_->checkable(id) && g.check.contains(cp)) {
-        const bool want = checkState(id) != CheckState::Checked;
-        if (usingDefaultModel() && owned_) {
-            owned_->setChecked(id, want);
-        } else {
-            model_->setChecked(id, want);
-        }
+    if ((selectionMode_ == SelectionMode::Multi && !click && !shift) || (ctrl && !click && !shift)) {
         setCurrentId(id);
-        e.accept();
-        return true;
+        return;
     }
-    setCurrentId(id);
-    e.accept();
-    return true;
-}
-
-bool TreeView::mouseDoubleClickEvent(MouseEvent& e) {
-    if (e.button() != MouseButton::Left) return false;
-    const Point lp = e.pos();
-    const int row = rowAtContentY(lp.y + scrollY());
-    if (row < 0) return false;
-    const int id = rows_[static_cast<size_t>(row)];
-    const Rect view(scrollX(), scrollY(), viewport().w, viewport().h);
-    const int col = columnAtX(lp.x + scrollX(), view);
-    setCurrentId(id);
-    if (col > 0) {
-        cellDoubleClicked.emit(id, col);
+    if (shift) {
+        int anchor = rowOfId(selectionAnchor_);
+        if (anchor < 0) anchor = rowOfId(current_);
+        if (anchor < 0) anchor = row;
+        selectionAnchor_ = idAtRow(anchor);
+        auto selection = ctrl ? selected_ : std::set<int>{};
+        for (int i = std::min(anchor, row); i <= std::max(anchor, row); ++i) selection.insert(idAtRow(i));
+        setSelection(id, std::move(selection), true);
     } else {
-        nodeDoubleClicked.emit(id);
-        if (model_->childCount(id) > 0) {
-            setExpanded(id, !isExpanded(id));
-        } else {
-            activated.emit(id);
-        }
-    }
-    e.accept();
-    return true;
-}
-
-bool TreeView::mouseMoveEvent(MouseEvent& e) {
-    const bool base = ScrollView::mouseMoveEvent(e);
-    const int row = rowAtContentY(e.pos().y + scrollY());
-    if (row != hoverRow_) {
-        hoverRow_ = row;
-        update();
-    }
-    return base || row >= 0;
-}
-
-void TreeView::leaveEvent() {
-    ScrollView::leaveEvent();
-    if (hoverRow_ != -1) {
-        hoverRow_ = -1;
-        update();
+        selectionAnchor_ = id;
+        auto selection = ctrl || selectionMode_ == SelectionMode::Multi ? selected_ : std::set<int>{};
+        if (selection.erase(id) == 0) selection.insert(id);
+        setSelection(id, std::move(selection), true);
     }
 }
 
-bool TreeView::keyPressEvent(KeyEvent& e) {
-    const int n = static_cast<int>(rows_.size());
-    if (n == 0) return false;
-    const int cc = model_->childCount(current_);
-    switch (e.key()) {
-    case Key_Down:
-        moveCurrent(1);
-        e.accept();
-        return true;
-    case Key_Up:
-        moveCurrent(-1);
-        e.accept();
-        return true;
-    case Key_PageDown:
-        moveCurrent(std::max(1, viewport().h / std::max(1, rowHeight())));
-        e.accept();
-        return true;
-    case Key_PageUp:
-        moveCurrent(-std::max(1, viewport().h / std::max(1, rowHeight())));
-        e.accept();
-        return true;
-    case Key_Home:
-        setCurrentId(rows_.front());
-        e.accept();
-        return true;
-    case Key_End:
-        setCurrentId(rows_.back());
-        e.accept();
-        return true;
-    case Key_Left:
-        if (current_ == 0) break;
-        if (cc > 0 && isExpanded(current_)) {
-            setExpanded(current_, false);
-        } else if (model_->parentOf(current_) != 0) {
-            setCurrentId(model_->parentOf(current_));
-        }
-        e.accept();
-        return true;
-    case Key_Right:
-        if (current_ == 0) break;
-        if (cc > 0 && !isExpanded(current_)) {
-            setExpanded(current_, true);
-        } else if (cc > 0) {
-            setCurrentId(model_->childAt(current_, 0));
-        }
-        e.accept();
-        return true;
-    case Key_Space:
-        if (model_->checkable(current_)) {
-            const bool want = checkState(current_) != CheckState::Checked;
-            if (usingDefaultModel() && owned_) {
-                owned_->setChecked(current_, want);
-            } else {
-                model_->setChecked(current_, want);
-            }
-        }
-        e.accept();
-        return true;
-    case Key_Return:
-        if (current_ != 0) activated.emit(current_);
-        e.accept();
-        return true;
-    default:
-        break;
-    }
-    return false;
+void TreeView::moveCurrent(int delta, int modifiers) {
+    const int count = visibleRowCount();
+    if (count == 0) return;
+    int row = rowOfId(current_);
+    if (row < 0) row = delta >= 0 ? -1 : count;
+    selectRow(std::clamp(row + delta, 0, count - 1), modifiers, false);
 }
 
 }   // namespace nui

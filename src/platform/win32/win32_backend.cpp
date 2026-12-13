@@ -11,6 +11,7 @@
 #include "raster/display_list_canvas.h"
 #include "raster/renderer.h"
 #include "text/ttf_font_engine.h"
+#include "win32_uia.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -247,6 +248,7 @@ private:
 
     Window* owner_ = nullptr;
     HWND hwnd_ = nullptr;
+    std::unique_ptr<Win32Automation> automation_;
     double scale_ = 1.0;
     win32::ScreenTarget target_;
     Renderer renderer_;
@@ -312,6 +314,7 @@ Win32WindowImpl::Win32WindowImpl(Window* owner) : owner_(owner) {
 }
 
 Win32WindowImpl::~Win32WindowImpl() {
+    automation_.reset();
     if (hwnd_ && IsWindow(hwnd_)) {
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
         DestroyWindow(hwnd_);
@@ -640,6 +643,26 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
 
     switch (msg) {
+    case WM_GETOBJECT:
+        if (Win32Automation::handlesObject(lp)) {
+            if (!self->automation_) self->automation_ = std::make_unique<Win32Automation>(hwnd, *self->owner_);
+            return self->automation_->provider(wp, lp);
+        }
+        break;
+
+    case kAutomationDispatch:
+        if (self->automation_) self->automation_->dispatch(wp);
+        return 0;
+
+    case kAutomationNotify:
+        if (self->automation_) self->automation_->notify();
+        return 0;
+
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        if (self->automation_) self->automation_->focusChanged();
+        break;
+
     case WM_ERASEBKGND:
         return 1;
 
@@ -858,6 +881,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         const MouseButton button = (msg == WM_LBUTTONDOWN)   ? MouseButton::Left
                                    : (msg == WM_RBUTTONDOWN) ? MouseButton::Right
                                                              : MouseButton::Middle;
+        if (self->automation_) self->automation_->focusChanged();
         self->owner_->framePointer(PointerAction::Press, Point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)), button, buttonsNow(),
                                    0, modifiersNow());
         return 0;
@@ -886,6 +910,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         // 若不捕获，按着鼠标移出窗口后抬起就收不到，mouseGrab_ 会一直挂着。
         if (msg == WM_LBUTTONDBLCLK) SetCapture(hwnd);
         const MouseButton button = (msg == WM_LBUTTONDBLCLK) ? MouseButton::Left : MouseButton::Right;
+        if (self->automation_) self->automation_->focusChanged();
         self->owner_->framePointer(PointerAction::DoubleClick, Point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)), button,
                                    buttonsNow(), 0, modifiersNow());
         return 0;
@@ -901,6 +926,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
+        if (self->automation_) self->automation_->focusChanged();
         self->owner_->frameKeyPress(static_cast<int>(wp), modifiersNow());
         return 0;
     }
@@ -920,6 +946,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         } else {
             w.push_back(ch);
         }
+        if (self->automation_) self->automation_->focusChanged();
         self->owner_->frameCharInput(toUtf8(w));
         return 0;
     }
@@ -1065,6 +1092,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     }
 
     case WM_DESTROY: {
+        self->automation_.reset();
         PostQuitMessage(0);
         return 0;
     }

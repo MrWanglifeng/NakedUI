@@ -79,7 +79,7 @@ public:
     // 视口（扣掉滚动条后的区域），本地坐标
     Rect viewport() const;
 
-    Point childOffset() const override { return Point(-scrollX_, -scrollY_); }
+    Point childOffset() const override { return Point(-scrollX_, contentTopInset() - scrollY_); }
     bool acceptsFocus() const override { return true; }
 
     // 命中测试：视口外的点一律不给内容（滚动条和视口外都落空）
@@ -103,6 +103,8 @@ public:
     Signal<int, int> scrolled;  // (scrollX, scrollY)
 
 protected:
+    // 固定表头占据的设备像素。滚动内容与子控件都从这个位置开始。
+    virtual int contentTopInset() const { return 0; }
     // 视口内录制。canvas 已平移到内容坐标并裁剪到 view；view 是内容坐标里的可见区
     virtual void paintContent(Canvas& c, const Rect& view) = 0;
     // 命中测试（内容坐标）；返回 nullptr 表示落到视口本身

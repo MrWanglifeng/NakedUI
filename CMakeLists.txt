@@ -34,6 +34,7 @@ add_library(nakedui STATIC
     src/core/filter_table_model.cpp
     src/core/table_model.cpp
     src/core/tree_model.cpp
+    src/core/tree_proxy_model.cpp
     src/core/sort.cpp
     src/core/theme.cpp
     src/core/thread_pool.cpp
@@ -83,7 +84,11 @@ add_library(nakedui STATIC
     src/widgets/titlebar.cpp
     src/widgets/toast.cpp
     src/widgets/toolbar.cpp
-src/widgets/treeview.cpp
+    src/widgets/treeview.cpp
+    src/widgets/treeview_paint.cpp
+    src/widgets/treeview_interaction.cpp
+    src/widgets/treeview_cells.cpp
+    src/widgets/treeview_state.cpp
     src/widgets/virtuallist.cpp
     # 目录扫描型字体目录：Windows 暂时不用（走注册表更快），但代码是平台无关的，
     # 各平台都编进来 —— 免得到 mac/Linux 上才发现编不过，也能在本机单测覆盖。
@@ -101,9 +106,11 @@ if(WIN32)
         src/backend/win32/win32_font.cpp
         src/backend/win32/win32_font_catalog.cpp
         src/platform/win32/win32_backend.cpp
+        src/platform/win32/win32_uia.cpp
     )
     target_compile_definitions(nakedui PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     target_link_libraries(nakedui PUBLIC user32 gdi32 imm32)
+    target_link_libraries(nakedui PRIVATE uiautomationcore oleaut32)
 endif()
 
 # 字体解析库由内核侧 TtfFontEngine 使用；头文件目录随 PUBLIC 一起带出去
@@ -124,6 +131,14 @@ target_link_options(gallery PRIVATE -static)
 add_executable(dock_demo WIN32 examples/dock_demo/main.cpp)
 target_link_libraries(dock_demo PRIVATE nakedui)
 target_link_options(dock_demo PRIVATE -static)
+
+add_executable(treeview_demo WIN32 examples/treeview_demo/main.cpp)
+target_link_libraries(treeview_demo PRIVATE nakedui)
+if(MSVC)
+    target_compile_options(treeview_demo PRIVATE /utf-8)
+elseif(MINGW)
+    target_link_options(treeview_demo PRIVATE -static)
+endif()
 
 # ---------------------------------------------------------------- 内核基准
 add_executable(nakedui_bench bench/bench.cpp)
@@ -179,6 +194,12 @@ if(MSVC)
     target_compile_options(treeview_test PRIVATE /W4 /utf-8)
 else()
     target_compile_options(treeview_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+if(WIN32)
+    add_executable(treeview_uia_test tests/treeview_uia_test.cpp)
+    target_link_libraries(treeview_uia_test PRIVATE nakedui ole32 oleaut32)
+    set_target_properties(treeview_uia_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
 endif()
 
 add_executable(tabwidget_test tests/tabwidget_test.cpp)

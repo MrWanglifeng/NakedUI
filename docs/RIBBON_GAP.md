@@ -44,7 +44,7 @@
 | B17 | KeyTip 收口 | `showKeyTips/hideKeyTips/isKeyTipsVisible/keyTipCount/keyTipForCommand/setKeyTipsEnabled` + Alt 延迟 | 只有 `setKeyTipsVisible`；Alt 立即吞 | 补公开 API；Alt 延迟 150ms，期间有其它键就取消（避免吞 Alt+X）；同页重复标签补数字后缀 | R2 |
 | B18 | 自定义模式（不含拖拽） | F-01 虚线外框 + 组把手 + 点组发信号 | 无 | 覆盖层只负责视觉与命中，不进拖拽 | R6 |
 | B19 | 自定义对话框 | 左命令树（按 category）+ 右布局树（页→组→项）+ 只读模式 + 草稿应用 | 无 | 全部改动落在草稿 `RibbonLayout`，点应用才生成差量 | R6 |
-| B20 | 无障碍 | UIA provider（Qt 天然带） | 0 | role/name/state/焦点矩形四件，依赖 B16 的游标 | R9 |
+| B20 | 无障碍 | UIA provider | Win32 已实现 | 页签、组、命令的名称、角色、状态与屏幕矩形，沿用 B16 键盘光标 | R9 |
 
 ### C. 页面 / 分组 / 项
 
@@ -155,7 +155,7 @@ R7 质量基线：`build\ut\ribbon_test.exe` 新增 `[27]` 30 条断言，整体
 - [x] B7 续·结构树换控件：右列不再自绘，改用新控件 `TreeView`（`include/nakedui/widgets/treeview.h`）——勾选=显示、祖先隐藏时子项置灰；勾选回写草稿只刷新灰显，不重建树（重建会丢当前选中）；视图自己不抢焦点，方向键/空格转给树，回车仍交给对话框的默认按钮
 
 ### R9 · 平台面（v1.69+，可后置）
-- [ ] B20 UIA provider（role/name/state/焦点矩形）
+- [x] B20 UIA provider。Win32 的 HWND 片段展现页签、组和命令，使用现有键盘光标跟踪焦点。由 `treeview_uia_test` 验证。
 - [ ] 文案外置 + 运行期切换（i18n）
 
 ## 三、依赖与风险

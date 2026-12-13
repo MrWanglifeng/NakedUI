@@ -2469,6 +2469,58 @@ void testCustomizeDialogWide() {
     check(!ins->isItemHidden(201), "取消不改布局", "false");
 }
 
+void testCustomizeLayoutReorder() {
+    std::printf("\n[34] 自定义布局树拖拽 / 应用 / 稳定项 key\n");
+    Window window;
+    window.resize(1100, 740);
+    auto* bar = new RibbonBar(&window);
+    bar->setGeometry(Rect(0, 0, 1060, 155));
+    RibbonPage* page = bar->addPage("命令");
+    const int group = page->addGroup("同级");
+    page->addSmallButton(group, 4101, "第一个", IconId::Plus);
+    page->addSmallButton(group, 4102, "第二个", IconId::Minus);
+    page->addSmallButton(group, 4101, "重复命令", IconId::Search);
+    const auto firstKey = page->itemKey(0);
+    const auto repeatedKey = page->itemKey(2);
+    bar->markDefaultLayout();
+    bar->openCustomizeDialog();
+    auto* dialog = dynamic_cast<Dialog*>(window.topOverlay());
+    TreeView* layout = nullptr;
+    Button* apply = nullptr;
+    if (dialog && dialog->content()) {
+        for (Widget* child : dialog->content()->children()) {
+            if (auto* tree = dynamic_cast<TreeView*>(child); tree && tree->columnCount() == 2) layout = tree;
+            if (auto* button = dynamic_cast<Button*>(child); button && button->text() == "应用") apply = button;
+        }
+    }
+    check(layout && apply, "E1 对话框实际挂载布局树和应用按钮", "");
+    if (!layout || !apply) return;
+    const int pageId = layout->childIdAt(0, 0);
+    const int groupId = layout->childIdAt(pageId, 0);
+    const int first = layout->childIdAt(groupId, 0);
+    const int last = layout->childIdAt(groupId, 2);
+    const Rect treeRect = layout->windowRect();
+    const Point offset = Point(treeRect.x, treeRect.y) + layout->childOffset();
+    const Rect src = layout->rowRect(last).translated(offset);
+    const Rect dst = layout->rowRect(first).translated(offset);
+    const Point from(src.x + layout->dp(100), src.y + src.h / 2);
+    const Point to(dst.x + layout->dp(100), dst.y + 1);
+    window.framePointer(PointerAction::Press, from, MouseButton::Left, LeftButton, 0, 0);
+    window.framePointer(PointerAction::Move, to, MouseButton::None, LeftButton, 0, 0);
+    window.framePointer(PointerAction::Release, to, MouseButton::Left, NoButton, 0, 0);
+    check(layout->childIdAt(groupId, 0) == last && page->itemKey(0) == firstKey && apply->isEnabled(),
+          "E1 行间拖拽先改草稿，同级的新顺序立即显示", "");
+    check(!layout->moveNode(last, pageId, 0), "E1 布局树拒绝跨层移动", "");
+
+    const Rect button = apply->windowRect();
+    const Point clickAt(button.x + button.w / 2, button.y + button.h / 2);
+    window.framePointer(PointerAction::Press, clickAt, MouseButton::Left, LeftButton, 0, 0);
+    window.framePointer(PointerAction::Release, clickAt, MouseButton::Left, NoButton, 0, 0);
+    check(page->itemKey(0) == repeatedKey && page->itemTextByIndex(0) == "重复命令" && !apply->isEnabled(),
+          "E1 应用后 Ribbon 组内真实项与稳定 key 一起换序", "");
+    check(!bar->applyLayout(bar->exportLayoutModel()), "E1 重复应用相同顺序没有修改", "");
+}
+
 int main() {
     setFontEngine(&g_stubFont);
     std::printf("NakedUI Ribbon test\n");
@@ -2508,6 +2560,7 @@ int main() {
     testCustomizeDialogWide();
     testRibbonForm();
     testLayoutCreatePageGroup();
+    testCustomizeLayoutReorder();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
 }
