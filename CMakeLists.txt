@@ -33,6 +33,7 @@ add_library(nakedui STATIC
     src/core/style.cpp
     src/core/filter_table_model.cpp
     src/core/table_model.cpp
+    src/core/tree_model.cpp
     src/core/sort.cpp
     src/core/theme.cpp
     src/core/thread_pool.cpp
@@ -76,11 +77,13 @@ add_library(nakedui STATIC
     src/widgets/splitter.cpp
     src/widgets/switch.cpp
     src/widgets/ribbon.cpp
+    src/widgets/ribbonform.cpp
     src/widgets/tableview.cpp
     src/widgets/tabwidget.cpp
     src/widgets/titlebar.cpp
     src/widgets/toast.cpp
     src/widgets/toolbar.cpp
+src/widgets/treeview.cpp
     src/widgets/virtuallist.cpp
     # 目录扫描型字体目录：Windows 暂时不用（走注册表更快），但代码是平台无关的，
     # 各平台都编进来 —— 免得到 mac/Linux 上才发现编不过，也能在本机单测覆盖。
@@ -165,6 +168,17 @@ if(MSVC)
     target_compile_options(table_view_test PRIVATE /W4 /utf-8)
 else()
     target_compile_options(table_view_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+add_executable(treeview_test tests/treeview_test.cpp)
+target_link_libraries(treeview_test PRIVATE nakedui)
+# 录 DisplayList 数指令，和 table_view_test 一样要看内核 src/ 的头
+target_include_directories(treeview_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+set_target_properties(treeview_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
+if(MSVC)
+    target_compile_options(treeview_test PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(treeview_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
 
 add_executable(tabwidget_test tests/tabwidget_test.cpp)

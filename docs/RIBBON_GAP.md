@@ -146,12 +146,13 @@
 
 R7 质量基线：`build\ut\ribbon_test.exe` 新增 `[27]` 30 条断言，整体 `fails=0`；`nakedui_bench --verify` 仍 `0 / 8294400 px differ`（新绘制全部 opt-in，默认观感不变）。
 
-### R8 · 动画与形态（v1.68）
-- [ ] D1 折叠动画
-- [ ] D2 切页过渡
-- [ ] D3 折叠态页签预览
-- [ ] D4 `PipeRibbonForm`
-- [ ] B8 页签 hover / 选中滑动
+### R8 · 形态（v1.68）
+> 动画部分（D1 折叠动画、D2 切页过渡、D3 折叠态页签预览、B8 页签 hover/选中滑动）
+> 已由用户明确判定"暂不做"，从任务列表移出；下面是 R8 剩下的非动画项。
+
+- [ ] D4 `PipeRibbonForm`（标题栏 + QAT + 搜索 + Ribbon + workspace 的整壳，两种摆放）
+- [x] B7 续：`RibbonCustomizeView` 换成宽版两栏（720×430，卡片 760dp）：左列命令清单、右列页→组→项结构树，两列各自滚动并各带滑块；改动只落草稿，`应用` 无差异时置灰；左下角「恢复默认布局」走 `defaultLayoutModel()`（新增访问器）只改草稿
+- [x] B7 续·结构树换控件：右列不再自绘，改用新控件 `TreeView`（`include/nakedui/widgets/treeview.h`）——勾选=显示、祖先隐藏时子项置灰；勾选回写草稿只刷新灰显，不重建树（重建会丢当前选中）；视图自己不抢焦点，方向键/空格转给树，回车仍交给对话框的默认按钮
 
 ### R9 · 平台面（v1.69+，可后置）
 - [ ] B20 UIA provider（role/name/state/焦点矩形）
@@ -213,3 +214,15 @@ R7 质量基线：`build\ut\ribbon_test.exe` 新增 `[27]` 30 条断言，整体
   - C11 只做"条目 enabled + showGalleryPopup + 查询接口"，条目与注册表的自动双向绑定留给宿主显式同步（注册表没有 action 对象可挂，强绑会把 `RibbonCommand` 撑成第二个模型）。
   - 追加 `resetGroup(pageId, groupId)` / `resetItem(itemId)`：按 `markDefaultLayout()` 的快照做子树复位，不重建页对象。
 - R7 质量基线：`ribbon_test` fails=0（新增 `[27]` 30 条断言），`--verify` 0 / 8294400 px differ（新绘制全部 opt-in，默认观感逐像素不变）。**本轮仍只改 `ribbon.h` / `ribbon.cpp` / `tests/ribbon_test.cpp` / `docs/RIBBON_GAP.md`。**
+- 2026-12-13：**R8 收口（自定义功能区块对话框按 PipeUI 还原）**。`RibbonCustomizeView` 整块重写成 PipeUI `RibbonCustomizeDialog` 的形态：搜索框 + 左命令目录树（勾选 = 命令在功能区上、分类不可勾）+ 右布局结构树（两列，第二列尺寸 `自动/小/中/大`）+ 底部 `上移/下移/移除/恢复选中`、右端 `恢复全部默认`、最右 `应用`；对话框按钮只留 `取消` / `确定`。
+  - 左树勾选直接映射 `RibbonLayoutItem/Group/Page::visible`，没有改 `RibbonLayout` 数据结构（PipeUI 的「从 working 删掉」等价于这里的 `visible=false`）。
+  - 行内改名（页/组双击）、尺寸列点击弹菜单、搜索折叠过滤、滚动位置与选中保持都已对齐；就地拖拽按用户要求不做。
+  - 支撑改动：`TreeView` 拆出 `TreeModel` / `VectorTreeModel` 并支持多列（`setColumnWidth`、`cellClicked`、`nodeDoubleClicked`），`Dialog` 补 `setCardWidth/setCardMaxHeight/setBodyMinHeight/setBodyScrollable/buttonAt` 等。
+  - **能力边界（待定）**：`applyLayout` 只处理已存在的页与组，`新建页/新建组` 两个按钮在当前接口下没有真实效果，本轮未做。要做需要给 `RibbonBar` 增加运行期建页/建组接口，属于改 `ribbon.h` 之外的新增能力，需先单独确认。
+  - 测试：`[29]` 重写为按新交互断言（两棵树、搜索框、`应用` 置灰/亮起、勾掉命令 → 确定后 `isItemHidden`、重开后勾选状态跟随、Esc 取消不改布局），`fails=0`；`treeview_test` / `dock_test` 均 `fails=0`，`--verify` 0 / 8294400。- 2026-12-13：**收口三块（内建 QAT 统一 / C11 画廊双向同步 / D4 RibbonForm 整壳）**。
+  - **QAT 统一**：新增 `RibbonQuickAccessModel`（`Item{id,icon,tooltip,checked}` + `add/remove/clear/move/find/indexOf/contains/setChecked/isChecked/setIcon/setTooltip/items/syncFromRegistry` + `Signal<> changed`）。`RibbonBar` 的内建那排与独立 `RibbonQuickAccessBar` 现在指向同一个模型：`setQuickAccessModel(m)` / `quickAccessModel()` / `builtinQuickAccessModel()`，独立栏 `setModel(nullptr)` 回自己的内置模型。内建 QAT 的几何公式一行未改，`[10]` 旧断言全过。
+  - **C11 画廊同步**：`RibbonGalleryEntry::commandId`（非 0 = 绑注册表，`text/icon` 降为兜底值）；`RibbonCommandRegistry` 增加 `Signal<> changed`，所有真改动的 setter 都 emit。`RibbonPage` 内部统一走 `galleryCommand/galleryEntryIsChecked/galleryEntryIsEnabled/galleryEntryIcon/galleryEntryText`，绘制、tooltip、折叠组菜单、弹层、`activateEntry`、getter/setter 全部现读注册表；`RibbonBar` 构造里接 `registry_.changed → refreshCommands()`。新增 `setGalleryCommandId(itemIndex, entryId, commandId)` / `galleryCommandId(...)` 显式绑/解绑。
+  - **D4 `RibbonForm`**：`include/nakedui/widgets/ribbonform.h` + `src/widgets/ribbonform.cpp`。自绘标题栏 + 独立 QAT + 搜索 + `RibbonBar` + 正文的组合壳，`ChromePlacement::TitleBar`（QAT 与搜索在标题栏，默认）与 `TabRow`（QAT 左、搜索右，走 `RibbonBar` 的页签行槽位）两种摆放，切换是"只摘不删"。正文 `setWorkspaceWidget` 接管几何，旧控件只摘链不删除；折叠由 `ribbonHeightChanged` 驱动整壳重排；标题带与整壳底板取 `resolveRibbon(theme).tabStripBg`，与 PipeUI 的 `chromeColor` 同口径。
+  - **`RibbonBar::openCommandSearch()`** 作为公有入口补上（原来只有私有的 `openCommandPalette()`），标题栏上的搜索按钮直接调它。
+  - 测试：`ribbon_test` 新增 `[10b]`（共享 QAT：双向可见、几何顺排、勾选联动、注册表改图标两视图同刷、`move`、回内置不影响共享模型）、`[11b]`（画廊绑表：勾选跟表走、表禁用→画廊禁用、点条目翻的是注册表、事后绑/解绑、同一命令改名后画廊文字跟着变）、`[32]`（整壳：两种摆放的父子关系、折叠后正文跟随、注册表一次性下发后改的是壳里活表、换正文只摘不删），`fails=0`；`treeview_test` / `dock_test` 均 `fails=0`；`--verify` 0 / 8294400 px differ。
+  - 语义差异（已知）：PipeUI 的 `RibbonForm` 共享一个 `RibbonCommandRegistry*`；NakedUI 的 `RibbonBar` 内还是值成员，`RibbonForm::setCommandRegistry(reg)` 因此做"一次性镜像"，之后统一用 `commandRegistry()` 拿壳里那份活表（改它即时刷全条）。

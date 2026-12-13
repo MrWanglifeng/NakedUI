@@ -1636,3 +1636,52 @@ akedui_bench --verify = 0 px differ。
 
 > **2026-12-13 更新**：Ribbon 的逐项缺口清单与批次编排已单独成文，见 `docs/RIBBON_GAP.md`（范围：PipeUI Ribbon 的全部能力，除"自定义模式就地拖拽"）。R1（变更信号 + 页 id + 页操作）已落地：`pageId / insertPageWithId / movePage / renamePage / closePage / restorePage`，以及 density / overflow / 组标题 / 折叠 / KeyTip / 高度 / 页序 / 改名 / 关闭 / 恢复十个信号；导出格式带 `id=`，旧文件导入自动补 id。
 > **2026-12-13 补充**：新增 `include/nakedui/timer.h` 的 `nui::Timer`——`Application::startTimer` 的对象化包装（一次性 / 周期、`stop` / `restart` / `clear`、析构自动停、换代号防旧回调误触发）。Ribbon 的 Alt 150ms 延迟已改用它，后续控件不必再各自存 timer id。
+
+> **2026-12-13 框架对话框增强**：`Dialog` 补了宿主侧真正会缺的四个口子，默认消息框/确认框观感不变（像素基线 0 differ）。
+> - `setCardWidth(px)` / `cardWidth()`：0 = 自动（仍 460dp 上限），非 0 夹到 [240dp, 可用宽]；宽版对话框不再被 460 卡死。
+> - `setCardMaxHeight(px)` / `setBodyMinHeight(px)`：卡片限高与正文最小高度，避免两栏内容少时卡片忽高忽低、内容多时顶出屏幕。
+> - `setBodyScrollable(bool)`：自定义正文装进 `ScrollArea`，超高自动出滚动条；开/关都可就地搬家（控件指针不变、不重建）。
+> - `buttonAt(i)` / `setButtonEnabled(i,bool)` / `buttonEnabled(i)`：主按钮可置灰（“应用”无改动时）；置灰后回车不再触发默认按钮。
+> - 顺带说明：本机工具链里 CMake 已从 `CMake_V4.3.2` 升到 `CMake_V4.5.1`，旧 `build/` 缓存里的 `CMAKE_COMMAND` 失效（`ninja` 报 `CreateProcess failed`）。用新路径跑一次 `cmake -S . -B build` 重新生成即可，源码无改动。
+
+> **2026-12-13 Ribbon 自定义对话框（R8 · B7 续）**：`openCustomizeDialog` 从 400×340 的窄版换成 760dp 宽、720×430 正文的两栏视图。
+> - 右列结构树直接读草稿 `RibbonLayout`（`exportLayoutModel()` 一份），页/组/项三级勾选；改动只落草稿，`应用` 按 `layoutEquals(draft, export)` 判定，没有差异就置灰，点「应用」才 `applyLayout`。
+> - 两列各自滚动（左列命令清单常常比右列长）、各带细滑块，鼠标在哪个列滚哪个列。
+> - 结构树支持 ↑/↓ 选行、空格/回车勾选，选中项自动滚进视野。
+> - 左下角「恢复默认布局」只改草稿：走新增的 `RibbonBar::defaultLayoutModel()` 读默认基线，没记过基线时退化成"全部显示"。
+> - 附带踩坑：`Dialog` 的按钮点击后一定关框，所以"恢复默认"这种非提交动作不能做成底部按钮，放进了视图内；另外单测里直接调 `Dialog::keyPressEvent` 会在事件分发标记为假时同步 delete 对话框（真机上走 `Window::frameKeyPress`，`inEventDispatch_` 为真，是延迟回收），测试改走 `win.frameKeyPress`。
+
+> **2026-12-13 新控件 `TreeView`**：`include/nakedui/widgets/treeview.h`，`TreeView : public ScrollView`，复用滚动条/滚轮/焦点描边，行不建控件、全在 `paintContent` 里画。
+> - 结构：`addNode/insertNode/removeNode/clear`、`parentOf/childCount/childIdAt/depthOf`；节点挂 `text/icon/data/dim`，调用方用 `data` 存自己的标识（Ribbon 里挂 `P|页id`、`G|页id|组号`、`I|页id|组号|项号`）。
+> - 勾选：`CheckMode{None,Checkbox,TriState}`。**Checkbox 档父子各管各的**（勾父不连带子、子节点变动也不把父节点改成半选），TriState 档才由子节点汇总父节点。这条一开始写成"两种档都汇总"，结果 Ribbon 里勾一个叶子把整页连带取消，改掉后补了 `[6]` 用例。
+> - 选择：`currentId/setCurrentId/currentChanged`，`activated` 走双击/回车；键盘 ↑↓ / PageUp/Down / Home/End / ←（先收再回父）/ →（先展再进首子）/ 空格勾选。
+> - 度量：固定行高（默认 24dp）+ 缩进（默认 16dp）；文字走 `TextClip|TextEllipsis`，不横向滚。
+> - 单测 `tests/treeview_test.cpp` 6 组，含绘制指令计数（描边框 → 勾选后变 `FillRoundRect`）与命中（点箭头/点勾选框/点整行）。
+
+> **2026-12-13 Ribbon 自定义对话框切 TreeView**：右列的自绘结构树整块删掉，换成真控件 `TreeView`，视图不再自己算行高/滚动/命中。
+> - 视图仍在 `paint` 里画左列命令清单与左下角「恢复默认布局」，右列由树自己填满 `Rect(leftWidth+1, 0, 余宽, 高)`，在 `resizeEvent` 里跟左列宽度一起算。
+> - 勾选回写：`checkChanged` → 按 `Ref{node, page, group, item}` 找草稿下标改 `visible`；之后只刷新灰显（祖先隐藏 → `setDim`），**不重建树**，否则当前选中会丢。
+> - 焦点口径：视图不抢焦点，`keyPressEvent` 把方向键/空格转给树，`Key_Return` 原样返回 false 交给对话框的默认按钮——否则在树里按回车只会“激活节点”，“应用”永远按不到。
+> - 默认选中第一页（`selKey_` 为空时），否则一打开对话框按方向键第一步落在空处。测试在第二次打开对话框时踩到过这个。
+
+> **2026-12-13 TreeView 拆出数据模型（与 TableView 同构）**：`include/nakedui/tree_model.h` 定抽象 `TreeModel`（结构 `rootCount/childCount/childAt/parentOf/indexOf`，行内容 `columnCount/cellText/columnAlign/nodeIcon/nodeDim`，勾选 `checkable/checked/indeterminate/setChecked`，信号 `changed/nodeChanged/checkChanged`），`include/nakedui/vector_tree_model.h` + `src/core/tree_model.cpp` 给内置的 `VectorTreeModel`。`TreeView` 只认 `TreeModel*`：外部模型生命周期归调用方，没设就用自带的那个（旧接口 `addNode/setText/setCheckState` 全部转发给它，外部模型下退化为空操作）。
+> - 多列：`setColumnWidth(col, px)`，`0` = 吃剩余；列数来自 `Model::columnCount()`。第 0 列是树列（缩进/箭头/勾选/图标），其余列只画文字并按模型对齐；新增 `cellClicked/cellDoubleClicked(int id,int col)` 与 `nodeDoubleClicked(int id)`。
+> - 勾选语义分两档：`Checkbox` 父子各管各的（`VectorTreeModel::setCheckAggregation(false)`），`TriState` 才汇总与级联。默认 `CheckMode::None`。
+> - 单测 `tests/treeview_test.cpp` 6 组，`fails=0`。
+
+> **2026-12-13 Ribbon 自定义对话框按 PipeUI `RibbonCustomizeDialog` 还原**：`RibbonCustomizeView` 整块重写，形态与 PipeUI 一致。
+> - 顶部搜索框（占位「搜索命令…」）+ 一行说明；中间 `QSplitter` 等价物是并排两棵 `TreeView`。
+> - 左树 = 命令目录：分类为不可勾父节点（`VectorTreeModel::setCheckable(catId,false)`），命令节点带勾选，勾 = 该命令在草稿里可见（`visible` 映射 PipeUI 的「在 working 里」）。注册表里没登记、但布局里出现的命令另挂「未登记的命令」分类，否则用户勾不到。搜索按分类/标题/id 折叠过滤。
+> - 右树 = 布局结构，两列：第 0 列页/组/项描述（`文字：xx`、`间隔 60`、`柱状图（第 2 项）`），第 1 列尺寸（`自动/小/中/大`），`setColumnWidth(1, dp(76))`；页/组双击行内改名（`LineEdit` 浮在行上，空标题不接受），点第二列弹尺寸菜单。
+> - 底部一排：`上移/下移/移除/恢复选中`，右端 `恢复全部默认`，最右 `应用`（只落实不关窗，`layoutEquals(draft, export)` 没差异就置灰）。对话框按钮只留 `取消` / `确定`（`确定` = 应用 + 关框，回车走它）。
+> - 基线：`defaultLayoutModel()`，没记过就退化成「当前全显示」，恢复类按钮才有地方回。
+> - 能力边界：`RibbonBar::applyLayout` 只处理已存在的页/组，**造不出新页新组**，所以 PipeUI 的 `新建页/新建组` 这一版没做（要做需给 `RibbonBar` 加页/组构造接口）。
+> - 踩坑：左树 `setCheckState` 是在模型发信号的过程中，回调里再 `catalog_->clear()` 会把模型从脚下抽掉；改成回调不重建左树（勾选状态本来就是用户刚点出来的）。
+
+> **2026-12-13 快速访问栏统一 / 画廊绑表 / RibbonForm 整壳**
+> - `RibbonQuickAccessModel`（`Item{id,icon,tooltip,checked}` + `Signal<> changed`）成为 QAT 的唯一数据源：`RibbonBar` 内建那排与独立 `RibbonQuickAccessBar` 通过 `setModel` 指向同一个实例，几何公式没动。
+> - `RibbonGalleryEntry::commandId` + `RibbonCommandRegistry::changed`：画廊条目绑到注册表后，文字/图标/勾选/可用性都现读表；页面内部统一走 `galleryCommand / galleryEntryIs*` 一组助手，绘制、tooltip、折叠组菜单、弹层、`activateEntry` 全走同一路径。`setGalleryCommandId / galleryCommandId` 用来显式绑/解绑。
+> - `RibbonForm`（`include/nakedui/widgets/ribbonform.h`，`src/widgets/ribbonform.cpp`）：TitleBar + Ribbon + QAT + 搜索 + workspace 的组合壳。`ChromePlacement::TitleBar`（默认，QAT 与搜索都进标题栏）与 `TabRow`（QAT 左、搜索右）两种摆放，切换只摘不删；`setWorkspaceWidget` 接管正文几何，旧控件只 `releaseChild`；折叠走 `ribbonHeightChanged` 重排；整壳底板与标题带都用 `resolveRibbon(theme).tabStripBg`。
+> - `RibbonBar::openCommandSearch()` 公有化转发 `openCommandPalette()`，外部入口不再依赖页签行上的搜索按钮。
+> - 注册表语义：`RibbonBar` 仍持有值成员注册表，`RibbonForm::setCommandRegistry(reg)` 只做一次性镜像，之后统一用 `commandRegistry()` 改壳里那份（`changed` 已接全条刷新）。
+> - 验证：`ribbon_test` 新增 `[10b] [11b] [32]`，`fails=0`；`treeview_test` / `dock_test` `fails=0`；`--verify` 0 / 8294400 px differ。

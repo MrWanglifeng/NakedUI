@@ -44,6 +44,9 @@ struct RibbonGalleryEntry {
     std::string section;   // 展开网格里的小节名（同名归一节）；空串 = 不建小节
     bool checked = false;
     bool enabled = true;
+    // C11：绑到命令注册表里的哪条命令。非 0 时文字/图标/勾选/可用状态以注册表为准
+    // （`text`/`icon` 变成首次显示的兜底值），改注册表这里就跟着变。
+    int commandId = 0;
 };
 
 // ---------------------------------------------------------------- 命令注册表
@@ -110,7 +113,12 @@ public:
     static std::string deriveKeyTip(const std::string& text);
     const std::vector<RibbonCommand>& commands() const { return items_; }
 
+    // 任何一条命令的字段变了都会发（增删改、启停、勾选、改名、换图标、换分组）。
+    // RibbonBar 订阅它刷新页与快速访问栏；画廊条目的 commandId 绑定也靠它复活。
+    Signal<> changed;
+
 private:
+    void touch() { changed.emit(); }
     std::vector<RibbonCommand> items_;
     std::string role_;
 };
@@ -230,6 +238,10 @@ public:
     void setGalleryEntryEnabled(int itemIndex, int entryId, bool on);
     bool galleryEntryEnabled(int itemIndex, int entryId) const;
     bool galleryEntryChecked(int itemIndex, int entryId) const;
+    // C11：把一个画廊条目绑到命令注册表（0 = 解绑）。绑定后文字/图标/勾选/可用状态都跟着表走，
+    // 点条目翻转的是注册表里的 checked（表变了会发 changed，RibbonBar 负责整页刷新）。
+    void setGalleryCommandId(int itemIndex, int entryId, int commandId);
+    int galleryCommandId(int itemIndex, int entryId) const;
 
     // ---- 命令注册表（可选）----
     // 设了表以后用 addCommand：文本 / 图标 / 勾选 / 可用状态都从表里取，
@@ -471,6 +483,12 @@ private:
     int galleryChipW(const Item& it) const;       // 单格宽（PipeUI: max(48, largeButtonWidth)）
     int gallerySlotW(const Item& it) const;       // 槽位宽 = 格宽 + 3（格间隙仍占位）
     void galleryPage(int itemIndex, int dir);     // 上/下翻一屏（改 baseFirst）
+    // C11：条目绑了注册表就以表为准（未绑 / 表里没有 → 用条目自己的字段）
+    const RibbonCommand* galleryCommand(const RibbonGalleryEntry& e) const;
+    bool galleryEntryIsChecked(const RibbonGalleryEntry& e) const;
+    bool galleryEntryIsEnabled(const RibbonGalleryEntry& e) const;
+    IconId galleryEntryIcon(const RibbonGalleryEntry& e) const;
+    std::string galleryEntryText(const RibbonGalleryEntry& e) const;
     void scrollBy(int px);
     int scrollStep() const;                 // 翻页步长 = 半个可视区
 
@@ -585,16 +603,58 @@ struct RibbonLayout {
     std::vector<RibbonLayoutPage> pages;
 };
 
+// 快速访问栏的数据（R4 收口）：内建 QAT 和独立 RibbonQuickAccessBar 共用一份。
+// 以前两边各存一份 vector，"内建里加了一项、独立栏看不到"这种分叉全得宿主自己抹平；
+// 现在鼠标点在哪个视图上都只是改这份数据，改完发 changed，两个视图各自重排重画。
+class RibbonQuickAccessModel {
+public:
+    struct Item {
+        int id = 0;
+        IconId icon = IconId::None;
+        std::string tooltip;
+        bool checked = false;
+    };
+
+    // 返回按钮下标；id 已经存在时不再追加，返回已有下标（同 id 不重复）
+    int add(int id, IconId icon = IconId::None, const std::string& tooltip = std::string(),
+            bool checked = false);
+    bool remove(int id);
+    void clear();
+    int count() const { return static_cast<int>(items_.size()); }
+    bool empty() const { return items_.empty(); }
+    // 越界返回一个静态空项，视图里不用每次判空
+    const Item& item(int index) const;
+    const Item* find(int id) const;
+    int indexOf(int id) const;   // -1 = 没有
+    bool contains(int id) const { return indexOf(id) >= 0; }
+    bool setChecked(int id, bool on);
+    bool isChecked(int id) const;
+    bool setIcon(int id, IconId icon);
+    bool setTooltip(int id, const std::string& text);
+    bool move(int from, int to);
+    const std::vector<Item>& items() const { return items_; }
+    // 按命令注册表刷新名字与图标（id 不在表里的保持原样）
+    void syncFromRegistry(const RibbonCommandRegistry& reg);
+
+    Signal<> changed;
+
+private:
+    std::vector<Item> items_;
+};
+
 // 独立的快速访问栏（R4 / PipeUI RibbonQuickAccessBar）。它只认 id + 图标 + 勾选，
 // 不依赖 RibbonBar：宿主可以把它塞进页签行（setTabRowLeadingWidget）、挂到标题栏，
 // 或干脆独立摆一条。点击只发 clicked(id)，动作由宿主接。
 class RibbonQuickAccessBar : public Widget {
 public:
     RibbonQuickAccessBar();
+    // 换成外部模型：内建 QAT 与它共用一份数据（生命周期归调用方）；传 nullptr 回到自带模型
+    void setModel(RibbonQuickAccessModel* m);
+    RibbonQuickAccessModel* model() const { return model_; }
     void add(int id, IconId icon, const std::string& tooltip = std::string(), bool checked = false);
     void remove(int id);
     void clear();
-    int count() const { return static_cast<int>(items_.size()); }
+    int count() const { return model_->count(); }
     void setChecked(int id, bool on);
     bool isChecked(int id) const;
     void setMaxVisible(int n);   // 0 = 不限；超出部分收进右端「⋯」
@@ -615,15 +675,11 @@ public:
     void leaveEvent() override;
 
 private:
-    struct Item {
-        int id = 0;
-        IconId icon = IconId::None;
-        std::string tooltip;
-        bool checked = false;
-    };
     int side() const;
     int visibleCount() const;
-    std::vector<Item> items_;
+    RibbonQuickAccessModel owned_;
+    RibbonQuickAccessModel* model_ = nullptr;
+    int modelConn_ = 0;
     int maxVisible_ = 0;
     int hovered_ = -1;
     int pressed_ = -1;
@@ -693,7 +749,13 @@ public:
                        bool checked = false);
     void removeQuickAccess(int id);
     void clearQuickAccess();
-    int quickAccessCount() const { return static_cast<int>(quick_.size()); }
+    int quickAccessCount() const { return quick_->count(); }
+    // 共用一份 QAT 数据：宿主可以把自己的 RibbonQuickAccessModel 交给功能区，
+    // 于是"内建那排图标"和挂在标题栏 / 页签行的独立 RibbonQuickAccessBar 就是同一份。
+    // 传 nullptr 回到内置模型。生命周期归调用方。
+    void setQuickAccessModel(RibbonQuickAccessModel* m);
+    RibbonQuickAccessModel* quickAccessModel() const { return quick_; }
+    RibbonQuickAccessModel& builtinQuickAccessModel() { return ownedQuick_; }
     Rect quickAccessRect(int index) const;
     // 读回某一格的图标/名字：名字跟命令注册表的 text 是同一个字段（refreshCommands 会同步），
     // 宿主拿它做气泡、无障碍、单测都行。
@@ -709,6 +771,8 @@ public:
     // 页签行右端的搜索按钮（PipeUI RibbonCommandSearchButton）：点击发 commandSearchRequested
     Rect commandSearchRect() const;
     void setCommandSearchVisible(bool on);
+    // 打开命令搜索面板（标题栏上的搜索按钮 / 宿主自己的入口都走它）
+    void openCommandSearch() { openCommandPalette(); }
 
     // ---- 页签行宿主槽位（R4，PipeUI setCornerWidget / addTabRowWidget / trailing）----
     // 左端：leading 槽 + 追加槽（可多个，按加入顺序从左往右排）；右端：搜索槽（设了就顶掉
@@ -743,6 +807,7 @@ public:
     RibbonLayout layoutFromJson(const std::string& text) const;
     bool applyLayoutJson(const std::string& text);   // 解析 + applyLayout
     void markDefaultLayout();                        // 把当前布局记成"默认"，给 resetLayout 用
+    RibbonLayout defaultLayoutModel() const;         // 默认基线（还没记过就返回空布局）
     bool resetLayout();                              // 回到默认布局
     bool resetPage(const std::string& id);           // 只复位一页（标题/可见/位置）
     // 只复位一页里的一个组（可见性 + 组内各项的隐藏/尺寸），页/组顺序不动
@@ -927,12 +992,7 @@ private:
         int index = 0;
         bool closable = true;
     };
-    struct QuickItem {
-        int id = 0;
-        IconId icon = IconId::None;
-        std::string tooltip;
-        bool checked = false;
-    };
+    void bindQuickModel(RibbonQuickAccessModel* m);   // 换模型：断旧连新 + 重排
 
     void layoutPages();
     void applyDensityToPages();
@@ -957,7 +1017,9 @@ private:
     std::vector<HiddenTab> hidden_;
     int nextPageSerial_ = 1;
     int announcedHeight_ = -1;
-    std::vector<QuickItem> quick_;
+    RibbonQuickAccessModel ownedQuick_;
+    RibbonQuickAccessModel* quick_ = &ownedQuick_;
+    int quickConn_ = 0;
     int current_ = -1;
     bool collapsed_ = false;
     bool showQuick_ = true;

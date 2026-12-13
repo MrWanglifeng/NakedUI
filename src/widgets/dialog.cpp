@@ -4,6 +4,7 @@
 #include "nakedui/canvas.h"
 #include "nakedui/visual.h"
 #include "nakedui/widgets/button.h"
+#include "nakedui/widgets/scrollarea.h"
 #include "nakedui/window.h"
 
 #include <algorithm>
@@ -45,29 +46,111 @@ void Dialog::setTitle(const std::string& t) {
 
 void Dialog::setMessage(const std::string& text) {
     message_ = text;
-    if (content_) {
-        Widget* doomed = content_;
-        content_ = nullptr;
-        releaseChild(doomed);
-        delete doomed;
-    }
+    disposeContent();
     layoutChildren();
     update();
 }
 
-void Dialog::setContent(Widget* content) {
-    if (content_ == content) return;
+void Dialog::disposeContent() {
+    // 走滚动时正文是 ScrollArea 的子控件，先把人摘出来再删宿主，否则会跟着宿主一起没了。
+    if (bodyScrollHost_) {
+        ScrollArea* s = bodyScrollHost_;
+        bodyScrollHost_ = nullptr;
+        Widget* c = s->content();
+        if (c) s->setContent(nullptr);   // 释放所有权，控件本身不删
+        releaseChild(s);
+        delete s;
+        content_ = c;
+    }
     if (content_) {
         Widget* doomed = content_;
         content_ = nullptr;
         releaseChild(doomed);
         delete doomed;
     }
+}
+
+void Dialog::hostContent() {
+    if (!content_) return;
+    if (!bodyScroll_) {
+        addChild(content_);
+        return;
+    }
+    // 正文装进滚动视口：setContent 会 setParent 到此，随宿主一起析构。
+    bodyScrollHost_ = new ScrollArea(this);
+    addChild(bodyScrollHost_);
+    bodyScrollHost_->setContent(content_);
+}
+
+void Dialog::setContent(Widget* content) {
+    if (content_ == content) return;
+    disposeContent();
     content_ = content;
     message_.clear();
-    if (content_) addChild(content_);
+    hostContent();
     layoutChildren();
     update();
+}
+
+void Dialog::setCardWidth(int px) {
+    cardW_ = std::max(0, px);
+    layoutChildren();
+    update();
+}
+
+void Dialog::setCardMaxHeight(int px) {
+    cardMaxH_ = std::max(0, px);
+    layoutChildren();
+    update();
+}
+
+void Dialog::setBodyMinHeight(int px) {
+    bodyMinH_ = std::max(0, px);
+    layoutChildren();
+    update();
+}
+
+Size Dialog::cardSize() const {
+    const Rect c = cardRect();
+    return Size(c.w, c.h);
+}
+
+void Dialog::setBodyScrollable(bool on) {
+    if (bodyScroll_ == on) return;
+    if (!content_) {
+        bodyScroll_ = on;
+        return;
+    }
+    // 就地搬家：先把正文从当前宿主摘出来（不删控件），换宿主再挂回去。
+    Widget* c = content_;
+    content_ = nullptr;
+    if (bodyScrollHost_) {                     // 现在挂在 ScrollArea 里
+        bodyScrollHost_->setContent(nullptr);
+        releaseChild(bodyScrollHost_);
+        delete bodyScrollHost_;
+        bodyScrollHost_ = nullptr;
+    } else {                               // 现在直接挂在 Dialog 下
+        releaseChild(c);
+    }
+    bodyScroll_ = on;
+    content_ = c;
+    hostContent();
+    layoutChildren();
+    update();
+}
+
+Button* Dialog::buttonAt(int index) const {
+    if (index < 0 || index >= static_cast<int>(buttons_.size())) return nullptr;
+    return buttons_[static_cast<size_t>(index)];
+}
+
+void Dialog::setButtonEnabled(int index, bool on) {
+    if (Button* b = buttonAt(index)) b->setEnabled(on);
+}
+
+bool Dialog::buttonEnabled(int index) const {
+    Button* b = buttonAt(index);
+    return b && b->isEnabled();
 }
 
 void Dialog::addButton(const std::string& text, ButtonVariant variant, std::function<void()> onClick) {
@@ -127,7 +210,10 @@ Rect Dialog::cardRect() const {
     const Rect r = rect();
     if (r.isEmpty()) return Rect();
     const int margin = dp(32);
-    int w = std::min(r.w - margin * 2, dp(460));
+    // 宽度：默认仍是 460dp 上限；setCardWidth 之后按宿主要的宽度走（夹到可用宽与 240dp 下限之间）
+    const int maxW = std::max(dp(240), r.w - margin * 2);
+    int w = cardW_ > 0 ? cardW_ : dp(460);
+    w = std::min(w, maxW);
     w = std::max(w, std::min(r.w, dp(240)));
 
     // 高度：标题带 + 正文（按卡片宽度换行量出来）+ 底部按钮行
@@ -140,11 +226,14 @@ Rect Dialog::cardRect() const {
         const Size m = measureTextStandalone(message_, f, scaleFactor(), textW, TextWordWrap);
         bodyH = m.h;
     }
+    if (bodyMinH_ > 0) bodyH = std::max(bodyH, bodyMinH_);
     const int headerH = dp(46);
     const int footerH = buttons_.empty() ? dp(18) : dp(58);
     const int padY = dp(8);
     int h = headerH + bodyH + padY * 2 + footerH;
-    h = std::min(h, r.h - margin * 2);
+    int maxH = std::max(dp(120), r.h - margin * 2);
+    if (cardMaxH_ > 0) maxH = std::min(maxH, cardMaxH_);
+    h = std::min(h, maxH);
     h = std::max(h, dp(120));
 
     const int x = r.x + (r.w - w) / 2;
@@ -180,7 +269,8 @@ Rect Dialog::closeButtonRect() const {
 
 void Dialog::layoutChildren() {
     const Rect body = bodyRect();
-    if (content_) content_->setGeometry(body);
+    if (bodyScrollHost_) bodyScrollHost_->setGeometry(body);
+    else if (content_) content_->setGeometry(body);
 
     if (buttons_.empty()) return;
 
@@ -290,7 +380,7 @@ bool Dialog::keyPressEvent(KeyEvent& e) {
     }
     if (e.key() == Key_Return) {
         const int idx = defaultButton_;
-        if (idx >= 0 && idx < static_cast<int>(buttons_.size())) {
+        if (idx >= 0 && idx < static_cast<int>(buttons_.size()) && buttons_[static_cast<size_t>(idx)]->isEnabled()) {
             // 走按钮自己的点击路径：回调 + 关闭都在那里
             buttons_[static_cast<size_t>(idx)]->clicked.emit();
             e.accept();

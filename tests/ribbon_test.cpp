@@ -10,13 +10,18 @@
 #include "nakedui/theme.h"
 #include "nakedui/widgets/lineedit.h"
 #include "nakedui/widgets/menu.h"
+#include "nakedui/widgets/button.h"
 #include "nakedui/window.h"
 #include "nakedui/widgets/ribbon.h"
+#include "nakedui/widgets/ribbonform.h"
+#include "nakedui/widgets/dialog.h"
+#include "nakedui/widgets/treeview.h"
 #include "nakedui/json.h"
 #include "raster/display_list_canvas.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -635,6 +640,44 @@ void testQuickAccess() {
     expectInt("清空", bar.quickAccessCount(), 0);
 }
 
+// ---- 10b. 内建 QAT 与独立栏共用一份模型 ----
+void testQuickAccessSharedModel() {
+    std::printf("\n[10b] Quick Access 数据统一\n");
+    RibbonQuickAccessModel shared;
+    TestBar bar;
+    bar.addPage("开始");
+    sizeBar(bar, 900);
+    bar.setQuickAccessModel(&shared);
+    RibbonQuickAccessBar view;
+    view.setModel(&shared);
+
+    bar.addQuickAccess(21, IconId::Save, "保存");
+    expectInt("内建加的项进了共享模型", shared.count(), 1);
+    expectInt("独立栏看到同一项", view.count(), 1);
+
+    shared.add(22, IconId::Undo, "撤销");
+    expectInt("模型加的项进了内建", bar.quickAccessCount(), 2);
+    expectInt("几何不变：第 1 格紧接第 0 格", bar.quickAccessRect(1).x, bar.quickAccessRect(0).right());
+
+    view.setChecked(21, true);
+    check(bar.isQuickAccessChecked(21), "独立栏改勾选，内建跟着变", "true");
+
+    // 注册表同步也走这份模型：名字/图标按 id 拉回来，两个视图一起变
+    bar.commands().add(22, "撤销操作", IconId::Redo);
+    bar.refreshCommands();
+    const RibbonQuickAccessModel::Item* it22 = shared.find(22);
+    check(it22 != nullptr && it22->tooltip == "撤销操作", "名字跟着注册表走",
+          it22 ? it22->tooltip : "-");
+    check(it22 != nullptr && it22->icon == IconId::Redo, "图标跟着注册表走", it22 ? "ok" : "-");
+
+    shared.move(1, 0);
+    check(bar.quickAccessLabel(0) == "撤销操作", "换序后内建第 0 项变了", bar.quickAccessLabel(0));
+
+    bar.setQuickAccessModel(nullptr);
+    expectInt("回到内置模型（空的）", bar.quickAccessCount(), 0);
+    expectInt("共享模型不受影响", shared.count(), 2);
+}
+
 // ---- 11. 画廊 ----
 void testGallery() {
     std::printf("\n[11] 画廊（首屏一行 + 右侧导轨）\n");
@@ -691,6 +734,67 @@ void testGallery() {
 
     p->setGalleryColumns(gi, 3);
     p->setGalleryEntryChecked(gi, 101, true);
+}
+
+// ---- 11b. 画廊条目绑命令注册表（C11）----
+void testGalleryRegistrySync() {
+    std::printf("\n[11b] 画廊与命令注册表同步\n");
+    TestBar bar;
+    RibbonPage* p = bar.addPage("开始");
+    sizeBar(bar, 900);
+    p->setGeometry(bar.pageRect());
+
+    bar.commands().add(301, "圆角", IconId::Layers);
+    bar.commands().add(302, "阴影", IconId::Layers);
+    bar.commands().setChecked(301, true);
+
+    const int g = p->addGroup("样式");
+    std::vector<RibbonGalleryEntry> es;
+    RibbonGalleryEntry a;
+    a.id = 1;
+    a.text = "条目自己的名字";
+    a.commandId = 301;
+    es.push_back(a);
+    RibbonGalleryEntry b;
+    b.id = 2;
+    b.text = "阴影";
+    b.commandId = 302;
+    es.push_back(b);
+    RibbonGalleryEntry plain;
+    plain.id = 3;
+    plain.text = "不绑定";
+    es.push_back(plain);
+    const int gi = p->addGallery(g, es, 3);
+
+    check(p->galleryEntryChecked(gi, 1), "勾选跟注册表走", "true");
+    check(!p->galleryEntryChecked(gi, 2), "没勾的就是没勾", "false");
+
+    // 表改了，画廊不需要宿主手动同步
+    bar.commands().setChecked(302, true);
+    check(p->galleryEntryChecked(gi, 2), "注册表改了画廊跟着变", "true");
+    bar.commands().setEnabled(301, false);
+    check(!p->galleryEntryEnabled(gi, 1), "表里禁用 → 画廊禁用", "false");
+    bar.commands().setEnabled(301, true);
+
+    // 点条目 = 翻转注册表，再点回来
+    const Rect c0 = p->galleryChipRect(gi, 0);
+    click(p, Point(c0.x + 5, c0.y + 5));
+    check(!p->galleryEntryChecked(gi, 1), "点条目翻转的是注册表", "false");
+    check(!bar.commands().find(301)->checked, "注册表里也真的变了", "false");
+    click(p, Point(c0.x + 5, c0.y + 5));
+    check(p->galleryEntryChecked(gi, 1), "再点回来", "true");
+
+    // 事后再绑：不绑的那条自己管，绑上以后听注册表的
+    p->setGalleryCommandId(gi, 3, 302);
+    check(p->galleryCommandId(gi, 3) == 302, "绑上了", std::to_string(p->galleryCommandId(gi, 3)));
+    check(p->galleryEntryChecked(gi, 3), "绑上后勾选跟表走（302 已勾）", "true");
+    p->setGalleryCommandId(gi, 3, 0);
+    check(!p->galleryEntryChecked(gi, 3), "解绑后回条目自己的值", "false");
+
+    // 同一条命令出现在按钮项上：注册表改名，按钮项也刷（RibbonBar 订阅了 changed）
+    p->addCommand(g, 302, RibbonPage::ItemSize::Small);
+    bar.commands().setText(302, "投影");
+    check(p->itemText(302) == "投影", "按钮项跟着改名", p->itemText(302));
 }
 
 // ---- 12. 命令注册表 / KeyTip / 下拉 / 导出导入 ----
@@ -2053,6 +2157,259 @@ void testItemDetails() {
     check(!p->isItemHidden(p->itemIdByIndex(iB1)), "单项复位", "false");
     check(!bar.resetItem(424242), "resetItem 未知 id 返回 false", "false");
 }
+class FixedContent : public Widget {
+public:
+    FixedContent(int w, int h) : w_(w), h_(h) {}
+    Size sizeHint() const override { return Size(w_, h_); }
+
+private:
+    int w_;
+    int h_;
+};
+
+void testDialogFramework() {
+    std::printf("\n[28] 框架对话框：尺寸口子与正文滚动\n");
+    Dialog d(nullptr, "标题");
+    d.setGeometry(Rect(0, 0, 1000, 700));
+    const Size base = d.cardSize();
+    check(base.w == 460, "默认宽仍是 460", std::to_string(base.w));
+
+    d.setCardWidth(760);
+    check(d.cardSize().w == 760, "setCardWidth 生效", std::to_string(d.cardSize().w));
+    d.setCardWidth(50);   // 小于下限：夹到 240
+    check(d.cardSize().w >= 240, "宽度有 240 下限", std::to_string(d.cardSize().w));
+    d.setCardWidth(0);    // 回自动
+    check(d.cardSize().w == 460, "0 回到自动", std::to_string(d.cardSize().w));
+
+    d.setBodyMinHeight(240);
+    check(d.cardSize().h >= 240 + 46 + 18, "正文最小高度顶起卡片", std::to_string(d.cardSize().h));
+    d.setBodyMinHeight(0);
+
+    // 高内容 + 卡片限高：卡片被夹住，正文进滚动
+    auto* tall = new FixedContent(600, 900);
+    d.setContent(tall);
+    d.setBodyScrollable(true);
+    d.setCardMaxHeight(320);
+    check(d.bodyScrollable(), "正文可滚动记下", "true");
+    const Size capped = d.cardSize();
+    check(capped.h <= 320 && capped.h >= 120, "卡片最高被夹住", std::to_string(capped.h));
+    check(d.content() == tall, "内容指针不变", "same");
+    check(tall->parent() != nullptr && tall->parent() != static_cast<Widget*>(&d),
+          "内容挂进滚动宿主", "scroll");
+    d.setBodyScrollable(false);
+    check(tall->parent() == static_cast<Widget*>(&d), "关滚动后搬回卡片", "dialog");
+
+    // 按钮可用性：置灰后回车不触发
+    d.addButton("取消", ButtonVariant::Secondary, {});
+    d.addButton("应用", ButtonVariant::Primary, {});
+    check(d.buttonCount() == 2, "两个按钮", "2");
+    check(d.buttonAt(0) != nullptr && d.buttonEnabled(1), "按钮可取、默认可用", "ok");
+    d.setButtonEnabled(1, false);
+    check(!d.buttonEnabled(1), "置灰生效", "false");
+    bool fired = false;
+    d.finished.connect([&](int) { fired = true; });
+    KeyEvent k(Key_Return, NoModifier, std::string());
+    d.keyPressEvent(k);
+    check(!fired, "默认按钮置灰时回车不关闭", "not fired");
+    d.setButtonEnabled(1, true);
+    check(d.buttonEnabled(1), "恢复可用", "true");
+}
+
+void testRibbonForm() {
+    std::printf("\n[32] RibbonForm 整壳：标题栏/页签行两种摆放 + 共用 QAT\n");
+    Window win;
+    RibbonForm form(&win);
+    form.setGeometry(Rect(0, 0, 1280, 800));
+
+    RibbonBar* bar = form.ribbonBar();
+    bar->addPage("开始");
+    bar->commands().add(11, "保存", IconId::Layers, "", "", "");
+    bar->commands().add(12, "撤销", IconId::Layers, "", "", "");
+    form.setQuickAccessCommands({11, 12});
+    check(form.quickAccessModel().count() == 2, "快速访问命令下发到共享模型",
+          std::to_string(form.quickAccessModel().count()));
+    check(bar->quickAccessModel() == &form.quickAccessModel(), "功能区与独立栏共用一份模型", "same");
+    check(!bar->quickAccessVisible(), "内建那排让位", "hidden");
+
+    const int titleH = form.titleBar()->height();
+    const int ribbonH = bar->height();
+    check(titleH > 0 && ribbonH > 0, "标题栏/功能区都拿到高度",
+          std::to_string(titleH) + "x" + std::to_string(ribbonH));
+    check(bar->y() == titleH, "功能区紧接标题栏", std::to_string(bar->y()));
+
+    auto* ws = new Button("正文");
+    form.setWorkspaceWidget(ws);
+    check(ws->parent() == static_cast<Widget*>(&form), "正文挂进壳", "ok");
+    check(ws->y() == titleH + ribbonH, "正文在功能区下面", std::to_string(ws->y()));
+    check(ws->height() == 800 - titleH - ribbonH, "正文吃掉剩余高度", std::to_string(ws->height()));
+
+    form.setRibbonCollapsed(true);
+    check(bar->height() < ribbonH, "折叠后功能区变矮", std::to_string(bar->height()));
+    check(ws->y() == titleH + bar->height(), "正文跟着上移", std::to_string(ws->y()));
+    form.setRibbonCollapsed(false);
+
+    // 摆放切换：只搬不删，数据不动
+    form.setChromePlacement(RibbonForm::ChromePlacement::TabRow);
+    check(form.quickAccessBar()->parent() == static_cast<Widget*>(bar), "页签行摆放：QAT 挂回功能区", "ok");
+    check(form.quickAccessBar()->isVisible(), "页签行里可见", "true");
+    check(form.quickAccessModel().count() == 2, "换摆放不动数据",
+          std::to_string(form.quickAccessModel().count()));
+    form.setChromePlacement(RibbonForm::ChromePlacement::TitleBar);
+    check(form.quickAccessBar()->parent() == static_cast<Widget*>(form.titleBar()),
+          "标题栏摆放：QAT 挂标题栏", "ok");
+    check(form.quickAccessBar()->isVisible(), "标题栏里可见", "true");
+
+    form.setCommandSearchVisible(false);
+    form.setCommandSearchVisible(true);
+
+    auto* user = new Button("用户名");
+    form.addTitleBarWidget(user);
+    check(user->parent() == static_cast<Widget*>(form.titleBar()), "宿主部件进标题栏", "ok");
+
+    // 注册表一次性下发：对外拿到的是壳里那份活表
+    RibbonCommandRegistry ext;
+    ext.add(21, "打印", IconId::Layers, "", "", "");
+    form.setCommandRegistry(&ext);
+    check(form.commandRegistry() == &bar->commands(), "对外返回壳里的活表", "ok");
+    check(form.commandRegistry()->contains(21), "命令已镜像进来", "true");
+    form.commandRegistry()->setText(21, "打印预览");
+    const RibbonCommand* mirrored = bar->commands().find(21);
+    check(mirrored && mirrored->text == "打印预览", "改表即时生效", mirrored ? mirrored->text : "null");
+
+    // 正文换人：老的不删，只摘
+    auto* ws2 = new Button("新正文");
+    form.setWorkspaceWidget(ws2);
+    check(ws->parent() == nullptr, "旧正文被摘下来（未删除）", "detached");
+    check(ws2->parent() == static_cast<Widget*>(&form), "新正文挂上", "ok");
+    delete ws;
+}
+
+void testCustomizeDialogWide() {
+    std::printf("\n[29] 自定义功能区：命令树勾选 / 结构树两列 / 草稿隔离\n");
+    Window win;
+    auto* bar = new RibbonBar(&win);
+    bar->setGeometry(Rect(0, 0, 1200, 160));
+    bar->setVisible(true);
+    bar->addPage("开始");
+    RibbonPage* ins = bar->addPage("插入");
+    const int g = ins->addGroup("图表");
+    ins->addLargeButton(g, 201, "柱状图", IconId::Plus);
+    bar->markDefaultLayout();
+    check(!ins->isItemHidden(201), "初始项可见", "false");
+
+    bar->openCustomizeDialog(bar->pageId(0));
+    check(win.overlays().size() == 1, "对话框挂到窗口", std::to_string(win.overlays().size()));
+    auto* dlg = static_cast<Dialog*>(win.topOverlay());
+    check(dlg != nullptr && dlg->buttonCount() == 2, "两个按钮：取消/确定",
+          dlg ? std::to_string(dlg->buttonCount()) : "-");
+    if (!dlg) return;
+    check(dlg->cardSize().w >= 700, "宽版卡片排开", std::to_string(dlg->cardSize().w));
+
+    Widget* view = dlg->content();
+    check(view != nullptr && view->width() > 600, "正文吃到两栏宽度", std::to_string(view ? view->width() : 0));
+    if (!view) return;
+
+    // 正文里应该有两棵树（左命令目录、右布局结构）+ 搜索框 + 一排操作按钮
+    TreeView* catalog = nullptr;
+    TreeView* layoutTree = nullptr;
+    int lineEdits = 0;
+    Button* applyBtn = nullptr;
+    Button* resetBtn = nullptr;
+    for (Widget* ch : view->children()) {
+        if (auto* t = dynamic_cast<TreeView*>(ch)) {
+            if (t->columnCount() >= 2) layoutTree = t;
+            else catalog = t;
+        } else if (dynamic_cast<LineEdit*>(ch)) {
+            ++lineEdits;
+        } else if (auto* b = dynamic_cast<Button*>(ch)) {
+            if (b->text() == "应用") applyBtn = b;
+            if (b->text() == "恢复全部默认") resetBtn = b;
+        }
+    }
+    check(catalog != nullptr, "左列是命令目录树", catalog ? "ok" : "-");
+    check(layoutTree != nullptr, "右列是布局结构树", layoutTree ? "ok" : "-");
+    check(lineEdits >= 1, "顶部有搜索框", std::to_string(lineEdits));
+    check(applyBtn != nullptr && !applyBtn->isEnabled(), "没改动时「应用」置灰",
+          applyBtn ? (applyBtn->isEnabled() ? "true" : "false") : "-");
+    check(resetBtn != nullptr && resetBtn->isEnabled(), "「恢复全部默认」可用", resetBtn ? "ok" : "-");
+    if (!catalog || !layoutTree) return;
+
+    check(layoutTree->nodeCount() >= 4, "页/组/项都进了结构树", std::to_string(layoutTree->nodeCount()));
+    check(layoutTree->currentId() != 0, "默认选中第一页", std::to_string(layoutTree->currentId()));
+    check(catalog->nodeCount() >= 2, "命令树有分类和命令", std::to_string(catalog->nodeCount()));
+
+    // 第二列是尺寸：找到 201 那一项，默认「自动」
+    auto findNode = [](TreeView* t, const std::string& data) {
+        std::function<int(int)> walk = [&](int parent) -> int {
+            for (int i = 0; i < t->childCount(parent); ++i) {
+                const int id = t->childIdAt(parent, i);
+                if (t->data(id) == data) return id;
+                const int hit = walk(id);
+                if (hit != 0) return hit;
+            }
+            return 0;
+        };
+        return walk(0);
+    };
+    const int itemNode = findNode(layoutTree, "I|" + bar->pageId(1) + "|0|0");
+    check(itemNode != 0 && layoutTree->text(itemNode, 1) == "大", "项的第二列是尺寸（大按钮）",
+          itemNode ? layoutTree->text(itemNode, 1) : "-");
+
+    // 左树勾掉 201：草稿变脏，「应用」亮起
+    const int cmdNode = findNode(catalog, "C|201");
+    check(cmdNode != 0 && catalog->isChecked(cmdNode), "命令默认是勾上的", cmdNode ? "ok" : "-");
+    if (cmdNode) catalog->setCheckState(cmdNode, TreeView::CheckState::Unchecked);
+    check(applyBtn->isEnabled(), "改了草稿「应用」亮起", applyBtn->isEnabled() ? "true" : "false");
+    check(!ins->isItemHidden(201), "草稿还没落到功能区", "可见");
+
+    win.frameKeyPress(Key_Return, 0);   // 确定 = 应用 + 关框
+    check(win.overlays().empty(), "回车应用并关掉对话框", std::to_string(win.overlays().size()));
+    check(ins->isItemHidden(201), "隐藏落到功能区块", "true");
+
+    // 重新打开：勾选状态跟着功能区走；再勾回来 → 项回来
+    bar->openCustomizeDialog();
+    auto* dlg2 = static_cast<Dialog*>(win.topOverlay());
+    if (!dlg2 || !dlg2->content()) {
+        check(false, "第二次打开对话框", "-");
+        return;
+    }
+    Widget* view2 = dlg2->content();
+    TreeView* cat2 = nullptr;
+    for (Widget* ch : view2->children()) {
+        if (auto* t = dynamic_cast<TreeView*>(ch)) {
+            if (t->columnCount() < 2) cat2 = t;
+        }
+    }
+    check(cat2 != nullptr, "第二次数到命令树", cat2 ? "ok" : "-");
+    if (cat2) {
+        const int node2 = findNode(cat2, "C|201");
+        check(node2 != 0 && !cat2->isChecked(node2), "重开后 201 是未勾选", node2 ? "ok" : "-");
+        if (node2) cat2->setCheckState(node2, TreeView::CheckState::Checked);
+        win.frameKeyPress(Key_Return, 0);
+        check(!ins->isItemHidden(201), "勾回来项就回来", "false");
+    }
+
+    // Esc 取消：改了草稿但布局不动
+    bar->openCustomizeDialog();
+    auto* dlg3 = static_cast<Dialog*>(win.topOverlay());
+    if (!dlg3 || !dlg3->content()) {
+        check(false, "第三次打开对话框", "-");
+        return;
+    }
+    Widget* view3 = dlg3->content();
+    for (Widget* ch : view3->children()) {
+        if (auto* t = dynamic_cast<TreeView*>(ch)) {
+            if (t->columnCount() < 2) {
+                const int node3 = findNode(t, "C|201");
+                if (node3) t->setCheckState(node3, TreeView::CheckState::Unchecked);
+            }
+        }
+    }
+    win.frameKeyPress(Key_Escape, 0);
+    check(win.overlays().empty(), "Esc 关掉", std::to_string(win.overlays().size()));
+    check(!ins->isItemHidden(201), "取消不改布局", "false");
+}
+
 int main() {
     setFontEngine(&g_stubFont);
     std::printf("NakedUI Ribbon test\n");
@@ -2066,7 +2423,9 @@ int main() {
     testScrollMode();
     testGroupCollapse();
     testQuickAccess();
+    testQuickAccessSharedModel();
     testGallery();
+    testGalleryRegistrySync();
     testRegistryAndKeyTip();
     testEmbeddedWidget();
     testMenuScroll();
@@ -2086,6 +2445,9 @@ int main() {
     testCustomizeMode();
     testGroupItemLayout();
     testItemDetails();
+    testDialogFramework();
+    testCustomizeDialogWide();
+    testRibbonForm();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

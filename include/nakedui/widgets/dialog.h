@@ -30,6 +30,7 @@ namespace nui {
 
 class Button;
 class Window;
+class ScrollArea;
 
 class Dialog : public Widget {
 public:
@@ -46,10 +47,30 @@ public:
     void setContent(Widget* content);
     Widget* content() const { return content_; }
 
+    // ---- 卡片尺寸（框架层给"宽版对话框"用的口子）----
+    //
+    // 默认口径不变：宽度取 min(可用宽, 460dp)，高度按正文量出来。下面这些只在显式调用后生效，
+    // 所以消息框/确认框的观感和以前逐像素一致。
+    void setCardWidth(int px);        // 0 = 自动（460dp 上限）；非 0 会夹到 [240, 可用宽]
+    int cardWidth() const { return cardW_; }
+    void setCardMaxHeight(int px);    // 0 = 不额外限制（仍受窗口 32dp 边距约束）
+    int cardMaxHeight() const { return cardMaxH_; }
+    void setBodyMinHeight(int px);    // 正文最小高度，短内容时别让卡片忽高忽低
+    int bodyMinHeight() const { return bodyMinH_; }
+    Size cardSize() const;            // 量一下当前卡片实际尺寸（宿主排浮层/截图用）
+
+    // 正文走滚动视口：内容控件会被装进 ScrollArea，超过卡片高度就出滚动条。
+    // 只在有 content 时有意义；可在 setContent 之前或之后调用（切换会就地搬家，不重建内容）。
+    void setBodyScrollable(bool on);
+    bool bodyScrollable() const { return bodyScroll_; }
+
     // 底部按钮：从右往左排（第一个加的在最左）。variant 用 ButtonVariant。
     // onClick 可为空；非空时先回调，再以该按钮序号当结果码关闭。
     void addButton(const std::string& text, ButtonVariant variant, std::function<void()> onClick = {});
     int buttonCount() const { return static_cast<int>(buttons_.size()); }
+    Button* buttonAt(int index) const;          // 越界返回 nullptr
+    void setButtonEnabled(int index, bool on);  // 「应用」无改动时置灰用
+    bool buttonEnabled(int index) const;
 
     // 结果码：关闭时传给 finished。点按钮 = 按钮序号，Esc / 右上角关闭 = -1。
     int result() const { return result_; }
@@ -80,6 +101,8 @@ public:
 
 private:
     void layoutChildren();
+    void disposeContent();      // 只处理旧正文（含滚动宿主），不碰新内容
+    void hostContent();         // 按 bodyScroll_ 决定正文直接挂卡片还是挂 ScrollArea
     Rect cardRect() const;
     Rect headerRect() const;
     Rect bodyRect() const;
@@ -89,7 +112,12 @@ private:
     Window* owner_ = nullptr;
     std::string title_;
     std::string message_;
-    Widget* content_ = nullptr;   // 自定义正文（owned）
+    Widget* content_ = nullptr;   // 自定义正文（owned；走滚动时由 ScrollArea 持有）
+    ScrollArea* bodyScrollHost_ = nullptr;   // 正文滚动宿主（bodyScroll_ 为 true 且正文是控件时才有）
+    int cardW_ = 0;               // 0 = 自动
+    int cardMaxH_ = 0;            // 0 = 不额外限制
+    int bodyMinH_ = 0;            // 0 = 按内容
+    bool bodyScroll_ = false;
     std::vector<Button*> buttons_;
     std::vector<std::function<void()>> actions_;
     int result_ = -1;
