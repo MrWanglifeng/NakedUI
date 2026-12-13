@@ -67,6 +67,9 @@ uint64_t hashCmd(const DrawCmd& c) {
     if (c.type == CmdType::Text) {
         h.mixStr(c.text);
         h.mixStr(c.family);
+        // 斜排角度：同一段文字、同一个矩形只改角度时，少了这一项就会命中上帧哈希、
+        // 复用旧角度的像素（旋转动画会卡在第一帧）。
+        h.mixF32(c.angle);
     } else if (c.type == CmdType::Layer) {
         h.mixI32(c.layerId);
     } else {
@@ -647,11 +650,13 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
     // 竖排的 PlacedGlyph.y 已经含垂直原点，基线就是块顶；横排才是 top+ascent
     int baseline = vertical ? top : top + font.ascent();
 
-    // ---- 任意角度：整块绕矩形中心转，逐字形取轮廓 → 旋转 → 当填充路径画 ----
+    // ---- 任意角度：整块绕"文本基线左端"刚性旋转，逐字形取轮廓 → 旋转 → 当填充路径画 ----
     // 为什么不走图集：图集是"整像素覆盖图"，旋转位图必然出现锯齿 + 半透明重采样。
     // 这里按原始轮廓重新光栅化，任意角度都是全精度（代价是不走缓存，斜排文字逐帧算）。
-    // 非 0 一律走轮廓填充：90° 也走这里（比图集转置慢，但任意角度精度一致）。
-    // 老的 TextRotate90 标志仍然保留，走图集转置的快速路径。
+    // 为什么不用矩形中心当轴：文字常常只占矩形左侧一小段（左对齐 + 宽容器），
+    // 绕矩形中心转会把整行甩到矩形外面（30° 时直接飞出画面），跟"绕基线原点转"的直觉完全不符。
+    // 所以轴取对齐之后首行的起点 + 基线，等价于 painter.translate(原点) + rotate(deg)。
+    // 90° 也走这里（比图集转置慢，但任意角度精度一致）；老的 TextRotate90 标志仍走图集转置快路径。
     const bool anyAngle = std::fabs(cmd.angle) > 0.01f;
     if (anyAngle && !vertical) {
         FontEngine* fe = fontEngine();
@@ -660,19 +665,22 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
         const float rad = cmd.angle * 3.14159265358979323846f / 180.f;
         const float cs = std::cos(rad);
         const float sn = std::sin(rad);
-        const float cx = static_cast<float>(cmd.rect.x) + cmd.rect.w * 0.5f;
-        const float cy = static_cast<float>(cmd.rect.y) + cmd.rect.h * 0.5f;
+        // 对齐后的行起点（居中/右对齐/rtl/分散对齐都要参与，否则轴点会偏）
+        auto lineStartX = [&](const TextLine& line) -> int {
+            if ((cmd.textFlags & AlignHCenter) != 0) return cmd.rect.x + (cmd.rect.w - line.width) / 2;
+            if ((cmd.textFlags & AlignRight) != 0) return cmd.rect.right() - line.width;
+            if (layout.rtl) return cmd.rect.right() - line.width;
+            return cmd.rect.x;
+        };
+        const float pivotX = layout.lines.empty() ? static_cast<float>(cmd.rect.x)
+                                                  : static_cast<float>(lineStartX(layout.lines.front()));
+        const float pivotY = static_cast<float>(baseline);
         // 旋转后字形会跑出原矩形：必须把图元包围盒扩到旋转后的范围，
-        // 否则 tile 级裁剪会把这整条指令当成"不在可视区"直接跳过（30°/45° 会整段消失）。
+        // 否则 tile 级裁剪会把这整条指令当成"不在可视区"直接跳过。
         float gMinX = 1e9f, gMinY = 1e9f, gMaxX = -1e9f, gMaxY = -1e9f;
         for (std::size_t li = 0; li < layout.lines.size(); ++li) {
             const TextLine& line = layout.lines[li];
-            int x = cmd.rect.x;
-            if ((cmd.textFlags & AlignHCenter) != 0) {
-                x = cmd.rect.x + (cmd.rect.w - line.width) / 2;
-            } else if ((cmd.textFlags & AlignRight) != 0) {
-                x = cmd.rect.right() - line.width;
-            }
+            const int x = lineStartX(line);
             const int lineTop = top + static_cast<int>(li) * font.lineHeight();
             for (const PlacedGlyph& g : line.glyphs) {
                 GlyphOutline go;
@@ -685,10 +693,10 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
                 float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
                 for (std::vector<PointF>& c : cl.contours) {
                     for (PointF& pt : c) {
-                        const float dx = penX + pt.x - cx;
-                        const float dy = penY + pt.y - cy;
-                        pt.x = cx + dx * cs - dy * sn;
-                        pt.y = cy + dx * sn + dy * cs;
+                        const float dx = penX + pt.x - pivotX;
+                        const float dy = penY + pt.y - pivotY;
+                        pt.x = pivotX + dx * cs - dy * sn;
+                        pt.y = pivotY + dx * sn + dy * cs;
                         minX = std::min(minX, pt.x);
                         minY = std::min(minY, pt.y);
                         maxX = std::max(maxX, pt.x);

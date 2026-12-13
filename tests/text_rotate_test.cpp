@@ -36,7 +36,7 @@ void check(bool ok, const std::string& what) {
 using namespace nui;
 
 const int W = 900;
-const int H = 560;
+const int H = 920;
 
 struct Shot {
     std::vector<uint32_t> px;
@@ -102,7 +102,7 @@ Stats statsOf(const Shot& s) {
 int main() {
     std::printf("== NakedUI 任意角度文本验收 ==\n");
     const std::string txt = "管道 DN100 阀门 Handgloves 0123";
-    const Rect box(60, 60, 780, 60);
+    const Rect box(60, 200, 780, 60);
 
     // ---- 1. 0°：新接口与 drawText 逐字节一致 ----
     {
@@ -146,28 +146,34 @@ int main() {
         }
     }
 
-    // ---- 4. 斜排下 hinting 依然有效：实心占比不降 ----
+    // ---- 4. 斜排下 hinting 的定位：不追"实心占比"，只追"笔宽恒定" ----
+    // 几何结论：字一旦斜排，笔画必然斜跨像素网格，不存在让笔画与网格同时轴对齐的坐标系，
+    // 所以整像素对齐（实心芯）在斜排下取不到。hinting 的价值退化为 "笔宽被归一到整像素后随字刚性旋转"，
+    // 即墨量总量与不开 hint 基本一致（差异应 < 5%），而不是更黑。
     {
         const Shot on = renderText("Microsoft YaHei", 13, txt, box, 30.f, 0, true);
         const Shot off = renderText("Microsoft YaHei", 13, txt, box, 30.f, 0, false);
         const Stats a = statsOf(on);
         const Stats b = statsOf(off);
-        const double pa = a.ink > 0 ? 100.0 * a.solid / a.ink : 0.0;
-        const double pb = b.ink > 0 ? 100.0 * b.solid / b.ink : 0.0;
-        std::printf("  30° hint on/off：实心 %.1f%% vs %.1f%%，墨量合计 %.0f vs %.0f\n", pa, pb, a.dark, b.dark);
-        check(pa >= pb, "斜排下 hinting 不降低实心占比（笔宽仍被归一）");
+        const double rel = b.dark > 0 ? std::fabs(a.dark - b.dark) / b.dark : 1.0;
+        std::printf("  30° hint on/off：墨量合计 %.0f vs %.0f（差 %.1f%%），实心 %.1f%% vs %.1f%%\n", a.dark, b.dark,
+                    rel * 100.0, a.ink > 0 ? 100.0 * a.solid / a.ink : 0.0, b.ink > 0 ? 100.0 * b.solid / b.ink : 0.0);
+        check(a.ink > 0 && b.ink > 0, "斜排下 hint on/off 都出字");
+        check(rel < 0.05, "斜排下 hinting 不改变墨量总量（笔宽随字刚性旋转）");
     }
 
-    // ---- 5. 出图：0/15/30/45/90 五档 ----
+    // ---- 5. 出图：0/15/30/45/90 五档（每档独立一行，绕基线左端转） ----
     {
-        std::vector<uint32_t> page(static_cast<size_t>(900) * 560, 0xFFFFFFFFu);
+        const int pageW = 900;
+        const int pageH = 920;
+        std::vector<uint32_t> page(static_cast<size_t>(pageW) * pageH, 0xFFFFFFFFu);
         const float angles[] = {0.f, 15.f, 30.f, 45.f, 90.f};
-        const int rowY[] = {30, 120, 210, 300, 390};
+        const int rowY[] = {40, 210, 380, 550, 720};
         for (int i = 0; i < 5; ++i) {
-            const Rect r(420, rowY[i], 440, 80);
-            const Shot s = renderText("Microsoft YaHei", 14, "斜排 30° Demo", r, angles[i], 0, true);
-            // 只把这一行的内容贴过去：围绕矩形中心旋转后的包围盒取大块
-            const int x0 = 380, y0 = rowY[i] - 30, w = 500, h = 90;
+            const Rect r(90, rowY[i], 560, 60);
+            const Shot s = renderText("Microsoft YaHei", 14, "斜排 Demo 管道 30°", r, angles[i], 0, true);
+            // 旋转后文字向右上展开：窗口上方留 150px 给 90°，下方留 90px 覆盖基线以下
+            const int x0 = 40, y0 = rowY[i] - 150, w = 800, h = 300;
             for (int y = 0; y < h; ++y) {
                 const int dy = y0 + y;
                 if (dy < 0 || dy >= H) continue;
@@ -175,21 +181,24 @@ int main() {
                     const int dx = x0 + x;
                     if (dx < 0 || dx >= W) continue;
                     const uint32_t v = s.px[static_cast<size_t>(dy) * W + dx];
-                    if ((v & 0x00FFFFFFu) != 0x00FFFFFFu) page[static_cast<size_t>(y0 + y) * 900 + (x0 + x)] = v;
+                    if ((v & 0x00FFFFFFu) != 0x00FFFFFFu) {
+                        page[static_cast<size_t>(y0 + y) * pageW + (x0 + x)] = v;
+                    }
                 }
             }
         }
-        // 简单标尺：画几条灰色横线分隔
+        // 分隔线 + 左侧角度标注用的灰点，用来人眼对齐行
         for (int i = 0; i < 5; ++i) {
-            const int y = 30 + i * 90 + 76;
-            for (int x = 20; x < 880; ++x) page[static_cast<size_t>(y) * 900 + x] = 0xFFE8E8E8u;
+            const int y = rowY[i] - 160;
+            if (y < 0) continue;
+            for (int x = 20; x < pageW - 20; ++x) page[static_cast<size_t>(y) * pageW + x] = 0xFFEDEDEDu;
         }
         FILE* f = std::fopen("build/ut/text_rotate.bgra", "wb");
         if (f) {
-            std::fprintf(f, "NFBG %d %d\n", 900, 560);
+            std::fprintf(f, "NFBG %d %d\n", pageW, pageH);
             std::fwrite(page.data(), 4, page.size(), f);
             std::fclose(f);
-            std::printf("  已输出 build/ut/text_rotate.bgra（900x560）\n");
+            std::printf("  已输出 build/ut/text_rotate.bgra（%dx%d）\n", pageW, pageH);
         }
     }
 

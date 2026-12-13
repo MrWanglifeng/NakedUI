@@ -1624,7 +1624,7 @@ akedui_bench --verify = 0 px differ。
 ### 10.3 建议顺序
 
 1. **Dock 尾项收口** —— `P1-3` 浮窗关闭改回调、`P1-4` 恢复快照后记住原位、`P2-1` 页签 tooltip、`P2-2` `setTitle` 刷新标题带、删掉 `clearLayout` / `collectWidgets` 两个空声明、`R6` 页签溢出下拉、`R8` 的 Ctrl+Tab / Alt+数字。语义已经对上 PipeUI，剩的全是手感与键盘面。
-2. **文本层收尾** —— `text_decoration` 的两处折算与那处绘制越界、`drawTextRotated`（竖排现在只能逐字堆）、把竖排/双向真正接进 `Label` / `LineEdit`。
+2. **文本层收尾** —— `text_decoration` 的两处折算与那处绘制越界、把竖排/双向真正接进 `Label` / `LineEdit`（`drawTextRotated` 已于 2026-12-13 落地：轴点在基线左端、图元包围盒扩到旋转后范围，见 `FONT_ENGINE.md` §55）。
 3. **Ribbon A 档**（A1 键盘光标 + A2 搜索匹配面 + A3 变更信号 + A4 页 id/页操作 + A5 外观开关）——做完 Ribbon 才算“可用且可集成”。
 4. **Ribbon B1 + B5**（布局覆盖、导入不销毁页对象、稳定 key）——正确性问题，越晚改代价越大；B2/B3 拖拽与自定义对话框后置。
 5. **基础部件补齐**：`TreeView` → `PlainTextEdit` → `GroupBox` / `Expander` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`。

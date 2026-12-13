@@ -32,7 +32,7 @@
 ### 字体与文本（`third_party/nfont`，自研）
 
 - SFNT 解析：`glyf` / `CFF` / `CFF2` / `COLR v0–v1` / `sbix` / `CBDT` / `GSUB` / `GPOS` / `GDEF` / `fvar` / 子集化
-- 排版：script / language / feature 上抛、双向文本（bidi）、断行、竖排、变体轴实例
+- 排版：script / language / feature 上抛、双向文本（bidi）、断行、竖排、任意角度斜排（`drawTextRotated`，按轮廓重光栅化）、变体轴实例
 - 小字 hinting、合成加粗、字形图集缓存；位图字形交给内核的 PNG 解码器
 - 只依赖标准库，不含任何 UI 或平台代码，可以单独编译和测试
 
@@ -159,7 +159,7 @@ src/platform/win32/  Win32 平台层：窗口、上屏、字体轮廓、输入�
 src/backend/         字体目录扫描等后端
 third_party/nfont/   自研 TTF 字体子模块（只依赖标准库）
 examples/            gallery（控件画廊）、dock_demo（停靠系统）
-tests/               28 套单测
+tests/               29 套单测
 bench/               内核基准
 docs/                交接、架构、字体引擎、Dock 与 Ribbon 记录
 ```
