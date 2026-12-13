@@ -542,9 +542,46 @@ struct MenuStyle {
     }
 };
 
+// 分组框的两种外观。共用一套 token，只换底板/标题区的取色与排布：
+//   Frame —— 只有一圈描边，标题在框内左上，底板透明（能叠在任意背景上）
+//   Card  —— 卡片：底板 + 顶部标题带 + 左侧强调条 + 外框（原 CardGroupBox 的样子）
+enum class GroupBoxLook { Frame, Card };
+
+// 分组框：标题条 + 内容区。标题带高度不在这里 —— 它取决于字体行高，
+// 由控件按实测行高算出来（样式只给上下留白）。
+struct GroupBoxStyle {
+    Color background = Color(0, 0, 0, 0);      // 卡片底；Frame 下透明
+    Color bandBackground = Color(0, 0, 0, 0);  // 顶部标题带；仅 Card 用
+    Color border;
+    Color title;
+    Color accent;         // 左侧强调条；仅 Card 用
+    int radius = 8;
+    int borderWidth = 1;
+    int contentPad = 10;  // 内容区四周留白（dp）
+    int titlePadX = 12;   // 标题左右留白（dp）
+    int bandPadY = 7;     // 标题带上下留白（dp）
+    int accentWidth = 3;  // 强调条宽度（dp）
+    int accentGap = 6;    // 强调条与标题文字之间（dp）
+    int titleGap = 6;     // Frame：标题与内容之间（dp）
+    int fontPt = 10;
+    bool titleBold = true;
+    // 接管整块底板（异形卡片、图片底）。设了它，内置底板整段跳过，标题照画。
+    VisualPaint shape;
+
+    bool operator==(const GroupBoxStyle& o) const {
+        return background == o.background && bandBackground == o.bandBackground && border == o.border &&
+               title == o.title && accent == o.accent && radius == o.radius && borderWidth == o.borderWidth &&
+               contentPad == o.contentPad && titlePadX == o.titlePadX && bandPadY == o.bandPadY &&
+               accentWidth == o.accentWidth && accentGap == o.accentGap && titleGap == o.titleGap &&
+               fontPt == o.fontPt && titleBold == o.titleBold && shape == o.shape;
+    }
+    bool operator!=(const GroupBoxStyle& o) const { return !(*this == o); }
+};
+
 ButtonStyle resolveButton(const Theme& t, ButtonVariant v);
 LabelStyle resolveLabel(const Theme& t, bool bold = false, bool muted = false);
 PanelStyle resolvePanel(const Theme& t);
+GroupBoxStyle resolveGroupBox(const Theme& t, GroupBoxLook look = GroupBoxLook::Frame);
 LineEditStyle resolveLineEdit(const Theme& t);
 SliderStyle resolveSlider(const Theme& t);
 TitleBarStyle resolveTitleBar(const Theme& t);

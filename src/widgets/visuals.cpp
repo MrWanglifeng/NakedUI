@@ -230,6 +230,68 @@ void paintPanelVisual(Canvas& c, const Rect& r, const Theme& t, const PanelStyle
     }
 }
 
+void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBoxStyle& s,
+                         const VisualState& st, const std::string& title, GroupBoxLook look,
+                         int bandHeight, const Rect& titleRect, bool accentVisible) {
+    if (r.isEmpty()) return;
+    const int radius = visualDp(c, s.radius);
+    const bool card = (look == GroupBoxLook::Card);
+
+    Color bg = s.background;
+    Color border = s.border;
+    Color titleColor = s.title;
+    Color accent = s.accent;
+    if (!st.enabled) {
+        // 禁用态不另造一套色：文字降到 textDisabled，强调条褪到和底板同调。
+        titleColor = t.textDisabled;
+        border = t.border;
+        accent = mixColor(t.accent, t.surface, 0.65f);
+    }
+
+    // ---- 1. 底板 ----
+    if (s.shape) {
+        s.shape.call(c, r, st);
+    } else {
+        if (bg.a > 0) c.fillRoundRect(r, radius, bg);
+        // 标题带只在 Card 有；圆角处必须跟卡片轮廓裁，否则带子会从圆角探出两个直角。
+        if (card && bandHeight > 0 && s.bandBackground.a > 0) {
+            c.save();
+            c.clipRoundRect(r, radius);
+            c.fillRect(Rect(r.x, r.y, r.w, bandHeight),
+                       st.enabled ? s.bandBackground : t.surfaceAlt);
+            c.restore();
+        }
+    }
+
+    const int lineW = visualStroke(c, 1);
+
+    if (card && bandHeight > 0) {
+        // ---- 2. 标题带下沿分隔线 ----
+        // 画在带内最后一像素上，和左右边框各让开一个线宽，避免拐角处叠成双层。
+        const Rect sep(r.x + lineW, r.y + bandHeight - lineW, r.w - lineW * 2, lineW);
+        if (!sep.isEmpty() && border.a > 0) c.fillRect(sep, border);
+
+        // ---- 3. 左侧强调条 ----
+        if (accentVisible && accent.a > 0) {
+            const int aw = std::max(1, visualDp(c, s.accentWidth));
+            const int inset = visualDp(c, 1);
+            const Rect bar(r.x + inset, r.y + inset, aw, std::max(0, bandHeight - inset * 2));
+            if (!bar.isEmpty()) c.fillRoundRect(bar, std::max(1, visualDp(c, 2)), accent);
+        }
+    }
+
+    // ---- 4. 外框（压在标题带上，保证卡片四边是同一根线）----
+    if (!s.shape && border.a > 0 && s.borderWidth > 0) {
+        c.strokeRoundRect(insetForStroke(r), radius, border, visualStroke(c, s.borderWidth));
+    }
+
+    // ---- 5. 标题 ----
+    if (!title.empty() && titleRect.w > 0 && titleRect.h > 0) {
+        setFontOf(c, t, s.fontPt, s.titleBold);
+        c.drawText(titleRect, title, titleColor, AlignLeft | AlignVCenter | TextEllipsis);
+    }
+}
+
 void paintCheckVisual(Canvas& c, const Rect& box, const Theme& t, const CheckStyle& s,
                       const VisualState& st, float check01, bool indeterminate, CheckShape shape,
                       const std::string& label, const Rect& labelRect, int fontPtOverride) {

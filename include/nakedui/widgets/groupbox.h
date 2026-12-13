@@ -1,0 +1,91 @@
+// NakedUI - 分组框（带标题的内容容器）
+//
+// 一个控件、两种外观（GroupBoxLook）：
+//   Frame —— 经典分组框：只有描边，标题在框内左上，底板透明；
+//   Card  —— 卡片分组框：底板 + 顶部标题带 + 左侧强调条 + 外框。
+// Card 就是 PipeUI 里 CardGroupBox 的对应物，`CardGroupBox` 子类把外观固定成它，
+// 其余 API（title / accentVisible / contentPadding / contentRect / addContentWidget）完全一致。
+//
+// 内容加到 contentLayout()（即 layout()）里；不要自己再 setLayout 覆盖。
+// 标题带高度由字体行高实测得出，内容区的上边距会自动跳过它 —— 内容不会压在标题上。
+#pragma once
+
+#include "nakedui/style.h"
+#include "nakedui/widget.h"
+
+#include <string>
+
+namespace nui {
+
+class GroupBox : public Widget {
+public:
+    explicit GroupBox(Widget* parent = nullptr);
+    GroupBox(std::string title, Widget* parent = nullptr);
+
+    // ---- 外观 ----
+    GroupBoxLook look() const { return look_; }
+    void setLook(GroupBoxLook look);
+
+    const std::string& title() const { return title_; }
+    void setTitle(std::string text);
+
+    // 标题带左侧的强调竖条（仅 Card 生效，默认显示）
+    bool isAccentVisible() const { return accentVisible_; }
+    void setAccentVisible(bool on);
+
+    // ---- 内容区 ----
+    // 留白（逻辑像素）；-1 表示跟随样式（默认 10）。
+    // 设为 0 时内容可以铺满卡片，此时子控件应自己按 contentRadius() 裁圆角。
+    int contentPadding() const;
+    void setContentPadding(int padding);
+
+    // 内容区可用矩形（本控件坐标）与对应内圆角，供自绘子控件对齐卡片外形。
+    Rect contentRect() const;
+    int contentRadius() const;
+
+    // 内容布局：往里加控件。等价于 layout()，只是为了和 CardGroupBox 的用法对齐。
+    Layout* contentLayout() const;
+    void addContentWidget(Widget* widget, int stretch = 0);
+
+    // ---- 样式 ----
+    // 显式样式覆盖（优先级高于主题解析）
+    void setStyle(const GroupBoxStyle& s);
+    const GroupBoxStyle& style() const;
+    void notifyStyleChanged() override;
+
+    Size sizeHint() const override;
+    Size minimumSizeHint() const override;
+
+    void paint(Canvas& c) override;
+    void setGeometry(const Rect& r) override;
+
+    Signal<> titleChanged;
+
+private:
+    int titleRowHeight() const;    // 标题一行的高度（设备像素）
+    int bandHeightPx() const;      // 标题区总高：Card = 标题行 + 上下留白；Frame = 标题行
+    int contentPadPx() const;
+    bool updateContentMargins();   // 返回边距是否变了
+
+    std::string title_;
+    GroupBoxLook look_ = GroupBoxLook::Frame;
+    bool accentVisible_ = true;
+    int contentPadding_ = -1;
+
+    mutable GroupBoxStyle style_;
+    mutable bool styleDirty_ = true;
+    bool hasStyle_ = false;
+
+    // 标题行高缓存：按缩放比失效（窗口拖到另一块屏时 scaleFactor 会变）
+    mutable int cachedTitleH_ = 0;
+    mutable float cachedScale_ = -1.f;
+};
+
+// PipeUI CardGroupBox 的对应物：固定卡片外观的 GroupBox。构造即 Card。
+class CardGroupBox : public GroupBox {
+public:
+    explicit CardGroupBox(Widget* parent = nullptr);
+    CardGroupBox(std::string title, Widget* parent = nullptr);
+};
+
+} // namespace nui

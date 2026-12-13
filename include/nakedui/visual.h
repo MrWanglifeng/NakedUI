@@ -81,6 +81,13 @@ void paintComboVisual(Canvas& c, const Rect& r, const Theme& t, const ComboStyle
 void paintPanelVisual(Canvas& c, const Rect& r, const Theme& t, const PanelStyle& s,
                       const VisualState& st);
 
+// 分组框：底板 + 标题带（Card）/ 描边（Frame）+ 标题文字。
+// bandHeight 与 titleRect 由控件按实测行高算好传进来 —— 样式函数不做布局；
+// 标题文字在这里画（换 shape 也不该丢掉标题）。
+void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBoxStyle& s,
+                         const VisualState& st, const std::string& title, GroupBoxLook look,
+                         int bandHeight, const Rect& titleRect, bool accentVisible);
+
 // 勾选框 / 单选框。box 是盒子的矩形（控件里靠左、垂直居中；单元格里由布局给）；
 // check01 是勾选过渡 0..1（半选时也用它淡入）；label 为空时只画盒子。
 // labelRect 是文字区，由调用方按自己的布局算（传入的矩形为空则不画文字）。

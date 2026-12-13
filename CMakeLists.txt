@@ -65,6 +65,7 @@ add_library(nakedui STATIC
     src/widgets/docktypes.cpp
     src/widgets/dockwidget.cpp
     src/widgets/filterpanel.cpp
+    src/widgets/groupbox.cpp
     src/widgets/image.cpp
     src/widgets/label.cpp
     src/widgets/lineedit.cpp
@@ -522,6 +523,17 @@ else()
     target_compile_options(colorpicker_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
 
+# ---------------------------------------------------------------- 分组框验收
+add_executable(groupbox_test tests/groupbox_test.cpp)
+target_link_libraries(groupbox_test PRIVATE nakedui nkfont)
+target_include_directories(groupbox_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+set_target_properties(groupbox_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
+if(MSVC)
+    target_compile_options(groupbox_test PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(groupbox_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
 # ---------------------------------------------------------------- 文本渲染样例（人眼验收）
 if(WIN32)
     add_executable(text_render_demo tests/text_render_demo.cpp)
@@ -558,4 +570,5 @@ if(MINGW)
     target_link_options(lineedit_test PRIVATE -static)
     target_link_options(plaintext_edit_test PRIVATE -static)
     target_link_options(colorpicker_test PRIVATE -static)
+    target_link_options(groupbox_test PRIVATE -static)
 endif()

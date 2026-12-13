@@ -66,6 +66,26 @@ PanelStyle resolvePanel(const Theme& t) {
     return s;
 }
 
+GroupBoxStyle resolveGroupBox(const Theme& t, GroupBoxLook look) {
+    GroupBoxStyle s;
+    s.border = t.border;
+    s.radius = t.radius;
+    s.borderWidth = t.borderWidth;
+    s.fontPt = t.fontNormal;
+    s.accent = t.accent;
+    if (look == GroupBoxLook::Card) {
+        s.background = t.surface;
+        s.bandBackground = t.surfaceAlt;
+        s.title = t.textPrimary;
+    } else {
+        // Frame 不铺底：它要能叠在卡片、侧栏、对话框任何一层上而不带出自己的色块。
+        s.background = Color(0, 0, 0, 0);
+        s.bandBackground = Color(0, 0, 0, 0);
+        s.title = t.textSecondary;
+    }
+    return s;
+}
+
 LineEditStyle resolveLineEdit(const Theme& t) {
     LineEditStyle s;
     s.bg = t.controlBg;

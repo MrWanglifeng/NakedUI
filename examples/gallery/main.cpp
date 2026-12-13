@@ -2213,6 +2213,44 @@ void buildUi(Window* win) {
 
     rootLayout->addWidget(colorCard);
 
+    // ---- 分组：一个控件两种外观（Frame 描边框 / Card 卡片 + 标题带 + 强调条） ----
+    auto* groupCard = new Panel(root);
+    groupCard->setBackground(theme().surface);
+    groupCard->setBorderColor(theme().border);
+    auto* groupCardLayout = new Layout(Layout::Vertical, Margins(20, 14, 20, 14), 10);
+    groupCard->setLayout(std::unique_ptr<Layout>(groupCardLayout));
+
+    auto* groupHeader = new Widget(groupCard);
+    auto* groupHeaderLayout = new Layout(Layout::Horizontal, Margins(0), 8);
+    groupHeader->setLayout(std::unique_ptr<Layout>(groupHeaderLayout));
+    auto* groupTitle = makeLabel("分组 · GroupBox / CardGroupBox", 11, theme().textPrimary, groupHeader);
+    groupTitle->setBold(true);
+    groupHeaderLayout->addWidget(groupTitle);
+    groupHeaderLayout->addStretch(1);
+    auto* groupHint = makeLabel("setLook(Frame / Card)；Card 就是原 CardGroupBox", 9, theme().textDisabled,
+                               groupHeader);
+    groupHeaderLayout->addWidget(groupHint);
+    groupCardLayout->addWidget(groupHeader);
+
+    auto* groupRow = new Widget(groupCard);
+    auto* groupRowLayout = new Layout(Layout::Horizontal, Margins(0), 14);
+    groupRow->setLayout(std::unique_ptr<Layout>(groupRowLayout));
+
+    auto* frameBox = new GroupBox("线型与标注", groupRow);
+    frameBox->addContentWidget(new Button("线宽  0.35 mm"));
+    frameBox->addContentWidget(new Button("线型  实线"));
+    frameBox->addContentWidget(new Button("标注  箭头 + 文字"));
+
+    auto* cardBox = new CardGroupBox("打印设置", groupRow);
+    cardBox->addContentWidget(new Button("纸张  A3 横向"));
+    cardBox->addContentWidget(new Button("比例  1:100"));
+    cardBox->addContentWidget(new Button("输出  PDF"));
+
+    groupRowLayout->addWidget(frameBox, 1);
+    groupRowLayout->addWidget(cardBox, 1);
+    groupCardLayout->addWidget(groupRow);
+    rootLayout->addWidget(groupCard);
+
     // ---- 页脚 ----
     auto* footerRow = new Widget(root);
     footerRow->setLayout(std::unique_ptr<Layout>(new Layout(Layout::Horizontal, Margins(0), 8)));
