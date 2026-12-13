@@ -28,7 +28,7 @@
 
 ### 控件与布局
 
-- 30 个控件：`Label` `Button` `CheckBox` `RadioButton` `ComboBox` `LineEdit` `Slider` `SpinBox` `Switch` `ProgressBar` `TabWidget` `Splitter` `Toolbar` `ScrollView` `ScrollArea` `VirtualList` `Image` `Icon` `Menu` `TitleBar` `Dialog` `Toast` `TableView` `RibbonBar` `Dock` …
+- 32 个控件：`Label` `Button` `CheckBox` `RadioButton` `ComboBox` `LineEdit` `Slider` `SpinBox` `Switch` `ProgressBar` `TabWidget` `Splitter` `Toolbar` `ScrollView` `ScrollArea` `VirtualList` `Image` `Icon` `Menu` `TitleBar` `Dialog` `Toast` `TableView` `TreeView` `RibbonBar` `Dock` …
 - 盒式布局（伸缩因子 / 最小尺寸回退 / 外边距 / 间距）与 `GridLayout`（跨行跨列、弹性轨道）
 - 信号槽 `Signal<Args...>` 基于 `std::function`，连接返回 ID 可断开，槽内可安全断开自身
 - 样式与控件解耦：`paintButtonVisual` 这类自由函数只认"矩形 + token + 状态"，同一套外观能在表格单元格、自绘容器里复用，零控件对象
@@ -149,22 +149,19 @@ src/platform/win32/  Win32 平台层：窗口、上屏、字体轮廓、输入�
 src/backend/         字体目录扫描等后端
 nkfont/   自研 TTF 字体子模块（只依赖标准库）
 examples/            gallery（控件画廊）、dock_demo（停靠系统）
-tests/               29 套单测
+tests/               30 套单测
 bench/               内核基准
-docs/                交接、架构、字体引擎、Dock 与 Ribbon 记录
+docs/                两份文档：项目总览 + 交接
 ```
 
 ## 文档
 
-- [`docs/HANDOFF.md`](docs/HANDOFF.md) —— 下一步做什么、什么不能碰（第一次接触先看这个）
-- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) —— 架构、已完成项、实测数据、完整坑表
-- [`docs/FONT_ENGINE.md`](docs/FONT_ENGINE.md) —— 自研字体引擎的设计与验收
-- [`docs/DOCK_REVIEW.md`](docs/DOCK_REVIEW.md) —— Dock 停靠系统的实现与回归
-- [`docs/RIBBON_GAP.md`](docs/RIBBON_GAP.md) —— 功能区与参照实现的差集
+- [`docs/OVERVIEW.md`](docs/OVERVIEW.md) —— 能力总览、尾项清单、已完成部件的已知缺陷
+- [`docs/HANDOFF.md`](docs/HANDOFF.md) —— 下一步做什么、即将实现的部件功能需求（第一次接触先看这个）
 
 ## 状态与路线
 
-内核、控件树、样式体系、无边框窗口、Dock、字体引擎都已打通，30 个控件可用。还在补的是基础部件（`StatusBar` / `Breadcrumb` / `GroupBox` / `DateEdit`）、树表与日期选择器、Ribbon 的折叠动画与 KeyTip、以及表格的低基数列位图索引。细节和优先级见 `docs/HANDOFF.md` 第十节。
+内核、控件树、样式体系、无边框窗口、Ribbon、Dock、TreeView、字体引擎都已打通，32 个控件可用。当前主线是把 `TreeView` 补到高级档（列头 / 多选 / 行内编辑 / 内嵌控件 / 惰性加载），随后是 `PlainTextEdit` 与取色系。欠账与优先级见 `docs/OVERVIEW.md`。
 
 ## 平台
 
