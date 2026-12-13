@@ -216,8 +216,11 @@ void applyShift(const std::vector<Edge>& edges, const std::vector<Cluster>& clus
 
 } // namespace
 
-bool hintOutline(const Metrics& metrics, GlyphOutline& outline, const HintOptions& opt,
-                 HintStats* stats) {
+namespace {
+
+// 轴对齐的归整主体（原实现）。调用方负责把轮廓先摆到"像素网格坐标系"里。
+bool hintOutlineAxis(const Metrics& metrics, GlyphOutline& outline, const HintOptions& opt,
+                     HintStats* stats) {
     if (stats) *stats = HintStats{};
     if (!opt.enabled || opt.ppem <= 0.f) return false;
     if (opt.ppem < opt.minPpem || opt.ppem > opt.maxPpem) return false;
@@ -339,6 +342,13 @@ bool hintOutline(const Metrics& metrics, GlyphOutline& outline, const HintOption
     }
     if (stats) *stats = local;
     return moved > 0;
+}
+
+} // namespace
+
+bool hintOutline(const Metrics& metrics, GlyphOutline& outline, const HintOptions& opt,
+                 HintStats* stats) {
+    return hintOutlineAxis(metrics, outline, opt, stats);
 }
 
 } // namespace nfont
