@@ -13,6 +13,7 @@ namespace nui {
 
 namespace detail {
 class WindowImpl;
+enum class WindowFrameBorder { Client, Native, None };
 }
 
 enum class PointerAction {
@@ -200,10 +201,11 @@ public:
 protected:
     virtual bool closeRequested() { return true; }
     void setFrameBorderVisible(bool visible);
+    void setFrameBorder(detail::WindowFrameBorder border);
 
 private:
     Size minimumWindowSize_{360, 260};
-    bool frameBorderVisible_ = true;
+    detail::WindowFrameBorder frameBorder_ = detail::WindowFrameBorder::Client;
     Widget* dispatchMouseTo(Widget* target, const Point& windowPos, MouseAction action, MouseButton button, int buttons,
                             int wheelDelta, int modifiers);
     void updateHover(const Point& windowPos);

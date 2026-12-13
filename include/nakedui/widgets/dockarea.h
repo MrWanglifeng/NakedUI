@@ -22,12 +22,12 @@ class DockManager;
 
 // 标题带右侧的按钮。顺序与语义完全照 PipeUI 的 DockAreaTitleBar：
 //   停靠区：页签条 → 图钉(自动隐藏) → 浮动 → 关闭
-//   浮窗  ：页签条 → 停靠回主窗(dock_back) → 关闭
+//   浮窗组：页签条 → 图钉 → 关闭当前页，停回主窗由窗体标题栏处理
 // 早先这里还有一枚"≡ 菜单"键（右键菜单入口），PipeUI 的 dock 里没有这枚键，
 // 已去掉；右键菜单改挂在页签上（右键点页签弹同一份菜单）。
 enum class DockTitleButton {
     None,
-    Dock,       // 停靠回主容器（只在浮窗标题带上出现）
+    Dock,       // 从自动隐藏区域停靠回主容器
     AutoHide,   // 收进自动隐藏侧栏（图钉）
     Float,      // 浮出成独立窗口
     Close,
@@ -43,6 +43,8 @@ public:
     int tabAt(const Point& p) const;      // -1 = 不在任何页签上
     Rect tabRect(int index) const;
     Rect tabStripRect() const;
+    int tabInsertionIndex(const Point& p) const;
+    void paintTabInsertion(Canvas& c, int index) const;
     Rect buttonRect(DockTitleButton b) const;
     DockTitleButton buttonAt(const Point& p) const;
 
@@ -89,6 +91,7 @@ private:
     bool dragging_ = false;
     bool dragToManager_ = false;   // 已经交给管理器接管（跟手浮窗 / 落点预览）
     bool dragArea_ = false;
+    int activeBeforePress_ = -1;
     std::vector<Widget*> customButtons_;
     Point dragStart_;
 };
@@ -127,6 +130,7 @@ public:
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
     void paint(Canvas& c) override;
+    void paintTreeCulled(Canvas& c, const Rect& cull) override;
     void resizeEvent(const Size& oldSize) override;
     bool keyPressEvent(KeyEvent& e) override;
 
@@ -138,6 +142,7 @@ private:
     friend class DockManager;
     friend class DockTitleBar;
     void setWindowContent(bool on);
+    Rect frameContentsRect() const;
     void layoutTitleBar();
     void layoutDocks();
 

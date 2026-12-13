@@ -7,6 +7,7 @@
 #include "nakedui/widgets/dockmanager.h"
 #include "nakedui/widgets/dockwidget.h"
 #include "nakedui/window.h"
+#include "dockpaint.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,9 +21,14 @@ constexpr int kTitleBarHeight = 25;
 // 12 + 10 = 22，和这套主题的字高同档。收紧成正方形后，悬停底色才是"一小块"而不是长条。
 constexpr int kButtonWidth = 30;
 constexpr int kButtonIcon = 12;   // 与 PipeUI 的 theme.iconSizeExtraSmall 同一档
+constexpr int kFrameRadius = 5;
+constexpr int kFrameBorder = 1;   // 设备像素
 constexpr int kTabMin = 76;
 constexpr int kTabMax = 190;
-constexpr int kTabPadX = 24;
+constexpr int kTabLeftPadding = 10;
+constexpr int kTabRightPadding = 12;
+constexpr int kTabIconSize = 14;
+constexpr int kTabIconGap = 6;
 constexpr int kScrollArrowWidth = 18;
 
 FontSpec tabFont(const Theme& t, bool active) {
@@ -37,7 +43,7 @@ FontSpec tabFont(const Theme& t, bool active) {
 // ---- 标题带按钮集合（照 PipeUI DockAreaTitleBar 的可见性规则） ----
 //   停靠区：图钉(自动隐藏) + 浮动 + 关闭，各自受面板能力位约束；
 //          中央工作区把 AutoHide/Floatable 能力位摘掉，所以图钉与浮动键自动消失。
-//   浮窗  ：只留"停靠回主窗"和关闭两枚。
+//   浮窗组：保留图钉与关闭当前页，停靠回主窗在窗体标题栏。
 struct TitleButtons {
     bool dock = false;
     bool pin = false;
@@ -56,11 +62,11 @@ TitleButtons titleButtonsFor(const DockArea* area) {
     DockManager* m = area->manager();
     b.close = cur->hasFeature(DockFeature::Closable);
     if (m && m->isDockAreaAutoHidden(area)) {
-        b.dock = true;   // 浮窗 / 自动隐藏弹出层：一键停回主容器
+        b.dock = true;   // 自动隐藏弹出层可直接停回主容器
         return b;
     }
     b.pin = m && m->canAutoHideArea(area);
-    b.floating = m && m->canFloatArea(area);
+    b.floating = m && !m->isDockAreaFloating(area) && m->canFloatArea(area);
     return b;
 }
 
@@ -86,11 +92,12 @@ struct InkBox { float x0, y0, x1, y1; };
 
 InkBox inkBoxOf(IconId id) {
     switch (id) {
+    case IconId::Minimize:   return {4.f, 12.f, 20.f, 12.f};
+    case IconId::Maximize:   return {4.f, 4.f, 20.f, 20.f};
     case IconId::Close:      return {6.f, 6.f, 18.f, 18.f};
     case IconId::Restore:    return {5.f, 5.f, 19.f, 19.f};
     case IconId::DockBack:   return {1.2f, 1.2f, 22.8f, 22.8f};
     case IconId::DockPin:    return {1.2f, 1.8f, 22.8f, 22.2f};
-    case IconId::DockPinBand:return {12.1f, 1.8f, 18.1f, 15.f};
     default:                 return {0.f, 0.f, 24.f, 24.f};
     }
 }
@@ -101,26 +108,25 @@ struct GlyphFrame {
     float stroke = 1.5f;  // 统一的物理线宽
 };
 
-GlyphFrame glyphFrameFor(const Widget* w, IconId id, const Rect& r) {
+GlyphFrame glyphFrameFor(const Canvas& c, IconId id, const Rect& r) {
     const InkBox ink = inkBoxOf(id);
     const float inkW = std::max(0.001f, ink.x1 - ink.x0);
     const float inkH = std::max(0.001f, ink.y1 - ink.y0);
     // 目标墨迹：按钮里留 4dp 呼吸，且不超过 ICON 档位
-    const int target = std::max(8, std::min(w->dp(kButtonIcon), std::min(r.w, r.h) - w->dp(4)));
+    const int target = std::max(1, std::min(c.dp(kButtonIcon), std::min(r.w, r.h) - c.dp(4)));
     const float k = static_cast<float>(target) / std::max(inkW, inkH);
     GlyphFrame f;
-    f.size = std::max(8, static_cast<int>(std::lround(24.f * k)));
+    f.size = std::max(1, static_cast<int>(std::lround(24.f * k)));
     const float kk = static_cast<float>(f.size) / 24.f;
     const float inkCx = (ink.x0 + ink.x1) * 0.5f * kk;
     const float inkCy = (ink.y0 + ink.y1) * 0.5f * kk;
     f.origin = Point(static_cast<int>(std::lround(r.x + r.w * 0.5f - inkCx)),
                      static_cast<int>(std::lround(r.y + r.h * 0.5f - inkCy)));
-    // 四个图标同一物理线宽（125% 下约 2 物理像素）
-    f.stroke = std::max(1.5f, 1.25f * w->scaleFactor());
+    f.stroke = std::max(1.5f, 1.25f * c.scaleFactor());
     return f;
 }
 
-void drawTitleGlyph(const Widget* w, Canvas& c, DockTitleButton b, const Rect& r, const Color& fg) {
+void drawTitleGlyph(Canvas& c, DockTitleButton b, const Rect& r, const Color& fg) {
     IconId id = IconId::None;
     switch (b) {
     case DockTitleButton::Close:    id = IconId::Close; break;
@@ -129,15 +135,20 @@ void drawTitleGlyph(const Widget* w, Canvas& c, DockTitleButton b, const Rect& r
     case DockTitleButton::Dock:     id = IconId::DockBack; break;
     case DockTitleButton::None:     return;
     }
-    const GlyphFrame f = glyphFrameFor(w, id, r);
-    if (b == DockTitleButton::AutoHide) {
+    detail::paintDockButtonIcon(c, id, r, fg);
+}
+
+}  // namespace
+
+void detail::paintDockButtonIcon(Canvas& c, IconId id, const Rect& r, Color fg) {
+    if (r.isEmpty()) return;
+    const GlyphFrame f = glyphFrameFor(c, id, r);
+    if (id == IconId::DockPin) {
         // 实心带与轮廓共用同一套 24 栅格坐标，必须用同一 frame 画，否则会错开
         if (PathRef band = iconFilledGeometry(IconId::DockPinBand, f.size)) c.fillPath(band, f.origin, fg);
     }
     if (PathRef g = iconGeometry(id, f.size, f.stroke)) c.fillPath(g, f.origin, fg);
 }
-
-}  // namespace
 
 // ================================================================ DockTitleBar
 
@@ -153,8 +164,9 @@ std::vector<int> DockTitleBar::naturalTabWidths() const {
     for (DockWidget* d : area_->docks()) {
         const FontSpec f = tabFont(t, false);
         const int textW = d ? measureTextStandalone(d->title(), f, scaleFactor(), -1, 0).w : 0;
-        const int iconWidth = d && d->icon() != 0 ? dp(21) : 0;
-        out.push_back(std::clamp(textW + iconWidth + dp(kTabPadX), dp(kTabMin), dp(kTabMax)));
+        const int iconWidth = d && d->icon() != 0 ? dp(kTabIconSize) + dp(kTabIconGap) : 0;
+        const int padding = dp(kTabLeftPadding) + dp(kTabRightPadding);
+        out.push_back(std::clamp(textW + iconWidth + padding, dp(kTabMin), dp(kTabMax)));
     }
     return out;
 }
@@ -274,6 +286,30 @@ int DockTitleBar::tabAt(const Point& p) const {
     return -1;
 }
 
+int DockTitleBar::tabInsertionIndex(const Point& p) const {
+    const TabLayout layout = layoutTabs();
+    for (int i = layout.first; i <= layout.last; ++i) {
+        const Rect tab = layout.rects[static_cast<size_t>(i)];
+        if (tab.contains(p)) return p.x < tab.x + tab.w / 2 ? i : i + 1;
+    }
+    return -1;
+}
+
+void DockTitleBar::paintTabInsertion(Canvas& c, int index) const {
+    const TabLayout layout = layoutTabs();
+    if (layout.last < 0 || index < layout.first || index > layout.last + 1) return;
+    const Rect first = layout.rects[static_cast<size_t>(layout.first)];
+    const Rect last = layout.rects[static_cast<size_t>(layout.last)];
+    const int line = std::max(2, dp(2));
+    if (last.right() - first.x < line) return;
+    const int boundary = index <= layout.last ? layout.rects[static_cast<size_t>(index)].x : last.right();
+    const int x = std::clamp(boundary - line / 2, first.x, last.right() - line);
+    const int top = dp(3);
+    Color accent = theme().accent;
+    accent.a = 230;
+    c.fillRect(Rect(x, top, line, std::max(0, height() - 2 * top)), accent);
+}
+
 Rect DockTitleBar::buttonRect(DockTitleButton b) const {
     if (!area_ || b == DockTitleButton::None) return Rect();
     DockTitleButton order[4];
@@ -328,12 +364,12 @@ Size DockTitleBar::minimumSizeHint() const { return Size(dp(80), dp(kTitleBarHei
 
 void DockTitleBar::paint(Canvas& c) {
     const Theme& t = theme();
-    if (area_ && area_->windowContent_) {
-        c.fillRect(rect(), t.surfaceAlt);
-    } else {
-        c.fillRoundRect(rect(), dp(5), t.surfaceAlt);
-        c.fillRect(Rect(0, height() / 2, width(), (height() + 1) / 2), t.surfaceAlt);
+    c.save();
+    if (area_ && !area_->windowContent_ && area_->contentMargin_ >= kFrameRadius) {
+        // 只裁标题带上沿的圆角，底部的分隔线横跨整条标题带。
+        c.clipRoundRect(Rect(-kFrameBorder, -kFrameBorder, area_->width(), height() + dp(kFrameRadius)), kFrameRadius);
     }
+    c.fillRect(rect(), t.surfaceAlt);
 
     // 页签
     if (area_) {
@@ -344,7 +380,7 @@ void DockTitleBar::paint(Canvas& c) {
             const bool active = (i == area_->currentIndex());
             const bool hover = (i == hoverTab_);
             if (active) {
-                c.fillRoundRect(r, dp(5), t.surface);
+                c.fillRoundRect(r, kFrameRadius, t.surface);
                 c.fillRect(Rect(r.x, r.y + r.h / 2, r.w, (r.h + 1) / 2), t.surface);
             } else if (hover) {
                 c.fillRect(r, t.controlHover);
@@ -352,19 +388,22 @@ void DockTitleBar::paint(Canvas& c) {
             if (i > lay.first) c.fillRect(Rect(r.x, r.y + dp(8), 1, r.h - dp(16)), t.border);
 
             DockWidget* d = area_->dockAt(i);
-            int left = r.x + dp(10);
-            if (d && d->icon() != 0 && r.w > dp(30)) {
-                const int side = dp(14);
+            Rect label = r.adjusted(dp(kTabLeftPadding), 0, dp(kTabRightPadding), 1);
+            const int side = dp(kTabIconSize);
+            const int iconWidth = side + dp(kTabIconGap);
+            if (d && d->icon() != 0 && label.w >= iconWidth + dp(8) && label.h >= side) {
                 const auto icon = static_cast<IconId>(d->icon());
                 if (auto path = iconGeometry(icon, side, std::max(1.f, side / 12.f))) {
-                    c.fillPath(path, Point(left, r.y + (r.h - side) / 2), active ? t.accent : t.textPrimary);
+                    c.fillPath(path, Point(label.x, label.y + (label.h - side) / 2),
+                               active ? t.accent : t.textPrimary);
                 }
-                left += dp(20);
+                label = label.adjusted(iconWidth, 0, 0, 0);
             }
-            const Rect text(left, r.y, std::max(1, r.x + r.w - left - dp(8)), r.h);
             c.setFont(tabFont(t, false));
-            c.drawText(text, d ? d->title() : std::string(), active ? t.accent : t.textPrimary,
-                       AlignLeft | AlignVCenter | TextEllipsis | TextClip);
+            if (!label.isEmpty() && d) {
+                c.drawText(label, d->title(), active ? t.accent : t.textPrimary,
+                           AlignLeft | AlignVCenter | TextEllipsis | TextClip);
+            }
         }
 
         // 溢出时的滚动键：左「‹」右「›」，滚到头那侧变暗
@@ -408,11 +447,12 @@ void DockTitleBar::paint(Canvas& c) {
             c.fillRoundRect(fill, radius, b == DockTitleButton::Close ? t.danger : t.controlHover);
         }
         const Color fg = (hovered && b == DockTitleButton::Close) ? Color(255, 255, 255, 255) : t.textSecondary;
-        drawTitleGlyph(this, c, b, r, fg);
+        drawTitleGlyph(c, b, r, fg);
     }
 
     // 底边分隔线
     c.fillRect(Rect(0, height() - 1, width(), 1), t.border);
+    c.restore();
 }
 
 bool DockTitleBar::mousePressEvent(MouseEvent& e) {
@@ -478,6 +518,7 @@ bool DockTitleBar::mousePressEvent(MouseEvent& e) {
 
     const int tab = tabAt(e.pos());
     if (tab >= 0) {
+        activeBeforePress_ = area_->currentIndex();
         area_->setCurrentIndex(tab);
         dragArea_ = false;
         dragging_ = true;
@@ -504,6 +545,7 @@ bool DockTitleBar::mouseMoveEvent(MouseEvent& e) {
         dragToManager_ = false;
     }
 
+    if (dragging_ && !(e.buttons() & LeftButton)) dragging_ = false;
     if (dragging_) {
         const int dx = e.pos().x - dragStart_.x;
         const int dy = e.pos().y - dragStart_.y;
@@ -511,10 +553,12 @@ bool DockTitleBar::mouseMoveEvent(MouseEvent& e) {
             dragging_ = false;
             if (DockWidget* d = area_->currentDock()) {
                 if (DockManager* m = area_->manager()) {
-                    dragToManager_ = (dragArea_ ? m->beginAreaDrag(area_, e.globalPos())
-                                                : m->beginDockDrag(d, e.globalPos())) ||
-                                     m->beginFloatingWindowMove(d, e.globalPos());
-                    if (dragToManager_) setToolTip({});
+                    dragToManager_ = dragArea_ ? m->beginAreaDrag(area_, e.globalPos())
+                                               : m->beginDockTabDrag(d, e.globalPos(), activeBeforePress_);
+                    if (dragToManager_) {
+                        setToolTip({});
+                        m->updateDockDrag(e.globalPos());
+                    }
                 }
             }
         }
@@ -752,13 +796,15 @@ void DockArea::setCurrentIndex(int index) {
 }
 
 Rect DockArea::contentRect() const {
-    const int h = titleBar_ && titleBar_->isVisible() ? titleBar_->height() : 0;
+    const Rect inner = frameContentsRect();
+    const int top = titleBar_ && titleBar_->isVisible() ? titleBar_->geometry().bottom() : inner.y;
     const int margin = windowContent_ ? 0 : dp(contentMargin_);
-    return Rect(margin, h + margin, std::max(0, width() - 2 * margin),
-                std::max(0, height() - h - 2 * margin));
+    return Rect(inner.x + margin, top + margin, std::max(0, inner.w - 2 * margin),
+                std::max(0, inner.bottom() - top - 2 * margin));
 }
 
 void DockArea::setTitleBarVisible(bool visible) {
+    if (titleBar_->isVisible() == visible) return;
     titleBar_->setVisible(visible);
     layoutDocks();
     update();
@@ -766,6 +812,7 @@ void DockArea::setTitleBarVisible(bool visible) {
 
 void DockArea::setContentMargin(int margin) {
     contentMargin_ = std::max(0, margin);
+    setClipRadius(!windowContent_ && contentMargin_ < kFrameRadius ? kFrameRadius : 0);
     layoutDocks();
     update();
 }
@@ -773,9 +820,14 @@ void DockArea::setContentMargin(int margin) {
 void DockArea::setWindowContent(bool on) {
     if (windowContent_ == on) return;
     windowContent_ = on;
+    setClipRadius(!windowContent_ && contentMargin_ < kFrameRadius ? kFrameRadius : 0);
     layoutTitleBar();
     layoutDocks();
     update();
+}
+
+Rect DockArea::frameContentsRect() const {
+    return windowContent_ ? rect() : rect().adjusted(kFrameBorder, kFrameBorder, kFrameBorder, kFrameBorder);
 }
 
 Rect DockArea::rectInContainer() const {
@@ -812,13 +864,15 @@ Size DockArea::minimumSizeHint() const {
 }
 
 void DockArea::paint(Canvas& c) {
-    const Theme& t = theme();
-    if (windowContent_) {
-        c.fillRect(rect(), t.surface);
-        return;
-    }
-    c.fillRoundRect(rect(), dp(5), t.surface);
-    c.strokeRoundRect(rect().adjusted(1, 1, -1, -1), dp(5), t.border, 1);
+    if (windowContent_) c.fillRect(rect(), theme().surface);
+    else c.fillRoundRect(rect(), kFrameRadius, theme().surface);
+}
+
+void DockArea::paintTreeCulled(Canvas& c, const Rect& cull) {
+    if (!isVisible() || (!cull.isEmpty() && rect().intersected(cull).isEmpty())) return;
+    Widget::paintTreeCulled(c, cull);
+    // 内容与页签共用同一轮廓，描边最后画，避免圆角处被子控件盖住。
+    if (!windowContent_) c.strokeRoundRect(rect(), kFrameRadius, theme().border, kFrameBorder);
 }
 
 void DockArea::resizeEvent(const Size& oldSize) {
@@ -840,8 +894,8 @@ void DockArea::resizeEvent(const Size& oldSize) {
 
 void DockArea::layoutTitleBar() {
     if (!titleBar_) return;
-    const int inset = windowContent_ ? 0 : 1;
-    titleBar_->setGeometry(Rect(inset, inset, std::max(0, width() - 2 * inset), dp(kTitleBarHeight)));
+    const Rect inner = frameContentsRect();
+    titleBar_->setGeometry(Rect(inner.x, inner.y, std::max(0, inner.w), std::clamp(inner.h, 0, dp(kTitleBarHeight))));
     titleBar_->ensureTabVisible(current_);
 }
 

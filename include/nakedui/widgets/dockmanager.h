@@ -110,14 +110,8 @@ public:
     bool keyboardNavigationEnabled() const { return keyboardNavigation_; }
 
     // ---- 拖拽 ----
-    // 拖拽起手（PipeUI DockManager::startDockDrag 的同一套语义）：
-    //   · 已经浮在独立窗口里的面板**不参与**停靠拖拽 —— 那趟拖拽只会画落点框、
-    //     窗口原地不动，用户会以为拖不动；它该被当成窗口移动（由标题带交给系统）。
-    //   · 起手不脱窗：指针还在源页签带上时只做页签重排提示，离开页签带才脱出。
-    // 返回 false 表示这一趟不归 DockManager 管。
-    // 拖拽入口：把面板从页签带上抓起来。
-    // 返回 false 表示这次不该走"停靠拖拽"——面板已经在独立浮窗里（PipeUI 同一处守卫），
-    // 调用方应当改走 beginFloatingWindowMove（拖着整扇浮窗走）。
+    // 拖多页组的页签时，在源页签带内预览重排，离开后仅浮出当前面板。
+    // 浮窗只剩一个面板时，拖它的页签即可移动现有窗口。
     bool beginDockDrag(DockWidget* dock, const Point& globalPos);
     bool beginAreaDrag(DockArea* area, const Point& globalPos);
     // 浮窗被拖着走：窗口跟着光标，每帧在主窗口里试落点；松手压到主容器上就停回去。
@@ -167,6 +161,8 @@ public:
 private:
     friend class DockContainer;
     friend class DockFlyout;
+    friend class DockTitleBar;
+    bool beginDockTabDrag(DockWidget* dock, const Point& globalPos, int activeBeforePress);
     void layoutBars();
     void installWindowHooks();
     void focusDock(DockWidget* dock);
@@ -246,7 +242,7 @@ private:
     Window* dragWindow_ = nullptr;
     DockArea* dragArea_ = nullptr;     // dragWindow_ 里装的那块区域
     bool dragOwnsWindow_ = false;      // 这扇窗是不是本次拖拽新建的
-    bool dragFromFloat_ = false;       // 这趟拖的是"已经浮在独立窗口里的面板"（松手要停回去）
+    bool dragFromFloat_ = false;       // 这趟移动的是已有浮窗，Esc 时恢复它的位置
     bool dragWholeArea_ = false;
     int dragOriginActive_ = -1;
     Rect dragWindowOriginal_;

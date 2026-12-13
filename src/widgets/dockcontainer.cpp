@@ -484,7 +484,7 @@ bool DockContainer::dropTargetAt(const Point& pos, DockDropTarget* target, DockA
     const DockSide outerSide = dockCellHit(outer, pos, allowed);
 
     Rect tabBarRect;
-    if (!underIsCentral && under && under->titleBar()) {
+    if (!underIsCentral && under && under->titleBar()->isVisible()) {
         const Rect tbr = under->titleBar()->geometry();
         const Rect areaRect = under->rectInContainer();
         tabBarRect = Rect(areaRect.x + tbr.x, areaRect.y + tbr.y, tbr.w, tbr.h);
@@ -494,14 +494,12 @@ bool DockContainer::dropTargetAt(const Point& pos, DockDropTarget* target, DockA
     if (!underIsCentral && !tabBarRect.isEmpty() && tabBarRect.contains(pos) &&
         dockSideAllowed(DockSide::Center, allowed)) {
         const Point local(pos.x - tabBarRect.x, pos.y - tabBarRect.y);
-        const int index = under->titleBar()->tabAt(local);
+        const int index = under->titleBar()->tabInsertionIndex(local);
         if (index >= 0) {
-            const Rect tab = under->titleBar()->tabRect(index);
-            const bool after = local.x >= tab.x + tab.w / 2;
             target->area = under;
             target->side = DockSide::Center;
             target->cell = tabBarRect;
-            target->tabIndex = after ? index + 1 : index;
+            target->tabIndex = index;
             return true;
         }
     }
@@ -570,9 +568,7 @@ void DockContainer::applyDrop(const DockDropTarget& target, DockWidget* dock, Do
             if (to > from) --to;
             to = std::clamp(to, 0, source->count() - 1);
             if (to == from) return;
-            source->removeDockWidget(dock, false);
             source->addDockWidget(dock, to);
-            source->setCurrentIndex(source->indexOf(dock));
             return;
         }
         if (source) source->removeDockWidget(dock, false);
@@ -765,20 +761,11 @@ void DockContainer::paintDropPreview(Canvas& c, const DockDropTarget& target, Do
     //    也是 Center 落点，但 tabIndex 为 -1，那种情况要交给下面的十字去点亮中央格。
     if (hasTarget && target.side == DockSide::Center && target.tabIndex >= 0) {
         DockTitleBar* tb = hostArea->titleBar();
-        const int tabCount = hostArea->count();
-        if (!tb || target.tabIndex < 0 || tabCount <= 0) return;
         const Rect tbr = tb->geometry();
-        const Rect first = tb->tabRect(0);
-        const Rect last = tb->tabRect(tabCount - 1);
-        int xLocal = last.x + last.w;
-        if (target.tabIndex < tabCount) xLocal = tb->tabRect(target.tabIndex).x;
-        const int lo = first.x + 1;
-        const int hi = last.x + last.w - 1;
-        if (hi <= lo) return;
-        const int x = areaRect.x + tbr.x + std::clamp(xLocal, lo, hi);
-        const int y0 = areaRect.y + tbr.y + dp(2);
-        const int y1 = areaRect.y + tbr.y + tbr.h - dp(2);
-        c.drawLine(Point(x, y0), Point(x, y1), withAlpha(t.accent, 0.90f), std::max(2, dp(2)));
+        c.save();
+        c.translate(areaRect.x + tbr.x, areaRect.y + tbr.y);
+        tb->paintTabInsertion(c, target.tabIndex);
+        c.restore();
         return;
     }
 

@@ -201,7 +201,8 @@ public:
     // ---- 无边框 ----
     void setFrameless(bool on) override;
     bool isFrameless() const override { return frameless_; }
-    void setFrameBorderVisible(bool visible) override;
+    void setFrameBorder(WindowFrameBorder border) override;
+    bool hasNativeFrameBorder() const override { return nativeBorderApplied_; }
     void applyDwmChrome();
     // 不变式自愈：无边框窗口的客户区必须与窗口矩形完全重合。任何原因（DWM 过渡、
     // 切换虚拟桌面、系统重算非客户区）把它缩进一圈，内容就会整体偏移、四角被窗口圆角
@@ -240,6 +241,7 @@ public:
 
 private:
     void paintWith(HDC dc);
+    Color frameThemeColor() const;
     // 焦点在"要输入法的控件"上就打开 IME，离开了就把上下文摘掉（否则打字会被输入法吞走）
     void syncIme();
 
@@ -265,8 +267,9 @@ private:
     static constexpr DWORD kInitialStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 
     bool frameless_ = true;
-    bool frameBorderVisible_ = true;
-    Color lastChromeBg_{};   // 上次设进 DWM 边框色的主题背景色（换主题后要跟着换）
+    WindowFrameBorder frameBorder_ = WindowFrameBorder::Client;
+    bool nativeBorderApplied_ = false;
+    Color lastFrameColor_{};
     // 自绘标题栏的三个系统按钮（客户区坐标），NCHITTEST 用
     Rect capMin_;
     Rect capMax_;
@@ -427,9 +430,14 @@ void Win32WindowImpl::invalidate() {
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void Win32WindowImpl::setFrameBorderVisible(bool visible) {
-    frameBorderVisible_ = visible;
+void Win32WindowImpl::setFrameBorder(WindowFrameBorder border) {
+    frameBorder_ = border;
     applyDwmChrome();
+}
+
+Color Win32WindowImpl::frameThemeColor() const {
+    const Theme& t = owner_->theme();
+    return frameBorder_ == WindowFrameBorder::Native ? t.windowFrame : t.windowBackground;
 }
 
 // 初始化、显示和激活窗口时都重申 DWM 外观。
@@ -454,15 +462,14 @@ void Win32WindowImpl::applyDwmChrome() {
     const int roundCorner = 2;            // DWMWCP_ROUND
     setAttr(hwnd_, kCornerPreference, &roundCorner, sizeof(roundCorner));
 
-    // DWMWA_COLOR_NONE 关闭描边，标题栏和内容可以铺到 DWM 裁出的外轮廓。
     const DWORD kBorderColor = 34;        // DWMWA_BORDER_COLOR
     DWORD borderColor = 0xFFFFFFFE;       // DWMWA_COLOR_NONE
-    if (frameBorderVisible_ && owner_) {
-        const Color bg = owner_->theme().windowBackground;
-        borderColor = RGB(bg.r, bg.g, bg.b);
-        lastChromeBg_ = bg;
+    if (frameBorder_ != WindowFrameBorder::None && owner_) {
+        lastFrameColor_ = frameThemeColor();
+        borderColor = RGB(lastFrameColor_.r, lastFrameColor_.g, lastFrameColor_.b);
     }
-    setAttr(hwnd_, kBorderColor, &borderColor, sizeof(borderColor));
+    const HRESULT borderResult = setAttr(hwnd_, kBorderColor, &borderColor, sizeof(borderColor));
+    nativeBorderApplied_ = frameBorder_ == WindowFrameBorder::Native && SUCCEEDED(borderResult);
 }
 
 void Win32WindowImpl::ensureClientMatchesWindow() {
@@ -573,9 +580,9 @@ void Win32WindowImpl::paintWith(HDC dc) {
     if (!target_.valid()) return;
 
     // 主题换了要重设 DWM 边框色，否则窗口边缘会留一圈上一套主题的颜色
-    if (frameBorderVisible_ && owner_) {
-        const Color bg = owner_->theme().windowBackground;
-        if (bg.r != lastChromeBg_.r || bg.g != lastChromeBg_.g || bg.b != lastChromeBg_.b) applyDwmChrome();
+    if (frameBorder_ != WindowFrameBorder::None && owner_) {
+        const Color color = frameThemeColor();
+        if (color != lastFrameColor_) applyDwmChrome();
     }
 
     // 上屏缓冲被重建过（尺寸变化）→ 里面全是垃圾，必须整窗重画

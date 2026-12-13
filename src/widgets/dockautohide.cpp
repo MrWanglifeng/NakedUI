@@ -2,6 +2,7 @@
 
 #include "nakedui/canvas.h"
 #include "nakedui/icon.h"
+#include "dockpaint.h"
 #include "nakedui/widgets/dockarea.h"
 #include "nakedui/widgets/dockmanager.h"
 #include "nakedui/widgets/dockwidget.h"
@@ -302,8 +303,8 @@ void DockFlyout::paint(Canvas& c) {
     c.setFont(labelFont(t));
     c.drawText(Rect(dp(8), 0, std::max(0, width() - dp(60)), dp(30)), dock() ? dock()->title() : "",
                t.textPrimary, AlignVCenter | TextEllipsis);
-    paintIcon(c, IconId::DockBack, headerButton(*this, false), dp(12), t.textPrimary);
-    paintIcon(c, IconId::Close, headerButton(*this, true), dp(12), t.textPrimary);
+    detail::paintDockButtonIcon(c, IconId::DockBack, headerButton(*this, false), t.textPrimary);
+    detail::paintDockButtonIcon(c, IconId::Close, headerButton(*this, true), t.textPrimary);
 }
 
 void DockFlyout::resizeEvent(const Size& oldSize) {

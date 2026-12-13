@@ -12,6 +12,8 @@ class Window;
 
 namespace detail {
 
+enum class WindowFrameBorder;
+
 class WindowImpl {
 public:
     virtual ~WindowImpl() = default;
@@ -38,7 +40,8 @@ public:
     // 拖动、缩放、吸附、最大化过渡，靠的是"客户区铺满 + NCHITTEST 只报边框"这套做法。
     virtual void setFrameless(bool on) = 0;
     virtual bool isFrameless() const = 0;
-    virtual void setFrameBorderVisible(bool visible) { (void)visible; }
+    virtual void setFrameBorder(WindowFrameBorder border) { (void)border; }
+    virtual bool hasNativeFrameBorder() const { return false; }
     // 进入系统拖动循环（自带 Aero Snap、贴边最大化）。必须在鼠标左键按下的过程中调用。
     virtual void startSystemMove() = 0;
     virtual void toggleMaximize() = 0;

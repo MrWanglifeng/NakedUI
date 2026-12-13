@@ -530,19 +530,101 @@ void testCrossWindowDrag() {
     check(a->window() == fw, "主窗面板拖进浮窗后换了宿主", "");
     check(fw->isShown(), "浮窗还在", "");
 
-    // 浮窗 → 主窗：PipeUI 里浮窗面板的页签带拖动就是"拖整扇浮窗"（beginDockDrag 会拒收），
-    // 松手压在主容器上才停回去；所以这里走 beginFloatingWindowMove。
+    check(a->area()->titleBar()->isVisible(), "单页浮窗并入第二页后显示页签带", "");
+
+    // 窗体标题栏仍然移动整组，停回时两页使用同一个宿主。
     win.raiseToFront();
     const Point inMain = mgr->mapToGlobal(Point(mgr->width() / 2, mgr->height() - 8));
-    check(!mgr->beginDockDrag(a, inFloat), "浮窗面板不走停靠拖拽", "");
     check(mgr->beginFloatingWindowMove(a, inFloat), "浮窗拖动起手", "");
     mgr->updateDockDrag(inMain);
     mgr->endDockDrag(inMain);
-    check(a->window() == &win, "浮窗面板拖回主窗", "");
+    check(a->window() == &win && b->window() == &win && a->area() == b->area(), "浮窗整组拖回主窗", "");
+}
+
+void testFloatingTabDrag() {
+    std::printf("\n[11] 浮窗内重排与单页拆分\n");
+    Window win;
+    win.setGeometry(Rect(72, 76, 980, 640));
+    win.show();
+    auto* manager = new DockManager(&win);
+    manager->setGeometry(win.rect());
+    auto* layers = manager->addDockWidget(DockSide::Left, makeDock(manager, "layers", "图层"));
+    auto* browser = manager->addDockWidget(DockSide::Center, makeDock(manager, "browser", "浏览器"), layers->area());
+    Widget* browserContent = browser->content();
+    manager->floatDockArea(layers->area());
+    manager->addPerspective("双页浮窗");
+    check(manager->restorePerspective("双页浮窗"), "从透视恢复浮窗", "");
+    DockArea* group = browser->area();
+    Window* floating = browser->window();
+    if (!group || !floating || floating == &win) return;
+    floating->setGeometry(Rect(win.frameGeometry().right() + 36, 144, 470, 330));
+    const Rect originalFrame = floating->frameGeometry();
+    DockTitleBar* tabs = group->titleBar();
+    const Point barOrigin = tabs->mapToGlobal({0, 0}) - floating->screenOrigin();
+    const Rect first = tabs->tabRect(0).translated(barOrigin);
+    const Rect second = tabs->tabRect(1).translated(barOrigin);
+    if (first.isEmpty() || second.isEmpty()) {
+        check(false, "浮窗页签都有可用的命中区域", "");
+        return;
+    }
+    const Point firstHalf(first.x + first.w / 4, first.y + first.h / 2);
+    const Point secondCenter(second.x + second.w / 2, second.y + second.h / 2);
+    const auto press = [floating](Point p) {
+        floating->framePointer(PointerAction::Press, p, MouseButton::Left, LeftButton, 0, NoModifier);
+    };
+    const auto move = [floating](Point p) {
+        floating->framePointer(PointerAction::Move, p, MouseButton::None, LeftButton, 0, NoModifier);
+    };
+    const auto release = [floating](Point p) {
+        floating->framePointer(PointerAction::Release, p, MouseButton::Left, 0, 0, NoModifier);
+    };
+    press(secondCenter);
+    move(firstHalf);
+    release(firstHalf);
+    const bool reordered = group->dockAt(0) == browser && group->dockAt(1) == layers;
+    check(reordered && floating->frameGeometry() == originalFrame, "浮窗内横拖只重排页签，窗体原地不动", "");
+    if (!reordered || layers->area() != group || browser->area() != group) return;
+
+    const Rect browserTab = tabs->tabRect(0).translated(barOrigin);
+    const Point from(browserTab.x + browserTab.w / 2, browserTab.y + browserTab.h / 2);
+    const Point outside(from.x, from.y + floating->dp(66));
+    group->setCurrentIndex(1);
+    press(from);
+    move(outside);
+    Window* detached = browser->window();
+    const bool split = detached && detached != floating && detached != &win;
+    check(split && layers->window() == floating && floating->frameGeometry() == originalFrame,
+          "拖离页签带只拆出浏览器，原浮窗继续显示图层", "");
+    manager->cancelDockDrag();
+    check(browser->area() == group && browser->window() == floating && group->dockAt(0) == browser &&
+          group->currentDock() == layers && browser->content() == browserContent,
+          "取消拆分恢复页序、活动页和内容对象", "");
+    if (!split || browser->area() != group) return;
+
+    press(from);
+    move(outside);
+    release(outside);
+    check(manager->isFloating(browser) && browser->window() != floating && layers->window() == floating &&
+          !manager->isDragging() && browser->content() == browserContent,
+          "松手后两页各在独立窗口且内容仍是同一对象", "");
+
+    const Point caption(floating->dp(72), floating->dp(16));
+    const Point releasedBelow(caption.x + floating->dp(24), caption.y + floating->dp(52));
+    press(caption);
+    move(releasedBelow);
+    check(manager->isDragging(), "窗体标题栏开始移动原来的组", "");
+    floating->frameKeyPress(Key_Escape, NoModifier);
+    release(releasedBelow);
+    const Point maximize(floating->width() - floating->dp(69), caption.y);
+    floating->framePointer(PointerAction::Move, maximize, MouseButton::None, 0, 0, NoModifier);
+    check(!manager->isDragging(), "Esc 后悬停标题栏不会再次拖动窗口", "");
+    press(maximize);
+    release(maximize);
+    check(floating->isMaximized(), "取消整窗拖动后仍可点击最大化", "");
 }
 
 void testGroupLifecycleAndSnapshots() {
-    std::printf("\n[11] 整组浮动、自动隐藏与快照兼容\n");
+    std::printf("\n[12] 整组浮动、自动隐藏与快照兼容\n");
     Window win;
     win.setGeometry(Rect(50, 50, 1050, 720));
     win.show();
@@ -554,6 +636,12 @@ void testGroupLifecycleAndSnapshots() {
     DockArea* group = a->area();
     Widget* content = a->content();
     group->setCurrentIndex(1);
+    group->setContentMargin(0);
+    const Rect dockedTabs = group->titleBar()->geometry();
+    check(dockedTabs.x == 1 && dockedTabs.right() == group->width() - 1 && dockedTabs.y == 1 &&
+          group->contentRect() == Rect(1, dockedTabs.bottom(), group->width() - 2,
+                                      group->height() - 1 - dockedTabs.bottom()),
+          "停靠区边框四边等宽，正文衔接页签分隔线", "");
     group->setContentMargin(9);
     const int dockedMargin = group->contentRect().x;
     const std::string initial = manager->container()->saveLayout();
@@ -648,6 +736,7 @@ int main() {
     testToast();
     testShortcutsAndFiles();
     testCrossWindowDrag();
+    testFloatingTabDrag();
     testGroupLifecycleAndSnapshots();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;

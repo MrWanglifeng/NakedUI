@@ -11,6 +11,7 @@
 #include "nakedui/widgets/menu.h"
 #include "nakedui/widgets/splitter.h"
 #include "nakedui/window.h"
+#include "dockpaint.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -78,7 +79,7 @@ public:
 
     void showSnap(Window* host, const Rect& zone, float scale, Color accent) {
 #ifdef _WIN32
-        const Rect frame = zone.adjusted(2, 2, -2, -2);
+        const Rect frame = zone.adjusted(2, 2, 2, 2);
         if (snap_ && visibleAt(frame)) return;
         snap_ = true;
         present(host, frame, scale, [&](Canvas& canvas) {
@@ -94,6 +95,24 @@ public:
         (void)zone;
         (void)scale;
         (void)accent;
+#endif
+    }
+
+    void showTabInsertion(Window* host, DockTitleBar& bar, const DockDropTarget& target) {
+#ifdef _WIN32
+        const Point origin = bar.mapToGlobal(Point(0, 0));
+        const Rect frame(origin.x, origin.y, bar.width(), bar.height());
+        if (!snap_ && visibleAt(frame) && target.area == target_.area && target.tabIndex == target_.tabIndex) return;
+        snap_ = false;
+        hover_ = nullptr;
+        target_ = target;
+        present(host, frame, bar.scaleFactor(), [&](Canvas& canvas) {
+            bar.paintTabInsertion(canvas, target.tabIndex);
+        });
+#else
+        (void)host;
+        (void)bar;
+        (void)target;
 #endif
     }
 
@@ -221,20 +240,20 @@ public:
     void paint(Canvas& c) override {
         const auto& colors = theme();
         c.fillRect(rect(), colors.surfaceAlt);
-        c.fillRect(Rect(0, height() - 1, width(), 1), colors.border);
         c.setFont(FontSpec{colors.fontFamily, colors.fontNormal, true});
-        c.drawText(Rect(dp(30), 0, std::max(0, width() - dp(224)), height()), floating_->title(),
-                   colors.textPrimary, AlignVCenter | TextEllipsis);
+        const int left = dp(14);
+        const Rect title(left, 0, std::max(0, button(0).x - dp(8) - left), height() - 1);
+        if (!title.isEmpty()) {
+            c.drawText(title, floating_->title(), colors.textPrimary, AlignLeft | AlignVCenter | TextEllipsis | TextClip);
+        }
         const IconId icons[] = {IconId::DockBack, IconId::Minimize,
                                 floating_->isMaximized() ? IconId::Restore : IconId::Maximize, IconId::Close};
         for (int i = 0; i < 4; ++i) {
             const Rect box = button(i);
             if (i == hover_) c.fillRect(box, colors.controlHover);
-            const int size = dp(13);
-            if (auto glyph = iconGeometry(icons[i], size, std::max(1.f, size / 12.f))) {
-                c.fillPath(glyph, Point(box.x + (box.w - size) / 2, (height() - size) / 2), colors.textPrimary);
-            }
+            detail::paintDockButtonIcon(c, icons[i], box, colors.textPrimary);
         }
+        c.fillRect(Rect(0, height() - 1, width(), 1), colors.border);
     }
 
     bool mousePressEvent(MouseEvent& e) override {
@@ -248,10 +267,18 @@ public:
     }
 
     bool mouseMoveEvent(MouseEvent& e) override {
-        if (moving_ && !manager_->isDragging()) moving_ = false;
         if (moving_) {
-            manager_->updateDockDrag(e.globalPos());
-            return true;
+            if (manager_->isDragging()) {
+                manager_->updateDockDrag(e.globalPos());
+                return true;
+            }
+            // Esc 会清理捕获，松手可能已在标题栏之外。
+            moving_ = false;
+            pressed_ = false;
+        }
+        if (!(e.buttons() & LeftButton)) {
+            pressed_ = false;
+            buttonDown_ = -1;
         }
         if (pressed_ && buttonDown_ < 0 &&
             std::abs(e.globalPos().x - start_.x) + std::abs(e.globalPos().y - start_.y) > dp(5)) {
@@ -267,6 +294,7 @@ public:
     }
 
     bool mouseReleaseEvent(MouseEvent& e) override {
+        if (e.button() != MouseButton::Left) return false;
         const bool moving = std::exchange(moving_, false);
         const int pressedButton = std::exchange(buttonDown_, -1);
         pressed_ = false;
@@ -294,7 +322,12 @@ public:
     }
 
 private:
-    Rect button(int index) const { return Rect(width() - (4 - index) * dp(46), 0, dp(46), height()); }
+    Rect button(int index) const {
+        const int system = dp(46);
+        const int slot = index == 0 ? dp(40) : system;
+        const int right = width() - (index == 0 ? 3 : 3 - index) * system;
+        return Rect(right - slot, 0, slot, height() - 1).intersected(rect());
+    }
     int hit(const Point& pos) const {
         for (int i = 0; i < 4; ++i) if (button(i).contains(pos)) return i;
         return -1;
@@ -315,7 +348,7 @@ public:
         : manager_(manager), area_(area), caption_(new DockFloatCaption(manager, area, this)),
           titleWasVisible_(area->titleBar()->isVisible()), grouped_(grouped) {
         setFrameless(true);
-        setFrameBorderVisible(false);
+        setFrameBorder(detail::WindowFrameBorder::Native);
         setMinimumWindowSize(grouped ? Size(240, 160) : Size(280, 200));
         if (!grouped_) area->setTitleBarVisible(false);
     }
@@ -324,7 +357,8 @@ public:
         if (area_ && titleConnection_) area_->currentChanged.disconnect(titleConnection_);
     }
 
-    bool grouped() const { return grouped_; }
+    bool grouped() const { return grouped_ || (area_ && area_->count() > 1); }
+    void syncTabs() { area_->setTitleBarVisible(titleWasVisible_ && grouped()); }
     void setTitleConnection(int id) { titleConnection_ = id; }
     void unbindArea() {
         if (area_ && titleConnection_) area_->currentChanged.disconnect(titleConnection_);
@@ -653,6 +687,10 @@ void DockManager::releaseFloatWindow(DockArea* area) {
     if (it == floatWindows_.end()) return;
     Window* floating = it->second;
     floatWindows_.erase(it);
+    if (dragHost_ == floating) {
+        floating->setMouseGrab(nullptr);
+        dragHost_ = nullptr;
+    }
     static_cast<DockFloatWindow*>(floating)->unbindArea();
     area->setParent(nullptr);
     area->setWindowContent(false);
@@ -733,12 +771,14 @@ void DockManager::floatArea(DockArea* area, const Point& position, bool grouped)
     });
     auto updateTitle = [floating, area] {
         if (DockWidget* active = area->currentDock()) {
+            floating->syncTabs();
             std::string title = active->title();
             if (area->count() > 1) title += " 等 " + std::to_string(area->count()) + " 个面板";
             floating->setTitle(title);
             floating->update();
         }
     };
+    floatWindows_[area] = floating;
     updateTitle();
     floating->setTitleConnection(area->currentChanged.connect(updateTitle));
     area->setParent(floating);
@@ -750,7 +790,6 @@ void DockManager::floatArea(DockArea* area, const Point& position, bool grouped)
     floating->resizeEvent(Size(0, 0));
     area->setVisible(true);
     area->setCurrentIndex(area->currentIndex());
-    floatWindows_[area] = floating;
     if (dragging_ && !dragWindow_) floating->setNoActivate(true);
     floating->show();
     floating->setGeometry(frame);
@@ -1041,15 +1080,22 @@ bool DockManager::animate(double dtMs) {
 // ---------------------------------------------------------------- 拖拽
 
 bool DockManager::beginDockDrag(DockWidget* dock, const Point& globalPos) {
+    return beginDockTabDrag(dock, globalPos, -1);
+}
+
+bool DockManager::beginDockTabDrag(DockWidget* dock, const Point& globalPos, int activeBeforePress) {
     if (!dock || !dock->area() || !window() || !dock->hasFeature(DockFeature::Movable) ||
-        isCentralArea(dock->area()) || isFloating(dock) || isAutoHidden(dock)) return false;
+        isCentralArea(dock->area()) || isAutoHidden(dock)) return false;
+    if (isDockAreaFloating(dock->area()) && dock->area()->count() == 1) {
+        return beginFloatingWindowMove(dock, globalPos);
+    }
     cancelDockDrag();
     dragging_ = dock;
     dragSourceArea_ = dock->area();
     dragOriginArea_ = dragSourceArea_;
     dragOriginIndex_ = dragSourceArea_->indexOf(dock);
-    dragOriginActive_ = dragSourceArea_->currentIndex();
-    dragHost_ = window();
+    dragOriginActive_ = activeBeforePress < 0 ? dragSourceArea_->currentIndex() : activeBeforePress;
+    dragHost_ = dragSourceArea_->window();
     dragAnchor_ = Point(dp(80), dp(24));
     preview_ = std::make_unique<DockDropPreview>();
     refreshDragTarget(globalPos);
@@ -1057,6 +1103,7 @@ bool DockManager::beginDockDrag(DockWidget* dock, const Point& globalPos) {
 }
 
 bool DockManager::beginAreaDrag(DockArea* area, const Point& globalPos) {
+    if (isDockAreaFloating(area)) return beginFloatingWindowMove(area->currentDock(), globalPos);
     if (!canFloatArea(area) || !std::ranges::all_of(area->docks(), [](const DockWidget* dock) {
             return dock->hasFeature(DockFeature::Movable);
         }) || !beginDockDrag(area->currentDock(), globalPos)) return false;
@@ -1093,15 +1140,9 @@ bool DockManager::beginFloatingWindowMove(DockWidget* dock, const Point& globalP
 // 指针是否还压在"源区域"的页签带上。只有还在带上才允许"不脱窗"，
 // 一旦离开就立刻脱出（PipeUI isOverSourceTitleBar 的同一套判定）。
 bool DockManager::isOverSourceTitleBar(const Point& globalPos) const {
-    if (!dragging_ || !dragSourceArea_ || !container_) return false;
-    DockArea* area = dragSourceArea_;
-    if (!area->titleBar()) return false;
-    // 区域已经搬到别的窗口里去了（比如刚脱出），按本地坐标算毫无意义
-    if (area->window() != container_->window()) return false;
-    const Rect tbr = area->titleBar()->geometry();
-    const Rect areaRect = area->rectInContainer();
-    const Rect barRect(areaRect.x + tbr.x, areaRect.y + tbr.y, tbr.w, tbr.h);
-    return barRect.contains(container_->mapFromGlobal(globalPos));
+    if (!dragging_ || !dragSourceArea_ || dragSourceArea_->window() != dragHost_) return false;
+    const DockTitleBar* bar = dragSourceArea_->titleBar();
+    return bar->isVisible() && bar->rect().contains(bar->mapFromGlobal(globalPos));
 }
 
 void DockManager::updateDockDrag(const Point& globalPos) {
@@ -1148,6 +1189,7 @@ void DockManager::detachDragWindow(const Point& globalPos) {
     pendingFloatSize_ = keep;
     hasPendingFloatSize_ = true;
     if (dragWholeArea_) floatDockArea(area);
+    else if (isDockAreaFloating(area)) floatDockArea(takeAreaFor(dragging_));
     else setDockWidgetFloating(dragging_, true);
 
     auto it = floatWindows_.find(dragging_->area());
@@ -1216,6 +1258,19 @@ void DockManager::refreshDragTarget(const Point& globalPos) {
     }
     for (DockAutoHideBar* bar : bars_) bar->setDropMarker(-1, false);
 
+    // 源浮窗遮住主窗时，源页签带的重排优先于底下的停靠落点。
+    if (!dragWindow_ && isDockAreaFloating(dragSourceArea_) && isOverSourceTitleBar(globalPos)) {
+        DockTitleBar* bar = dragSourceArea_->titleBar();
+        const int index = bar->tabInsertionIndex(bar->mapFromGlobal(globalPos));
+        if (index >= 0) {
+            target_ = {dragSourceArea_, DockSide::Center, {}, index};
+            preview_->showTabInsertion(window(), *bar, target_);
+        } else {
+            preview_->hide();
+        }
+        return;
+    }
+
     const auto snap = dragWindow_ ? snapAt(globalPos, dragWindow_->dp(dragSnap_.isEmpty() ? 10 : 16)) : SnapTarget{};
     dragSnap_ = {};
     dragSnapMaximize_ = false;
@@ -1251,9 +1306,18 @@ void DockManager::refreshDragTarget(const Point& globalPos) {
         for (const auto& entry : floatWindows_) {
             if (!under || under != entry.second || entry.first == dragging_->area()) continue;
             DockArea* area = entry.first;
-            if (!area->rect().contains(area->mapFromGlobal(globalPos))) continue;
-            target_ = {area, DockSide::Center, {}, -1};
-            preview_->hide();
+            DockTitleBar* bar = area->titleBar();
+            const Point inBar = bar->mapFromGlobal(globalPos);
+            const bool onTabs = bar->isVisible() && bar->tabStripRect().contains(inBar);
+            // 从本浮窗拆出的页签可以投回页签带；经过原窗口正文时保持拆分。
+            if ((area == dragOriginArea_ && !onTabs) || !area->rect().contains(area->mapFromGlobal(globalPos))) {
+                preview_->hide();
+                return;
+            }
+            const int index = onTabs ? bar->tabInsertionIndex(inBar) : -1;
+            target_ = {area, DockSide::Center, {}, index};
+            if (index >= 0) preview_->showTabInsertion(window(), *bar, target_);
+            else preview_->hide();
             return;
         }
     }
@@ -1340,6 +1404,8 @@ void DockManager::endDockDrag(const Point& globalPos) {
 
 void DockManager::releaseAreaIfEmpty(DockArea* area) {
     if (!area || area->count() != 0) return;
+    if (dragOriginArea_ == area) dragOriginArea_ = nullptr;
+    if (dragSourceArea_ == area) dragSourceArea_ = nullptr;
     if (auto it = std::ranges::find_if(hiddenGroups_, [area](const HiddenGroup& group) { return group.area == area; });
         it != hiddenGroups_.end()) {
         if (expandedArea_ == area) closeAutoHideFlyout();
@@ -1373,12 +1439,14 @@ void DockManager::cancelDockDrag() {
             dockAreaBack(floatingArea);
         } else {
             origin->addDockWidget(dock, index);
-            modes_[dock] = ViewMode::Docked;
+            modes_[dock] = isDockAreaFloating(origin) ? ViewMode::Floating : ViewMode::Docked;
         }
         origin->setCurrentIndex(active);
     } else if (moved && floating) {
         floating->setGeometry(frame);
         if (maximized && !floating->isMaximized()) floating->toggleMaximize();
+    } else if (origin) {
+        origin->setCurrentIndex(active);
     }
 }
 
