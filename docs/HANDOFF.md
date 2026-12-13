@@ -3,7 +3,7 @@
 > 这份文档只回答两件事：**下一步做什么、即将实现的部件长什么样**。
 > 能力总览、尾项全表、已完成部件的已知缺陷，见 `docs/OVERVIEW.md`。
 >
-> 基线：2026-12-13，`master`（含同事的 TreeView 高级档 `2fc0524` 与本轮的 `PlainTextEdit`）。接手前先跑一遍第五节的命令，确认基线是绿的。
+> 基线：2026-12-13，`master`（含同事的 TreeView 高级档 `2fc0524`、`PlainTextEdit` 与 Popover + 取色系）。接手前先跑一遍第五节的命令，确认基线是绿的。
 
 ## 一、当前进度判断
 
@@ -11,9 +11,10 @@
 - **Dock + 字体引擎**：两块底座已落地（分割树、四步落点、浮窗拖拽、Flyout、JSON 快照；GDI 与自研 TTF 双路径）。
 - **TreeView**：高级档已由同事一次性实现并合入（`2fc0524`），原 23 条缺口（A1–A4 / B1–B10 / C1–C6 / D1–D2 / E1）全部落地，详见第二节。
 - **`PlainTextEdit`**：已落地（见 §4.2），十万行打开 7 ms，单测 63 条全绿。
-- **真正的空白**：取色系（Popover 化）、`effects`、i18n。UIA 代码已就位但按用户决定挂起。
+- **`Popover` + 取色系**：已落地（见 §4.3），四件套 + 浮层基座，单测 78 条全绿。
+- **真正的空白**：容器与导航件（`GroupBox` / `Expander` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`）、`effects`、i18n。UIA 代码已就位但按用户决定挂起。
 
-所以下一步主线换成 **Popover + 取色系**，之后是容器与导航件、Ribbon 集成面。
+所以下一步主线换成 **容器与导航件**，之后是 Ribbon 集成面与 Dock 尾项。
 
 ## 二、刚合入的 TreeView 高级档（接手要点）
 
@@ -36,12 +37,11 @@
 
 ## 三、后续排队（按价值）
 
-1. **Popover + 取色系**（下一轮主线）—— 属性面板要用，`Menu` 塞不了任意控件。
-2. **容器与导航件** —— `GroupBox` / `Expander` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`。
-3. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。只剩两条要拍板：浮窗是否改"带系统标题栏"、落点预览是否改置顶分层窗；另加一次落点偏移实测。清单见 `OVERVIEW.md` §4.2。
-4. **Ribbon 集成面** —— `effects` 消费方、`setRole` 发信号、批量灌命令入口、`applyLayout` 差量节流。
-5. **UIA 收口** —— provider 已写好（TreeView + Ribbon），差的是回归测试；按用户决定最后处理，和 i18n 一批。
-6. **`effects` 与控件级动画编排** —— 最后做。
+1. **容器与导航件**（下一轮主线）—— `GroupBox` / `Expander` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`。
+2. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。只剩两条要拍板：浮窗是否改"带系统标题栏"、落点预览是否改置顶分层窗；另加一次落点偏移实测。清单见 `OVERVIEW.md` §4.2。
+3. **Ribbon 集成面** —— `effects` 消费方、`setRole` 发信号、批量灌命令入口、`applyLayout` 差量节流。
+4. **UIA 收口** —— provider 已写好（TreeView + Ribbon），差的是回归测试；按用户决定最后处理，和 i18n 一批。`PlainTextEdit` / 取色系的 UIA 也并进这一批。
+5. **`effects` 与控件级动画编排** —— 最后做。
 
 ## 四、即将实现的部件：功能需求
 
@@ -71,13 +71,27 @@
 
 **还没接的**：UIA（`TextPattern`/`ValuePattern` 没做，和 UIA 那一批一起）；RichText/语法着色（明确不做）；`grep`/查找替换（Table 已有 `findNext`，编辑器侧没接）。
 
-### 4.3 Popover + 取色系（下一轮）
+### 4.3 Popover + 取色系（已完成，留作回归口径）
 
-`Popover`：非模态浮层，内容可以是任意控件（`Menu` 做不到这点）。`popupAt(owner, anchorRect, content)`、`dismiss()`、点外/Esc 关闭、贴边翻转、层级在 `Menu` 之下、`Toast` 之上。
+原需求：`Popover` 能装任意控件、点外/Esc 关闭、贴边翻转；取色四件 `ColorButton` / `ColorEditor` / `ColorPickerPanel` / `ColorPickerPopup`；HSV↔RGB 往返 ≤ 1、拖动只脏色板、出口是一个 `Color`。全部实现。
 
-取色系四件：`ColorButton`（色块 + 下拉箭头，点开弹 Popover）、`ColorEditor`（RGB / HSV / Hex / Alpha 四种输入，互相同步）、`ColorPickerPanel`（饱和度-明度板 + 色相条 + 透明度条 + 预设色格）、`ColorPickerPopup`（把 Panel 装进 Popover）。
+**代码分布**：`widgets/popover.h` + `popover.cpp`（约 200 行）；`widgets/colorpicker.h`（四个类的公共头）；`colorpicker_panel.cpp`（板/条/预设与拖动）、`colorpicker_editor.cpp`（数值与 Hex）、`colorpicker.cpp`（组合浮层 + 按钮）；HSV 换算与 Hex 解析在 `include/nakedui/color_hsv.h`（纯头，不依赖窗口）。
 
-验收：HSV 与 RGB 互转往返误差 ≤ 1；拖动色板时只脏色块区域；Alpha 与预乘 alpha 口径一致（出口必须是 `Color`，不允许调用方自己拼通道）。
+**几条实现口径，改之前先看**：
+
+- `Popover` 直接复用窗口的 `OverlayPolicy::DismissOnOutsideClick`：点外关闭、Esc 关闭、关闭时 `overlayClosing()` 把焦点还给 owner —— 这一套和 `Menu` 完全一样，不要另起一套浮层机制。
+- 层级就是浮层链的加入顺序（后加在上）。`Menu` 与 `Popover` 谁后开谁在上面，没有额外的"菜单永远最上层"规则。
+- 非模态浮层**不进窗口的 Tab 主链**。`Popover::keyPressEvent` 自己收集子树里的可聚焦控件做循环；子控件（`LineEdit`）不认 Tab 时会冒泡上来，正好接住。
+- 卡片外观复用 `MenuStyle`（`resolveMenu`），不新增 Style 结构；面板/编辑器只画内容，不画底板。
+- 面板的 HSV 是权威值：`setColor` 读到灰阶（`s=0`）保留旧 `h`、读到纯黑（`v=0`）保留旧 `h/s`，否则把明度拖到底再拖回来色相会跳回红。`color_` 仍存**精确输入值**，不让往返误差出现在 `setColor` 之后。
+- 拖动时的脏区是"色板矩形 + 指示器半径"，改色相额外脏色相条，改 alpha 只脏透明度条；SV 变化会顺带脏透明度条（它的预览色跟着变）。别改成整块 `update()`。
+- Hex 输入接受 6 位或 8 位；**显示固定 6 位**，alpha 走独立的 A 字段。6 位输入保留当前 alpha，不会被解析成 255。
+- 色板指示器圆心夹在板内（`v=1` 时白圈不被切半个）；色相条用两段四色标渐变（`Brush` 上限 4 个色标）。
+- `ColorButton` 不持有浮层指针：`isOpen()` / `closePopup()` 都是扫 `window()->overlays()` 找"content 是我的 ColorPickerPopup"。这样点外关闭、窗口析构都不会留悬垂指针。
+
+**回归口径**：`colorpicker_test`（78 条）覆盖 HSV 全网格往返（最大误差 0）、Hex 解析/格式化、面板几何与 alpha 条开关、色板/色相/透明度拖动（含保留 alpha）、预设点选、数值与 Hex 双向同步、非法输入不改色、Popover 翻转/夹紧/Esc/Tab 循环、按钮开合与转发、三块绘制冒烟。
+
+**还没接的**：UIA（取色器没有 `ValuePattern` / `RangeValuePattern`，和 UIA 那批一起）；色板不支持键盘微调（方向键留给宿主）；没有"最近使用颜色"；`ColorPickerPanel` 的预设是固定 16 格，宿主可 `setPresets` 换掉。
 
 ### 4.4 Ribbon UIA + i18n
 
@@ -107,6 +121,7 @@ cd D:\QtProject\NakedUI
 .\build\ut\ribbon_test.exe
 .\build\ut\dock_test.exe
 .\build\ut\plaintext_edit_test.exe
+.\build\ut\colorpicker_test.exe
 
 # 4. 看一眼示例（gallery 全量巡航；treeview_demo 是树的高级档专项）
 .\build\gallery.exe
