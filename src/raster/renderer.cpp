@@ -776,6 +776,25 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
     const Font font(spec, cmd.scale);
     if (!font.valid()) return;
 
+    // 文本的"上墨范围"：字形位图 / 位图字形 / 彩色图层 / 装饰线都可能伸到 cmd.rect 外面
+    // （下伸部、右伸出、斜体右倾、下划线外移）。原先 p.bounds 直接取 cmd.rect，tile 级
+    // 裁剪一旦按 rect 切，伸出去的那几行/几列在"不含 rect 的 tile"里会被整条指令跳过，
+    // 于是同一份内容换个 tileSize 就少像素（docs/CANVAS-GAP.md §10.20）。这里把真实
+    // 上墨范围并进 bounds，只改裁剪判断，不动任何绘制数值。
+    auto uniteTextInk = [&p]() {
+        Rect box;
+        auto add = [&box](const Rect& r) {
+            if (r.isEmpty()) return;
+            box = box.isEmpty() ? r : box.united(r);
+        };
+        for (const GlyphPlacement& g : p.glyphs) add(Rect(g.x, g.y, g.w, g.h));
+        for (const GlyphImagePlacement& gi : p.glyphImages) add(gi.dst);
+        for (const ColorLayerPlacement& cl : p.colorLayers) add(cl.bounds);
+        for (const Rect& r : p.decor) add(r);
+        if (box.isEmpty()) return;
+        p.bounds = p.bounds.isEmpty() ? box : p.bounds.united(box);
+    };
+
     const bool wrap = (cmd.textFlags & TextWordWrap) != 0;
     const bool vertical = (cmd.textFlags & TextVertical) != 0;
     const bool ellipsis = !wrap && !vertical && (cmd.textFlags & TextEllipsis) != 0;
@@ -840,6 +859,7 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
             gp.rot90 = true;
             p.glyphs.push_back(gp);
         }
+        uniteTextInk();
         return;   // 旋转路径不画装饰线，本条命令到此结束
     }
 
@@ -1085,6 +1105,7 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
         // 竖排：每一列都从块顶重新开始（y 由 PlacedGlyph 自己带），基线不累加
         if (!vertical) baseline += font.lineHeight();
     }
+    uniteTextInk();
 }
 
 // ---------------------------------------------------------------- 光栅阶段

@@ -243,6 +243,7 @@ nui_unit_test(grad_hrow_test        tests/raster/grad_hrow_test.cpp)
 nui_unit_test(shadow_test           tests/raster/shadow_test.cpp)
 nui_unit_test(subpixel_test         tests/raster/subpixel_test.cpp)
 nui_unit_test(text_tuning_test      tests/raster/text_tuning_test.cpp)
+nui_unit_test(text_tile_invariance_test tests/raster/text_tile_invariance_test.cpp)
 
 # ---- text：文本布局 / 缓存 / 光标 / 装饰 / 双向 / 竖排 ----
 nui_unit_test(text_cache_test       tests/text/text_cache_test.cpp)

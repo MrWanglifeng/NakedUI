@@ -944,7 +944,7 @@ SSE2 档没有 `pmulld`（32 位 lane 乘法），用 16 位 lane 又过不了"�
 
 ---
 
-### 10.20 新发现：`dpi != 1` 时**文本输出与 tile 尺寸有关**（未修，需要授权）
+### 10.20 `dpi != 1` 时**文本输出与 tile 尺寸有关**（已修，根因与修法见 §10.21）
 
 **现象**（`nakedui_golden` 抓到的，2 倍基线）：
 
@@ -964,10 +964,9 @@ nakedui_golden --check bench\golden\scene@2x.bin --dpi 2 --tile 512   -> 1544 px
 **是不是整体位移？** 不是。把 `tile=128` 与 `tile=256` 的两张图在 dx = -2..2 上逐个错位比对：
 dx=0 差异最小（9864），±1 就到 3.7 万，±2 到 4.7 万。字形位置没动，动的是**边缘覆盖值**。
 
-**推测原因**（未验证，需要读 `renderer.cpp::emitText` + 字形缓存键）：字形位图按
-(font, gid, 设备字号, 亚像素相位) 缓存；1 倍下字形落点基本是整数像素，相位恒定，所以与 tile 无关；
-2 倍下字号/推进都是分数（16pt → 42.67px），相位每字不同，而相位（或"缓存的建立顺序"）受
-tile 内的裁剪原点影响，于是同一行字在不同 tile 划分下命中不同的缓存条目。
+**当时的推测（错的）**：以为跟字形缓存的亚像素相位有关。实测否掉了 —— 差异是"某几个字形整块或
+某几行根本没画"，不是覆盖值不同（`NUI_DUMP=1` 打出来一侧是墨色 `FF202832`、另一侧是背景
+`FFF5F6F8`）。真根因见 §10.21。
 
 **为什么必须修**：`nakedui_bench --verify` 和各处验收都依赖"tile 尺寸不影响输出"这个前提；
 PDF 路线（docs/PDF-RENDER-PLAN.md §9）要把 tile 位图做 L1 缓存、并且要在换倍率时保持视觉一致，
@@ -980,3 +979,49 @@ cmake --build build --target nakedui_golden
 build\nakedui_golden.exe --store bench\golden\scene@2x.bin --dpi 2
 build\nakedui_golden.exe --check bench\golden\scene@2x.bin --dpi 2 --tile 128 --diff %TEMP%\d.bin
 ```
+
+### 10.21 §10.20 的根因与修法（已修，`renderer.cpp`）
+
+**根因**：文本图元的裁剪包围盒取的是**文本框**（`p.bounds = cmd.rect`），不是**实际上墨范围**。
+字形会伸出文本框：下伸部（j/q/y/g/p）、右伸出、斜体右倾、下划线（`underlinePosition` 常在基线下方
+3~5px 处，也常在 rect 外）。tile 循环里有一条硬裁剪：
+
+```cpp
+if (p.bounds.intersected(s.clip).isEmpty() && !(p.type == CmdType::Layer && !p.layer)) continue;  // renderer.cpp drawTile
+```
+
+`p.bounds` 不含伸出部分 → **整条文本指令**在不含 rect 的 tile 里被跳过。tile 网格切在哪里，
+被丢掉的就是"伸到 rect 外、且落在别的 tile 里"的那些行/列：
+
+- `tile=256` 时一行字整体落在一个 tile 里 → 什么都不丢（所以基线、`--verify`、1 倍一切正常）；
+- `tile=128/64` 时下伸部跨到下一行 tile → 那一行 tile 里"rect 根本没进来" → 整条跳过 → 下伸部丢光；
+- `tile=512` 反而只剩"整行都在 rect 外"的下划线，因为此时字都在同一块 tile 里。
+
+为什么 1 倍基本看不出来：1 倍下 ascent/descent 取整后，字形恰好被 rect 兜住（rect 高 40 时
+15pt 行高≈20，剩下 20px 余量）；2/3 倍下按 `round(ascent*scale)` 逐项放大，下伸部就越过 rect 了。
+**这不是倍率 bug，是"文字内容超出文本框"这个一直允许的行为与 tile 裁剪的冲突**——1 倍下
+把 rect 缩到刚好卡住文字也能复现（`nakedui_bench` 场景里就有一处，所以 `gamma off/on` 的
+差异像素数从 414472 变成 417956，多出来的正是以前被误裁的字）。
+
+**修法**（`src/raster/renderer.cpp::emitText`，新增局部 lambda `uniteTextInk`）：把真实上墨范围
+并进 `p.bounds`——字形位图矩形、emoji/位图字形 dst、COLR 彩色图层 bounds、下划线/删除线矩形，
+三处出口（图集 90° 转置路径、任意角路径、常规路径）都调一次。只改裁剪判断，不动任何绘制数值
+（不碰位置、覆盖值、混合），所以"默认路径 0 像素差"这条硬指标不受影响。
+
+代价：每条文本指令多一次 O(字形数) 的并集（几十个矩形求交/并），相对光栅化可忽略；
+换来的是 tile 尺寸真正与输出无关，tile 位图缓存（PDF 路线 L1）与倍率切换才敢做。
+
+**验收**（新增 `tests/raster/text_tile_invariance_test.cpp`，已入 CMake）：
+
+```
+1x/2x/3x × {位图字形, 下划线+删除线, 任意角旋转, 自动换行, 圆角底+文本} × tile{256 vs 64/128/512}
+-> 15/15 全部 0 px differ（修前 7 项失败，最多 39104 px）
+nakedui_golden --check scene.bin            -> 0 px differ（1 倍基线未动）
+nakedui_golden --check scene-gamma.bin --gamma 1 -> 0 px differ
+nakedui_golden --store scene@2x.bin --dpi 2 重新生成后：
+  --tile 64/128/512 / --mt 0 全部 0 px differ（修前 1544 ~ 30136 px）
+nakedui_bench --verify --gamma : 0 / 8294400 px differ，gamma 417956 px（5.0390%），
+  组透明 FF4B6BA7、圆角裁剪 OK、8x8 OK
+```
+
+注意 `bench/golden/scene@2x.hash` 随基线重建而变（旧指纹记的是"丢掉下伸部"的错图）。

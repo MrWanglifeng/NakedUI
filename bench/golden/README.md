@@ -69,12 +69,14 @@ build\nakedui_golden.exe --bench
 抗锯齿档位变化（`kSubSamples` 4 → 16 之类）会大面积改像素，属于"按预期更新基线"：
 确认差异方向对之后重跑 `--store`，并把新旧两张 `.bin` 都留一份用于对比。
 
-**已知缺陷（2× 基线抓到的，见 docs/CANVAS-GAP.md §10.20）**：`--dpi 2` 下输出**与 tile 尺寸有关**，
-差异全在文本行。所以 2× 基线只在 `--tile 256`（默认）下有效：
+**2× 基线曾经与 tile 尺寸有关，已修（docs/CANVAS-GAP.md §10.20/§10.21）**：根因是文本图元的裁剪包围盒
+取的是文本框而不是上墨范围，字形下伸部/下划线伸出 rect 后，在不含 rect 的 tile 里整条指令被跳过。
+修完 `--dpi 2` 下 `--tile 64/128/256/512`、`--mt 0/1` 全部逐字节一致：
 
 ```
 --dpi 2                  -> 0 px differ
---dpi 2 --tile 128       -> 9864 px differ (0.2676%)，max delta 212
+--dpi 2 --tile 128/64/512 -> 0 px differ（修前 9864 / 30136 / 1544 px）
 ```
 
-1× 基线不受影响（tile 64/128/256 逐字节相同）。
+回归锁在 `tests/raster/text_tile_invariance_test.cpp`（1×/2×/3× × 5 种文本形态 × 4 种 tile）。
+`scene@2x.hash` 因这次修复重建过一版（旧指纹记的是"丢掉下伸部"的错图）。
