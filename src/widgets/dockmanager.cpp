@@ -305,7 +305,7 @@ public:
         else if (pressedButton >= 0 && pressedButton == hit(e.pos())) {
             switch (pressedButton) {
             case 0: manager_->redockDockArea(area_); break;
-            case 1: floating_->minimize(); break;
+            case 1: manager_->minimizeFloatWindow(floating_); break;
             case 2: floating_->toggleMaximize(); break;
             case 3: floating_->close(); break;
             }
@@ -412,6 +412,39 @@ public:
     }
 
     bool grouped() const { return grouped_ || (area_ && area_->count() > 1); }
+    // ---- 最小化进任务栏（临时降格）----
+    // 浮窗平时是 WS_EX_TOOLWINDOW + TOPMOST：不进任务栏、也不进 Alt+Tab，代价是
+    // "最小化"之后没有任何入口能把它点回来（只会缩在桌面上）。所以点最小化那一刻
+    // 先把这两样临时摘掉，让它变成一个普通的顶层窗口——有任务栏按钮、层级也让出来，
+    // 从任务栏点回来之后再装回去（见 DockManager::pollTaskbarFloats）。
+    bool taskbarMode() const { return taskbarMode_; }
+    void setTaskbarMode(bool on) {
+#ifdef _WIN32
+        auto* handle = static_cast<HWND>(nativeHandle());
+        if (!handle || taskbarMode_ == on) return;
+        taskbarMode_ = on;
+        // 任务栏上的按钮是 shell 在"窗口可见性变化"时重新评估的，光改 ex-style 不够：
+        // 藏一下再露出来，按钮才会立刻出现/消失（代价是一次闪烁，已确认接受）。
+        ShowWindow(handle, SW_HIDE);
+        LONG_PTR ex = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        ex = on ? (ex & ~static_cast<LONG_PTR>(WS_EX_TOOLWINDOW))
+                : (ex | static_cast<LONG_PTR>(WS_EX_TOOLWINDOW));
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, ex);
+        SetWindowPos(handle, on ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        ShowWindow(handle, SW_SHOWNA);
+#else
+        (void)on;
+#endif
+    }
+    bool iconicNow() const {
+#ifdef _WIN32
+        auto* handle = static_cast<HWND>(nativeHandle());
+        return handle && IsIconic(handle) != FALSE;
+#else
+        return false;
+#endif
+    }
     // 页签带的规矩（与 PipeUI 一致）：
     //   · 整扇浮窗只有一格、格子里也只有一页 → 收起页签带，就是一个普通单窗体；
     //   · 其余情况（多页，或者窗内切成了好几格）→ 每格都保留页签带，
@@ -472,6 +505,7 @@ private:
     DockContainer* content_ = nullptr;
     bool titleWasVisible_;
     bool grouped_;
+    bool taskbarMode_ = false;   // 已临时降格成普通顶层窗口（在任务栏里）
     int titleConnection_ = 0;
     int tabsConnection_ = 0;
 };
@@ -1630,6 +1664,45 @@ void DockManager::syncFloatTabs(DockContainer* container) {
 
 void DockManager::syncAllFloatTabs() {
     for (const auto& entry : floatWindows_) static_cast<DockFloatWindow*>(entry.second)->syncTabs();
+}
+
+void DockManager::minimizeFloatWindow(Window* win) {
+    DockFloatWindow* floating = nullptr;
+    for (const auto& entry : floatWindows_) {
+        if (entry.second == win) {
+            floating = static_cast<DockFloatWindow*>(entry.second);
+            break;
+        }
+    }
+    if (!floating) {
+        if (win) win->minimize();
+        return;
+    }
+    // 先降格成普通顶层窗口（任务栏里出现按钮），再最小化；恢复由轮询负责。
+    floating->setTaskbarMode(true);
+    floating->minimize();
+    taskbarPollTimer_.startRepeating(80, [this] { pollTaskbarFloats(); });
+}
+
+// iconic 的窗口收不到任何帧，只能靠定时器发现"用户从任务栏点回来了"。
+void DockManager::pollTaskbarFloats() {
+    bool anyLeft = false;
+    std::vector<DockFloatWindow*> restored;
+    for (const auto& entry : floatWindows_) {
+        auto* floating = static_cast<DockFloatWindow*>(entry.second);
+        if (!floating->taskbarMode()) continue;
+        if (floating->iconicNow()) {
+            anyLeft = true;
+            continue;
+        }
+        restored.push_back(floating);
+    }
+    for (DockFloatWindow* floating : restored) {
+        floating->setTaskbarMode(false);   // 装回工具浮窗身位（TOOLWINDOW + TOPMOST）
+        floating->show();
+        floating->raiseToFront();
+    }
+    if (!anyLeft) taskbarPollTimer_.stop();
 }
 
 void DockManager::cancelDockDrag() {

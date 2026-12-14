@@ -113,6 +113,13 @@
   - 落点预览改为"指针在窗里就一直画"（`refreshDragTarget` 浮窗分支不再等 `t.valid()` 才 `show`），和主窗分支同一句 `preview_->show(...)`。
   - 取消"拖自己页签时排除源区域"的额外规则：浮窗里的单页签也能命中**中央（并组）**与四边（窗内切一刀），只有"整组拖动压在自己这扇窗上"才不给落点（那是"拖出去另开窗"）。拖出成独立窗口仍靠"松手落在所有容器之外"。
   - `raiseDragGhost()`：指示层是 TOPMOST 层叠窗，每次刷新都会把自己提到最前；跟手窗在每次 `preview_->show` 之后补一次 `HWND_TOPMOST`，于是"拖着的窗"永远压在浮窗和指示层之上。整窗拖动起手（`beginFloatingWindowMove`）同样先提一层，避免被另一扇浮窗压住。
+- **浮窗最小化真的进任务栏**（2026-12-14 三轮，按"只在最小化时降格"的方案做）：平时仍是
+  `WS_EX_TOOLWINDOW` + `HWND_TOPMOST`（不占任务栏、永远压在主窗上），点标题栏最小化那一刻
+  临时去掉 `TOOLWINDOW`、降成 `HWND_NOTOPMOST` 再 `minimize()`——于是任务栏里立刻出现按钮、
+  能点回来；`pollTaskbarFloats()`（80ms `Timer`，iconic 的窗口收不到帧，只能轮询）发现它不再
+  iconic 就把 `TOOLWINDOW + TOPMOST` 装回去，位置也回到原处。改样式时 `ShowWindow(SW_HIDE)` →
+  改 ex-style → `SW_SHOWNA`，因为任务栏按钮是 shell 在窗口可见性变化时重算的，光改样式不生效；
+  代价是切换那一瞬间闪一下（已确认接受）。`DockManager::minimizeFloatWindow(Window*)` 是入口。
 - **崩溃修复（拖分割条）**：崩溃转储（`%LOCALAPPDATA%\CrashDumps`，5 份）一致落在软件光栅化里读越界（`Rasterizer::fillRectFast` / `fill`(scanContours) / `sampleGradient`，读地址是 `缓冲基址 + 上 GB`），即"被画的这块 Surface 的 clip/几何已经是乱的"。两条根因都堵上：
   - `Surface::bounds()/safeClip()`：光栅化所有入口改用它，`clip` 再和像素缓冲范围求交，坏矩形退化成"什么都不画"，不再越界；`fillRectFast`、`fill`、`fillGradient`、`fillRectGradient`、`blitCoverage*`、`blitPremul*`、`blitOpaque`、`blitImage` 全覆盖，像素输出逐位不变（`--verify` 仍 0 px）。
   - 所有权：`~DockFloatWindow` 不再让容器里的 `DockArea` 跟着窗口一起被 delete（先 `setParent(nullptr)` + `setContainer(主容器)`），`animate()` 删延迟队列里的控件前先从父分割器的 `panes_` 里摘掉——这两处都会留下"父级握着已释放对象"，下一帧重绘就是野指针。

@@ -87,6 +87,9 @@ public:
     bool canAutoHideArea(const DockArea* area) const;
     void floatDockArea(DockArea* area);
     void redockDockArea(DockArea* area);
+    // 浮窗标题栏的"最小化"：临时把这扇窗降格成普通顶层窗口（有任务栏按钮）再最小化，
+    // 从任务栏点回来时自动恢复成顶部工具浮窗。win 可以是浮窗或它里面的控件所在窗口。
+    void minimizeFloatWindow(Window* win);
     void closeFloatingArea(DockArea* area);
     void setDockAreaAutoHide(DockArea* area, DockSide side = DockSide::None);
     void restoreAutoHideDockArea(DockArea* area);
@@ -184,6 +187,7 @@ private:
     // 浮窗的页签带规矩随"窗内分成几格"变化，结构一变就要重算（applyDrop / 收空区域之后）
     void syncFloatTabs(DockContainer* container);
     void syncAllFloatTabs();   // 拖拽结束后把所有浮窗的页签带状态拉正一遍
+    void pollTaskbarFloats();  // 最小化进任务栏的浮窗被点回来之后，把工具窗身位装回去
 
     // 拖拽的三个动作，与 PipeUI 一一对应
     void refreshDragTarget(const Point& globalPos);   // 算落点 + 画指示（refreshDropTarget）
@@ -263,6 +267,9 @@ private:
     // 跟手和"松手"都从轮询里来，跟手就一定不会断。
     Timer dragPollTimer_;
     int dragPollTicks_ = 0;
+    // 有浮窗被最小化进任务栏时跑：看到它不再是 iconic（用户从任务栏点回来了），
+    // 就把 TOOLWINDOW + TOPMOST 加回去。iconic 状态下收不到帧，只能靠定时器。
+    Timer taskbarPollTimer_;
     // 脱出后的抓取点（光标相对浮窗左上角），起手时按 PipeUI 的 (80,24) 定，脱出时夹进标题带
     Point dragAnchor_ = Point(80, 24);
     DockArea* dragOriginArea_ = nullptr;   // Esc 取消要放回的地方
