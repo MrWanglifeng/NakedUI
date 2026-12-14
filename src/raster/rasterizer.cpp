@@ -264,6 +264,12 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
         if (allowInterior && uniform) {
             iStart = std::max(base, static_cast<int>(std::ceil(maxStart)));
             iEnd = std::min(endX, static_cast<int>(std::floor(minEnd)));
+            // 内部整段必须夹在 [base, endX] 里：maxStart/minEnd 是**不受 area 约束**的交点
+            // 坐标（椭圆顶端那种"整行跨度都在本 tile 右边"的行，交点能落到 endX 之外），
+            // 之前只夹了一头，iStart 会跑到 endX 右边，于是 sink 的 leftTo = iStart-base
+            // 超过 w —— 既读越界覆盖率，又把 row+iStart 写到本 tile 外面去。
+            if (iStart > endX) iStart = endX;
+            if (iEnd < base) iEnd = base;
             if (iEnd < iStart) iEnd = iStart;
         }
 
