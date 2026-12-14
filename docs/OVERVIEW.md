@@ -104,14 +104,18 @@
 - 页签 tooltip、页签溢出改滚动键（对齐 `PipeTabBar`）。
 - `clearLayout` 已实现；`collectWidgets` 已不存在（旧"空声明"一条作废）。
 - 新增能力：命名视角 `addPerspective/restorePerspective/savePerspectives`。
+- 落点预览**已是**置顶分层透明窗（`WS_EX_LAYERED|WS_EX_TRANSPARENT` + `UpdateLayeredWindow`），跨窗口也能盖住浮窗；旧记录"在主窗里绘制"作废。
+- 浮窗拖到只剩一页自动收起页签带（`DockArea::tabsChanged` → `DockFloatWindow::syncTabs`），与 PipeUI 一致，不再需要切页签才刷新。
+- 悬停其它浮窗正文给落点提示（多页签：页签带末尾插入线；单页签：整窗描边），以前正文一律无提示。
 
 **仍然开放的**：
 
 1. 浮窗仍是自绘无边框（`setFrameless(true)`），是否改成"带系统标题栏"（Win11 圆角/阴影/双击最大化）——待拍板。
-2. 落点预览在主窗里绘制，是否改成置顶分层窗（让浮窗与箭头同时可见）——待拍板。
+2. 落点提示只覆盖"主容器四边箭头 + 页签带插入线 + 浮窗正文并组描边"；**浮窗内部拆分**（在浮窗里按四边箭头再分格）没有做，需要单独的容器级落点支持。
 3. 落点偏移（`dp()` 与物理像素混用）需要真机重测一次。
 4. 跨窗口拖拽只认"主窗 ↔ 浮窗"，第三个不相干窗口不认（PipeUI 也不认，可以留）。
 5. `layers` 场景 `--verify` 有 9939px 的 ±1~2 通道差（图层/平面两条路径的舍入差，非回归项）。
+6. 原浮窗正文按设计仍是"拆成独立窗口"，拖自己的页签回来不并组（`dock_test` 有守护用例）。
 
 ### 4.3 库级缺口
 
@@ -138,7 +142,7 @@
 
 ### 4.5 窗口与系统集成
 
-- Win11 Snap Layouts 丢失（v1.14 窗口按钮迁到客户区后）。
+- Win11 Snap Layouts 已恢复：最大化按钮报 `HTMAXBUTTON`，按下自己 `toggleMaximize`，悬停靠转发 `WM_NCMOUSEMOVE` 回客户区，按钮高亮不失真。
 - 菜单没有真投影（"控件矩形即脏区"与外扩绘制冲突）。
 - 焦点链（Tab 顺序）是简单顺序，无循环与无障碍语义。
 
@@ -164,7 +168,7 @@
 | TreeView | UIA 集成测试本机不过 | `treeview_uia_test` 第一条断言（`ElementFromHandle` 取根片段）失败，后续断言未执行；外部 UIA 客户端访问 `gallery` 正常，判断是测试场景的时序/同进程 COM 问题，**按挂起处理，最后再收** |
 | TreeView | `setAllExpanded` 只展开已加载分支 | 惰性模型下要逐层 `fetchChildren`，一次性全展开拿不到未加载的子孙 |
 | TableView | 框选拖出视口不滚动 | 只能选到可见范围 |
-| Window | 无 Snap Layouts | `WM_NCHITTEST` 一律报 `HTCLIENT`，是 v1.14 窗口按钮迁客户区后的**已知取舍**，注释里写明了 |
+| Window | ~~无 Snap Layouts~~ 已修 | 最大化按钮改报 `HTMAXBUTTON`（Snap 浮窗的唯一开关），按下自己 `toggleMaximize` 避免系统重复最大化；悬停转发 `WM_NCMOUSEMOVE` + `WM_NCMOUSELEAVE` 保住自绘高亮。最小化/关闭仍是 `HTCLIENT` |
 | Window | 菜单/浮层无真投影 | `Menu::shadowExtent()` 返回 0（"控件矩形即脏区"，不越界绘制），是设计取舍 |
 | 文字 | gamma 校正默认关闭 | 已实现（`EngineOptions::gammaCorrectBlend`，rasterizer 有 gamma 表），默认 `false`；深底浅字是否默认开启待定 |
 | 文字 | 竖排尚未接进控件 | `Canvas::drawTextRotated` 已有且测试通过，但全库没有控件调用它；`Label` 不支持竖排 |
