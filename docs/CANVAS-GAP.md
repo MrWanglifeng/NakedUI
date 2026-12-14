@@ -1102,3 +1102,52 @@ ut: 全绿，仅 commandgroup_test / ribbon_test / sidebar_test 失败（同事�
 **给 PDF / 控件的用法**：`Corners(tl, tr, br, bl)` 直接进 `fillRoundRect` / `strokeRoundRect` /
 `clipRoundRect`；`StrokeAlign::Inner` 是"边框不吃控件尺寸"的标准写法（以前只能靠 `rect.adjusted`
 手算，宽 1px 奇数宽度时还会差半像素）。
+
+### 10.23 S6：后端能力查询 `Canvas::caps()`（已落地）
+
+**为什么要有**：这个库所有"高级能力"都是**非纯虚 + 默认实现**（`clipPath`/`drawTextRotated`/
+`beginLayer`/`drawShadow`/四角圆角/`StrokeAlign` 全是这样）。好处是外部后端不会被新接口打破，
+坏处是上层**无法知道**自己拿到的到底是真实现还是"静默不画"。没有这个查询，上层只能靠"跑起来
+看效果"来猜，做降级就只能凭感觉。
+
+**接口**（`include/nakedui/graphics/canvas.h`）：
+
+```cpp
+struct CanvasCaps {
+    bool clipPath, clipRoundCorners, corners, strokeAlign, shadow, ninePatch;
+    bool imageXform, imageQuality, mask, blendModes, mipmap, subpixel, gradientStroke, rotatedText;
+    int  maxGradientStops = 4;
+};
+virtual CanvasCaps caps() const { return CanvasCaps(); }   // 基类默认：全部 false，最保守也最诚实
+```
+
+口径（写进头文件注释，别当性能档位看）：
+
+- `true` = 本后端**真的按语义实现**了，且有单测兜着；
+- `false` = 基类默认实现会给出"不画错、只是不做"的降级，调用方要非它不可的效果就自己做替代。
+
+**`DisplayListCanvas::caps()`**：`clipPath / clipRoundCorners / corners / strokeAlign / shadow /
+ninePatch / imageXform / imageQuality / rotatedText` 全 `true`（每一项都对应一条能录下来的
+`CmdType`），`mask / blendModes / mipmap / subpixel / gradientStroke` 保持 `false`——
+S5/C2/I1/G3/C6 还没做，**一个都不许提前翻 true**。
+
+**踩到的坑（写代码的人一定会踩）**：派生类重载了 `fillRoundRect(int, ...)` 会把基类的
+`fillRoundRect(Corners, ...)` **隐藏**（C++ 名字隐藏，不是重载失败）。所以 `DisplayListCanvas`
+里显式写了 `using Canvas::clipRoundRect; using Canvas::fillRoundRect; using Canvas::strokeRect;
+using Canvas::strokeRoundRect;`。自己写后端的人也得照抄这四行，否则
+`cv.strokeRoundRect(r, 8, c, 2, StrokeAlign::Inner)` 直接编不过。
+
+**验收**（`tests/raster/canvas_caps_test.cpp`，14 段全 PASS，已入 CMake）：
+
+```
+[1] 最小后端（只实现纯虚）caps 全 false、maxGradientStops == 4
+[2] false 项的安全降级：drawShadow 不画任何东西 / drawTextRotated 退回 drawText /
+    clipRoundRect(Corners) 不退化成轮廓路径 / 四角填充与落位描边退化成 fillPath
+[3] true 项用录制结果验：shadow -> Shadow 1 条；corners -> 单条 FillRoundRect 且 corners 非 uniform；
+    clipRoundCorners -> RoundClip.corners 非 uniform；strokeAlign(Outer) -> 轮廓 FillPath 1 条
+[4] 未实现的 mask/blendModes/mipmap/subpixel/gradientStroke 仍为 false
+```
+
+回归：golden 三份基线 0 px differ、`--selfcheck` 23/23、`--verify` 0/8294400、
+gamma 417956 px (5.0390%)、组透明 FF4B6BA7；`ut` 只剩 `ribbon_test` / `sidebar_test`
+（同事正在改控件，与渲染无关）。
