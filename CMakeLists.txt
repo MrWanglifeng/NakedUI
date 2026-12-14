@@ -81,6 +81,7 @@ add_library(nakedui STATIC
     src/widgets/contentpanel.cpp
     src/widgets/segmented.cpp
     src/widgets/sidebar.cpp
+    src/widgets/commandbutton.cpp
     src/widgets/commandgroup.cpp
     src/widgets/statusbar.cpp
     src/widgets/breadcrumb.cpp
@@ -225,6 +226,7 @@ nui_unit_test(group_fold_test       tests/raster/group_fold_test.cpp)
 nui_unit_test(ninepatch_test        tests/raster/ninepatch_test.cpp)
 nui_unit_test(roundrect_tile_test   tests/raster/roundrect_tile_test.cpp)
 nui_unit_test(roundclip_mask_test   tests/raster/roundclip_mask_test.cpp)
+nui_unit_test(ellipse_tile_test     tests/raster/ellipse_tile_test.cpp)
 nui_unit_test(subpixel_test         tests/raster/subpixel_test.cpp)
 nui_unit_test(text_tuning_test      tests/raster/text_tuning_test.cpp)
 

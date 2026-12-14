@@ -1263,6 +1263,23 @@ static bool roundRectBodyContains(const Rect& r, float radius, const Rect& tile)
     return bandH || bandV;
 }
 
+// tile 是否整块落在椭圆"内接矩形"里 —— 也就是碰不到椭圆边界。
+// 内接矩形的半宽/半高取 a/√2、b/√2（45° 方向最外侧的轴对齐矩形），再各缩 1.5 像素：
+// 内接矩形的角点正好压在椭圆上，那个像素的覆盖率是 ~128 而不是 255，必须退开。
+// 命中时 tile 内每个像素的覆盖率恒为 255，与 fillRectFast 逐位相同。
+static bool ellipseBodyContains(const Rect& r, const Rect& tile) {
+    if (tile.w <= 0 || tile.h <= 0 || r.w <= 0 || r.h <= 0) return false;
+    if (tile.x < r.x || tile.right() > r.right() || tile.y < r.y || tile.bottom() > r.bottom()) return false;
+    constexpr float kInvSqrt2 = 0.70710678f;
+    const float cx = static_cast<float>(r.x) + static_cast<float>(r.w) * 0.5f;
+    const float cy = static_cast<float>(r.y) + static_cast<float>(r.h) * 0.5f;
+    const float hw = static_cast<float>(r.w) * 0.5f * kInvSqrt2 - 1.5f;
+    const float hh = static_cast<float>(r.h) * 0.5f * kInvSqrt2 - 1.5f;
+    if (hw <= 0.f || hh <= 0.f) return false;
+    return static_cast<float>(tile.x) >= cx - hw && static_cast<float>(tile.right()) <= cx + hw &&
+           static_cast<float>(tile.y) >= cy - hh && static_cast<float>(tile.bottom()) <= cy + hh;
+}
+
 void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
     static thread_local Rasterizer raster;
 
@@ -1308,7 +1325,25 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
         break;
     }
 
-    case CmdType::FillEllipse:
+    case CmdType::FillEllipse: {
+        // 同圆角矩形：tile 整块落在内接矩形内时覆盖率恒 255，直接走矩形快路。
+        // 铺满整屏的椭圆有 ~63% 面积落在这个内接矩形里，够把 3.19× 压到 1.5× 左右。
+        if (ellipseBodyContains(p.rect, s.safeClip())) {
+            if (grad) {
+                raster.fillRectGradient(s, p.rect, p.brush, s.format, gamma, cm);
+            } else {
+                raster.fillRectFast(s, p.rect, brush, cm);
+            }
+            break;
+        }
+        if (grad) {
+            raster.fillGradient(s, p.contours, p.bounds, p.brush, s.format, gamma, cm);
+        } else {
+            raster.fill(s, p.contours, p.bounds, brush, cm);
+        }
+        break;
+    }
+
     case CmdType::FillPath:
     case CmdType::StrokeRoundRect:
     case CmdType::StrokeEllipse:

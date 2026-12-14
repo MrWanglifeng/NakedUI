@@ -467,6 +467,28 @@ void runVisualVerify(int w, int h) {
                         tRoundC);
             std::printf("  圆角轮廓 分块 1/4/40    : %6.3f / %6.3f / %6.3f ms  (同样的像素，越切越慢)\n", tT1, tT4,
                         tT40);
+            // 椭圆单独一组：内接矩形快路能救的是"内部 tile"，救不了"整块落在椭圆外、
+            // 却还要把每行都扫一遍再输出空跨度"的那些角落 tile —— 这笔账要单独看见。
+            const Contours ellC = makeEllipseContour(Rect(0, 0, bw, bh));
+            const double tEll1 = timeIt([&] { rz.fill(fs, ellC, hint, rb, nullptr); });
+            auto ellTiles = [&](int tw, int th) {
+                for (int ty = 0; ty < bh; ty += th) {
+                    for (int tx = 0; tx < bw; tx += tw) {
+                        Surface tile = fs;
+                        tile.ox = tx;
+                        tile.oy = ty;
+                        tile.width = std::min(tw, bw - tx);
+                        tile.height = std::min(th, bh - ty);
+                        tile.pixels = fs.pixels + static_cast<size_t>(ty) * bw + tx;
+                        tile.stride = bw;
+                        tile.clip = Rect(tx, ty, tile.width, tile.height);
+                        rz.fill(tile, ellC, hint, rb, nullptr);
+                    }
+                }
+            };
+            const double tEll40 = timeIt([&] { ellTiles(256, 256); });
+            std::printf("  椭圆轮廓 分块 1/40      : %6.3f / %6.3f ms  (1 tile 也这么贵 = 不是分块的问题)\n", tEll1,
+                        tEll40);
         }
 
         // 渲染器口径：同样的整屏矩形，一条走 FillRect 快路、一条走 FillRoundRect 轮廓，
