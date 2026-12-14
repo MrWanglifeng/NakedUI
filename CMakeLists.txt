@@ -227,6 +227,7 @@ nui_unit_test(ninepatch_test        tests/raster/ninepatch_test.cpp)
 nui_unit_test(roundrect_tile_test   tests/raster/roundrect_tile_test.cpp)
 nui_unit_test(roundclip_mask_test   tests/raster/roundclip_mask_test.cpp)
 nui_unit_test(ellipse_tile_test     tests/raster/ellipse_tile_test.cpp)
+nui_unit_test(grad_hrow_test        tests/raster/grad_hrow_test.cpp)
 nui_unit_test(subpixel_test         tests/raster/subpixel_test.cpp)
 nui_unit_test(text_tuning_test      tests/raster/text_tuning_test.cpp)
 

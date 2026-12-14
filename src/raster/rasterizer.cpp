@@ -859,8 +859,25 @@ void Rasterizer::fillRectGradient(Surface& s, const Rect& r, const Brush& g, Pix
 
     // 最常见的两种：纯竖向 / 纯横向线性渐变。
     // 竖向渐变每行的 t 是常量 → 一整行同色，可以直接 fill，快得像铺纯色。
+    // 横向渐变每行逐像素都不同，但它**逐行完全相同**：算一行模板，其余行 memcpy。
     const bool linear = g.kind == BrushKind::LinearGradient;
     const bool vertical = linear && g.from.x == g.to.x && g.from.y != g.to.y;
+    const bool horizontal = linear && g.from.y == g.to.y && g.from.x != g.to.x;
+    // 模板只能缓存"一行像素值"，所以只在 LUT 全不透明、无遮罩时用（否则每行还得跟 dst 合成）。
+    // 模板刻意用现成的 simd::gradRow 生成：dy == 0 时 gradientT 与行中心 y 无关
+    // （(cy-oy)*0 恒为 ±0，加到分子上逐位不变），所以"第一行 + 逐行复制"与
+    // "每行各跑一次 gradRow"逐位相同，不需要自己再写一套取色公式。
+    static thread_local std::vector<uint32_t> rowTpl;
+    bool tplReady = false;
+    if (cover && horizontal) {
+        simd::GradRow gr;
+        if (makeGradRow(g, static_cast<float>(d.top()) + 0.5f, gr) && d.right() > 0) {
+            rowTpl.assign(static_cast<size_t>(d.right()), 0u);
+            simd::gradRow(rowTpl.data(), d.left(), d.right() - d.left(), gr, lut.px, false);
+            tplReady = true;
+        }
+    }
+    const int tplN = d.right() - d.left();
 
     for (int y = d.top(); y < d.bottom(); ++y) {
         uint32_t* row = s.row(y);
@@ -875,6 +892,10 @@ void Rasterizer::fillRectGradient(Surface& s, const Rect& r, const Brush& g, Pix
         }
         if (cover && vertical) {
             std::fill(row + d.left(), row + d.right(), lut.px[lutIndex(gradientT(g, cy, cy))]);
+            continue;
+        }
+        if (tplReady && tplN > 0) {
+            std::memcpy(row + d.left(), rowTpl.data() + d.left(), sizeof(uint32_t) * static_cast<size_t>(tplN));
             continue;
         }
         // 横向渐变原来有一条 "t += dt" 的增量快路：它和 "每像素重算 t" 的结果并不逐位相同
