@@ -7,7 +7,7 @@
 #include "canvas.h"
 #include "nakedui/core/color.h"
 #include "geometry.h"
-#include "image.h"
+#include "image.h"`n#include "mask.h"
 #include "path.h"
 
 #include <memory>
@@ -120,6 +120,8 @@ struct DrawCmd {
     int roundCount = 0;
     // 任意路径裁剪（只留一层；嵌套时内层退化成它的包围盒矩形，不会多露内容）
     PathClip pathClip;
+    // 软遮罩（S5）：!valid() 表示这条指令不受遮罩影响
+    MaskSpec mask;
     // 组透明（type == PushOpacity）
     float opacity = 1.f;
     // 阴影（type == Shadow）：投影方向 / 模糊 / 外扩 / 内阴影。全部是设备像素

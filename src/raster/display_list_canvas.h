@@ -38,6 +38,9 @@ public:
 
     void setStrokeStyle(const StrokeStyle& s) override { stroke_ = s; }
     StrokeStyle strokeStyle() const override { return stroke_; }
+    void beginMask(const Rect& dst, const Brush& gradient) override;
+    void beginMask(const ImageRef& alpha, const Rect& src, const Rect& dst) override;
+    void endMask() override;
     void strokePath(const PathRef& path, const Point& at, const Color& c, int width) override;
 
     void clipRect(const Rect& r) override;
@@ -102,6 +105,7 @@ private:
         int roundCount = 0;
         RoundClip rounds[2];
         PathClip pathClip;
+        MaskSpec mask;
         StrokeStyle stroke;
     };
 
@@ -127,6 +131,8 @@ private:
     RoundClip rounds_[2];
     int roundCount_ = 0;
     PathClip pathClip_;
+    // 软遮罩（S5）：只支持一层（嵌套时内层覆盖外层——多乘一层的收益远小于实现与缓存成本）
+    MaskSpec mask_;
     std::vector<bool> opacityStack_;  // 每次 beginOpacity 压一位：这条是否真的产生了 Push 指令
     FontSpec fontSpec_;
     StrokeStyle stroke_;

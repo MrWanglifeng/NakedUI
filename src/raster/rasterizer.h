@@ -26,14 +26,16 @@ struct RasterBrush {
 
 RasterBrush makeBrush(const Color& c, PixelFormat format, bool gamma);
 
-// 裁剪遮罩：最多三层，坐标为设备坐标，值是 0..255 的覆盖率。
-// 层 0/1 是圆角矩形（按尺寸缓存），层 2 是任意路径（按几何+落点缓存）。
-// 全乘起来就是最终覆盖率 —— 单一机制，不再为"路径裁剪"单开一条合成路径。
+// 裁剪遮罩：最多四层，坐标为设备坐标，值是 0..255 的覆盖率。
+// 层 0/1 是圆角矩形（按尺寸缓存），层 2 是任意路径（按几何+落点缓存），
+// 层 3 是软遮罩（S5：渐变/图像 alpha，按 spec 缓存）。
+// 全乘起来就是最终覆盖率 —— 单一机制，不再为"路径裁剪""软遮罩"各开一条合成路径。
 struct ClipMask {
-    const uint8_t* bits[3] = {nullptr, nullptr, nullptr};
-    int stride[3] = {0, 0, 0};
-    int ox[3] = {0, 0, 0};
-    int oy[3] = {0, 0, 0};
+    static constexpr int kMaxLayers = 4;
+    const uint8_t* bits[kMaxLayers] = {nullptr, nullptr, nullptr, nullptr};
+    int stride[kMaxLayers] = {0, 0, 0, 0};
+    int ox[kMaxLayers] = {0, 0, 0, 0};
+    int oy[kMaxLayers] = {0, 0, 0, 0};
     int count = 0;
 
     bool empty() const { return count == 0; }

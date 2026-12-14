@@ -50,6 +50,7 @@ void DisplayListCanvas::save() {
     st.roundCount = roundCount_;
     for (int i = 0; i < 2; ++i) st.rounds[i] = rounds_[i];
     st.pathClip = pathClip_;
+    st.mask = mask_;
     st.stroke = stroke_;
     stack_.push_back(st);
 }
@@ -61,6 +62,7 @@ void DisplayListCanvas::restore() {
     roundCount_ = stack_.back().roundCount;
     for (int i = 0; i < 2; ++i) rounds_[i] = stack_.back().rounds[i];
     pathClip_ = stack_.back().pathClip;
+    mask_ = stack_.back().mask;
     stroke_ = stack_.back().stroke;
     stack_.pop_back();
 }
@@ -82,7 +84,7 @@ CanvasCaps DisplayListCanvas::caps() const {
     c.imageQuality = true;
     c.rotatedText = true;
     // 还没做的，一个都不许提前翻 true：
-    c.mask = false;           // S5 beginMask 未做
+    c.mask = true;            // S5 beginMask（渐变 / 图像 alpha）已实现
     c.blendModes = false;     // C2 未做
     c.mipmap = false;         // I1 未做
     c.subpixel = false;       // G3 未做（几何仍是整数 Rect）
@@ -269,9 +271,46 @@ DrawCmd& DisplayListCanvas::push(CmdType t) {
     c.roundCount = roundCount_;
     for (int i = 0; i < roundCount_ && i < 2; ++i) c.rounds[i] = rounds_[i];
     c.pathClip = pathClip_;
+    if (mask_.valid()) c.mask = mask_;
     return c;
 }
 
+// ---------------------------------------------------------------- 软遮罩（S5）
+
+void DisplayListCanvas::beginMask(const Rect& dst, const Brush& gradient) {
+    if (!gradient.isGradient()) {
+        mask_ = MaskSpec{};
+        return;
+    }
+    const Rect d = toDevice(dst);
+    if (d.isEmpty()) {
+        mask_ = MaskSpec{};
+        return;
+    }
+    mask_ = MaskSpec{};
+    mask_.rect = d;
+    mask_.brush = gradient.toDevice(m_);
+    mask_.isImage = false;
+}
+
+void DisplayListCanvas::beginMask(const ImageRef& alpha, const Rect& src, const Rect& dst) {
+    if (!alpha) {
+        mask_ = MaskSpec{};
+        return;
+    }
+    const Rect d = toDevice(dst);
+    if (d.isEmpty()) {
+        mask_ = MaskSpec{};
+        return;
+    }
+    mask_ = MaskSpec{};
+    mask_.rect = d;
+    mask_.image = alpha;
+    mask_.src = src;
+    mask_.isImage = true;
+}
+
+void DisplayListCanvas::endMask() { mask_ = MaskSpec{}; }
 // ---------------------------------------------------------------- 图层
 
 bool DisplayListCanvas::beginLayer(int layerId, const Rect& localRect) {

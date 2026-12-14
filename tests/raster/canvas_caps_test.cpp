@@ -118,8 +118,19 @@ int main() {
         DisplayListCanvas cv(list, Rect(0, 0, 400, 300), 1.f);
         const CanvasCaps c = cv.caps();
         check(c.clipPath && c.clipRoundCorners && c.corners && c.strokeAlign && c.shadow && c.ninePatch &&
-                  c.imageXform && c.imageQuality && c.rotatedText,
+                  c.imageXform && c.imageQuality && c.mask && c.rotatedText,
               "[3] DisplayListCanvas 的 true 项");
+
+        {
+            const size_t beforeMask = list.cmds.size();
+            cv.beginMask(r, Brush::linear(PointF(0.f, 0.f), PointF(0.f, 100.f))
+                                .stop(0.f, Color(255, 255, 255, 255))
+                                .stop(1.f, Color(255, 255, 255, 0)));
+            cv.fillRect(r, Color::fromHex(0xFF4C8DFF));
+            cv.endMask();
+            check(c.mask && list.cmds.size() == beforeMask + 1 && list.cmds.back().mask.valid(),
+                  "[3] mask=true -> 指令真的带上遮罩");
+        }
 
         cv.drawShadow(r, 12, Canvas::ShadowSpec());
         check(countType(list, CmdType::Shadow) == 1, "[3] shadow=true -> Shadow 指令");
@@ -151,7 +162,7 @@ int main() {
         DisplayList list;
         DisplayListCanvas cv(list, Rect(0, 0, 400, 300), 1.f);
         const CanvasCaps c = cv.caps();
-        check(!c.mask && !c.blendModes && !c.mipmap && !c.subpixel && !c.gradientStroke,
+        check(!c.blendModes && !c.mipmap && !c.subpixel && !c.gradientStroke,
               "[4] 未实现的能力仍为 false");
     }
 

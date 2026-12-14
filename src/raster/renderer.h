@@ -150,6 +150,8 @@ private:
         int roundCount = 0;
         // 任意路径裁剪：几何 + 落点（解析成遮罩后进 cm 的第三层）
         PathClip pathClip;
+        // 软遮罩（S5）：解析好的覆盖率图进 cm 的第四层
+        MaskSpec mask;
         ClipMask cm;
         // 组透明：PushOpacity 的配对位置（PopOpacity 的下标），以及 alpha
         size_t pair = 0;
@@ -210,6 +212,7 @@ private:
     // 四角独立圆角遮罩：uniform 时走上面那个（缓存键与像素都逐位相同）
     const Mask* maskFor(const Rect& r, const Corners& corners);
     const Mask* maskForPath(const PathClip& pc);
+    const Mask* maskForSpec(const MaskSpec& m);
     // 阴影遮罩（按 尺寸/圆角/模糊/内阴影/偏移 缓存，跨帧复用；frame 用于剪枝）
     const ShadowMask* shadowMaskFor(int w, int h, float radius, float blur, int dx, int dy, bool inset);
     void drawTile(Surface& target, const Rect& tile, bool gamma) const;
@@ -238,6 +241,7 @@ private:
     std::vector<Rect> tiles_;
     std::unordered_map<int, Layer> layers_;
     std::unordered_map<uint64_t, Mask> masks_;
+    std::unordered_map<uint64_t, Mask> specMasks_;  // 软遮罩（S5）：按 spec 缓存
     // 阴影遮罩：值里带 std::vector，unordered_map 的节点地址稳定，
     // 所以 Prim 里存裸指针是安全的（rehash 只重链，不搬元素）
     struct ShadowEntry {
@@ -246,6 +250,7 @@ private:
     };
     std::unordered_map<uint64_t, ShadowEntry> shadowMasks_;
     size_t lastMaskBytes_ = 0;
+    size_t lastSoftMaskBytes_ = 0;  // 软遮罩（S5）单独记账
     size_t lastShadowBytes_ = 0;
     uint64_t frameNo_ = 0;
     size_t lastLayerRebuilds_ = 0;

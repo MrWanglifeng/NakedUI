@@ -6,6 +6,7 @@
 #include "nakedui/core/color.h"
 #include "geometry.h"
 #include "image.h"
+#include "mask.h"
 #include "path.h"
 #include "stroke.h"
 #include "transform.h"
@@ -303,6 +304,22 @@ public:
         outline.computeBounds(1);
         fillPath(PathRef(new PathData(outline)), Point(0, 0), c);
     }
+    // ---- 软遮罩（S5）----
+    // beginMask 之后、endMask 之前的绘制都乘上遮罩的覆盖率（软边界，逐像素可任意值）：
+    //   * 渐变遮罩：覆盖率 = stop 颜色的 alpha（长列表上下边缘淡出、模态层虚化边）
+    //   * 图像遮罩：覆盖率 = 图片 alpha 通道（圆形头像、镂空图标、噪声边缘）
+    // 与裁剪的分工：裁剪是硬边（0/255），遮罩是软边；两者可叠加（先裁后遮）。
+    // 默认实现什么都不做 —— 上层用 caps().mask 判断要不要自己做降级，别靠猜。
+    virtual void beginMask(const Rect& dst, const Brush& gradient) {
+        (void)dst;
+        (void)gradient;
+    }
+    virtual void beginMask(const ImageRef& alpha, const Rect& src, const Rect& dst) {
+        (void)alpha;
+        (void)src;
+        (void)dst;
+    }
+    virtual void endMask() {}
     // 阴影：把 rect（圆角 radius）投一层模糊阴影。rect 是"卡片本身"的矩形，
     // 不是阴影的矩形 —— 外扩量由 blur/spread/偏移算出来，绘制范围自动包含它，
     // 调用方不用管"我要往外画多少"（Widget::shadowExtent() 报的就是这个外扩量）。

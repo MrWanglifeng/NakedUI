@@ -115,6 +115,31 @@ uint64_t hashCmd(const DrawCmd& c) {
         }
     }
     if (c.type == CmdType::PushOpacity) h.mixF32(c.opacity);
+    // 软遮罩（S5）：遮罩内容决定像素，必须参与哈希（否则换遮罩后沿用旧 prim）
+    if (c.mask.valid()) {
+        h.mixRect(c.mask.rect);
+        h.mixRect(c.mask.src);
+        h.mix(static_cast<uint64_t>(c.mask.isImage ? 1u : 0u));
+        if (c.mask.isImage) {
+            h.mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.mask.image.get())));
+        } else {
+            h.mixF32(c.mask.brush.from.x);
+            h.mixF32(c.mask.brush.from.y);
+            h.mixF32(c.mask.brush.to.x);
+            h.mixF32(c.mask.brush.to.y);
+            h.mixF32(c.mask.brush.center.x);
+            h.mixF32(c.mask.brush.center.y);
+            h.mixF32(c.mask.brush.radius);
+            h.mixF32(c.mask.brush.startAngle);
+            h.mixF32(c.mask.brush.endAngle);
+            h.mixI32(static_cast<int>(c.mask.brush.kind));
+            h.mixI32(c.mask.brush.stopCount);
+            for (int i = 0; i < c.mask.brush.stopCount && i < 4; ++i) {
+                h.mixF32(c.mask.brush.stops[i].pos);
+                h.mixU32(c.mask.brush.stops[i].color.argbValue());
+            }
+        }
+    }
     // 任意路径：形状本体参与哈希（同一份 PathData 换个落点也能正确区分）
     if (c.type == CmdType::FillPath) {
         h.mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.path.get())));
@@ -226,6 +251,7 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
             p.roundCount = cmd.roundCount;
             for (int k = 0; k < 2; ++k) p.rounds[k] = cmd.rounds[k];
             p.pathClip = cmd.pathClip;
+    p.mask = cmd.mask;
             resolveMasks(p);
             p.layer = prepareLayer(cmd, format, gamma);
             if (!p.layer && cmd.layer) {
@@ -475,6 +501,7 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
     p.roundCount = cmd.roundCount;
     for (int i = 0; i < 2; ++i) p.rounds[i] = cmd.rounds[i];
     p.pathClip = cmd.pathClip;
+    p.mask = cmd.mask;
     p.contours.clear();
     p.glyphs.clear();
     p.glyphImages.clear();
@@ -666,6 +693,129 @@ void Renderer::resolveMasks(Prim& p) {
             p.cm.count = at + 1;
         }
     }
+    // 软遮罩（S5）固定在最后一层：它乘的是"已经裁完的内容"，与 CSS/SVG 的
+    // mask 语义一致（mask 作用在 clip 之后）。四层都满了就放弃遮罩——宁可少遮，
+    // 不可把别的层的覆盖率挤掉。
+    if (p.mask.valid() && p.cm.count < ClipMask::kMaxLayers) {
+        const Mask* m = maskForSpec(p.mask);
+        if (m) {
+            const int at = p.cm.count;
+            p.cm.bits[at] = m->bits.data();
+            p.cm.stride[at] = m->w;
+            p.cm.ox[at] = p.mask.rect.x;
+            p.cm.oy[at] = p.mask.rect.y;
+            p.cm.count = at + 1;
+        }
+    }
+}
+
+// 软遮罩覆盖率（S5）：把 MaskSpec 铺成一张 8 位覆盖率图。
+//   * 渐变遮罩：逐像素取 stop 插值后的 alpha（线性/径向/扫描都由 sampleGradient 统一处理）
+//   * 图像遮罩：把 src 双线性缩放取样到 rect，取预乘 BGRA 的 alpha 通道
+// 缓存键 = 矩形 + 渐变参数（或图片指针+源矩形）。遮罩是"低频"对象（一张卡片一层），
+// 建一次能用一整帧甚至跨帧，所以逐像素算不算热点。
+const Renderer::Mask* Renderer::maskForSpec(const MaskSpec& spec) {
+    const Rect& r = spec.rect;
+    if (!spec.valid() || r.isEmpty()) return nullptr;
+
+    uint64_t key = 1469598103934665603ull;
+    auto mix = [&key](uint64_t v) {
+        key ^= v;
+        key *= 1099511628211ull;
+    };
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(r.x)) << 32);
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(r.y)));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(r.w)) << 32);
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(r.h)));
+    mix(spec.isImage ? 0x9E3779B9ull : 0ull);
+    if (spec.isImage) {
+        mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(spec.image.get()) >> 4));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.x)) << 32);
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.y)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.w)) << 32);
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.h)));
+    } else {
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.kind)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.stopCount)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.from.x * 16.f)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.from.y * 16.f)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.to.x * 16.f)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.to.y * 16.f)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.center.x * 16.f)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.center.y * 16.f)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.radius * 16.f)));
+        for (int i = 0; i < spec.brush.stopCount && i < 4; ++i) {
+            mix(static_cast<uint64_t>(spec.brush.stops[i].color.argbValue()));
+            mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.stops[i].pos * 255.f)));
+        }
+    }
+    auto it = specMasks_.find(key);
+    if (it != specMasks_.end()) {
+        it->second.frame = frameNo_;
+        return &it->second;
+    }
+
+    Mask m;
+    m.w = r.w;
+    m.h = r.h;
+    m.radius = -2.f;  // 标记：软遮罩（排障时与圆角/路径遮罩分开）
+    m.frame = frameNo_;
+    m.bits.assign(static_cast<size_t>(r.w) * static_cast<size_t>(r.h), 0);
+
+    if (spec.isImage) {
+        const int iw = spec.image ? spec.image->width : 0;
+        const int ih = spec.image ? spec.image->height : 0;
+        if (iw <= 0 || ih <= 0 || spec.src.isEmpty()) return nullptr;
+        const uint32_t* px = spec.image->pixels.data();
+        // 逆映射：目标像素中心 -> 源坐标（双线性）。缩放比不整除时边缘也不会漏行。
+        const float sx = static_cast<float>(spec.src.w) / static_cast<float>(r.w);
+        const float sy = static_cast<float>(spec.src.h) / static_cast<float>(r.h);
+        for (int y = 0; y < r.h; ++y) {
+            const float v = static_cast<float>(spec.src.y) + (static_cast<float>(y) + 0.5f) * sy - 0.5f;
+            int y0 = static_cast<int>(std::floor(v));
+            const float fy = v - static_cast<float>(y0);
+            int y1 = y0 + 1;
+            y0 = y0 < spec.src.y ? spec.src.y : (y0 > spec.src.y + spec.src.h - 1 ? spec.src.y + spec.src.h - 1 : y0);
+            y1 = y1 < spec.src.y ? spec.src.y : (y1 > spec.src.y + spec.src.h - 1 ? spec.src.y + spec.src.h - 1 : y1);
+            if (y0 >= ih) y0 = ih - 1;
+            if (y1 >= ih) y1 = ih - 1;
+            uint8_t* row = m.bits.data() + static_cast<size_t>(y) * static_cast<size_t>(r.w);
+            for (int x = 0; x < r.w; ++x) {
+                const float u = static_cast<float>(spec.src.x) + (static_cast<float>(x) + 0.5f) * sx - 0.5f;
+                int x0 = static_cast<int>(std::floor(u));
+                const float fx = u - static_cast<float>(x0);
+                int x1 = x0 + 1;
+                x0 = x0 < spec.src.x ? spec.src.x : (x0 > spec.src.x + spec.src.w - 1 ? spec.src.x + spec.src.w - 1 : x0);
+                x1 = x1 < spec.src.x ? spec.src.x : (x1 > spec.src.x + spec.src.w - 1 ? spec.src.x + spec.src.w - 1 : x1);
+                if (x0 >= iw) x0 = iw - 1;
+                if (x1 >= iw) x1 = iw - 1;
+                const uint32_t p00 = px[static_cast<size_t>(y0) * static_cast<size_t>(iw) + static_cast<size_t>(x0)];
+                const uint32_t p10 = px[static_cast<size_t>(y0) * static_cast<size_t>(iw) + static_cast<size_t>(x1)];
+                const uint32_t p01 = px[static_cast<size_t>(y1) * static_cast<size_t>(iw) + static_cast<size_t>(x0)];
+                const uint32_t p11 = px[static_cast<size_t>(y1) * static_cast<size_t>(iw) + static_cast<size_t>(x1)];
+                const float a00 = static_cast<float>((p00 >> 24) & 0xFFu);
+                const float a10 = static_cast<float>((p10 >> 24) & 0xFFu);
+                const float a01 = static_cast<float>((p01 >> 24) & 0xFFu);
+                const float a11 = static_cast<float>((p11 >> 24) & 0xFFu);
+                const float a0 = a00 + (a10 - a00) * fx;
+                const float a1 = a01 + (a11 - a01) * fx;
+                const float a = a0 + (a1 - a0) * fy;
+                row[x] = static_cast<uint8_t>(a <= 0.f ? 0.f : (a >= 255.f ? 255.f : a + 0.5f));
+            }
+        }
+    } else {
+        for (int y = 0; y < r.h; ++y) {
+            uint8_t* row = m.bits.data() + static_cast<size_t>(y) * static_cast<size_t>(r.w);
+            const float cy = static_cast<float>(r.y + y) + 0.5f;
+            for (int x = 0; x < r.w; ++x) {
+                const Color c = sampleGradient(spec.brush, static_cast<float>(r.x + x) + 0.5f, cy);
+                row[x] = c.a;
+            }
+        }
+    }
+
+    auto res = specMasks_.emplace(key, std::move(m));
+    return &res.first->second;
 }
 
 // 路径裁剪遮罩：几何整体平移到包围盒原点后铺成 8 位覆盖率。
@@ -778,6 +928,28 @@ void Renderer::pruneMasks() {
             shadowMasks_.erase(it);
         }
         lastShadowBytes_ = sbytes;
+    }
+    // 软遮罩（S5）：渐变遮罩铺满"控件那么大的一整张"，比圆角遮罩大 1~2 个数量级
+    // （长列表整屏淡出 = 一张全屏图），单独记账、单独淘汰。
+    size_t mbytes = 0;
+    for (const auto& kv : specMasks_) mbytes += kv.second.bits.size();
+    lastSoftMaskBytes_ = mbytes;
+    if (mbytes > kBudget) {
+        std::vector<uint64_t> morder;
+        morder.reserve(specMasks_.size());
+        for (const auto& kv : specMasks_) morder.push_back(kv.first);
+        std::sort(morder.begin(), morder.end(), [&](uint64_t a, uint64_t b) {
+            return specMasks_[a].frame < specMasks_[b].frame;
+        });
+        for (uint64_t k : morder) {
+            if (mbytes <= kBudget) break;
+            auto it = specMasks_.find(k);
+            if (it == specMasks_.end()) continue;
+            if (it->second.frame >= frameNo_) continue;  // 本帧在用的绝不能删
+            mbytes -= it->second.bits.size();
+            specMasks_.erase(it);
+        }
+        lastSoftMaskBytes_ = mbytes;
     }
     if (bytes <= kBudget) return;
     std::vector<uint64_t> order;
