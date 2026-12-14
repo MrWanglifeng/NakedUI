@@ -54,7 +54,7 @@
 **做什么**：`CornerRadius{tl, tr, br, bl}` 重载；`StrokeStyle` 加 `StrokeAlign{Inside, Center, Outside}`。
 **验收**：四角各画一个不同半径的卡片，四角像素与解析解误差 ≤ 1；`Inside` 描边不越出矩形一像素。
 
-### S3b 富文本片段 —— 2 天
+### S3b 富文本片段 —— 2 天 —— **已完成**（2026-12-15，见 §10.25）
 
 **现状**：一次 `drawText` 只能一个颜色、一个字号。`visuals` 里的"高亮关键字"是叠画两遍。
 **后果**：代码高亮、搜索结果高亮、@昵称着色、单位混排（"12<small>px</small>"）都写不出来。
@@ -160,7 +160,7 @@
 3. **S5 + S6**（遮罩、caps）—— 2.5 天，把降级路径立规矩。
 4. **I1 + I3 + I4 / G3 + G8 + G9**（图像缩放、几何精度）—— 10 天。
 5. **S7 + C2 + C6**（模糊、混合、渐变描边）—— 6.5 天，现代观感。
-6. **S3b** 富文本 2 天，然后 M4/M5/M6。
+6. **S3b** 富文本 2 天（**已完成**，见 §10.25），然后 M4/M5/M6。
 
 **总计约 89 人日**（P0 17.5 / P1 26.5 / P2 38.5 / P3 6.5）。P0 做完，"能不能写出一个像样的现代 UI"就过了。
 
@@ -1222,3 +1222,93 @@ ut\*.exe -> 只剩 ribbon_test / sidebar_test 失败（同事并行改控件，�
 4. **图像遮罩只做双线性**：不做 mipmap / 高质量重采样。遮罩是 alpha 通道，且通常与内容同尺寸
    1:1 使用，`ImageQuality` 那五档留给 `drawImage`。
 5. **`alpha` 全 1 不短路**：见上面"性能口径"。
+
+### 10.25 S3b：富文本 `drawRichText`（已落地）
+
+**为什么需要它**：一次 `drawText` 只能一个颜色、一个字号。`visuals` 里的"高亮关键字"是叠画两遍，
+代码高亮、搜索命中着色、`12px` 单位混排（"12<small>px</small>"）这些全都写不出来；
+手工拆成多次 `drawText` 时，不同字号的基线还得自己按 ascent 算，算错就是"一行高一行低"。
+
+**API**
+
+```cpp
+struct TextSpan {                 // 一段连续文字 + 自己的颜色/字体
+    std::string text;
+    Color color;
+    FontSpec font;                // 可以只填关心的字段，见下面继承规则
+};
+FontSpec resolveTextSpanFont(const FontSpec& spanFont, const FontSpec& baseFont);
+
+virtual void drawRichText(const Rect& r, const std::vector<TextSpan>& spans, int flags);
+virtual Size measureRichText(const std::vector<TextSpan>& spans, int maxWidth = -1, int flags = 0);
+```
+
+**字体继承规则**（三条实现必须一致，所以规则提成一个自由函数 `resolveTextSpanFont`）：
+
+- `font` 全默认（family 空、pointSize <= 0、bold/italic 假、axes/features/script/language 空）
+  → **整份继承**画布当前字体。只换颜色的场景就写 `{text, color, {}}`，连粗体都不丢；
+- 否则 family 空就继承 family、pointSize <= 0 就继承字号；其余字段没有"未填"状态，按本片段给的算。
+
+**排版口径**（`layoutRichText`，`src/text/font.cpp`）
+
+- 每个片段**各自整形**（连字、字距、双向都在片段内完成，与单次 `drawText` 逐位一致）；
+- 每个片段按"**整行宽**"排一次，再把首行接到当前行尾：接得下就续排，接不下就整段换到下一行。
+  这是"单词级折行"。反过来按"剩余宽度"排会把拉丁单词拆成一行一个字，接完第一个字就成竖条
+  （试过，8 个字符排成 8 行）；
+- 行高与基线逐行取**本行最大** ascent / lineHeight，所以 12pt + 18pt 混排共享一条基线，
+  不会一行高一行低；
+- 顺带的好处：每个片段的排版缓存键恒定（同字体同文本同宽度），比"逐片段算剩余宽度"更省，
+  而且不会把缓存打满（剩余宽度几乎每次都不一样）。
+
+**支持的 flags**：`AlignLeft/AlignHCenter/AlignRight`、`AlignTop/AlignVCenter/AlignBottom`、
+`TextWordWrap`、`TextClip`、`TextUnderline`、`TextStrikeOut`。
+**明确不支持（忽略，不画错位的东西）**：`TextVertical` 竖排、`TextRotate90` 与任意角度旋转、
+`TextJustify` 分散对齐、`TextEllipsis` 省略号 —— 要这些效果就用同字体的单次 `drawText`。
+录制端遇到旋转/斜切变换时也退回"逐片段 drawText"，因为每个片段的落点要各自烘进设备坐标，
+硬拼进一条指令会让基线与字距全对不上。
+
+**改了哪些文件**
+
+| 文件 | 改动 |
+| --- | --- |
+| `include/nakedui/graphics/canvas.h` | `TextSpan`、`resolveTextSpanFont`、`drawRichText` / `measureRichText`（默认实现，非纯虚）、`CanvasCaps::richText` |
+| `src/graphics/canvas.cpp` | 默认实现退化成"逐片段 drawText + 手工推进 x"（单行等价，多行不对齐——所以要有 caps 标志） |
+| `include/nakedui/graphics/font.h` | `RichGlyph` / `RichLine` / `RichTextLayout` + `layoutRichText` |
+| `src/text/font.cpp` | `layoutRichText` 实现（上面那套口径） |
+| `include/nakedui/graphics/display_list.h` | `CmdType::RichText`、`RichTextSpan`（字体已解析完）、`DrawCmd::spans` |
+| `src/raster/display_list_canvas.{h,cpp}` | 录制（`push(CmdType::RichText)`）+ `resolveSpans` + `measureRichText`；`caps().richText = true` |
+| `src/raster/renderer.{h,cpp}` | `emitRichText`；`GlyphPlacement` / `DecorPlacement` 加可选逐项颜色；`emitText` 的上墨范围并集抽成 `uniteGlyphInk` 复用；`hashCmd` 把每段文字/颜色/字体全并入哈希 |
+| `tests/raster/rich_text_test.cpp`（新） | 12 段验收 |
+| `tests/raster/canvas_caps_test.cpp` | `richText` 进 true 项 + 一条 RichText 指令带两段 |
+
+**性能口径**：`RichText` 是**一条指令**，不是"每个片段一条"。prepare 阶段一次排版出一张
+字形放置表（`Prim::glyphs`），后续帧哈希不变就整段复用，跨 tile 复用同一份放置表；
+每条 tile 只是按图集坐标 blit，与普通 `drawText` 走完全相同的路径，没有额外开销。
+逐字形颜色只多一个 `Color` + 一个 `bool`（`GlyphPlacement` 从 40 字节涨到 48 字节，
+但只在文本指令的放置表里，且 16 字节对齐仍是一次写）。
+
+**验收**（`tests/raster/rich_text_test.cpp`，12 段全 PASS）
+
+```
+[1] 一行三个颜色两档字号 == 三次 drawText 手工对齐基线：differ=0 max=0（口径要求 <= 1）
+[2] measureRichText 宽度 == 三次 measureText 之和（143 == 143）、高度 == 单行最大行高（30）
+[3] 跨片段换行：三段按剩余宽度折成 2 行、每行不超宽、第三段整段落第二行、高度累加 40
+[4] 逐片段颜色：第一段红、第二段蓝（redX=11 blueX=105）
+[5] TextUnderline 多画 252 px，且下划线用片段自己的颜色
+```
+
+回归（同一套口径）：golden 三基线 + `--tile 64` / `--tile 512` / `--mt 0` 全 **0 px**、
+`--selfcheck` 23/23、`--verify` 0/8294400、gamma 417956 px (5.0390%)、组透明 FF4B6BA7；
+`ut` 只剩 `ribbon_test`（同事并行改控件）。
+
+**刻意不做**
+
+1. **不支持竖排/旋转/分散对齐/省略号**：这四样都要在"一个片段流"上重做 emitText 那一整套
+   （列排版、逐字形轮廓旋转、逐行拉伸、尾字裁剪），而它们的真实用法都是"整段同一字体"，
+   单次 `drawText` 已经够；塞进来只会让两边都变得不敢动。要就加，但那是独立一项。
+2. **不做"片段内混色"**（一条 span 里再分色）：span 就是最小单位，再细下去就是 attribute run，
+   属于富文本编辑器的事，Canvas 不该背。
+3. **emoji 不吃片段颜色**：彩色位图字形自带像素，染色没有意义（与 `drawText` 的取舍一致）。
+4. **`measureRichText` 照抄 `measureText` 的口径**（排版在设备像素上做、结果再乘一次变换缩放）。
+   这个"乘两次"的老行为本身可疑，但改它就是全库测量口径变更，属于 G3 那一类统一谈的事，
+   不在 S3b 里捎带。
