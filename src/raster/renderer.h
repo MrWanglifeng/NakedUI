@@ -204,6 +204,8 @@ private:
     void drawGroup(Surface& target, const Rect& tileClip, size_t begin, size_t end, float alpha, bool gamma,
                    int depth) const;
     void pruneMasks();
+    // 给每个 PushOpacity 图元算出"整组内容包围盒"，让 tile 能整组跳过
+    void computeGroupBounds();
     // 图层：内容哈希一致就只 blit，否则重新光栅化一次
     const Layer* prepareLayer(const DrawCmd& cmd, PixelFormat format, bool gamma);
     // 只画像素（prims 已就绪）：这一半写 pixels，不碰图集，可多线程并行

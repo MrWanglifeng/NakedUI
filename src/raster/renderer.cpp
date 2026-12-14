@@ -245,8 +245,49 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
         ++lastRebuilt_;
     }
 
+    // 组透明的"整组包围盒"：每个 PushOpacity 记下自己内容（含嵌套组）的真实覆盖范围。
+    // 没有它就得以"每个 tile 都派发一次组"的方式工作 —— 2000 个 2x2 的小组要派发 40 遍，
+    // 每遍都要 makeBrush / 裁剪求交，即使那一块根本没有这组的像素。
+    computeGroupBounds();
+
     pruneMasks();
     pruneLayers();
+}
+
+void Renderer::computeGroupBounds() {
+    // 反向扫一遍：栈里放"还没闭合的组"正在累积的包围盒。
+    // 组的包围盒 = 组内所有图元 bounds∩clip 的并集，再并上嵌套子组自己的包围盒。
+    std::vector<Rect> acc;
+    acc.reserve(8);
+    for (size_t i = prims_.size(); i-- > 0;) {
+        Prim& p = prims_[i];
+        if (!p.ready) continue;
+        if (p.type == CmdType::PopOpacity) {
+            // 只有真正配对的 Pop 才压栈：判据是"双向 pair 自洽"（索引 0 也是合法的组起点，
+            // 不能拿 pair==0 当"没有配对"的哨兵）
+            if (p.pair >= i || prims_[p.pair].type != CmdType::PushOpacity ||
+                prims_[p.pair].pair != i)
+                continue;
+            acc.push_back(Rect());
+            continue;
+        }
+        if (p.type == CmdType::PushOpacity) {
+            Rect g;
+            if (!acc.empty()) {
+                g = acc.back();
+                acc.pop_back();
+            }
+            p.bounds = g;
+            if (!acc.empty() && !g.isEmpty()) {
+                acc.back() = acc.back().isEmpty() ? g : acc.back().united(g);
+            }
+            continue;
+        }
+        if (acc.empty()) continue;
+        const Rect r = p.bounds.intersected(p.clip);
+        if (r.isEmpty()) continue;
+        acc.back() = acc.back().isEmpty() ? r : acc.back().united(r);
+    }
 }
 
 // ---------------------------------------------------------------- 图层缓存
@@ -1042,6 +1083,11 @@ void Renderer::drawTile(Surface& target, const Rect& tile, bool gamma) const {
         // 组透明：整段先合成到离屏缓冲，再整体乘 alpha；画完直接跳过这段内容
         if (p.type == CmdType::PushOpacity) {
             if (p.opacity < 0.999f && p.pair > i) {
+                // 整组的像素都不在这个 tile 里：直接跳过，连组派发都不做
+                if (p.bounds.isEmpty() || p.bounds.intersected(tileClip).isEmpty()) {
+                    i = p.pair;
+                    continue;
+                }
                 drawGroup(target, tileClip, i + 1, p.pair, p.opacity, gamma, 0);
                 i = p.pair;
             }
@@ -1101,7 +1147,9 @@ void Renderer::drawGroup(Surface& target, const Rect& tileClip, size_t begin, si
             if (!p.ready) continue;
             if (p.type == CmdType::PushOpacity) {
                 if (p.opacity < 0.999f && p.pair > i) {
-                    drawGroup(target, tileClip, i + 1, p.pair, p.opacity, gamma, depth);
+                    if (!p.bounds.isEmpty() && !p.bounds.intersected(tileClip).isEmpty()) {
+                        drawGroup(target, tileClip, i + 1, p.pair, p.opacity, gamma, depth);
+                    }
                     i = p.pair;
                 }
                 continue;
@@ -1117,7 +1165,11 @@ void Renderer::drawGroup(Surface& target, const Rect& tileClip, size_t begin, si
 
     // 嵌套超过 4 层就别再开离屏了：直接把透明度乘进每个像素的覆盖率里（近似，
     // 但只有"4 层组透明套在一起"这种极端写法才会走到）
-    static thread_local std::vector<std::vector<uint32_t>> bufs;
+    // 每个深度一条复用缓冲。**必须是定长数组，不能用 vector<vector>**：
+    // 递归进去那一层会往"外层 vector"里加元素，一旦触发扩容，父层攥着的
+    // `std::vector<uint32_t>& buf`（以及 sc.pixels）就悬垂了 —— 表现为嵌套组 +
+    // 分块光栅时在 compositeAvx2 里读已释放内存。深度 0..3 由上面 depth>=4 分支保证。
+    static thread_local std::vector<uint32_t> bufs[4];
     if (depth >= 4) {
         for (size_t i = begin; i < end; ++i) {
             const Prim& p = prims_[i];
@@ -1172,7 +1224,6 @@ void Renderer::drawGroup(Surface& target, const Rect& tileClip, size_t begin, si
         }
     }
 
-    if (static_cast<int>(bufs.size()) <= depth) bufs.resize(static_cast<size_t>(depth) + 1);
     // 组内容的包围盒：只需清零、绘制、合成这一块。
     // 原来固定按整块 tile（256x256 = 256 KB）清零 + 全幅合成，一张 120x40 的半透明卡片
     // 也要付出整个 tile 的代价 —— 这是组透明比直绘慢 8 倍的主要来源之一。

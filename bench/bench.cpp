@@ -598,7 +598,22 @@ void runVisualVerify(int w, int h) {
                 for (int gx = 0; gx < 20; ++gx) c.fillRect(Rect(gx * 94 + 4, gy * 104 + 4, 120, 40), cardGrad);
         });
 
-        // TEMP: 纯每-组固定开销探针（2x2 卡片，2000 组）
+        // 固定开销拆解：① 只铺 2000 个小矩形（每图元流水线成本）
+        //                ② 套一个 alpha=1 的组（多两条 Push/Pop 图元，但不开离屏）
+        //                ③ 真组透明 0.5
+        // 三者相减，才知道"每图元流水线" / "组命令扫描" / "离屏+合成"各占多少。
+        const double tTinyDirect = bench("tinyDirect", [&](Canvas& c) {
+            for (int gy = 0; gy < 40; ++gy)
+                for (int gx = 0; gx < 50; ++gx) c.fillRect(Rect(gx * 38 + 2, gy * 26 + 2, 2, 2), solid);
+        });
+        const double tTinyG1 = bench("tinyGroup1", [&](Canvas& c) {
+            for (int gy = 0; gy < 40; ++gy)
+                for (int gx = 0; gx < 50; ++gx) {
+                    c.beginOpacity(1.0f);
+                    c.fillRect(Rect(gx * 38 + 2, gy * 26 + 2, 2, 2), solid);
+                    c.endOpacity();
+                }
+        });
         const double tTiny = bench("tinyGroup", [&](Canvas& c) {
             for (int gy = 0; gy < 40; ++gy)
                 for (int gx = 0; gx < 50; ++gx) {
@@ -625,6 +640,9 @@ void runVisualVerify(int w, int h) {
         std::printf("  200 小卡片 对角渐变    : %6.3f ms  (%.2fx 直绘)\n", tCardGrad, tCardGrad / tCardDirect);
         std::printf("  200 小卡片 组透明 0.5  : %6.3f ms  (%.2fx 直绘)\n", tCardGroup, tCardGroup / tCardDirect);
         std::printf("  2000 个 2x2 组透明(固定开销): %6.3f ms  (%.3f us/组)\n", tTiny, tTiny * 1000.0 / 2000.0);
+        std::printf("   └ 只铺 2x2 不套组        : %6.3f ms  (%.3f us/图元)\n", tTinyDirect,
+                    tTinyDirect * 1000.0 / 2000.0);
+        std::printf("   └ 套 alpha=1 组(不离屏)  : %6.3f ms  (%.3f us/组)\n", tTinyG1, tTinyG1 * 1000.0 / 2000.0);
     }
 
     EngineConfig restore;
