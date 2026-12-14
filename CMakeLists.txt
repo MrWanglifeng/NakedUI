@@ -181,6 +181,11 @@ target_link_libraries(nakedui_bench PRIVATE nakedui)
 add_executable(nakedui_simd_bench bench/simd_bench.cpp)
 target_include_directories(nakedui_simd_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(nakedui_simd_bench PRIVATE nakedui)
+# 视觉回归基线：固定场景 + 裸像素存盘。--verify 只证明线程确定性，
+# 没有参考图就挡不住"单线程也一起变"的光栅回归。
+add_executable(nakedui_golden bench/golden.cpp)
+target_include_directories(nakedui_golden PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(nakedui_golden PRIVATE nakedui)
 
 # ---------------------------------------------------------------- 单元测试
 #

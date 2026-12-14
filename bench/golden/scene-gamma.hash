@@ -1,0 +1,17 @@
+# NakedUI golden fingerprint  1280x720  tile=256  FNV-1a64 per tile
+# format: <tileX> <tileY> <hex16>   （tile 行列从 0 起，尺寸不足的边块按实际范围算）
+0 0 b4c48a2ce6820297
+1 0 fab721956c143369
+2 0 7b9896276f7ffa30
+3 0 2a133c0ad9dd64b8
+4 0 89a88c6193c993d1
+0 1 1f6e5e42a97c7bbe
+1 1 958292318d1efa6b
+2 1 f9ed7de7fb2d0eee
+3 1 0727f3cf9e1a875c
+4 1 24b9482163af700a
+0 2 f914a15c1f2690a0
+1 2 0a1941b07a161fc0
+2 2 a61380fac60a5693
+3 2 a61380fac60a5693
+4 2 337f4d1ef5dc2ee0
