@@ -255,6 +255,39 @@ void roundRectOutline(const Rect& r, float radius, std::vector<PointF>& out, int
     }
 }
 
+void roundRectOutline(const Rect& r, const Corners& corners, std::vector<PointF>& out, int arcSteps) {
+    if (corners.uniform()) {
+        roundRectOutline(r, corners.tl, out, arcSteps);
+        return;
+    }
+    out.clear();
+    const float limit = std::min(static_cast<float>(r.w), static_cast<float>(r.h)) * 0.5f;
+    const float tl = std::min(std::max(0.f, corners.tl), limit);
+    const float tr = std::min(std::max(0.f, corners.tr), limit);
+    const float br = std::min(std::max(0.f, corners.br), limit);
+    const float bl = std::min(std::max(0.f, corners.bl), limit);
+    const float x0 = static_cast<float>(r.x), y0 = static_cast<float>(r.y);
+    const float x1 = static_cast<float>(r.x + r.w), y1 = static_cast<float>(r.y + r.h);
+    if (tl <= 0.01f && tr <= 0.01f && br <= 0.01f && bl <= 0.01f) {
+        out = {PointF{x0, y0}, PointF{x1, y0}, PointF{x1, y1}, PointF{x0, y1}};
+        return;
+    }
+    const int steps = std::max(2, arcSteps);
+    struct Arc {
+        float cx, cy, base, rad;
+    };
+    const Arc arcs[4] = {{x1 - tr, y0 + tr, -90.f, tr},
+                         {x1 - br, y1 - br, 0.f, br},
+                         {x0 + bl, y1 - bl, 90.f, bl},
+                         {x0 + tl, y0 + tl, 180.f, tl}};
+    for (const Arc& a : arcs) {
+        if (a.rad <= 0.01f) continue;  // 直角：让相邻弧段的端点自己连线（点已在其上）
+        for (int i = 0; i <= steps; ++i) {
+            const float ang = (a.base + 90.f * static_cast<float>(i) / static_cast<float>(steps)) * kPi / 180.f;
+            out.push_back(PointF{a.cx + std::cos(ang) * a.rad, a.cy + std::sin(ang) * a.rad});
+        }
+    }
+}
 void ellipseOutline(const Rect& r, std::vector<PointF>& out, int steps) {
     out.clear();
     const float cx = static_cast<float>(r.x) + static_cast<float>(r.w) * 0.5f;
@@ -289,6 +322,18 @@ void strokeRoundRectPath(const Rect& r, float radius, float width, const StrokeS
     strokeOutline(pts.data(), static_cast<int>(pts.size()), width, style, true, out);
 }
 
+void strokeRoundRectPath(const Rect& r, const Corners& corners, float width, const StrokeStyle& style, PathData& out) {
+    if (corners.uniform()) {
+        strokeRoundRectPath(r, corners.tl, width, style, out);
+        return;
+    }
+    const float inset = 0.5f * width;
+    const int di = static_cast<int>(std::lround(inset));
+    const Rect inner(r.x + di, r.y + di, std::max(1, r.w - 2 * di), std::max(1, r.h - 2 * di));
+    std::vector<PointF> pts;
+    roundRectOutline(inner, corners.shrunk(inset), pts, 6);
+    strokeOutline(pts.data(), static_cast<int>(pts.size()), width, style, true, out);
+}
 void strokeEllipsePath(const Rect& r, float width, const StrokeStyle& style, PathData& out) {
     const float inset = 0.5f * width;
     const Rect inner(r.x + static_cast<int>(std::lround(inset)), r.y + static_cast<int>(std::lround(inset)),
@@ -316,6 +361,12 @@ void fillRoundRectPath(const Rect& r, float radius, PathData& out) {
     for (const PointF& p : pts) out.addPoint(p.x, p.y);
 }
 
+void fillRoundRectPath(const Rect& r, const Corners& corners, PathData& out) {
+    std::vector<PointF> pts;
+    roundRectOutline(r, corners, pts, 8);
+    out.beginContour();
+    for (const PointF& p : pts) out.addPoint(p.x, p.y);
+}
 void fillEllipsePath(const Rect& r, PathData& out) {
     std::vector<PointF> pts;
     ellipseOutline(r, pts, 48);

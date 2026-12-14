@@ -1,6 +1,7 @@
 #include "rasterizer.h"
 
 #include "nakedui/core/engine.h"
+#include "raster/shapes.h"
 #include "simd.h"
 #include "text_tuning.h"
 
@@ -971,6 +972,16 @@ void makeRoundRectMask(int w, int h, float radius, std::vector<uint8_t>& out) {
     }
 }
 
+void makeRoundRectMask(int w, int h, const Corners& corners, std::vector<uint8_t>& out) {
+    if (corners.uniform()) {
+        makeRoundRectMask(w, h, corners.tl, out);
+        return;
+    }
+    out.assign(static_cast<size_t>(w > 0 ? w : 0) * static_cast<size_t>(h > 0 ? h : 0), 0);
+    if (w <= 0 || h <= 0) return;
+    const Contours cs = makeRoundRectContour(Rect(0, 0, w, h), corners);
+    Rasterizer::coverage(cs, w, h, out);
+}
 void blitPremulMasked(Surface& dst, const uint32_t* src, int sw, int sh, const Point& at, bool gamma,
                       const ClipMask& cm) {
     if (!src || sw <= 0 || sh <= 0 || dst.isEmpty() || cm.empty()) return;

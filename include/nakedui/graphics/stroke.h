@@ -53,16 +53,20 @@ void strokeOutline(const PointF* pts, int count, float width, const StrokeStyle&
 
 // 常用形状 → 中心线点集（设备像素）
 void roundRectOutline(const Rect& r, float radius, std::vector<PointF>& out, int arcSteps = 8);
+// 四角独立圆角（每角自己的半径；uniform 时与上一个重载逐位相同）
+void roundRectOutline(const Rect& r, const Corners& corners, std::vector<PointF>& out, int arcSteps = 8);
 void ellipseOutline(const Rect& r, std::vector<PointF>& out, int steps = 48);
 
 // 便捷入口：直接把描边结果写进 out（内部先求中心线再 strokeOutline）
 void strokeRectOutline(const Rect& r, float width, const StrokeStyle& style, PathData& out);
 void strokeRoundRectPath(const Rect& r, float radius, float width, const StrokeStyle& style, PathData& out);
+void strokeRoundRectPath(const Rect& r, const Corners& corners, float width, const StrokeStyle& style, PathData& out);
 void strokeEllipsePath(const Rect& r, float width, const StrokeStyle& style, PathData& out);
 
 // 填充用的形状轮廓（旋转后矩形/圆角矩形/椭圆不能再用轴对齐快路，走这条）
 void fillRectPath(const Rect& r, PathData& out);
 void fillRoundRectPath(const Rect& r, float radius, PathData& out);
+void fillRoundRectPath(const Rect& r, const Corners& corners, PathData& out);
 void fillEllipsePath(const Rect& r, PathData& out);
 
 } // namespace nui

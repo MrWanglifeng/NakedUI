@@ -114,6 +114,8 @@ void blitImageQuad(Surface& dst, const ImageData& img, const Rect& src, const Re
 
 // 生成一张圆角矩形的 8 位覆盖率遮罩（渲染器按尺寸缓存它）
 void makeRoundRectMask(int w, int h, float radius, std::vector<uint8_t>& out);
+// 四角独立：uniform 时转调上一个（逐位相同），否则按轮廓扫覆盖率（每尺寸只建一次）
+void makeRoundRectMask(int w, int h, const Corners& corners, std::vector<uint8_t>& out);
 
 // gamma 模式下的预乘 source-over（线性空间合成）。
 // 组透明合成、图层 blit 都必须走它，否则"先离屏再叠加"和"直接画"会对不上。
