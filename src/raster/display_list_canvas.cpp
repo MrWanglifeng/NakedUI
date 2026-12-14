@@ -83,6 +83,7 @@ CanvasCaps DisplayListCanvas::caps() const {
     c.imageXform = true;
     c.imageQuality = true;
     c.rotatedText = true;
+    c.richText = true;        // S3b drawRichText（渲染端真排版：共享基线 + 跨片段换行）
     // 还没做的，一个都不许提前翻 true：
     c.mask = true;            // S5 beginMask（渐变 / 图像 alpha）已实现
     c.blendModes = false;     // C2 未做
@@ -734,6 +735,68 @@ void DisplayListCanvas::drawTextRotated(const Rect& r, const std::string& utf8, 
         // 与当前变换的角度叠加：变换已经把矩形转过去了，这里只补"文字自己的"那部分
         if (cmd.type == CmdType::Text) cmd.angle += degrees;
     }
+}
+
+std::vector<TextSpan> DisplayListCanvas::resolveSpans(const std::vector<TextSpan>& spans) const {
+    std::vector<TextSpan> out;
+    out.reserve(spans.size());
+    for (const TextSpan& s : spans) {
+        if (s.text.empty()) continue;
+        TextSpan r;
+        r.text = s.text;
+        r.color = s.color;
+        r.font = resolveTextSpanFont(s.font, fontSpec_);
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+void DisplayListCanvas::drawRichText(const Rect& r, const std::vector<TextSpan>& spans, int flags) {
+    std::vector<TextSpan> resolved = resolveSpans(spans);
+    if (resolved.empty()) return;
+    // 旋转/斜切下的富文本退回"逐片段 drawText"：每个片段的落点要先各自烘进设备坐标，
+    // 硬拼进一条指令会让基线与字距全对不上。宁可不转，也不画歪（与 TextRotate90 同一取舍）。
+    if (!m_.isAxisAligned()) {
+        const FontSpec base = fontSpec_;
+        int x = r.x;
+        for (const TextSpan& s : resolved) {
+            setFont(s.font);
+            const Size m = measureText(s.text, -1, 0);
+            drawText(Rect(x, r.y, std::max(0, r.right() - x), r.h), s.text, s.color, flags & ~TextWordWrap);
+            x += m.w;
+        }
+        setFont(base);
+        return;
+    }
+    const Rect d = toDevice(r);
+    if (!visible(d)) return;
+    DrawCmd& cmd = push(CmdType::RichText);
+    cmd.rect = d;
+    cmd.scale = scale_ * m_.scaleAvg();
+    cmd.textFlags = flags;
+    cmd.spans.clear();
+    cmd.spans.reserve(resolved.size());
+    for (const TextSpan& s : resolved) {
+        RichTextSpan rs;
+        rs.text = s.text;
+        rs.color = s.color;
+        rs.family = s.font.family;
+        rs.pointSize = s.font.pointSize;
+        rs.bold = s.font.bold;
+        rs.italic = s.font.italic;
+        rs.axes = s.font.axes;
+        cmd.spans.push_back(std::move(rs));
+    }
+}
+
+Size DisplayListCanvas::measureRichText(const std::vector<TextSpan>& spans, int maxWidth, int flags) {
+    const std::vector<TextSpan> resolved = resolveSpans(spans);
+    if (resolved.empty()) return Size(0, 0);
+    // 与 measureText 同一口径：排版在设备像素上做，结果再乘一次变换缩放（老行为，照抄）
+    const RichTextLayout l = layoutRichText(resolved, scale_ * m_.scaleAvg(), maxWidth, (flags & TextWordWrap) != 0);
+    const float k = m_.scaleAvg();
+    return Size(static_cast<int>(std::lround(static_cast<float>(l.width) * k)),
+                static_cast<int>(std::lround(static_cast<float>(l.height) * k)));
 }
 
 Size DisplayListCanvas::measureText(const std::string& utf8, int maxWidth, int flags) {

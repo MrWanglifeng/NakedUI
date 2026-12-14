@@ -7,7 +7,8 @@
 #include "canvas.h"
 #include "nakedui/core/color.h"
 #include "geometry.h"
-#include "image.h"`n#include "mask.h"
+#include "image.h"
+#include "mask.h"
 #include "path.h"
 
 #include <memory>
@@ -27,6 +28,8 @@ enum class CmdType : uint8_t {
     StrokeEllipse,
     Line,
     Text,
+    // 富文本（S3b）：spans 里每段文字自带颜色与字体，渲染端一次排版、共享基线。
+    RichText,
     // 任意多边形集合（非零环绕）。几何本体由 src 共享，这里只记落点 p0。
     FillPath,
     // 位图：image 是共享的像素数据（预乘 BGRA），src 是图片像素矩形，rect 是设备目标矩形
@@ -69,6 +72,18 @@ struct PathClip {
     bool valid() const { return path && !path->empty() && !bounds.isEmpty(); }
 };
 
+// 富文本的一个片段（type == RichText 时用）。字体在录制时已按"画布当前字体"解析完，
+// family / pointSize 不会是继承态 —— 渲染端拿到就能直接建 Font。
+struct RichTextSpan {
+    std::string text;
+    Color color;
+    std::string family;
+    int pointSize = 0;
+    bool bold = false;
+    bool italic = false;
+    std::vector<FontAxis> axes;
+};
+
 struct DrawCmd {
     CmdType type = CmdType::FillRect;
     Rect rect;
@@ -101,6 +116,8 @@ struct DrawCmd {
     std::shared_ptr<DisplayList> layer;
     // 渐变（type 是填充类且 brush.isGradient() 时才看它）
     Brush brush;
+    // 富文本（type == RichText）
+    std::vector<RichTextSpan> spans;
     // 任意路径（type == FillPath）：几何与落点
     PathRef path;
     // 位图（type == Image）：像素 + 源矩形 + 不透明度 + 采样档位

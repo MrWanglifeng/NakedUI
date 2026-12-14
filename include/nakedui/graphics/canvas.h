@@ -86,6 +86,24 @@ enum TextFlag {
     TextRotate90 = 0x8000,
 };
 
+// 富文本片段（S3b）：一段连续文字 + 自己的颜色/字体。
+//
+// font 的继承规则（只写关心的字段）：
+//   * font 全是默认值（family 空、pointSize <= 0、bold/italic 假、axes/features 空）
+//     → 整份继承画布当前字体，等价于"只换颜色"；
+//   * 否则 family 空就继承 family、pointSize <= 0 就继承字号，其余字段（bold/italic/
+//     axes/features/script/language）按本片段自己给的算 —— 它们没有"未填"状态。
+struct TextSpan {
+    std::string text;
+    Color color;
+    FontSpec font;
+};
+
+// 把片段的"部分填写"字体补成实际字体（继承规则见 TextSpan 的注释）。
+// 三个后端（默认 / DisplayListCanvas / 将来的平台后端）必须用同一份规则，否则同一段
+// 富文本换个后端就换字号。
+FontSpec resolveTextSpanFont(const FontSpec& spanFont, const FontSpec& baseFont);
+
 // 后端能力查询（S6）：让上层知道自己跑在什么后端上，而不是画错了才发现被静默降级。
 //
 // 口径（重要，别当成性能档位）：
@@ -107,6 +125,7 @@ struct CanvasCaps {
     bool mipmap = false;           // 缩略图 mipmap
     bool subpixel = false;         // 浮点几何坐标（G3）
     bool gradientStroke = false;   // 渐变描边
+    bool richText = false;         // drawRichText 真排版（false: 退化成逐片段 drawText）
     bool rotatedText = false;      // drawTextRotated 真旋转（false: 退回 drawText）
     int maxGradientStops = 4;      // 渐变 stop 上限（超出截断，不会画错）
 };
@@ -376,6 +395,20 @@ public:
         (void)degrees;
         drawText(r, utf8, c, flags);
     }
+
+    // 富文本（S3b）：一次排版，多个片段共享同一基线；换行既能发生在片段内部，
+    // 也能落在片段边界上（前一段排到剩余宽度的尽头，后一段从下一行行首继续）。
+    //
+    // 支持的 flags：AlignLeft/AlignHCenter/AlignRight、AlignTop/AlignVCenter/AlignBottom、
+    // TextWordWrap、TextClip、TextUnderline、TextStrikeOut。
+    // 明确不支持（忽略，不画错位的东西）：TextVertical 竖排、TextRotate90 与任意角度旋转、
+    // TextJustify 分散对齐、TextEllipsis 省略号 —— 要这些效果就用同字体的单次 drawText。
+    //
+    // 默认实现退化成"逐片段 drawText + 手工推进 x"：单行且不换行时与真排版等价，多行/
+    // 混合字号时基线不会自动对齐。DisplayListCanvas 走真排版并把 caps().richText 置 true。
+    virtual void drawRichText(const Rect& r, const std::vector<TextSpan>& spans, int flags);
+    // 与 drawRichText 同一套排版；口径与 measureText 一致（含 scaleFactor，maxWidth < 0 不约束）
+    virtual Size measureRichText(const std::vector<TextSpan>& spans, int maxWidth = -1, int flags = 0);
 
     // maxWidth < 0 表示不约束宽度
     virtual Size measureText(const std::string& utf8, int maxWidth = -1, int flags = 0) = 0;

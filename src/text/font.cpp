@@ -1111,6 +1111,59 @@ bool registerFontMemory(const std::string& tag, std::vector<uint8_t> data) {
     return fe != nullptr && fe->addFontMemory(tag, std::move(data));
 }
 
+RichTextLayout layoutRichText(const std::vector<TextSpan>& spans, float scale, int maxWidth, bool wrap) {
+    RichTextLayout out;
+    RichLine line;
+    int penX = 0;        // 当前行已用宽度（= 下一个片段接着排的位置）
+    bool touched = false;  // 当前行"开过"没有：空行也要占行高，所以不能只看 glyphs
+
+    auto flush = [&]() {
+        if (!touched) return;
+        out.width = std::max(out.width, line.width);
+        out.height += line.lineHeight;
+        out.lines.push_back(std::move(line));
+        line = RichLine{};
+        penX = 0;
+        touched = false;
+    };
+
+    for (std::size_t si = 0; si < spans.size(); ++si) {
+        const TextSpan& s = spans[si];
+        if (s.text.empty()) continue;
+        const Font font(s.font, scale);
+        if (!font.valid()) continue;
+        // 片段一律按"整行宽"排，再把首行接到当前行尾、接不下就整段换行。
+        //
+        // 为什么不按"剩余宽度"排：剩余宽度不够时排版层会把拉丁单词拆成一行一个字，
+        // 接完第一个字就变成一串单字竖条（试过，就这么丑）。按整行宽排一次、只判断
+        // "首行放不放得下"，语义就是"单词级折行"，而且排版缓存键对所有片段恒定
+        // （同字体同文本只排一次），比逐片段算剩余宽度省得多。
+        TextLayout l = layoutText(s.text, font, wrap ? maxWidth : -1, wrap);
+        if (wrap && penX > 0 && !l.lines.empty() && penX + l.lines[0].width > maxWidth) flush();
+        for (std::size_t li = 0; li < l.lines.size(); ++li) {
+            if (li > 0) flush();     // 段内换行：另起一行，penX 归零
+            const int base = penX;   // 第一条接着当前行排；换行过的 base 恒为 0
+            const TextLine& src = l.lines[li];
+            for (const PlacedGlyph& g : src.glyphs) {
+                RichGlyph rg;
+                rg.glyph = g.glyph;
+                rg.x = base + g.x;
+                rg.sp = g.sp;
+                rg.y = g.y;
+                rg.span = static_cast<int>(si);
+                line.glyphs.push_back(rg);
+            }
+            line.width = std::max(line.width, base + src.width);
+            line.ascent = std::max(line.ascent, font.ascent());
+            line.lineHeight = std::max(line.lineHeight, font.lineHeight());
+            penX = base + src.width;
+            touched = true;
+        }
+    }
+    flush();
+    return out;
+}
+
 Size measureTextStandalone(const std::string& utf8, const FontSpec& spec, float scale, int maxWidth, int flags) {
     Font f(spec, scale);
     if (!f.valid()) return Size(0, 0);

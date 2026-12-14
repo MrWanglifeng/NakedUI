@@ -74,6 +74,23 @@ uint64_t hashCmd(const DrawCmd& c) {
         // 斜排角度：同一段文字、同一个矩形只改角度时，少了这一项就会命中上帧哈希、
         // 复用旧角度的像素（旋转动画会卡在第一帧）。
         h.mixF32(c.angle);
+    } else if (c.type == CmdType::RichText) {
+        // 富文本：每段的文字 / 颜色 / 字体都决定像素，少一项就会在"改了高亮词"
+        // 之后继续复用上一帧的字形放置表
+        h.mixI32(static_cast<int>(c.spans.size()));
+        for (const RichTextSpan& s : c.spans) {
+            h.mixStr(s.text);
+            h.mixStr(s.family);
+            h.mixU32(s.color.argbValue());
+            h.mixI32(s.pointSize);
+            h.mix(s.bold ? 1u : 0u);
+            h.mix(s.italic ? 1u : 0u);
+            h.mixI32(static_cast<int>(s.axes.size()));
+            for (const FontAxis& ax : s.axes) {
+                h.mixStr(ax.tag);
+                h.mixF32(ax.value);
+            }
+        }
     } else if (c.type == CmdType::Layer) {
         h.mixI32(c.layerId);
     } else if (c.type == CmdType::Shadow) {
@@ -524,6 +541,11 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
         emitText(cmd, p);
         break;
 
+    case CmdType::RichText:
+        p.bounds = cmd.rect;
+        emitRichText(cmd, p);
+        break;
+
     case CmdType::Image:
         p.image = cmd.image;
         p.srcRect = cmd.srcRect;
@@ -969,6 +991,25 @@ void Renderer::pruneMasks() {
     lastMaskBytes_ = bytes;
 }
 
+void Renderer::uniteGlyphInk(Prim& p) {
+    // 文本的"上墨范围"：字形位图 / 位图字形 / 彩色图层 / 装饰线都可能伸到 cmd.rect 外面
+    // （下伸部、右伸出、斜体右倾、下划线外移）。原先 p.bounds 直接取 cmd.rect，tile 级
+    // 裁剪一旦按 rect 切，伸出去的那几行/那几列在"不含 rect 的 tile"里会被整条指令跳过，
+    // 于是同一份内容换个 tileSize 就少像素（docs/CANVAS-GAP.md §10.20）。这里把真实
+    // 上墨范围并进 bounds，只改裁剪判断，不动任何绘制数值。
+    Rect box;
+    auto add = [&box](const Rect& r) {
+        if (r.isEmpty()) return;
+        box = box.isEmpty() ? r : box.united(r);
+    };
+    for (const GlyphPlacement& g : p.glyphs) add(Rect(g.x, g.y, g.w, g.h));
+    for (const GlyphImagePlacement& gi : p.glyphImages) add(gi.dst);
+    for (const ColorLayerPlacement& cl : p.colorLayers) add(cl.bounds);
+    for (const DecorPlacement& d : p.decor) add(d.r);
+    if (box.isEmpty()) return;
+    p.bounds = p.bounds.isEmpty() ? box : p.bounds.united(box);
+}
+
 void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
     FontSpec spec;
     spec.family = cmd.family;
@@ -985,19 +1026,6 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
     // 裁剪一旦按 rect 切，伸出去的那几行/几列在"不含 rect 的 tile"里会被整条指令跳过，
     // 于是同一份内容换个 tileSize 就少像素（docs/CANVAS-GAP.md §10.20）。这里把真实
     // 上墨范围并进 bounds，只改裁剪判断，不动任何绘制数值。
-    auto uniteTextInk = [&p]() {
-        Rect box;
-        auto add = [&box](const Rect& r) {
-            if (r.isEmpty()) return;
-            box = box.isEmpty() ? r : box.united(r);
-        };
-        for (const GlyphPlacement& g : p.glyphs) add(Rect(g.x, g.y, g.w, g.h));
-        for (const GlyphImagePlacement& gi : p.glyphImages) add(gi.dst);
-        for (const ColorLayerPlacement& cl : p.colorLayers) add(cl.bounds);
-        for (const Rect& r : p.decor) add(r);
-        if (box.isEmpty()) return;
-        p.bounds = p.bounds.isEmpty() ? box : p.bounds.united(box);
-    };
 
     const bool wrap = (cmd.textFlags & TextWordWrap) != 0;
     const bool vertical = (cmd.textFlags & TextVertical) != 0;
@@ -1063,7 +1091,7 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
             gp.rot90 = true;
             p.glyphs.push_back(gp);
         }
-        uniteTextInk();
+        uniteGlyphInk(p);
         return;   // 旋转路径不画装饰线，本条命令到此结束
     }
 
@@ -1280,11 +1308,11 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
                 if (colLen > 0) {
                     if ((cmd.textFlags & TextUnderline) != 0) {
                         const int t = std::max(1, static_cast<int>(std::lround(dec.underlineThickness)));
-                        p.decor.push_back(Rect(x + colW - t - 1, top, t, colLen));
+                        p.decor.push_back(DecorPlacement{Rect(x + colW - t - 1, top, t, colLen), Color(), false});
                     }
                     if ((cmd.textFlags & TextStrikeOut) != 0) {
                         const int t = std::max(1, static_cast<int>(std::lround(dec.strikeoutSize)));
-                        p.decor.push_back(Rect(x + colW / 2, top, t, colLen));
+                        p.decor.push_back(DecorPlacement{Rect(x + colW / 2, top, t, colLen), Color(), false});
                     }
                 }
             } else {
@@ -1296,12 +1324,12 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
                     if ((cmd.textFlags & TextUnderline) != 0) {
                         const int t = std::max(1, static_cast<int>(std::lround(dec.underlineThickness)));
                         const int y = baseline + static_cast<int>(std::lround(dec.underlinePosition));
-                        p.decor.push_back(Rect(x, y, lineW, t));
+                        p.decor.push_back(DecorPlacement{Rect(x, y, lineW, t), Color(), false});
                     }
                     if ((cmd.textFlags & TextStrikeOut) != 0) {
                         const int t = std::max(1, static_cast<int>(std::lround(dec.strikeoutSize)));
                         const int y = baseline + static_cast<int>(std::lround(dec.strikeoutPosition));
-                        p.decor.push_back(Rect(x, y, lineW, t));
+                        p.decor.push_back(DecorPlacement{Rect(x, y, lineW, t), Color(), false});
                     }
                 }
             }
@@ -1309,7 +1337,170 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
         // 竖排：每一列都从块顶重新开始（y 由 PlacedGlyph 自己带），基线不累加
         if (!vertical) baseline += font.lineHeight();
     }
-    uniteTextInk();
+    uniteGlyphInk(p);
+}
+
+// 富文本（S3b）：多字体共享基线。
+//
+// 与 emitText 的差别只有两点：字体是逐片段的（每个片段各自整形），基线是逐行的
+// "本行最大 ascent"（混字号不会一行高一行低）。其余路径（位图字形 → COLR 图层 →
+// 图集覆盖、逐字形颜色、逐片段装饰线）与 emitText 保持一致。
+// 不支持竖排 / 任意角度旋转 / 分散对齐 / 省略号：这些标志在这里被忽略，不会画歪。
+void Renderer::emitRichText(const DrawCmd& cmd, Prim& p) {
+    if (cmd.spans.empty()) return;
+    std::vector<TextSpan> spans;
+    std::vector<Font> fonts;
+    spans.reserve(cmd.spans.size());
+    fonts.reserve(cmd.spans.size());
+    for (const RichTextSpan& rs : cmd.spans) {
+        FontSpec spec;
+        spec.family = rs.family;
+        spec.pointSize = rs.pointSize;
+        spec.bold = rs.bold;
+        spec.italic = rs.italic;
+        spec.axes = rs.axes;
+        TextSpan ts;
+        ts.text = rs.text;
+        ts.color = rs.color;
+        ts.font = spec;
+        spans.push_back(std::move(ts));
+        fonts.emplace_back(spec, cmd.scale);
+    }
+
+    const bool wrap = (cmd.textFlags & TextWordWrap) != 0;
+    const RichTextLayout layout = layoutRichText(spans, cmd.scale, wrap ? cmd.rect.w : -1, wrap);
+    if (layout.lines.empty()) return;
+
+    int top = cmd.rect.y;
+    if ((cmd.textFlags & AlignVCenter) != 0) {
+        top = cmd.rect.y + (cmd.rect.h - layout.height) / 2;
+    } else if ((cmd.textFlags & AlignBottom) != 0) {
+        top = cmd.rect.bottom() - layout.height;
+    }
+    if ((cmd.textFlags & TextClip) != 0) p.clip = p.clip.intersected(cmd.rect);
+
+    const bool wantUnderline = (cmd.textFlags & TextUnderline) != 0;
+    const bool wantStrike = (cmd.textFlags & TextStrikeOut) != 0;
+    FontEngine* fe = fontEngine();
+
+    int lineTop = top;
+    for (const RichLine& line : layout.lines) {
+        int x = cmd.rect.x;
+        if ((cmd.textFlags & AlignHCenter) != 0) {
+            x = cmd.rect.x + (cmd.rect.w - line.width) / 2;
+        } else if ((cmd.textFlags & AlignRight) != 0) {
+            x = cmd.rect.right() - line.width;
+        }
+        const int baseline = lineTop + line.ascent;
+
+        for (const RichGlyph& g : line.glyphs) {
+            const std::size_t si = static_cast<std::size_t>(g.span);
+            const Font& font = fonts[si];
+            const Color col = spans[si].color;
+            const int penX = x + g.x;
+            const int penY = baseline + g.y;
+            // 彩色字形优先：位图（emoji）→ 矢量图层（COLR）→ 灰度覆盖，顺序与 emitText 一致
+            if (fe != nullptr) {
+                if (GlyphImagePtr img = fe->image(font.id(), g.glyph, 0)) {
+                    GlyphImagePlacement ip;
+                    ip.image = img;
+                    ip.dst = Rect(penX + img->bearingX, penY - img->bearingY, img->width, img->height);
+                    p.glyphImages.push_back(ip);
+                    continue;
+                }
+                std::vector<ColorLayer> layers = fe->colorLayers(font.id(), g.glyph);
+                if (!layers.empty()) {
+                    for (const ColorLayer& layer : layers) {
+                        GlyphOutline go;
+                        if (!fe->outline(font.id(), layer.glyph, go) || go.contours.empty()) continue;
+                        ColorLayerPlacement cl;
+                        cl.contours = go.contours;
+                        const float* m = layer.m;
+                        if (m[0] != 1.f || m[1] != 0.f || m[2] != 0.f || m[3] != 1.f || m[4] != 0.f ||
+                            m[5] != 0.f) {
+                            for (std::vector<PointF>& c : cl.contours) {
+                                for (PointF& pt : c) {
+                                    const float ox = pt.x;
+                                    const float oy = pt.y;
+                                    pt.x = m[0] * ox + m[2] * oy + m[4];
+                                    pt.y = m[1] * ox + m[3] * oy + m[5];
+                                }
+                            }
+                        }
+                        float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+                        for (std::vector<PointF>& c : cl.contours) {
+                            for (PointF& pt : c) {
+                                pt.x += static_cast<float>(penX);
+                                pt.y += static_cast<float>(penY);
+                                minX = std::min(minX, pt.x);
+                                minY = std::min(minY, pt.y);
+                                maxX = std::max(maxX, pt.x);
+                                maxY = std::max(maxY, pt.y);
+                            }
+                        }
+                        if (maxX <= minX || maxY <= minY) continue;
+                        cl.bounds = Rect(static_cast<int>(std::floor(minX)), static_cast<int>(std::floor(minY)),
+                                         static_cast<int>(std::ceil(maxX - minX)) + 1,
+                                         static_cast<int>(std::ceil(maxY - minY)) + 1);
+                        cl.brush = layer.brush;
+                        if (cl.brush.isGradient()) {
+                            cl.brush.from.x += static_cast<float>(penX);
+                            cl.brush.from.y += static_cast<float>(penY);
+                            cl.brush.to.x += static_cast<float>(penX);
+                            cl.brush.to.y += static_cast<float>(penY);
+                            cl.brush.center.x += static_cast<float>(penX);
+                            cl.brush.center.y += static_cast<float>(penY);
+                        }
+                        p.colorLayers.push_back(std::move(cl));
+                    }
+                    continue;
+                }
+            }
+            const GlyphAtlas::Entry* e = atlas_.get(font.id(), g.glyph, g.sp);
+            if (!e || e->w <= 0 || e->h <= 0) continue;
+            GlyphPlacement gp;
+            gp.x = penX + e->offsetX;
+            gp.y = penY + e->offsetY;
+            gp.sx = e->x;
+            gp.sy = e->y;
+            gp.w = e->w;
+            gp.h = e->h;
+            gp.color = col;
+            gp.colored = true;
+            p.glyphs.push_back(gp);
+        }
+
+        // 装饰线：逐片段（连续同 span 的字形算一段），位置与粗细取自该片段字体的 post / OS/2
+        if ((wantUnderline || wantStrike) && !line.glyphs.empty()) {
+            const std::size_t n = line.glyphs.size();
+            std::size_t i0 = 0;
+            while (i0 < n) {
+                const std::size_t si = static_cast<std::size_t>(line.glyphs[i0].span);
+                std::size_t i1 = i0 + 1;
+                while (i1 < n && static_cast<std::size_t>(line.glyphs[i1].span) == si) ++i1;
+                // 段的右端 = 下一个字形的笔位；段在行尾时用整行宽度
+                const int x0 = line.glyphs[i0].x;
+                const int x1 = (i1 < n) ? line.glyphs[i1].x : line.width;
+                if (x1 > x0 && fe != nullptr) {
+                    const TextDecoration dec = fe->decoration(fonts[si].id());
+                    const Color col = spans[si].color;
+                    if (wantUnderline) {
+                        const int th = std::max(1, static_cast<int>(std::lround(dec.underlineThickness)));
+                        const int y = baseline + static_cast<int>(std::lround(dec.underlinePosition));
+                        p.decor.push_back(DecorPlacement{Rect(x + x0, y, x1 - x0, th), col, true});
+                    }
+                    if (wantStrike) {
+                        const int th = std::max(1, static_cast<int>(std::lround(dec.strikeoutSize)));
+                        const int y = baseline + static_cast<int>(std::lround(dec.strikeoutPosition));
+                        p.decor.push_back(DecorPlacement{Rect(x + x0, y, x1 - x0, th), col, true});
+                    }
+                }
+                i0 = i1;
+            }
+        }
+        lineTop += line.lineHeight;
+    }
+    uniteGlyphInk(p);
 }
 
 // ---------------------------------------------------------------- 光栅阶段
@@ -1758,13 +1949,16 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
         break;
     }
 
-    case CmdType::Text: {
+    case CmdType::Text:
+    case CmdType::RichText: {
         const int atlasW = atlas_.width();
         const uint8_t* base = atlas_.pixels().data();
         for (const GlyphPlacement& g : p.glyphs) {
             const uint8_t* src = base + static_cast<size_t>(g.sy) * atlasW + g.sx;
-            if (g.rot90) raster.blitCoverageRot90(s, g.x, g.y, src, g.w, g.h, atlasW, brush, cm);
-            else raster.blitCoverage(s, g.x, g.y, src, g.w, g.h, atlasW, brush, cm);
+            // 富文本逐字形带颜色：colored 为假时就是普通的整条指令颜色（老路径逐字节不变）
+            const RasterBrush gb = g.colored ? makeBrush(g.color, s.format, gamma) : brush;
+            if (g.rot90) raster.blitCoverageRot90(s, g.x, g.y, src, g.w, g.h, atlasW, gb, cm);
+            else raster.blitCoverage(s, g.x, g.y, src, g.w, g.h, atlasW, gb, cm);
         }
         // 矢量彩色图层（COLR）：逐层填充，顺序即叠放顺序
         for (const ColorLayerPlacement& cl : p.colorLayers) {
@@ -1784,9 +1978,11 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
                 blitPremul(s, gi.image->pixels.data(), gi.image->width, gi.image->height, at, gamma);
             }
         }
-        // 下划线/删除线：矩形直接铺，跟字形同色
-        for (const Rect& r : p.decor) {
-            if (!r.isEmpty()) raster.fillRectFast(s, r, brush, cm);
+        // 下划线/删除线：矩形直接铺，跟字形同色（富文本每个片段可以是自己的颜色）
+        for (const DecorPlacement& d : p.decor) {
+            if (d.r.isEmpty()) continue;
+            const RasterBrush db = d.colored ? makeBrush(d.color, s.format, gamma) : brush;
+            raster.fillRectFast(s, d.r, db, cm);
         }
         break;
     }

@@ -118,8 +118,23 @@ int main() {
         DisplayListCanvas cv(list, Rect(0, 0, 400, 300), 1.f);
         const CanvasCaps c = cv.caps();
         check(c.clipPath && c.clipRoundCorners && c.corners && c.strokeAlign && c.shadow && c.ninePatch &&
-                  c.imageXform && c.imageQuality && c.mask && c.rotatedText,
+                  c.imageXform && c.imageQuality && c.mask && c.richText && c.rotatedText,
               "[3] DisplayListCanvas 的 true 项");
+
+        {
+            const size_t beforeRich = list.cmds.size();
+            TextSpan s1;
+            s1.text = "a";
+            s1.color = Color::fromHex(0xFFFF0000);
+            TextSpan s2;
+            s2.text = "b";
+            s2.color = Color::fromHex(0xFF00FF00);
+            s2.font = FontSpec{"Microsoft YaHei UI", 20};
+            cv.drawRichText(r, {s1, s2}, 0);
+            check(c.richText && list.cmds.size() == beforeRich + 1 && list.cmds.back().type == CmdType::RichText &&
+                      list.cmds.back().spans.size() == 2,
+                  "[3] richText=true -> 单条 RichText 指令带两段");
+        }
 
         {
             const size_t beforeMask = list.cmds.size();

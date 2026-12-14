@@ -216,6 +216,35 @@ struct TextLayout {
 // 内核排版：贪心换行 + 基础对齐（LATIN/CJK；不支持复杂文种 shaping）
 TextLayout layoutText(const std::string& utf8, const Font& font, int maxWidth, bool wrap);
 
+// ---- 富文本排版（S3b）----
+// 一个字形：span 是它在 spans 里的下标（渲染端据此取字体/颜色/装饰线）
+struct RichGlyph {
+    GlyphId glyph = 0;
+    int x = 0;    // 相对行首（整像素）
+    int sp = 0;   // 亚像素相位 0..3
+    int y = 0;    // 相对本行基线（向下为正）
+    int span = 0;
+};
+
+struct RichLine {
+    std::vector<RichGlyph> glyphs;
+    int width = 0;
+    int ascent = 0;      // 本行"基线以上"高度：本行所有片段取最大
+    int lineHeight = 0;  // 本行行高：本行所有片段取最大
+};
+
+struct RichTextLayout {
+    std::vector<RichLine> lines;
+    int width = 0;
+    int height = 0;
+};
+
+// 富文本排版：每个片段各自整形（各自的字体、连字、字距都在片段内完成），片段之间共享行、
+// 以"剩余宽度"续排 —— 所以换行可以落在片段内部，也可以正好落在片段边界上。
+// spans 里的字体必须已解析完（family 非空、pointSize > 0，见 resolveTextSpanFont）。
+// maxWidth < 0 表示不换行；wrap 为 false 时不看 maxWidth。
+RichTextLayout layoutRichText(const std::vector<TextSpan>& spans, float scale, int maxWidth, bool wrap);
+
 // 竖排排版（上→下，列左→右）：maxHeight 是列高上限，不是列宽。
 // 标点走 vert/vrt2（、。，（）等换成竖排字形）；拉丁字母保持正立（不做 90° 旋转）。
 TextLayout layoutTextVertical(const std::string& utf8, const Font& font, int maxHeight, bool wrap);

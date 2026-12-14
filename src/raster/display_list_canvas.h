@@ -84,8 +84,12 @@ public:
     void drawTextRotated(const Rect& r, const std::string& utf8, float degrees, const Color& c,
                          int flags) override;
     Size measureText(const std::string& utf8, int maxWidth, int flags) override;
+    void drawRichText(const Rect& r, const std::vector<TextSpan>& spans, int flags) override;
+    Size measureRichText(const std::vector<TextSpan>& spans, int maxWidth, int flags) override;
 
 private:
+    // 把片段的"部分填写"字体按当前字体补全（规则同 resolveTextSpanFont），录制与测量共用
+    std::vector<TextSpan> resolveSpans(const std::vector<TextSpan>& spans) const;
     Rect toDevice(const Rect& r) const;
     Point toDevice(const Point& p) const { return m_.apply(p); }
     // 本地点 → 设备点（浮点，不走整像素取整：路径/折线要保住几何精度）

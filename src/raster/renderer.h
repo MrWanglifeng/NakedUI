@@ -28,6 +28,17 @@ struct GlyphPlacement {
     int w = 0;
     int h = 0;
     bool rot90 = false;   // 落笔时逆时针转 90°（此时目标宽高 = h,w）
+    // 富文本专用：逐字形颜色。colored == false 时沿用整条指令的 p.color（普通 drawText
+    // 的唯一路径，逐字节不变）；只有 RichText 会把它置 true。
+    Color color;
+    bool colored = false;
+};
+
+// 文本装饰线（下划线/删除线）：矩形 + 自己的颜色（富文本每个片段一种颜色）
+struct DecorPlacement {
+    Rect r;
+    Color color;
+    bool colored = false;
 };
 
 // 文字里的彩色位图字形（emoji）：dst 已算好落点与尺寸
@@ -174,8 +185,8 @@ private:
         // 文字里的彩色字形：位图（emoji 位图字体）与矢量图层（COLR）分开存
         std::vector<GlyphImagePlacement> glyphImages;
         std::vector<ColorLayerPlacement> colorLayers;
-        // 文本装饰线（下划线/删除线）：设备像素矩形，用本条指令的颜色画
-        std::vector<Rect> decor;
+        // 文本装饰线（下划线/删除线）：设备像素矩形；colored 为假时用本条指令的颜色画
+        std::vector<DecorPlacement> decor;
         // 图层（type == Layer）：指向缓存的离屏位图
         const Layer* layer = nullptr;
         // 图层降级：本帧没建成层，改画 fallbackPrims_ 里 [fbBegin, fbBegin+fbCount) 这段
@@ -207,6 +218,10 @@ private:
     void prepare(const DisplayList& list, PixelFormat format, bool gamma);
     void buildPrim(const DrawCmd& cmd, Prim& p);
     void emitText(const DrawCmd& cmd, Prim& p);
+    // 富文本（S3b）：多字体共享基线排版，逐片段颜色/装饰线
+    void emitRichText(const DrawCmd& cmd, Prim& p);
+    // 把字形/彩色字形/装饰线的真实上墨范围并进 p.bounds（tile 裁剪按它判，见 §10.20）
+    static void uniteGlyphInk(Prim& p);
     void resolveMasks(Prim& p);
     const Mask* maskFor(const Rect& r, float radius);
     // 四角独立圆角遮罩：uniform 时走上面那个（缓存键与像素都逐位相同）
