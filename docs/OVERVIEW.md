@@ -105,7 +105,7 @@
 - `clearLayout` 已实现；`collectWidgets` 已不存在（旧"空声明"一条作废）。
 - 新增能力：命名视角 `addPerspective/restorePerspective/savePerspectives`。
 - 落点预览**已是**置顶分层透明窗（`WS_EX_LAYERED|WS_EX_TRANSPARENT` + `UpdateLayeredWindow`），跨窗口也能盖住浮窗；旧记录"在主窗里绘制"作废。
-- 浮窗拖到只剩一页自动收起页签带（`DockArea::tabsChanged` → `DockFloatWindow::syncTabs`），与 PipeUI 一致，不再需要切页签才刷新。
+- 浮窗拖到只剩一页自动收起页签带（`DockArea::setTitleBarAutoHide` + `DockFloatWindow::syncTabs`），与 PipeUI 一致，不再需要切页签才刷新。**2026-12-14 二轮改成"状态驱动"**：规则挂在区域自己身上（`addDockWidget/removeDockWidget/takeDockWidgets` 里按页数重算），浮窗只负责把容器里每块区域都打开它，于是"拖出去再拖回来"页签带会自己恢复，不再依赖谁去记"原来要不要页签"；`endDockDrag/cancelDockDrag` 结束时还会 `syncAllFloatTabs()` 把所有浮窗拉正一遍。
 - 悬停其它浮窗正文给落点提示（多页签：页签带末尾插入线；单页签：整窗描边），以前正文一律无提示。
 - **浮窗自带停靠容器**（2026-12-14）：每扇 `DockFloatWindow` 里挂一棵 `DockContainer`（`content_` / `container()` / `adopt` / `release` / `rebindArea`，`DockArea::setContainer` 把区域的坐标终点换成浮窗容器），浮窗内部因此是真停靠树——**窗内四边箭头、窗内切一刀、把页签插进窗内另一格的页签带**全部复用主窗同一套 `dropTargetAt` / `applyDrop` / `paintDropPreview`，没有第二套判定。`refreshDragTarget` 新增 `dropContainer_`，落点在哪棵树就交给哪棵树的 `applyDrop`。
 - **浮窗独立于主窗**（2026-12-14）：`floatArea` 不再给浮窗设 owner（owned 窗口会被 owner 最小化带着一起隐藏），改用 `WS_EX_TOOLWINDOW`（不进任务栏/Alt+Tab）+ `HWND_TOPMOST`。主窗最小化后浮窗仍在屏上、仍压在主窗之上。
@@ -126,6 +126,7 @@
 5. `layers` 场景 `--verify` 有 9939px 的 ±1~2 通道差（图层/平面两条路径的舍入差，非回归项）。
 6. 原浮窗正文按设计仍是"拖出去另开窗"——但只在"松手落在所有停靠容器之外"时成立；压在自己这扇窗的正文中央现在是**并组**（与主窗一致），`dock_test` 有守护用例。
 7. 浮窗内拆分后的多区域树还没进快照：`saveState/restoreState` 仍是"一浮窗 = 一组 docks"。`DockContainer::saveLayout/restoreLayout` 已能存 `area`/`split` 两种节点，接上即可。
+8. 浮窗里切出来的**副格只有一页时，页签拖不动**：`beginDockTabDrag` 见"浮动态 + 只有一页"就走 `beginFloatingWindowMove`，而副格不在 `floatWindows_` 里（窗口只认主格），于是整趟拖拽直接被拒。现在副格会显示页签带（多格窗口），所以"显示但抓不动"很显眼——要修得让 `detachDragWindow` 支持从浮窗容器里摘一格，属于单独一条。
 
 ### 4.3 库级缺口
 

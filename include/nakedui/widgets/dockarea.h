@@ -123,6 +123,10 @@ public:
 
     DockTitleBar* titleBar() const { return titleBar_; }
     void setTitleBarVisible(bool visible);
+    // 单页时自动收页签带（浮窗用：一页就是一个普通窗体，多页才需要标签）。
+    // 开上之后页数变化由区域自己重算，不需要外部再挨个盯 tabsChanged。
+    void setTitleBarAutoHide(bool on);
+    bool titleBarAutoHide() const { return titleBarAutoHide_; }
     void setContentMargin(int margin);
     Rect contentRect() const;
 
@@ -149,6 +153,7 @@ private:
     Rect frameContentsRect() const;
     void layoutTitleBar();
     void layoutDocks();
+    void refreshTitleBarAuto();
 
     DockManager* manager_ = nullptr;
     DockContainer* container_ = nullptr;
@@ -157,6 +162,7 @@ private:
     int current_ = -1;
     int contentMargin_ = 6;
     bool windowContent_ = false;
+    bool titleBarAutoHide_ = false;
 };
 
 }  // namespace nui

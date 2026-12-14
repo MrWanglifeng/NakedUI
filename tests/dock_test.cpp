@@ -648,6 +648,27 @@ void testFloatingTabDrag() {
           !manager->isDragging() && browser->content() == browserContent,
           "松手后两页各在独立窗口且内容仍是同一对象", "");
 
+    // 拆出去之后原浮窗只剩一页，页签带收起（与 PipeUI 一致）；
+    // 把拆出去的那扇整窗拖回原浮窗正文中央，组里回到两页，页签带必须重新露面。
+    Window* solo = browser->window();
+    check(!group->titleBar()->isVisible(), "组里只剩一页时收起页签带", "");
+    if (solo && solo != floating) {
+        const Rect fr = floating->frameGeometry();
+        const Point onFloat(fr.x + fr.w / 2, fr.y + fr.h / 2);
+        const Rect sf = solo->frameGeometry();
+        const Point fromSolo(sf.x + floating->dp(72), sf.y + floating->dp(16));
+        check(manager->beginFloatingWindowMove(browser, fromSolo), "拆出的整窗拖动起手", "");
+        manager->updateDockDrag(onFloat);
+        manager->endDockDrag(onFloat);
+        check(browser->area() == group && browser->window() == floating && group->count() == 2,
+              "整窗拖回原浮窗正文中央＝并回这组",
+              std::string("count=") + std::to_string(group->count()) +
+                  " win=" + (browser->window() == floating ? "same" : "diff"));
+        check(group->titleBar()->isVisible(), "并回两页后页签带重新出现",
+              std::string("count=") + std::to_string(group->count()) + " bar=" +
+                  (group->titleBar()->isVisible() ? "shown" : "hidden"));
+    }
+
     const Point caption(floating->dp(72), floating->dp(16));
     const Point releasedBelow(caption.x + floating->dp(24), caption.y + floating->dp(52));
     press(caption);
@@ -661,6 +682,54 @@ void testFloatingTabDrag() {
     press(maximize);
     release(maximize);
     check(floating->isMaximized(), "取消整窗拖动后仍可点击最大化", "");
+}
+
+void testFloatSplitTabs() {
+    std::printf("\n[11b] 浮窗内切格之后的页签带\n");
+    Window win;
+    win.setGeometry(Rect(40, 40, 1000, 660));
+    win.show();
+    auto* manager = new DockManager(&win);
+    manager->setGeometry(win.rect());
+    auto* layers = makeDock(manager, "layers", "图层");
+    auto* browser = makeDock(manager, "browser", "浏览器");
+    manager->addDockWidget(DockSide::Left, layers);
+    manager->addDockWidget(DockSide::Center, browser, layers->area());
+    manager->floatDockArea(layers->area());
+    DockArea* group = layers->area();
+    Window* floating = layers->window();
+    if (!group || !floating || floating == &win) return;
+    floating->setGeometry(Rect(win.frameGeometry().right() + 40, 160, 460, 340));
+    check(group->titleBar()->isVisible(), "两页浮窗有页签带", "");
+
+    const auto pointer = [floating](PointerAction action, Point p, MouseButton button, int held) {
+        floating->framePointer(action, p, button, held, 0, NoModifier);
+    };
+    DockTitleBar* tabs = group->titleBar();
+    const Point barOrigin = tabs->mapToGlobal({0, 0}) - floating->screenOrigin();
+    const Rect tabRect = tabs->tabRect(group->indexOf(browser)).translated(barOrigin);
+    if (tabRect.isEmpty()) {
+        check(false, "浮窗页签有命中区域", "");
+        return;
+    }
+    const Point from(tabRect.x + tabRect.w / 2, tabRect.y + tabRect.h / 2);
+    // 贴左边缘的 60px 带子：在窗内切一刀，不是拖出去另开窗
+    const Point edge(floating->dp(24), floating->height() / 2);
+    pointer(PointerAction::Press, from, MouseButton::Left, LeftButton);
+    pointer(PointerAction::Move, edge, MouseButton::None, LeftButton);
+    pointer(PointerAction::Release, edge, MouseButton::Left, 0);
+    DockArea* leftPane = layers->area();
+    DockArea* rightPane = browser->area();
+    check(leftPane && rightPane && leftPane != rightPane, "窗内切一刀：两格各一页",
+          std::string("left=") + (leftPane ? std::to_string(leftPane->count()) : "-") + " right=" +
+              (rightPane ? std::to_string(rightPane->count()) : "-"));
+    check(leftPane && leftPane->titleBar()->isVisible() && rightPane && rightPane->titleBar()->isVisible(),
+          "窗内分成两格时每格都留着页签带",
+          std::string("l=") + ((leftPane && leftPane->titleBar()->isVisible()) ? "1" : "0") + " r=" +
+              ((rightPane && rightPane->titleBar()->isVisible()) ? "1" : "0"));
+
+    // 窗内切一刀之后每格都留着页签带（副格单页的页签目前还不能拖：把它拖出来/并回去
+    // 要走"整扇窗"或标题栏，这条留作已知限制，见 docs/OVERVIEW.md §4.2）
 }
 
 void testGroupLifecycleAndSnapshots() {
@@ -777,6 +846,7 @@ int main() {
     testShortcutsAndFiles();
     testCrossWindowDrag();
     testFloatingTabDrag();
+    testFloatSplitTabs();
     testGroupLifecycleAndSnapshots();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;

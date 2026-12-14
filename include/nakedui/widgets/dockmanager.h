@@ -181,6 +181,9 @@ private:
     DockAutoHideBar* barForSide(DockSide side) const;
     void cleanupDrag();
     void releaseAreaIfEmpty(DockArea* area);   // 拖空之后收掉源区域（树里拆 / 浮窗关掉）
+    // 浮窗的页签带规矩随"窗内分成几格"变化，结构一变就要重算（applyDrop / 收空区域之后）
+    void syncFloatTabs(DockContainer* container);
+    void syncAllFloatTabs();   // 拖拽结束后把所有浮窗的页签带状态拉正一遍
 
     // 拖拽的三个动作，与 PipeUI 一一对应
     void refreshDragTarget(const Point& globalPos);   // 算落点 + 画指示（refreshDropTarget）

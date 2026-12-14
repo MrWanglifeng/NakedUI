@@ -711,6 +711,7 @@ void DockArea::addDockWidget(DockWidget* dock, int index) {
         setCurrentIndex(current_);
         titleBar_->update();
         update();
+        refreshTitleBarAuto();
         tabsChanged.emit();
         return;
     }
@@ -730,6 +731,7 @@ void DockArea::addDockWidget(DockWidget* dock, int index) {
     setCurrentIndex(current_);
     titleBar_->update();
     update();
+    refreshTitleBarAuto();
     tabsChanged.emit();
 }
 
@@ -743,6 +745,7 @@ void DockArea::removeDockWidget(DockWidget* dock, bool destroy) {
     if (docks_.empty()) {
         current_ = -1;
         if (!destroy) dock->setVisible(false);
+        refreshTitleBarAuto();
         tabsChanged.emit();      // 先发数量变化：becameEmpty 的接收方可能把这个区域销毁
         becameEmpty.emit(this);
         return;
@@ -766,6 +769,7 @@ void DockArea::takeDockWidgets() {
     docks_.clear();
     current_ = -1;
     titleBar_->update();
+    refreshTitleBarAuto();
     tabsChanged.emit();
 }
 
@@ -811,8 +815,24 @@ Rect DockArea::contentRect() const {
 void DockArea::setTitleBarVisible(bool visible) {
     if (titleBar_->isVisible() == visible) return;
     titleBar_->setVisible(visible);
+    // 页签带隐藏期间区域可能改过大小（窗内切一刀、拖分割条），再露面必须按当前宽度重排，
+    // 否则页签宽度还是旧的，拖拽会抓在空处（表现为"页签抓不动"）。
+    layoutTitleBar();
     layoutDocks();
     update();
+}
+
+void DockArea::setTitleBarAutoHide(bool on) {
+    titleBarAutoHide_ = on;
+    // 每次都按当前状态落地（外部可能在我们背后改过可见性，光看标志位会漏）
+    setTitleBarVisible(titleBarAutoHide_ ? count() > 1 : true);
+}
+
+// 浮窗里的规则：一页 = 普通窗体（页签带收起），多页 = 有页签带。
+// 放在区域自己身上做，页数一变就重算，不用外部盯着 tabsChanged 才恢复。
+void DockArea::refreshTitleBarAuto() {
+    if (!titleBarAutoHide_) return;
+    setTitleBarVisible(count() > 1);
 }
 
 void DockArea::setContentMargin(int margin) {
