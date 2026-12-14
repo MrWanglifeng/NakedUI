@@ -852,6 +852,142 @@ void testGroupLifecycleAndSnapshots() {
     check(!floating->isShown(), "关闭主窗口时隐藏从属浮窗", "");
 }
 
+// ---------------------------------------------------------------- 13. 工作区
+// 工作区 = 中央那块面板里再放一套 DockManager：内部能并页签/劈分/调页序，
+// 和外层树枝完全隔离；工作区自身永远钉在中央、不可关；透视连带存内层树。
+void testWorkspace() {
+    std::printf("\n[13] 工作区 = 内层停靠世界\n");
+    Window win;
+    win.setGeometry(Rect(64, 64, 1180, 760));
+    win.show();
+    auto* manager = new DockManager(&win);
+    manager->setGeometry(win.rect());
+    auto* props = manager->addDockWidget(DockSide::Right, makeDock(manager, "props", "属性"));
+
+    auto* workspace = new DockManager();
+    manager->setWorkspaceManager(workspace);
+    DockWidget* central = manager->dockWidget(DockManager::CentralDockId);
+    check(manager->workspaceManager() == workspace && manager->centralWidget() == workspace,
+          "工作区内容就是内层管理器", "");
+    check(central && !central->closable(), "工作区那枚面板自身不可关闭", "");
+    check(central && !central->hasFeature(DockFeature::Movable) &&
+              !central->hasFeature(DockFeature::Floatable) &&
+              !central->hasFeature(DockFeature::AutoHideable),
+          "工作区永远钉在中央（不可拖/浮/收边）", "");
+
+    auto* docA = makeDock(workspace, "doc1", "P-003 管段 ISO 图");
+    auto* docB = makeDock(workspace, "doc2", "弯头 R=1.5D 详图");
+    auto* docC = makeDock(workspace, "doc3", "等级库 600# 校核");
+    workspace->addDockWidget(DockSide::Center, docA);
+    workspace->addDockWidget(DockSide::Center, docB, docA->area());
+    workspace->addDockWidget(DockSide::Center, docC, docA->area());
+    DockArea* docs = docA->area();
+    DockContainer* inner = workspace->container();
+    check(docs && docs->count() == 3 && docs->dockAt(2) == docC, "工作区内部三篇文档并成一组", "");
+    check(manager->dockWidget("doc1") == nullptr && manager->container()->areas().size() == 2,
+          "文档只在内层树里，外层看不到（双向隔离）", "");
+    check(docA->closable(), "工作区文档页签默认带关闭键", "");
+
+    const Point origin = win.screenOrigin();
+    auto toWin = [&](const Point& g) { return Point(g.x - origin.x, g.y - origin.y); };
+    DockTitleBar* bar = docs->titleBar();
+    auto tabGlobal = [&](int index) {
+        const Rect r = bar->tabRect(index);
+        return bar->mapToGlobal(Point(r.x + r.w / 2, r.y + r.h / 2));
+    };
+    const auto press = [&win](Point p) {
+        win.framePointer(PointerAction::Press, p, MouseButton::Left, LeftButton, 0, NoModifier);
+    };
+    const auto move = [&win](Point p) {
+        win.framePointer(PointerAction::Move, p, MouseButton::None, LeftButton, 0, NoModifier);
+    };
+    const auto release = [&win](Point p) {
+        win.framePointer(PointerAction::Release, p, MouseButton::Left, 0, 0, NoModifier);
+    };
+
+    // 占位拖动：拖第 3 篇到第 1 枚之前 → 条上让出空槽、其余页签回流
+    const Rect firstTab = bar->tabRect(0);
+    const Point dropLocal(firstTab.x + bar->dp(2), firstTab.y + firstTab.h / 2);
+    press(toWin(tabGlobal(2)));
+    move(toWin(bar->mapToGlobal(dropLocal)));
+    const bool placeholder = bar->hasDragState();
+    const int gapX = bar->tabRect(2).x;
+    const int shiftedX = bar->tabRect(0).x;
+    check(placeholder, "拖起页签：条上出现占位空槽", std::string("drag=") + (placeholder ? "1" : "0"));
+    check(placeholder && gapX < shiftedX, "空槽落在落点处、其余页签回流",
+          std::string("gap=") + std::to_string(gapX) + " next=" + std::to_string(shiftedX));
+    release(toWin(bar->mapToGlobal(dropLocal)));
+    check(docs->dockAt(0) == docC && !bar->hasDragState(), "松手后页序改变且空槽收起",
+          std::string("first=") + (docs->dockAt(0) ? docs->dockAt(0)->id() : "-"));
+
+    // 内部劈分：把当前页拖到工作区自己的左边缘带 → 工作区内左右切开
+    const Point edge = inner->mapToGlobal(Point(inner->dp(8), inner->height() / 2));
+    press(toWin(tabGlobal(docs->indexOf(docC))));
+    move(toWin(edge));
+    release(toWin(edge));
+    check(inner->areas().size() == 2, "工作区内部可以左右劈分",
+          std::string("areas=") + std::to_string(inner->areas().size()));
+    check(manager->container()->areas().size() == 2, "劈分只发生在工作区内部，外层树没变",
+          std::string("outer=") + std::to_string(manager->container()->areas().size()));
+
+    // 反方向隔离：外层工具面板拖到工作区里也不会停进去
+    DockArea* propsArea = props->area();
+    DockTitleBar* propsBar = propsArea->titleBar();
+    const Rect pt = propsBar->tabRect(0);
+    const Point inWorkspace = inner->mapToGlobal(Point(inner->width() / 2, inner->height() / 2));
+    press(toWin(propsBar->mapToGlobal(Point(pt.x + pt.w / 2, pt.y + pt.h / 2))));
+    move(toWin(inWorkspace));
+    release(toWin(inWorkspace));
+    check(workspace->dockWidget("props") == nullptr && workspace->dockWidgets().size() == 3,
+          "外层工具面板拖不进工作区（隔离）",
+          std::string("inner=") + std::to_string(workspace->dockWidgets().size()));
+
+    // 关闭键 API：区域级覆盖 / 面板级
+    docs->setCurrentIndex(docs->indexOf(docA));
+    docs->setCloseButtonVisible(true);
+    check(!bar->buttonRect(DockTitleButton::Close).isEmpty(), "区域级关闭键：强制显示", "");
+    docs->setCloseButtonVisible(false);
+    check(bar->buttonRect(DockTitleButton::Close).isEmpty(), "区域级关闭键：强制隐藏", "");
+    docs->setCloseButtonVisible(std::nullopt);
+    check(!bar->buttonRect(DockTitleButton::Close).isEmpty(), "区域级关闭键：回到跟面板能力位走", "");
+    docA->setClosable(false);
+    check(bar->buttonRect(DockTitleButton::Close).isEmpty(), "面板级关闭键：关掉就没有关闭键", "");
+    docA->setClosable(true);
+
+    // 钉住之后改能力位不能被 applyCentralState 抹回去
+    central->setClosable(false);
+    manager->setCentralDockWidget(central);
+    check(!central->closable(), "钉住后改过的能力位不会被 re-apply 抹回", "");
+
+    // 关掉工作区里的每一篇：工作区本身留着（空着）
+    for (DockWidget* doc : {docA, docB, docC}) workspace->removeDockWidget(doc);
+    check(inner->areas().empty(), "关掉所有文档后工作区留空",
+          std::string("areas=") + std::to_string(inner->areas().size()));
+    check(manager->centralWidget() == workspace && manager->dockWidget(DockManager::CentralDockId) != nullptr,
+          "空工作区仍然钉在中央", "");
+
+    // 透视/快照要连带工作区内部那棵树
+    for (DockWidget* doc : {docA, docB, docC}) workspace->restoreDockWidget(doc);
+    check(inner->areas().size() == 1 && inner->areas().front()->count() == 3, "文档重新打开回到一块区域",
+          std::string("areas=") + std::to_string(inner->areas().size()));
+    manager->addPerspective("文档布局");
+    auto* docD = makeDock(workspace, "doc4", "新文档");
+    workspace->addDockWidget(DockSide::Bottom, docD);
+    check(inner->areas().size() == 2, "改内部布局：多切一刀",
+          std::string("areas=") + std::to_string(inner->areas().size()));
+    check(manager->restorePerspective("文档布局") && inner->areas().size() == 1,
+          "透视恢复工作区内部那棵树",
+          std::string("areas=") + std::to_string(inner->areas().size()));
+
+    const std::string snap = manager->saveState();
+    check(snap.find("\"workspace\"") != std::string::npos, "快照里带上工作区内层树", "");
+    check(manager->restoreState(snap) && manager->workspaceManager() == workspace &&
+              inner->areas().size() == 1 && docA->area() && docA->area()->count() == 3,
+          "整份快照往返后工作区树不变",
+          std::string("areas=") + std::to_string(inner->areas().size()));
+    win.close();
+}
+
 }  // namespace
 
 int main() {
@@ -871,6 +1007,7 @@ int main() {
     testFloatingTabDrag();
     testFloatSplitTabs();
     testGroupLifecycleAndSnapshots();
+    testWorkspace();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

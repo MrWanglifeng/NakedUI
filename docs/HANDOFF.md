@@ -41,7 +41,7 @@
 ## 三、后续排队（按价值）
 
 1. **容器与导航件** —— 已完成（`GroupBox` / `CardGroupBox` 见 §4.4，`Expander` / `AccordionMenu` 见 §4.7，`ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` 见 §4.8）。
-2. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。2026-12-14 又补完两件：**浮窗自带 `DockContainer`（窗内四边箭头 + 窗内切分）**、**浮窗不随主窗最小化（去 owner + `WS_EX_TOOLWINDOW` + TOPMOST）**；同日二轮把浮窗内拖动的手感对齐主窗（**指针在窗里就一直画落点**、**中央/并组可命中**、**跟手窗压在浮窗和指示层之上**），修掉"拖分割条炸在光栅化里"的崩溃（`Surface::safeClip()` 全覆盖 + 浮窗销毁/延迟删除不再留野指针），并把**页签带显隐改成状态驱动**（拖出一页就收起、拖回来自己恢复），**浮窗最小化改成真的进任务栏**（最小化那一刻临时去掉 `TOOLWINDOW`/`TOPMOST`，从任务栏点回来再装回去），**整组浮窗拖回主窗改成整组搬**（窗内切了好几格也一起回来，并在主窗里并成一格多页）。剩四条：浮窗内多格树进快照、主区域被摘走后的 `rebindArea` 是否要"记住原主区域"、一次落点偏移实测、浮窗副格单页的页签拖不动。清单见 `OVERVIEW.md` §4.2。
+2. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。2026-12-14 又补完两件：**浮窗自带 `DockContainer`（窗内四边箭头 + 窗内切分）**、**浮窗不随主窗最小化（去 owner + `WS_EX_TOOLWINDOW` + TOPMOST）**；同日二轮把浮窗内拖动的手感对齐主窗（**指针在窗里就一直画落点**、**中央/并组可命中**、**跟手窗压在浮窗和指示层之上**），修掉"拖分割条炸在光栅化里"的崩溃（`Surface::safeClip()` 全覆盖 + 浮窗销毁/延迟删除不再留野指针），并把**页签带显隐改成状态驱动**（拖出一页就收起、拖回来自己恢复），**浮窗最小化改成真的进任务栏**（最小化那一刻临时去掉 `TOOLWINDOW`/`TOPMOST`，从任务栏点回来再装回去），**整组浮窗拖回主窗改成整组搬**（窗内切了好几格也一起回来，并在主窗里并成一格多页）。同日三轮把**工作区（中央区）改成内层停靠世界**（见 §4.9：内部可劈分/并页签/占位拖动调页序，与外层双向隔离，永远钉中央，不可关，关掉最后一篇留空工作区，透视连带存内层树），并补了**两级关闭键 API**。剩四条：浮窗内多格树进快照、主区域被摘走后的 `rebindArea` 是否要"记住原主区域"、一次落点偏移实测、浮窗副格单页的页签拖不动。清单见 `OVERVIEW.md` §4.2。
 3. **Ribbon 集成面** —— `effects` 消费方、`setRole` 发信号、批量灌命令入口、`applyLayout` 差量节流。
 4. **UIA 收口** —— provider 已写好（TreeView + Ribbon），差的是回归测试；按用户决定最后处理，和 i18n 一批。`PlainTextEdit` / 取色系的 UIA 也并进这一批。
 5. **`effects` 与控件级动画编排** —— 最后做。
@@ -156,6 +156,31 @@
 **回归口径**：`contentpanel_test`（40 条）覆盖默认/覆盖边距与圆角、子控件摆放、`sizeHint`、显式样式不被主题冲掉、`shape` 接管底板；`segmented_test`（59 条）覆盖增删改段、选中信号只发一次、边界均分与余数、点击/拖出/键盘/禁用、绘制指令数；`statusbar_test`（41 条）覆盖左右槽位坐标、消息显隐、`removeWidget` 只摘不删、`sizeHint`、绘制；`breadcrumb_test`（56 条）覆盖拆段与累计路径（Windows / POSIX / 反斜杠归一）、根条目开关、宽窗全显、窄窗折叠与「…」命中、点段激活、双击/点空白 `editRequested`、显式样式。
 
 **还没接的**：`SegmentedControl` 每段图标 / 独立禁用 / Badge；`StatusBar::addSeparator()`；`BreadcrumbBar` 不支持键盘与可编辑输入框（只发 `editRequested`，控件的落地由宿主做）；`ContentPanel` 不提供内建滚动（要滚动套 `ScrollArea`）。
+
+### 4.9 Dock 工作区（已完成，留作回归口径）
+
+用户定的四条语义：①工作区内部支持拖拽停靠（并页签、四边劈分）；②与工作区外**双向隔离**（外面拖不进来、里面的文档也停不出去）；③工作区自身永不浮出 / 收边，永远钉在中央；④工作区不可关闭，关掉最后一篇文档后留一个**空工作区**；另外工作区标签要能**占位拖动**调页序、页签之间画**插入分割线**，关闭键默认开启并给两级 API。
+
+**实现口径**：工作区不是新控件，就是"中央那枚 `DockWidget` 里再放一块 `DockManager`"——`setWorkspaceManager(mgr)` 一行接上。隔离天然成立（两套 `container_` / `floatWindows_` / 拖拽状态），落点判定、页签、劈分一行没改，不会碰到刚验完的 `dropTargetAt`。代价是快照要多存一段：`saveState()` 里多一个 `"workspace"` 键（内层 `saveState()` 解析进 JSON），`restoreState()` 在外层树摆好之后再恢复内层；透视本来就是 `saveState()` 的命名副本，所以"透视带上工作区内部布局"自动成立。
+
+- 中央那枚面板由 `setWorkspaceManager()` 里 `setClosable(false)` + `applyCentralState()` 摘掉 `Movable/Floatable/AutoHideable`。
+- `applyCentralState()` 以前整份拿 `centralFeatures_` 回写，钉住之后再 `setClosable(false)` 会被下一次 apply 无声抹回；现在**非受限位以"面板现在是什么"为准**，受限位只保留原值供解锁时还原。
+- 关闭键两级：面板级 `DockWidget::setClosable(bool)`，区域级 `DockArea::setCloseButtonVisible(std::optional<bool>)`（`nullopt` = 跟当前页能力位走）。工作区文档页签默认就带关闭键（默认能力位含 `Closable`）。
+- 占位拖动：`DockTitleBar::setDragState(dragged, insert)` 把被拖那枚从条上摘出来，按落点插一个**等宽空槽**（`layoutTabs()` 的 `order` 用 `-1` 表示空槽），其余页签回流；空槽画淡强调色 + 描边，落点分割线由 `paintTabInsertion()` 画在槽的左沿。管理器在 `refreshDragTarget()` 末尾统一刷（`updateTabPlaceholders()`），`cleanupDrag()` 收槽。落点是"插到两枚页签之间"时不再压一整片四边箭头，改成只画那条分割线（主窗与浮窗同一套）。
+- `scroll_` 的语义跟着变成"`order` 里的起点"，无空槽时 `order[k] == k`，和以前完全一致。
+
+**演示接法**（`examples/dock_demo/main.cpp` 里工作区目前仍是一枚 `TabWidget`，本轮没动那个文件）：
+
+```cpp
+auto* workspace = new DockManager();
+dock_->setWorkspaceManager(workspace);
+workspace->addDockWidget(DockSide::Center, new DockWidget("doc1", "P-003 管段 ISO 图"));
+workspace->addDockWidget(DockSide::Center, new DockWidget("doc2", "弯头 R=1.5D 详图"), 前一块->area());
+```
+
+**回归口径**：`dock_test` `[13]` 覆盖隔离（两个方向）、工作区内部左右劈分、占位空槽与回落、关掉最后一篇留空工作区、两级关闭键、钉住后能力位不被抹回、透视与整份快照往返都带上工作区树。
+
+**还没接的**：工作区文档能不能拖出成独立浮窗（内层管理器允许浮出，但"文档窗"是否算越出隔离边界用户没单独拍板）；跨内层/外层的 `focusNextDock` 轮换仍然各管各的。
 
 ### 4.5 Ribbon UIA + i18n
 

@@ -85,6 +85,8 @@ inline DockFeatures operator|(DockFeature a, DockFeature b) {
     return static_cast<DockFeatures>(a) | static_cast<DockFeatures>(b);
 }
 inline DockFeatures operator|(DockFeatures a, DockFeature b) { return a | static_cast<DockFeatures>(b); }
+inline DockFeatures operator&(DockFeatures a, DockFeature b) { return a & static_cast<DockFeatures>(b); }
+inline DockFeatures operator~(DockFeature f) { return ~static_cast<DockFeatures>(f); }
 inline bool hasDockFeature(DockFeatures set, DockFeature f) {
     return (set & static_cast<DockFeatures>(f)) != 0;
 }

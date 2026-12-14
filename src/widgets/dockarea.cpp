@@ -60,7 +60,8 @@ TitleButtons titleButtonsFor(const DockArea* area) {
     DockWidget* cur = area->currentDock();
     if (!cur) return b;
     DockManager* m = area->manager();
-    b.close = cur->hasFeature(DockFeature::Closable);
+    // 区域级覆盖优先（工作区文档页签默认常显），没设过就按当前页的能力位走
+    b.close = area->closeButtonVisible().value_or(cur->hasFeature(DockFeature::Closable));
     if (m && m->isDockAreaAutoHidden(area)) {
         b.dock = true;   // 自动隐藏弹出层可直接停回主容器
         return b;
@@ -175,6 +176,8 @@ std::vector<int> DockTitleBar::naturalTabWidths() const {
 //   放得下 → 全部平铺；
 //   放不下 → 两端各让出一格给 « / »，页签从 scroll_ 开始按自然宽度铺，
 //            铺到边界就停，剩下的靠滚动键翻。
+// 占位拖动时（dragTab_ 有效）先把被拖的那枚摘出来，按落点位置插一个等宽空槽，
+// 其余页签跟着回流 —— 条上看到的始终是"松手之后的样子"。
 DockTitleBar::TabLayout DockTitleBar::layoutTabs() const {
     TabLayout out;
     if (!area_) return out;
@@ -183,8 +186,33 @@ DockTitleBar::TabLayout DockTitleBar::layoutTabs() const {
 
     const Rect strip = tabStripRect();
     const std::vector<int> natural = naturalTabWidths();
+
+    // 条上的实际顺序：拖动时是"剩下的页签 + 一个 -1 空槽"
+    std::vector<int> slots;
+    int gapWidth = 0;
+    const bool placeholder = dragTab_ >= 0 && dragTab_ < n;
+    if (placeholder) {
+        gapWidth = natural[static_cast<size_t>(dragTab_)];
+        int at = dragInsert_ < 0 ? dragTab_ : std::clamp(dragInsert_, 0, n);
+        int pos = 0;
+        for (int i = 0; i < n; ++i) {
+            if (i == dragTab_) continue;
+            if (i >= at) break;
+            ++pos;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (i == dragTab_) continue;
+            slots.push_back(i);
+        }
+        slots.insert(slots.begin() + pos, -1);
+    } else {
+        for (int i = 0; i < n; ++i) slots.push_back(i);
+    }
+    out.order = slots;
+
+    auto widthOf = [&](int slot) { return slot < 0 ? gapWidth : natural[static_cast<size_t>(slot)]; };
     int total = 0;
-    for (int w : natural) total += w;
+    for (int slot : slots) total += widthOf(slot);
 
     out.overflow = total > strip.w;
     const int arrow = dp(kScrollArrowWidth);
@@ -195,19 +223,25 @@ DockTitleBar::TabLayout DockTitleBar::layoutTabs() const {
         limit -= arrow;
     }
 
-    int first = out.overflow ? std::clamp(scroll_, 0, n - 1) : 0;
+    const int count = static_cast<int>(slots.size());
+    int first = out.overflow ? std::clamp(scroll_, 0, std::max(0, count - 1)) : 0;
     // 滚过头（面板关掉了）时兜回来
-    while (first > 0 && natural[static_cast<size_t>(first)] > limit - x) --first;
+    while (first > 0 && widthOf(slots[static_cast<size_t>(first)]) > limit - x) --first;
     out.first = first;
     out.rects.assign(static_cast<size_t>(n), Rect());
+    out.last = first - 1;
     if (limit - x <= 0) return out;
 
-    for (int i = first; i < n; ++i) {
-        const int w = natural[static_cast<size_t>(i)];
+    for (int k = first; k < count; ++k) {
+        const int slot = slots[static_cast<size_t>(k)];
+        const int w = widthOf(slot);
         if (x >= limit) break;
         const int visible = std::min(w, limit - x);
-        out.rects[static_cast<size_t>(i)] = Rect(x, strip.y, std::max(1, visible), strip.h);
-        out.last = i;
+        const Rect r(x, strip.y, std::max(1, visible), strip.h);
+        // 空槽记在"被拖页签"自己的下标上：它就该是空的那一格
+        const int key = slot < 0 ? dragTab_ : slot;
+        out.rects[static_cast<size_t>(key)] = r;
+        out.last = k;
         x += w;
         if (visible < w) break;   // 半枚页签不往后铺，读起来是"这里被切了"
     }
@@ -227,7 +261,7 @@ bool DockTitleBar::canScrollRight() const {
     if (!area_) return false;
     const TabLayout lay = layoutTabs();
     if (!lay.overflow) return false;
-    return lay.last < area_->count() - 1;
+    return lay.last < static_cast<int>(lay.order.size()) - 1;
 }
 
 void DockTitleBar::scrollBy(int delta) {
@@ -279,31 +313,86 @@ Rect DockTitleBar::tabRect(int index) const {
 int DockTitleBar::tabAt(const Point& p) const {
     if (!area_) return -1;
     const TabLayout lay = layoutTabs();
-    for (int i = 0; i < static_cast<int>(lay.rects.size()); ++i) {
-        const Rect r = lay.rects[static_cast<size_t>(i)];
-        if (!r.isEmpty() && r.contains(p)) return i;
+    // 按条上的实际顺序找（占位拖动时被拖那枚让出的空槽不算页签）
+    for (int slot : lay.order) {
+        if (slot < 0) continue;
+        const Rect r = lay.rects[static_cast<size_t>(slot)];
+        if (!r.isEmpty() && r.contains(p)) return slot;
     }
     return -1;
 }
 
 int DockTitleBar::tabInsertionIndex(const Point& p) const {
     const TabLayout layout = layoutTabs();
-    for (int i = layout.first; i <= layout.last; ++i) {
-        const Rect tab = layout.rects[static_cast<size_t>(i)];
-        if (tab.contains(p)) return p.x < tab.x + tab.w / 2 ? i : i + 1;
+    for (int k = layout.first; k <= layout.last; ++k) {
+        const int slot = layout.order[static_cast<size_t>(k)];
+        if (slot < 0) {
+            // 指针压在空槽里：沿用当前落点，免得空槽跟着指针左右抖
+            const Rect gap = layout.rects[static_cast<size_t>(dragTab_)];
+            if (!gap.isEmpty() && gap.contains(p)) return dragInsert_ < 0 ? dragTab_ : dragInsert_;
+            continue;
+        }
+        const Rect tab = layout.rects[static_cast<size_t>(slot)];
+        if (tab.contains(p)) return p.x < tab.x + tab.w / 2 ? slot : slot + 1;
     }
     return -1;
 }
 
+void DockTitleBar::setDragState(int dragged, int insert) {
+    if (!area_ || dragged < 0 || dragged >= area_->count()) {
+        clearDragState();
+        return;
+    }
+    const int clamp = std::clamp(insert < 0 ? dragged : insert, 0, area_->count());
+    if (dragTab_ == dragged && dragInsert_ == clamp) return;
+    dragTab_ = dragged;
+    dragInsert_ = clamp;
+    update();
+}
+
+void DockTitleBar::clearDragState() {
+    if (dragTab_ < 0 && dragInsert_ < 0) return;
+    dragTab_ = -1;
+    dragInsert_ = -1;
+    update();
+}
+
 void DockTitleBar::paintTabInsertion(Canvas& c, int index) const {
     const TabLayout layout = layoutTabs();
-    if (layout.last < 0 || index < layout.first || index > layout.last + 1) return;
-    const Rect first = layout.rects[static_cast<size_t>(layout.first)];
-    const Rect last = layout.rects[static_cast<size_t>(layout.last)];
+    if (layout.last < 0 || layout.order.empty()) return;
+
+    // 可视段（按条上的实际顺序取），空槽也算在里面
+    int spanLeft = 0;
+    int spanRight = 0;
+    bool any = false;
+    for (int k = layout.first; k <= layout.last; ++k) {
+        const int slot = layout.order[static_cast<size_t>(k)];
+        const Rect r = slot < 0 ? layout.rects[static_cast<size_t>(dragTab_)]
+                                : layout.rects[static_cast<size_t>(slot)];
+        if (r.isEmpty()) continue;
+        if (!any) {
+            spanLeft = r.x;
+            any = true;
+        }
+        spanRight = std::max(spanRight, r.right());
+    }
+    if (!any) return;
+
+    int boundary = -1;
+    if (dragTab_ >= 0) {
+        // 占位拖动：落点就是那个空槽，分割线画在槽的左沿
+        const Rect gap = layout.rects[static_cast<size_t>(dragTab_)];
+        if (gap.isEmpty()) return;
+        boundary = gap.x;
+    } else {
+        if (index < layout.first || index > layout.last + 1) return;
+        boundary = index <= layout.last ? layout.rects[static_cast<size_t>(index)].x : spanRight;
+    }
+
     const int line = std::max(2, dp(2));
-    if (last.right() - first.x < line) return;
-    const int boundary = index <= layout.last ? layout.rects[static_cast<size_t>(index)].x : last.right();
-    const int x = std::clamp(boundary - line / 2, first.x, last.right() - line);
+    if (spanRight - spanLeft < line) return;
+    // 空槽压在最左一格时，分割线别贴着区域边框画，往内让一格
+    const int x = std::clamp(boundary - line / 2, spanLeft + 1, std::max(spanLeft + 1, spanRight - line));
     const int top = dp(3);
     Color accent = theme().accent;
     accent.a = 230;
@@ -374,9 +463,24 @@ void DockTitleBar::paint(Canvas& c) {
     // 页签
     if (area_) {
         const TabLayout lay = layoutTabs();
-        for (int i = 0; i < static_cast<int>(lay.rects.size()); ++i) {
-            const Rect r = lay.rects[static_cast<size_t>(i)];
+        for (int k = 0; k < static_cast<int>(lay.order.size()); ++k) {
+            const int slot = lay.order[static_cast<size_t>(k)];
+            const Rect r = slot < 0 ? lay.rects[static_cast<size_t>(dragTab_)]
+                                    : lay.rects[static_cast<size_t>(slot)];
             if (r.isEmpty()) continue;
+            if (slot < 0) {
+                // 占位拖动：这一格是"松手之后落在这里"的空槽。铺一层很淡的强调色 +
+                // 一圈描边，和"活动页签"（实心 surface）区分开；落点那条分割线
+                // 由 paintTabInsertion 画在槽的左沿。
+                Color fill = t.accent;
+                fill.a = 26;
+                c.fillRoundRect(r, kFrameRadius, fill);
+                Color edge = t.accent;
+                edge.a = 140;
+                c.strokeRoundRect(r, kFrameRadius, edge, std::max(1, dp(1)));
+                continue;
+            }
+            const int i = slot;
             const bool active = (i == area_->currentIndex());
             const bool hover = (i == hoverTab_);
             if (active) {
@@ -385,7 +489,7 @@ void DockTitleBar::paint(Canvas& c) {
             } else if (hover) {
                 c.fillRect(r, t.controlHover);
             }
-            if (i > lay.first) c.fillRect(Rect(r.x, r.y + dp(8), 1, r.h - dp(16)), t.border);
+            if (k > lay.first) c.fillRect(Rect(r.x, r.y + dp(8), 1, r.h - dp(16)), t.border);
 
             DockWidget* d = area_->dockAt(i);
             Rect label = r.adjusted(dp(kTabLeftPadding), 0, dp(kTabRightPadding), 1);
@@ -839,6 +943,14 @@ void DockArea::setContentMargin(int margin) {
     contentMargin_ = std::max(0, margin);
     setClipRadius(!windowContent_ && contentMargin_ < kFrameRadius ? kFrameRadius : 0);
     layoutDocks();
+    update();
+}
+
+void DockArea::setCloseButtonVisible(std::optional<bool> on) {
+    if (closeButton_ == on) return;
+    closeButton_ = on;
+    // 按钮位一变，页签条可用宽度就变了，要重排
+    layoutTitleBar();
     update();
 }
 

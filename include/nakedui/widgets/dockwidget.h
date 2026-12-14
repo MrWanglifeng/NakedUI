@@ -43,6 +43,13 @@ public:
     DockFeatures features() const { return features_; }
     bool hasFeature(DockFeature f) const { return hasDockFeature(features_, f); }
 
+    // 关闭键：面板级开关。等价于在能力位里加减 Closable，只是叫得明白一点；
+    // 区域还可以用 DockArea::setCloseButtonVisible 再盖一层（工作区文档页签默认常显）。
+    void setClosable(bool on) {
+        setFeatures(on ? (features_ | DockFeature::Closable) : (features_ & ~DockFeature::Closable));
+    }
+    bool closable() const { return hasFeature(DockFeature::Closable); }
+
     void setAllowedSides(DockSides s) { allowedSides_ = s; }
     DockSides allowedSides() const { return allowedSides_; }
 

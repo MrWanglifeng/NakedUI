@@ -677,12 +677,29 @@ void DockManager::setCentralDockWidget(DockWidget* dock) {
 void DockManager::applyCentralState() {
     if (!centralDock_) return;
     const auto restricted = DockFeature::Movable | DockFeature::Floatable | DockFeature::AutoHideable;
+    // 非受限位以"面板现在是什么"为准：钉住之后调用方还可能 setClosable / setFeatures，
+    // 以前这里整份拿 centralFeatures_ 回写，会把刚设的位无声抹掉。
+    centralFeatures_ = (centralDock_->features() & ~restricted) | (centralFeatures_ & restricted);
     centralDock_->setFeatures(centralFeatures_ & ~restricted);
     if (auto* area = centralDock_->area()) area->setContentMargin(0);
 }
 
+
 bool DockManager::isCentralArea(const DockArea* area) const {
     return area && centralDock_ && centralDock_->area() == area;
+}
+
+// 工作区 = 工作区内容里的一块内层 DockManager。只做两件事：把内容接上、记下它，
+// 让快照/透视知道要连带存。内层自己那套树、浮窗、拖拽状态与这里完全无关，
+// 所以"内部怎么拖"和"外面怎么拖"天然互不干扰，不用再加任何隔离判断。
+void DockManager::setWorkspaceManager(DockManager* mgr) {
+    if (mgr == this) return;
+    workspace_ = mgr;
+    if (!mgr) return;
+    setCentralWidget(mgr);
+    // 工作区那枚面板自己不许关、不许浮、不许收边：它只是种"容器"，关的是里面的文档页
+    if (centralDock_) centralDock_->setClosable(false);
+    applyCentralState();
 }
 
 DockManager::ViewMode DockManager::viewMode(const DockWidget* dock) const {
@@ -1410,6 +1427,28 @@ void DockManager::pollDragCursor() {
 }
 
 void DockManager::refreshDragTarget(const Point& globalPos) {
+    refreshDragTargetImpl(globalPos);
+    updateTabPlaceholders();
+}
+
+// 占位拖动：拖的是单页签、且落点就是它自己那条页签带时，让源条留一个空槽。
+// 拷贝到别的区域（插页签 / 并组）时源条恢复原样，免得"这一页看着没了其实还在"。
+void DockManager::updateTabPlaceholders() {
+    DockArea* area = dragSourceArea_;
+    if (!area) return;
+    DockTitleBar* bar = area->titleBar();
+    if (!bar) return;
+    const bool onOwnStrip = !dragWholeArea_ && !dragWindow_ && target_.valid() &&
+                            target_.side == DockSide::Center && target_.tabIndex >= 0 &&
+                            target_.area == area && bar->isVisible();
+    if (!onOwnStrip) {
+        bar->clearDragState();
+        return;
+    }
+    bar->setDragState(dragOriginIndex_, target_.tabIndex);
+}
+
+void DockManager::refreshDragTargetImpl(const Point& globalPos) {
     if (!dragging_ || !preview_) return;
     target_ = {};
     hoverArea_ = nullptr;
@@ -1498,6 +1537,13 @@ void DockManager::refreshDragTarget(const Point& globalPos) {
             dropContainer_ = fc;
             target_ = t;
             hoverArea_ = hover;
+            // 窗内页签条：和主窗一样画"插到两枚页签之间"的分割线
+            if (!dragWholeArea_ && t.valid() && t.side == DockSide::Center && t.tabIndex >= 0 &&
+                t.area && t.area->titleBar()->isVisible()) {
+                preview_->showTabInsertion(window(), *t.area->titleBar(), t);
+                raiseDragGhost();
+                return;
+            }
             // 和主窗一样：只要指针在窗里就把四边箭头画出来，不必等命中某一格
             preview_->show(*fc, t, hover, dragWholeArea_, allowed);
             raiseDragGhost();
@@ -1516,6 +1562,14 @@ void DockManager::refreshDragTarget(const Point& globalPos) {
             if (area) target_ = {area, DockSide::Center, {}, -1};
         }
         if (target_.side == DockSide::Center && isCentralArea(target_.area)) target_ = {};
+        // 落点是"插到某两枚页签之间"：画页签条上那条分割线（和浮窗、和组内调页序同一套），
+        // 而不是压一整片四边箭头上去
+        if (!dragWholeArea_ && target_.valid() && target_.side == DockSide::Center &&
+            target_.tabIndex >= 0 && target_.area && target_.area->titleBar()->isVisible()) {
+            preview_->showTabInsertion(window(), *target_.area->titleBar(), target_);
+            raiseDragGhost();
+            return;
+        }
     }
     if (!target_.valid() && !snap.frame.isEmpty()) {
         dragSnap_ = snap.frame;
@@ -1762,6 +1816,10 @@ void DockManager::cancelDockDrag() {
 
 void DockManager::cleanupDrag() {
     stopDragPolling();
+    // 占位拖动留下的空槽要收掉，否则条上会一直空着一格
+    if (dragSourceArea_) {
+        if (DockTitleBar* bar = dragSourceArea_->titleBar()) bar->clearDragState();
+    }
     if (dragWindow_) {
         dragWindow_->setOpacity(1.f);
         dragWindow_->setNoActivate(false);
@@ -1939,6 +1997,9 @@ std::string DockManager::saveState() const {
         entry["extent"] = group.extent;
         snapshot["autoHide"].push_back(std::move(entry));
     }
+    // 工作区里是自己的另一套停靠树：连带存。透视本来就是 saveState 的命名副本，
+    // 所以"透视包含工作区内部布局"这一条也顺带成立。
+    if (workspace_) snapshot["workspace"] = json::parse(workspace_->saveState());
     return snapshot.dump(2);
 }
 
@@ -2039,6 +2100,10 @@ bool DockManager::restoreState(const std::string& data) {
     }
     setCentralDockWidget(dockWidget(central.asString()));
     refreshAutoHideBars();
+    // 外层树摆好之后再恢复工作区里面那一棵（比例是按相对值存的，先恢复也不影响像素）
+    if (workspace_ && snapshot.contains("workspace")) {
+        workspace_->restoreState(snapshot["workspace"].dump());
+    }
     return true;
 }
 

@@ -71,6 +71,12 @@ public:
     void setCentralDockWidget(DockWidget* dock);
     Widget* centralWidget() const { return central_; }
     bool isCentralArea(const DockArea* area) const;
+    // 工作区里那套"自己的停靠世界"：给一块独立的 DockManager 当工作区内容，
+    // 工作区内部就能像 Dock 一样并页签 / 劈分 / 调页序，而和外层树枝完全隔离
+    // （两套树、两套浮窗、两套拖拽状态，外面拖不进来、里面也停不出去）。
+    // 管理器本身仍由调用方持有；存盘 / 透视会连带它一起存（快照里多一段 "workspace"）。
+    void setWorkspaceManager(DockManager* mgr);
+    DockManager* workspaceManager() const { return workspace_; }
 
     // ---- 视图模式 ----
     ViewMode viewMode(const DockWidget* dock) const;
@@ -191,6 +197,9 @@ private:
 
     // 拖拽的三个动作，与 PipeUI 一一对应
     void refreshDragTarget(const Point& globalPos);   // 算落点 + 画指示（refreshDropTarget）
+    void refreshDragTargetImpl(const Point& globalPos);
+    // 页签占位拖动：把"被拖那一页"在源页签条上让出的空槽刷成当前落点
+    void updateTabPlaceholders();
     void raiseDragGhost();                            // 把跟手窗提到指示层之上（TOPMOST 同级按 z 序叠）
     void detachDragWindow(const Point& globalPos);    // 脱成真浮窗（detachToFloatingWindow）
     bool isOverSourceTitleBar(const Point& globalPos) const;
@@ -220,6 +229,7 @@ private:
     DockContainer* container_ = nullptr;
     Widget* central_ = nullptr;
     DockWidget* centralDock_ = nullptr;
+    DockManager* workspace_ = nullptr;   // 工作区里那套内层停靠世界（可空）
     DockFeatures centralFeatures_ = 0;
     std::vector<DockWidget*> docks_;
     std::vector<DockAutoHideBar*> bars_;

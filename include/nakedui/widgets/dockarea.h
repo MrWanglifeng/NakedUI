@@ -11,6 +11,7 @@
 #include "nakedui/widgets/docktypes.h"
 #include "nakedui/widget.h"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,12 @@ public:
     Rect tabStripRect() const;
     int tabInsertionIndex(const Point& p) const;
     void paintTabInsertion(Canvas& c, int index) const;
+    // 占位拖动：拖起的那枚页签在条上让出一个空槽，其余页签回流绕开它，
+    // 空槽画成一块浅色占位；落点由 paintTabInsertion 在槽边画一条分割线。
+    //   dragged = 被拖页签在 docks() 里的下标；insert = 落点（0..count，原下标口径）
+    void setDragState(int dragged, int insert);
+    void clearDragState();
+    bool hasDragState() const { return dragTab_ >= 0; }
     Rect buttonRect(DockTitleButton b) const;
     DockTitleButton buttonAt(const Point& p) const;
 
@@ -74,10 +81,11 @@ public:
 private:
     // 标题带这一帧的页签排布：rects 与 docks 同下标，看不见的给空矩形
     struct TabLayout {
-        std::vector<Rect> rects;
+        std::vector<Rect> rects;     // 与 docks() 同下标；看不见的给空矩形
+        std::vector<int> order;      // 条上从左到右的实际顺序（-1 = 拖动让出的空槽）
         bool overflow = false;
-        int first = 0;
-        int last = -1;   // 最后一个拿到矩形的下标
+        int first = 0;               // order[] 里的可视起点
+        int last = -1;               // order[] 里的可视终点
     };
     TabLayout layoutTabs() const;
     std::vector<int> naturalTabWidths() const;
@@ -92,6 +100,8 @@ private:
     bool dragToManager_ = false;   // 已经交给管理器接管（跟手浮窗 / 落点预览）
     bool dragArea_ = false;
     int activeBeforePress_ = -1;
+    int dragTab_ = -1;      // 占位拖动：被拖页签的下标
+    int dragInsert_ = -1;   // 占位拖动：落点下标
     std::vector<Widget*> customButtons_;
     Point dragStart_;
 };
@@ -127,6 +137,10 @@ public:
     // 开上之后页数变化由区域自己重算，不需要外部再挨个盯 tabsChanged。
     void setTitleBarAutoHide(bool on);
     bool titleBarAutoHide() const { return titleBarAutoHide_; }
+    // 标题带上的关闭键：nullopt = 跟着当前页的能力位走（默认，PipeUI 的老规矩），
+    // true/false = 这一块区域自己说了算（工作区的文档页签就靠它默认常显）。
+    void setCloseButtonVisible(std::optional<bool> on);
+    std::optional<bool> closeButtonVisible() const { return closeButton_; }
     void setContentMargin(int margin);
     Rect contentRect() const;
 
@@ -163,6 +177,7 @@ private:
     int contentMargin_ = 6;
     bool windowContent_ = false;
     bool titleBarAutoHide_ = false;
+    std::optional<bool> closeButton_;
 };
 
 }  // namespace nui
