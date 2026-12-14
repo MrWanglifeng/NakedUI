@@ -45,6 +45,9 @@ namespace {
 constexpr int kW = 200;   // 1 倍表面尺寸
 constexpr int kH = 200;
 constexpr uint32_t kBg = 0xFF000000u;  // 纯黑：白形状的像素值 = 覆盖率 * 255
+
+// 被测档位：EngineConfig::aaSamples（由 --samples 设）
+int g_aaSamples = 4;
 constexpr uint32_t kFg = 0xFFFFFFFFu;
 
 // ---------------------------------------------------------------- 形状
@@ -123,6 +126,7 @@ void renderAt(DisplayList& list, float s, int w, int h, std::vector<uint32_t>& p
     Surface surf = Surface::fromBuffer(px.data(), w, h, w, PixelFormat::BGRA8);
     EngineConfig cfg = engineConfig();
     cfg.multithreaded = true;
+    cfg.aaSamples = g_aaSamples;
     setEngineConfig(cfg);
     Renderer r;
     r.render(surf, list);
@@ -196,11 +200,16 @@ Stats analyse(const std::vector<uint32_t>& one, const std::vector<uint32_t>& tru
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int scale = 16;
+    int samples = 4;
     bool verbose = false;
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
         if (k == "--scale" && i + 1 < argc) {
             scale = std::atoi(argv[++i]);
+        } else if (k == "--samples" && i + 1 < argc) {
+            samples = std::atoi(argv[++i]);
+            if (samples < 1) samples = 1;
+            if (samples > 64) samples = 64;
         } else if (k == "--verbose") {
             verbose = true;
         }
@@ -209,6 +218,8 @@ int main(int argc, char** argv) {
         std::printf("--scale 取 2..32\n");
         return 2;
     }
+
+    g_aaSamples = samples;
 
     // 形状清单：每条对应"AA 的某一类困难"
     std::vector<Shape> shapes;
@@ -237,7 +248,7 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> big;
     std::vector<uint32_t> truth(static_cast<size_t>(kW) * kH, kBg);
 
-    std::printf("AA 精度报告：真值 = %dx 超采样块平均，实测 = 当前内核(1x)\n", scale);
+    std::printf("AA 精度报告：真值 = %dx 超采样块平均，实测 = 当前内核(1x, aa=%d)\n", scale, g_aaSamples);
     std::printf("%-40s %7s %5s %5s %7s %7s\n", "形状", "均值|Δ|", "最大", "p99", "≥8占比", "灰阶数");
     double gMean = 0.0;
     int gMax = 0;

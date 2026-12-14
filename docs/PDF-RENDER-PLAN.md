@@ -369,9 +369,11 @@ virtual bool DrawPath(const CFX_Path& path, const CFX_GraphStateData* gs,
 所以 M2 之前要做的不是"升精度"，而是：
 
 - **验收口径改成 99.9% 边缘像素 ≤1 灰阶、最大 ≤2 灰阶**（不做 0 像素差）。
-- 想缩小与 AGG 的观感差，加 `EngineConfig::aaSamples`（默认 4，PDF 侧显式 16），**不要改编译期
-  常量** —— 默认路径一个像素不动，本库"0 像素差"的硬指标继续成立。
-- AGG 式面积法（`scanContours` 重写约 200 行 + 全量回归）只在 `aaSamples = 16` 仍不满足验收时才做。
+- **`EngineConfig::aaSamples` 已实现**（默认 4，PDF 侧显式 16）：形状/遮罩的垂直子采样数，运行期
+  可调，默认路径一个像素不动（golden 三份基线仍是 0 px differ）。
+  实测（docs/AA-REPORT.md「档位对照」）：aa=16 把"≥8 灰阶"的可见台阶压到 0.00%、最大 6 灰阶；
+  aa=64 最大 1 灰阶，场景耗时只多 7%。**建议 PDF 默认 16，要不要 64 看验收是否要求"最大 ≤2"**。
+- AGG 式面积法（`scanContours` 重写约 200 行 + 全量回归）只在 `aaSamples = 64` 仍不满足验收时才做。
 
 同期仍需补的 Canvas 侧开关：`EngineConfig::fastApprox`（近似路径的显式开关，目前不存在）。
 

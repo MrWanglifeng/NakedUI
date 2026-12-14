@@ -305,6 +305,7 @@ struct Args {
     bool gamma = false;
     int tile = 256;
     int dpi = 1;  // 设备倍率：2 = HiDPI 基线（尺寸 x2，另存一份基线）
+    int aa = 4;   // 形状/遮罩子采样档（EngineConfig::aaSamples）
 };
 
 void render(std::vector<uint32_t>& px, const Args& a) {
@@ -321,6 +322,7 @@ void render(std::vector<uint32_t>& px, const Args& a) {
     cfg.multithreaded = a.mt;
     cfg.gammaCorrectBlend = a.gamma;
     cfg.tileSize = a.tile;
+    cfg.aaSamples = a.aa;
     setEngineConfig(cfg);
 
     Renderer r;
@@ -601,9 +603,15 @@ int main(int argc, char** argv) {
             next(v);
             a.dpi = std::atoi(v.c_str());
             if (a.dpi < 1 || a.dpi > 4) a.dpi = 1;
+        } else if (k == "--aa") {
+            std::string v;
+            next(v);
+            a.aa = std::atoi(v.c_str());
+            if (a.aa < 1) a.aa = 1;
+            if (a.aa > 64) a.aa = 64;
         } else if (k == "--help" || k == "-h") {
             std::printf("usage: nakedui_golden --store <f> | --check <f> [--diff <f>] | --bench | --selfcheck\n"
-                        "       [--mt 0|1] [--gamma 0|1] [--tile N] [--dpi 1..4]\n");
+                        "       [--mt 0|1] [--gamma 0|1] [--tile N] [--dpi 1..4] [--aa N]\n");
             return 0;
         }
     }
@@ -635,8 +643,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < kIters; ++i) render(px, a);
         const auto t1 = std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
-        std::printf("golden scene %dx%d: %.3f ms/frame (mt=%d tile=%d dpi=%d)\n", gW, gH, ms, a.mt ? 1 : 0,
-                    a.tile, a.dpi);
+        std::printf("golden scene %dx%d: %.3f ms/frame (mt=%d tile=%d dpi=%d aa=%d)\n", gW, gH, ms,
+                    a.mt ? 1 : 0, a.tile, a.dpi, a.aa);
         return 0;
     }
 

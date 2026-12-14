@@ -1,5 +1,6 @@
 #include "rasterizer.h"
 
+#include "nakedui/core/engine.h"
 #include "simd.h"
 #include "text_tuning.h"
 
@@ -11,7 +12,15 @@ namespace nui {
 
 namespace {
 
-constexpr int kSubSamples = 4;
+// 形状/遮罩的垂直子采样数：从 EngineConfig 读（默认 4 = 历史行为，逐位相同）。
+// 为什么是运行期而不是常量：同一份代码要同时服务 UI（4 档够、要快）和 PDF（16 档更细腻），
+// 编译期常量做不到；而每次 fill 只读一个 int，相对光栅化本体可以忽略。
+int shapeSubSamples() {
+    const int n = engineConfig().aaSamples;
+    if (n <= 1) return 1;
+    if (n > 64) return 64;
+    return n;
+}
 // 字形蒙版的垂直子采样数。只在 glyph_atlas 建蒙版时用到，之后再走缓存，
 // 所以可以开得很足；16 级已经足够让 1px 粗的横笔画拿到准确的覆盖率。
 constexpr int kGlyphSubSamples = 16;
@@ -123,7 +132,7 @@ void addSpan(std::vector<float>& cov, int base, int width, float xa, float xb, f
 }
 
 // sink(y, base, 覆盖率数组, 宽度, 内部整段起点, 内部整段终点)
-// subSamples 是垂直方向的子采样数：图形填充用 kSubSamples（4，够用且快），
+// subSamples 是垂直方向的子采样数：图形填充用 shapeSubSamples()（EngineConfig::aaSamples，默认 4），
 // 字形蒙版用 kGlyphSubSamples（16）—— 文字只有 1~2px 粗的横笔画，4 级量化
 // 会让覆盖率只能落在 0/0.25/0.5/0.75/1 上，笔画看起来就是发灰发虚。
 // 字形蒙版进图集后只生成一次，多花的这点光栅时间完全值。
@@ -642,7 +651,7 @@ void Rasterizer::fill(Surface& s, const Contours& cs, const Rect& boundsHint, co
     static thread_local std::vector<float> cov;
     // 只有"完全不透明的源"才能把实心段直接覆写；半透明源必须逐像素合成
     const bool opaque = brush.alpha >= 0.999f && cm == nullptr;
-    scanContours(cs, area, cov, true, kSubSamples, [&](int y, int base, const float* c, int w, int iStart, int iEnd) {
+    scanContours(cs, area, cov, true, shapeSubSamples(), [&](int y, int base, const float* c, int w, int iStart, int iEnd) {
         uint32_t* row = s.row(y);
         if (iEnd > iStart) {
             if (opaque) {
@@ -692,7 +701,7 @@ void Rasterizer::fillGradient(Surface& s, const Contours& cs, const Rect& bounds
     const bool cover = fast && lut.opaque && cm == nullptr;
 
     static thread_local std::vector<float> cov;
-    scanContours(cs, area, cov, true, kSubSamples, [&](int y, int base, const float* c, int w, int iStart, int iEnd) {
+    scanContours(cs, area, cov, true, shapeSubSamples(), [&](int y, int base, const float* c, int w, int iStart, int iEnd) {
         uint32_t* row = s.row(y);
         const float cy = static_cast<float>(y) + 0.5f;
         // 内部整段：能 SIMD 就整段交给行内核（覆盖率为 255 的部分直写 / over），
