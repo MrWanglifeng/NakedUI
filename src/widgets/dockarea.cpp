@@ -711,6 +711,7 @@ void DockArea::addDockWidget(DockWidget* dock, int index) {
         setCurrentIndex(current_);
         titleBar_->update();
         update();
+        tabsChanged.emit();
         return;
     }
     // 从别的区域直接搬过来：先让它从原区域名册里退出去
@@ -729,6 +730,7 @@ void DockArea::addDockWidget(DockWidget* dock, int index) {
     setCurrentIndex(current_);
     titleBar_->update();
     update();
+    tabsChanged.emit();
 }
 
 void DockArea::removeDockWidget(DockWidget* dock, bool destroy) {
@@ -741,6 +743,7 @@ void DockArea::removeDockWidget(DockWidget* dock, bool destroy) {
     if (docks_.empty()) {
         current_ = -1;
         if (!destroy) dock->setVisible(false);
+        tabsChanged.emit();      // 先发数量变化：becameEmpty 的接收方可能把这个区域销毁
         becameEmpty.emit(this);
         return;
     }
@@ -750,6 +753,7 @@ void DockArea::removeDockWidget(DockWidget* dock, bool destroy) {
     layoutDocks();
     titleBar_->update();
     update();
+    tabsChanged.emit();
 }
 
 void DockArea::takeDockWidgets() {
@@ -762,6 +766,7 @@ void DockArea::takeDockWidgets() {
     docks_.clear();
     current_ = -1;
     titleBar_->update();
+    tabsChanged.emit();
 }
 
 DockWidget* DockArea::dockAt(int index) const {

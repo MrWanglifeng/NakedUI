@@ -137,6 +137,8 @@ public:
     // 区域空了（最后一个面板被摘走）
     Signal<DockArea*> becameEmpty;
     Signal<> currentChanged;
+    // 页签数量变化（增、删、整组摘下）。浮窗靠它决定"还剩一页时收起页签带"。
+    Signal<> tabsChanged;
 
 private:
     friend class DockManager;

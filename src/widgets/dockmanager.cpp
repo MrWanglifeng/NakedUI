@@ -355,13 +355,20 @@ public:
 
     ~DockFloatWindow() override {
         if (area_ && titleConnection_) area_->currentChanged.disconnect(titleConnection_);
+        if (area_ && tabsConnection_) area_->tabsChanged.disconnect(tabsConnection_);
     }
 
     bool grouped() const { return grouped_ || (area_ && area_->count() > 1); }
-    void syncTabs() { area_->setTitleBarVisible(titleWasVisible_ && grouped()); }
+    // 页签带只在"真有两个以上页签"时才露面：整组浮窗被拖到只剩一页后，
+    // 页签带上那唯一一枚标签就是纯装饰，直接收掉更像一个普通单窗体。
+    void syncTabs() {
+        if (area_) area_->setTitleBarVisible(titleWasVisible_ && area_->count() > 1);
+    }
     void setTitleConnection(int id) { titleConnection_ = id; }
+    void setTabsConnection(int id) { tabsConnection_ = id; }
     void unbindArea() {
         if (area_ && titleConnection_) area_->currentChanged.disconnect(titleConnection_);
+        if (area_ && tabsConnection_) area_->tabsChanged.disconnect(tabsConnection_);
         if (area_) area_->setTitleBarVisible(titleWasVisible_);
         area_ = nullptr;
     }
@@ -393,6 +400,7 @@ private:
     bool titleWasVisible_;
     bool grouped_;
     int titleConnection_ = 0;
+    int tabsConnection_ = 0;
 };
 
 const char* sideName(DockSide s) {
@@ -781,6 +789,7 @@ void DockManager::floatArea(DockArea* area, const Point& position, bool grouped)
     floatWindows_[area] = floating;
     updateTitle();
     floating->setTitleConnection(area->currentChanged.connect(updateTitle));
+    floating->setTabsConnection(area->tabsChanged.connect(updateTitle));
     area->setParent(floating);
     area->setWindowContent(true);
     const Size extent = hasPendingFloatSize_ ? pendingFloatSize_ : floatingSize(area, area->count() > 1);
@@ -1304,20 +1313,39 @@ void DockManager::refreshDragTarget(const Point& globalPos) {
         Window* under = detail::platformWindowAtPointBesides(globalPos.x, globalPos.y,
                                                               dragWindow_ ? dragWindow_->nativeHandle() : nullptr);
         for (const auto& entry : floatWindows_) {
-            if (!under || under != entry.second || entry.first == dragging_->area()) continue;
+            if (!under || under != entry.second) continue;
             DockArea* area = entry.first;
-            DockTitleBar* bar = area->titleBar();
-            const Point inBar = bar->mapFromGlobal(globalPos);
-            const bool onTabs = bar->isVisible() && bar->tabStripRect().contains(inBar);
-            // 从本浮窗拆出的页签可以投回页签带；经过原窗口正文时保持拆分。
-            if ((area == dragOriginArea_ && !onTabs) || !area->rect().contains(area->mapFromGlobal(globalPos))) {
+            const bool isOrigin = area == dragOriginArea_ || area == dragSourceArea_ || area == dragging_->area();
+            // 整组拖动压在自己的窗口正文上：不当作落点（保持原行为，别自己放回自己）。
+            if (dragWholeArea_ && isOrigin) {
                 preview_->hide();
                 return;
             }
-            const int index = onTabs ? bar->tabInsertionIndex(inBar) : -1;
+            DockTitleBar* bar = area->titleBar();
+            if (!area->rect().contains(area->mapFromGlobal(globalPos))) continue;
+            const Point inBar = bar->mapFromGlobal(globalPos);
+            const bool onTabs = bar->isVisible() && bar->tabStripRect().contains(inBar);
+            int index = onTabs ? bar->tabInsertionIndex(inBar) : -1;
+            // 原窗口正文：按设计保持"拆成独立窗口"，这里不给并组提示。
+            if (index < 0 && isOrigin) {
+                preview_->hide();
+                return;
+            }
+            // 别的浮窗正文也是合法落点（落下去就是那扇窗的一枚页签 / 并进整组），
+            // 但以前正文一律 hide()，屏幕上什么都不显示 —— 表现就是"拖到浮窗上没反应"。
+            // 正文按"追加到页签带末尾"给提示。
+            if (index < 0 && bar->isVisible()) index = area->count();
             target_ = {area, DockSide::Center, {}, index};
-            if (index >= 0) preview_->showTabInsertion(window(), *bar, target_);
-            else preview_->hide();
+            if (index >= 0) {
+                preview_->showTabInsertion(window(), *bar, target_);
+            } else if (area->count() > 0) {
+                // 单页签浮窗没有页签带，用整窗描边表示"会并进这扇窗"。
+                const Point origin = area->mapToGlobal(Point(0, 0));
+                preview_->showSnap(window(), Rect(origin.x, origin.y, area->width(), area->height()),
+                                   area->scaleFactor(), theme().accent);
+            } else {
+                preview_->hide();
+            }
             return;
         }
     }
