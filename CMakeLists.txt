@@ -186,6 +186,10 @@ target_link_libraries(nakedui_simd_bench PRIVATE nakedui)
 add_executable(nakedui_golden bench/golden.cpp)
 target_include_directories(nakedui_golden PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(nakedui_golden PRIVATE nakedui)
+# 几何精度报告：把当前 AA 的覆盖误差量化到"灰阶"，供精度取舍拍板（不改库内任何一行）
+add_executable(nakedui_aa_report bench/aa_report.cpp)
+target_include_directories(nakedui_aa_report PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(nakedui_aa_report PRIVATE nakedui)
 
 # ---------------------------------------------------------------- 单元测试
 #

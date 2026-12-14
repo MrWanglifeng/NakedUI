@@ -168,7 +168,10 @@
 
 ## 八、验收（每条都要能跑）
 
-- 视觉：`nakedui_bench --verify` 仍是 `0 / 8294400 px differ`；新能力另建基准图。
+- 视觉：`nakedui_bench --verify` 仍是 `0 / 8294400 px differ`；**视觉回归改用
+  `nakedui_golden --check bench\golden\scene.bin`**（固定场景 + 分块指纹，见 `bench/golden/README.md`），
+  gamma 走单独的 `scene-gamma` 基线。
+- 几何精度：`nakedui_aa_report --scale 16`，看"均值 |Δ| / 最大 / ≥8 占比"，基准值见 `docs/AA-REPORT.md`。
 - 性能：`nakedui_bench` 的 `scale:` 段（1/2/4/8/16 线程），且必须含两档"极端不均"场景。
 - 一致性：每条都要有 `build/ut/*.exe` 单测；`-Wall -Wextra` 零告警。
 
@@ -244,7 +247,11 @@ AVX-512 启用条件必须**同时**满足 CPUID 与 XCR0 的 bit5/6/7（否则 
   方形图旋转 90°/180° 时 AABB 不变 → 哈希相同 → 复用旧 prim → 画面停在上一个方向。
   现已补全 xform 六分量与 `quality`。
 - `bench --verify` 比的是"同进程单线程 vs 多线程"，**仓库没有 golden 参考图**，
-  所以 0 px differ 只证明线程确定性，**挡不住视觉回归**。补 `--golden` 仍是欠账（见 §八）。
+  所以 0 px differ 只证明线程确定性，**挡不住视觉回归**。→ **已补**：`bench/golden.cpp`
+  （`nakedui_golden`）固定 1280x720 场景 + 每 tile 一个 FNV-1a 指纹；已验证跨进程逐字节一致、
+  `--mt 0/1` 与 `--tile 64/128/256` 全部逐字节一致。含文本的基线是同机同字体的（README 写明）。
+- "`kSubSamples = 4` 只有 5 档灰"这句要限定成**轴对齐边**（4–5 档）；曲边因为横向精确累加有
+  57–95 档。对超采样真值的误差：均值 **0.02 灰阶**、最大 25 灰阶。见 `docs/AA-REPORT.md`。
 
 ### 10.4 待办优先级（在 §七 之上，按"先算法后 SIMD"）
 
