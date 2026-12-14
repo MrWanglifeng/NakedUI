@@ -254,6 +254,7 @@ private:
     Renderer renderer_;
     DisplayList list_;  // 跨帧复用，避免每帧重新分配指令数组
     bool trackingLeave_ = false;
+    bool ncTracking_ = false;   // 非客户区（最大化按钮）的 TME_NONCLIENT 已在等离开通知
     wchar_t pendingHighSurrogate_ = 0;
     HIMC savedIme_ = nullptr;
     bool imeDetached_ = false;
@@ -729,7 +730,12 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         //
         // 唯一代价：Windows 11 的 Snap Layouts 悬停浮窗依赖 HTMAXBUTTON，这里不再触发。
         // 需要的话在 TitleBar 内自己做悬停浮层（位置和外观反而完全可控）。
-        if (hitRect(self->capMin_) || hitRect(self->capMax_) || hitRect(self->capClose_)) return HTCLIENT;
+        // 最大化按钮单独报 HTMAXBUTTON：这是 Windows 11 Snap Layouts 悬停浮窗
+        // 唯一的开关（系统只认这一个 hit code）。按下仍然由自己处理（见
+        // WM_NCLBUTTONDOWN 分支），悬停也靠转发 WM_NCMOUSEMOVE 回到客户区绘制路径，
+        // 所以不会退回"按钮慢半拍"的老问题。最小化与关闭继续报 HTCLIENT。
+        if (hitRect(self->capMax_)) return HTMAXBUTTON;
+        if (hitRect(self->capMin_) || hitRect(self->capClose_)) return HTCLIENT;
 
         // 插槽里的控件是普通客户区控件，必须报 HTCLIENT 抢在 HTCAPTION 前面。
         // 顺序不能反：HTCAPTION 的判定在后面，一旦先命中，插槽里的按钮就永远收不到鼠标。
@@ -787,12 +793,49 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     // WM_NCLBUTTONDOWN，根本不经过 Window::framePointer，于是浮层（下拉菜单、
     // 组面板）的"点外部就收起"在这里失效 —— 点标题栏时菜单会一直挂着。
     // 所以这两类非客户区按下要在这里补一刀：先收浮层，再照旧交给系统拖动/缩放。
-    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONDOWN: {
+        if (self->owner_) self->owner_->dismissAllOverlays();
+        // 最大化按钮现在报 HTMAXBUTTON（为了 Snap 浮窗），按下就走到了非客户区。
+        // 动作仍归自己：交给 DefWindowProc 会由内核再最大化一次，和自绘标题栏
+        // 的按钮逻辑各干一遍（表现为图标状态与时序都对不上）。
+        if ((wp & 0xFFFF) == HTMAXBUTTON) {
+            if (self->owner_) self->owner_->toggleMaximize();
+            return 0;
+        }
+        break;   // 其余非客户区：拖动、缩放、双击最大化交给系统
+    }
     case WM_NCLBUTTONDBLCLK:
     case WM_NCRBUTTONDOWN:
     case WM_NCMBUTTONDOWN: {
         if (self->owner_) self->owner_->dismissAllOverlays();
         break;   // 交给 DefWindowProc：拖动、缩放、双击最大化全在那边
+    }
+
+    // 最大化按钮变成非客户区后，客户区的 WM_MOUSEMOVE 在它上面就不再来了，
+    // 自绘的悬停高亮会卡在"上一次的位置"。这里把非客户区坐标换算回客户区，
+    // 补发一条 Move，绘制逻辑仍然只有 framePointer 这一条路径。
+    case WM_NCMOUSEMOVE: {
+        if (!self->ncTracking_) {
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE | TME_NONCLIENT;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            self->ncTracking_ = true;
+        }
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(hwnd, &pt);
+        if (self->owner_) {
+            self->owner_->framePointer(PointerAction::Move, Point(pt.x, pt.y), MouseButton::None, buttonsNow(), 0,
+                                       modifiersNow());
+        }
+        break;   // 系统那边还要维护按钮的非客户区状态，不能吞掉
+    }
+
+    case WM_NCMOUSELEAVE: {
+        self->ncTracking_ = false;
+        if (self->owner_) self->owner_->framePointerLeave();
+        break;
     }
 
     case WM_PAINT: {
