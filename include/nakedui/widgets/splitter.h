@@ -55,6 +55,15 @@ public:
     void setGripVisible(bool visible) { gripVisible_ = visible; update(); }
     bool handleBackgroundVisible() const { return handleBg_; }
 
+    // ---- 外观（L5）----
+    // 设了 style 之后：handleIdle/handleHover 取代原来的 surfaceAlt/controlHover，
+    // dotSize/dotGap/dotCount 接管抓握点的形状；setHandleBackgroundVisible /
+    // setGripVisible 这两个老开关仍然生效（前者等同 handleIdle 透明，后者等同 showGrip）。
+    void setStyle(const SplitterStyle& s);
+    void clearStyle();
+    bool hasStyle() const { return hasStyle_; }
+    const SplitterStyle& style() const;
+
     std::vector<int> sizes() const;
     void setSizes(std::vector<int> sizes);  // 沿轴像素；长度不足的按均分补
 
@@ -88,6 +97,9 @@ private:
     int handleLogical_ = 6;
     bool handleBg_ = true;
     bool gripVisible_ = true;
+    SplitterStyle style_;
+    mutable SplitterStyle cached_;
+    bool hasStyle_ = false;
     bool collapsible_ = false;
     std::vector<Widget*> panes_;
     std::vector<int> sizes_;         // 沿轴像素（每次布局按份额重算）

@@ -93,6 +93,12 @@ public:
 
     void notifyStyleChanged() override;
 
+    // ---- 外观（L5）----
+    void setStyle(const SpinBoxStyle& s);
+    void clearStyle();
+    bool hasStyle() const { return hasStyle_; }
+    const SpinBoxStyle& style() const;
+
 private:
     void applyFieldStyle();
     void applyValue(int v, bool fromUser);
@@ -124,6 +130,9 @@ private:
     int pressedBtn_ = 0;  // 按住的箭头（拖出去也不改）
     int repeatTimer_ = 0;
     int repeatTicks_ = 0;
+    SpinBoxStyle style_;
+    mutable SpinBoxStyle cached_;
+    bool hasStyle_ = false;
 };
 
 }  // namespace nui

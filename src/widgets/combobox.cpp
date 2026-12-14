@@ -416,7 +416,7 @@ void ComboBox::enterEvent() {
     hovered_ = true;
     if (hover01_ != 1.f) {
         const ComboStyle& s = style();
-        anim::tween(&hover01_, hover01_, 1.f, s.hoverMs, ease::outCubic())->attach(this)->start();
+        anim::tween(&hover01_, hover01_, 1.f, s.hover.ms, s.hover.ease)->attach(this)->start();
     }
     update();
 }
@@ -425,7 +425,7 @@ void ComboBox::leaveEvent() {
     hovered_ = false;
     if (hover01_ != 0.f) {
         const ComboStyle& s = style();
-        anim::tween(&hover01_, hover01_, 0.f, s.hoverMs, ease::outCubic())->attach(this)->start();
+        anim::tween(&hover01_, hover01_, 0.f, s.hover.ms, s.hover.ease)->attach(this)->start();
     }
     update();
 }

@@ -1,6 +1,7 @@
 // NakedUI - TreeView 列布局、表头及可见内容绘制
 #include "nakedui/widgets/treeview.h"
 #include "nakedui/core/visual.h"
+#include "nakedui/core/window.h"
 
 #include <algorithm>
 #include <cmath>
@@ -265,18 +266,53 @@ bool TreeView::headerContains(const Point& local) const {
     return local.y >= 0 && local.y < headerHeight() && local.x >= 0 && local.x < viewport().w;
 }
 
+void TreeView::setStyle(const TreeViewStyle& s) {
+    style_ = s;
+    hasStyle_ = true;
+    update();
+}
+
+void TreeView::clearStyle() {
+    hasStyle_ = false;
+    update();
+}
+
+const ItemViewStyle& TreeView::itemViewStyle() const {
+    if (hasItemView_) return itemView_;
+    return window()->itemViewStyle();
+}
+
+const TreeViewStyle& TreeView::style() const {
+    if (hasStyle_) return style_;   // 控件自己的样式最优先，整份接管
+    cached_ = resolveTreeView(theme());
+    // 合并样式作备用：先看本实例，再看窗口级；都没设就完全不叠加
+    if (hasItemView_) {
+        applyItemView(cached_, itemView_);
+    } else if (Window* w = window(); w && w->hasItemViewStyle()) {
+        applyItemView(cached_, w->itemViewStyle());
+    }
+    return cached_;
+}
+
 void TreeView::paint(Canvas& c) {
     ScrollView::paint(c);
     const int height = headerHeight();
     if (height <= 0) return;
-    const Theme& th = theme();
+    const TreeViewStyle& s = style();
     const int width = viewport().w;
     const auto widths = columnWidths();
     auto font = defaultFont();
     font.bold = true;
     c.save();
     c.clipRect(Rect(0, 0, width, height));
-    c.fillRect(Rect(0, 0, width, height), th.controlBg);
+    const Rect headerRect(0, 0, width, height);
+    if (s.headerShape) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        s.headerShape.call(c, headerRect, vs);
+    } else {
+        c.fillRect(headerRect, s.headerBg);
+    }
     c.setFont(font);
     int x = -scrollX();
     for (size_t col = 0; col < widths.size(); ++col) {
@@ -286,11 +322,11 @@ void TreeView::paint(Canvas& c) {
         if (w <= 0 || x <= 0 || cell.x >= width) continue;
         c.save();
         c.clipRect(cell);
-        if (static_cast<int>(col) == headerPressColumn_) c.fillRect(cell, th.controlPressed);
+        if (static_cast<int>(col) == headerPressColumn_) c.fillRect(cell, s.headerPressedBg);
         const bool sorted = ordered_.sortColumn() == static_cast<int>(col);
         const int padding = dp(kCellPadLogical);
         const Rect label(cell.x + padding, 0, std::max(0, w - padding * 2 - (sorted ? dp(12) : 0)), height);
-        c.drawText(label, std::string(columnTitle(static_cast<int>(col))), th.textPrimary,
+        c.drawText(label, std::string(columnTitle(static_cast<int>(col))), s.headerText,
                    AlignLeft | AlignVCenter | TextClip | TextEllipsis);
         if (sorted) {
             const int cx = cell.right() - dp(10);
@@ -298,17 +334,18 @@ void TreeView::paint(Canvas& c) {
             const int side = ordered_.ascending() ? 1 : -1;
             const Point arrow[] = {Point(cx - dp(3), cy + side * dp(2)), Point(cx, cy - side * dp(2)),
                                    Point(cx + dp(3), cy + side * dp(2))};
-            c.drawPolyline(arrow, 3, th.textSecondary, 1);
+            c.drawPolyline(arrow, 3, s.sortArrow, 1);
         }
-        c.fillRect(Rect(cell.right() - 1, 0, 1, height), th.border);
+        c.fillRect(Rect(cell.right() - 1, 0, 1, height), s.headerBorder);
         c.restore();
     }
-    c.fillRect(Rect(0, height - 1, width, 1), th.borderStrong);
+    c.fillRect(Rect(0, height - 1, width, 1), s.headerBorderStrong);
     c.restore();
 }
 
 void TreeView::paintTreeColumn(Canvas& c, const RowGeom& geom, int id, bool selected) {
     const Theme& th = theme();
+    const TreeViewStyle& ts = style();
     if (rootLines_) {
         const int dash = std::max(1, dp(2));
         const int padding = dp(kCellPadLogical) + geom.chevron.w / 2;
@@ -316,7 +353,7 @@ void TreeView::paintTreeColumn(Canvas& c, const RowGeom& geom, int id, bool sele
             const int x = padding + level * indent();
             if (x >= geom.cells[0].right()) break;
             for (int y = geom.row.y; y < geom.row.bottom(); y += dash * 2) {
-                c.fillRect(Rect(x, y, 1, std::min(dash, geom.row.bottom() - y)), th.borderStrong);
+                c.fillRect(Rect(x, y, 1, std::min(dash, geom.row.bottom() - y)), ts.treeLine);
             }
         }
     }
@@ -327,22 +364,22 @@ void TreeView::paintTreeColumn(Canvas& c, const RowGeom& geom, int id, bool sele
         const int gx = geom.chevron.x + (geom.chevron.w - px) / 2;
         const int gy = geom.chevron.y + (geom.chevron.h - px) / 2;
         const PathRef g = iconGeometry(isOpen(id) ? IconId::ChevronDown : IconId::ChevronRight, px, 2.f);
-        if (g) c.fillPath(g, Point(gx, gy), selected ? th.textPrimary : th.textSecondary);
+        if (g) c.fillPath(g, Point(gx, gy), selected ? ts.chevronSelected : ts.chevron);
     }
     if (geom.check.isEmpty()) return;
     // 勾选框直接复用 CheckBox 的那套外观：实心底 + 图标对勾，和下拉框、属性栏里的勾选框一致
     const CheckState state = checkState(id);
     const CheckStyle cs = resolveCheck(th);
-    VisualState st;
-    st.enabled = isEnabled();
-    paintCheckVisual(c, geom.check, th, cs, st, state == CheckState::Unchecked ? 0.f : 1.f,
+    VisualState vs;
+    vs.enabled = isEnabled();
+    paintCheckVisual(c, geom.check, th, cs, vs, state == CheckState::Unchecked ? 0.f : 1.f,
                      state == CheckState::Partial, CheckShape::Box, std::string(), Rect(), 0);
 }
 
 void TreeView::paintCell(Canvas& c, const RowGeom& geom, int id, int col, bool selected,
                          bool hovered, const FontSpec& font) {
     const Rect cell = geom.cells[static_cast<size_t>(col)];
-    const Theme& th = theme();
+    const TreeViewStyle& ts = style();
     c.save();
     c.clipRect(cell);
     if (!selected && !hovered) {
@@ -351,7 +388,7 @@ void TreeView::paintCell(Canvas& c, const RowGeom& geom, int id, int col, bool s
     if (col == 0) paintTreeColumn(c, geom, id, selected);
     const bool dim = model_->nodeDim(id);
     const auto foreground = model_->cellForeground(id, col);
-    const Color fg = foreground.value_or(dim ? th.textDisabled : th.textPrimary);
+    const Color fg = foreground.value_or(dim ? ts.textDisabled : ts.text);
     const auto icon = model_->cellIcon(id, col);
     if (icon != IconId::None) {
         const int size = dp(kIconLogical);
@@ -378,7 +415,7 @@ void TreeView::paintCell(Canvas& c, const RowGeom& geom, int id, int col, bool s
                        AlignVCenter | align | TextClip | TextEllipsis);
         }
     }
-    if (verticalGrid_) c.fillRect(Rect(cell.right() - 1, cell.y, 1, cell.h), th.border);
+    if (verticalGrid_) c.fillRect(Rect(cell.right() - 1, cell.y, 1, cell.h), ts.gridLine);
     c.restore();
 }
 
@@ -392,26 +429,40 @@ void TreeView::paintContent(Canvas& c, const Rect& view) {
                    AlignVCenter | AlignLeft | TextClip);
     } else {
         const auto widths = columnWidths();
+        const TreeViewStyle& s = style();
         const auto [first, end] = visibleRows(view);
         for (int row = first; row < end; ++row) {
             const int id = idAtRow(row);
             const auto geom = geomOfRow(row, widths, viewWidth);
             const bool selected = isSelected(id);
             const bool hovered = row == hoverRow_;
-            if (selected) c.fillRect(geom.row, th.selection);
-            else if (hovered) c.fillRect(geom.row, th.controlHover);
-            else if (id == current_ && hasFocus()) {
+            // 行底板可以整体交给外观函数；不给就按"选中 > 悬停 > 当前 > 斑马"的次序铺色
+            if (s.rowShape) {
+                VisualState vs;
+                vs.enabled = isEnabled();
+                vs.hovered = hovered;
+                vs.focused = id == current_ && hasFocus();
+                vs.hover01 = hovered ? 1.f : 0.f;
+                vs.checkT = selected ? 1.f : 0.f;   // 选中程度走 checkT，外观函数据此决定"整行高亮"还是"左侧色条"
+                s.rowShape.call(c, geom.row, vs);
+            } else if (selected) {
+                c.fillRect(geom.row, s.rowSelected);
+            } else if (hovered) {
+                c.fillRect(geom.row, s.rowHover);
+            } else if (id == current_ && hasFocus()) {
                 // 键盘移动当前行但未选中：用一层淡色代替原来的焦点描边
-                c.fillRect(geom.row, Color::lerp(th.controlHover, th.accent, 0.18f));
+                c.fillRect(geom.row, s.rowCurrent);
             } else if (alternatingRows_ && row % 2 != 0) {
-                c.fillRect(geom.row, Color::lerp(th.surface, th.controlHover, 0.35f));
+                c.fillRect(geom.row, s.rowAltBg);
+            } else if (s.rowBg.a > 0) {
+                c.fillRect(geom.row, s.rowBg);
             }
             for (size_t col = 0; col < geom.cells.size(); ++col) {
                 if (!geom.cells[col].intersected(view).isEmpty()) {
                     paintCell(c, geom, id, static_cast<int>(col), selected, hovered, font);
                 }
             }
-            if (horizontalGrid_) c.fillRect(Rect(0, geom.row.bottom() - 1, geom.row.w, 1), th.border);
+            if (horizontalGrid_) c.fillRect(Rect(0, geom.row.bottom() - 1, geom.row.w, 1), s.gridLine);
         }
     }
 
@@ -420,21 +471,27 @@ void TreeView::paintContent(Canvas& c, const Rect& view) {
 }
 
 void TreeView::paintDragIndicator(Canvas& c, int width) {
+    const TreeViewStyle& s = style();
     if (dropTarget_) {
         const auto& target = *dropTarget_;
         const int y = target.row < 0 ? rowTop(visibleRowCount()) : rowTop(target.row);
         if (target.onRow) {
             const Rect rect(1, y + 1, std::max(1, width - 2), std::max(1, rowHeightAt(target.row) - 2));
-            c.fillRect(rect, theme().accent.withAlpha(44));
-            c.strokeRect(rect, theme().accent, std::max(1, dp(2)));
+            c.fillRect(rect, s.dropBg);
+            c.strokeRect(rect, s.dropBorder, std::max(1, dp(2)));
         } else {
             const int lineY = target.after && target.row >= 0 ? rowTop(subtreeEnd(target.row)) : y;
-            c.fillRect(Rect(0, lineY - (target.after ? 1 : 0), width, std::max(1, dp(2))), theme().accent);
+            c.fillRect(Rect(0, lineY - (target.after ? 1 : 0), width, std::max(1, dp(2))), s.dropLine);
         }
     }
     if (rubberBandActive_ && !rubberRect_.isEmpty()) {
-        c.fillRect(rubberRect_, theme().accent.withAlpha(36));
-        c.strokeRect(rubberRect_, theme().accent);
+        c.fillRect(rubberRect_, s.rubberBg);
+        c.strokeRect(rubberRect_, s.rubberBorder);
+    }
+    if (s.decor) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        s.decor.call(c, Rect(0, 0, width, contentSize().h), vs);
     }
 }
 

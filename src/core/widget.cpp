@@ -15,10 +15,29 @@ Widget::Widget(Widget* parent) {
     if (parent) parent->addChild(this);
 }
 
+int Widget::s_animatedCount = 0;
+std::vector<Widget*> Widget::s_animWidgets;
+
+const std::vector<Widget*>& Widget::animatedWidgets() { return s_animWidgets; }
+
 Widget::~Widget() {
     destroyed.emit();
     // 动画可能正指着这个控件的字段：先摘干净，否则下一帧 tick 就是悬空写
     anim::cancelFor(this);
+    // 带动画态析构的要把全局计数还回去（浮层/对话框常常没人调 setAnimated(false)）
+    if (animated_) {
+        animated_ = false;
+        --s_animatedCount;
+        // 登记表里的裸指针必须摘掉，否则下一帧 tick 就是悬空写
+        auto& v = s_animWidgets;
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (v[i] == this) {
+                v[i] = v.back();
+                v.pop_back();
+                break;
+            }
+        }
+    }
     // 窗口里的焦点/鼠标抓取/悬停都是裸指针，控件一删必须先摘掉。
     // 表格编辑框就是"有焦点 + 有鼠标抓取"的短命子控件：不摘，下一次鼠标移动
     // 或按键会直接派发到已释放内存（表现为双击编辑后点一下就闪退）。
@@ -71,6 +90,7 @@ Widget* Widget::childAt(const Point& localPos) const {
     for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
         Widget* c = *it;
         if (!c->visible_) continue;
+        if (!childrenClip_.isEmpty() && !childrenClip_.contains(localPos)) continue;
         const Rect g = c->geo_.translated(off);
         if (!g.contains(localPos)) continue;
         const Point childLocal(localPos.x - g.x, localPos.y - g.y);
@@ -78,6 +98,12 @@ Widget* Widget::childAt(const Point& localPos) const {
         return c;
     }
     return nullptr;
+}
+
+void Widget::setChildrenClip(const Rect& r) {
+    if (childrenClip_ == r) return;
+    childrenClip_ = r;
+    update();
 }
 
 Window* Widget::window() const {
@@ -281,9 +307,25 @@ void Widget::releaseTransient(Widget* child) {
     if (child->parent_ == this) child->parent_ = nullptr;
 }
 
+int Widget::animatedCount() { return s_animatedCount; }
+
 void Widget::setAnimated(bool on) {
     if (animated_ == on) return;
     animated_ = on;
+    if (on) {
+        ++s_animatedCount;
+        s_animWidgets.push_back(this);
+    } else {
+        --s_animatedCount;
+        auto& v = s_animWidgets;
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (v[i] == this) {
+                v[i] = v.back();
+                v.pop_back();
+                break;
+            }
+        }
+    }
     // 切到动画态时立刻催一帧，避免要等下一次输入才动起来
     if (on) update();
 }
@@ -486,9 +528,12 @@ void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
         if (c.beginLayer(layerId_, rect())) {
             paint(c);
             const Point off = childOffset();
+            const bool clipKids = !childrenClip_.isEmpty();
             for (Widget* child : children_) {
                 if (!child->visible_) continue;
+                if (clipKids && child->geo_.translated(off).intersected(childrenClip_).isEmpty()) continue;
                 c.save();
+                if (clipKids) c.clipRect(childrenClip_);
                 c.translate(child->geo_.x + off.x, child->geo_.y + off.y);
                 c.clipRect(child->rect());
                 child->paintTreeCulled(c, Rect());  // 层内不裁：整层本来就全在视口里
@@ -511,8 +556,10 @@ void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
     paint(c);
 
     const Point off = childOffset();
+    const bool clipKids = !childrenClip_.isEmpty();
     for (Widget* child : children_) {
         if (!child->visible_) continue;
+        if (clipKids && child->geo_.translated(off).intersected(childrenClip_).isEmpty()) continue;
         // 视口外：连指令都不录，这是滚动视图最省的一刀
         if (!cull.isEmpty() && child->geo_.intersected(cull).isEmpty()) continue;
         // cull 是"本控件坐标系"里的可见区，下传前必须换算到子控件坐标系，
@@ -522,6 +569,7 @@ void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
             childCull = cull.translated(-(child->geo_.x + off.x), -(child->geo_.y + off.y));
         }
         c.save();
+        if (clipKids) c.clipRect(childrenClip_);
         c.translate(child->geo_.x + off.x, child->geo_.y + off.y);
         c.clipRect(child->rect());
         child->paintTreeCulled(c, childCull);

@@ -15,6 +15,7 @@
 
 #include "nakedui/model/table_model.h"
 #include "nakedui/core/widget.h"
+#include "nakedui/theme/style.h"
 
 #include <functional>
 #include <string>
@@ -55,6 +56,12 @@ public:
 
     void paint(Canvas& c) override;
 
+    // ---- 外观（外观与对象分离）----
+    void setStyle(const FilterPanelStyle& s);
+    void clearStyle();
+    bool hasExplicitStyle() const { return hasStyle_; }
+    const FilterPanelStyle& style() const;
+
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseReleaseEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
@@ -63,6 +70,7 @@ public:
     void leaveEvent() override;
     void focusInEvent() override;
     void resizeEvent(const Size& oldSize) override;
+    void notifyStyleChanged() override;
 
     // 浮层被窗口关掉（Esc / 点外部）之前：把焦点还回去
     void overlayClosing() override;
@@ -138,6 +146,12 @@ private:
 
     LineEdit* search_ = nullptr;
     int searchConn_ = 0;
+
+    // 外观缓存
+    mutable FilterPanelStyle style_;
+    mutable bool styleDirty_ = true;
+    bool hasStyle_ = false;
+    void ensureStyle() const;
 };
 
 } // namespace nui

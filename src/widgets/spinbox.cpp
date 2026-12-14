@@ -286,14 +286,18 @@ void SpinBox::setFontSize(int pointSize) {
 
 Rect SpinBox::buttonColumnRect() const {
     if (symbols_ == ButtonSymbols::NoButtons) return Rect();
-    const int w = dp(18);
-    return Rect(width() - w - dp(2), dp(2), w, std::max(0, height() - dp(4)));
+    const SpinBoxStyle& s = style();
+    const int w = dp(s.arrowColW);
+    const int pad = dp(s.arrowColPad);
+    return Rect(width() - w - pad, pad, w, std::max(0, height() - pad * 2));
 }
 
 Rect SpinBox::fieldRect() const {
     const Rect col = buttonColumnRect();
-    const int right = col.isEmpty() ? width() - dp(2) : col.x - dp(1);
-    return Rect(dp(2), dp(2), std::max(0, right - dp(2)), std::max(0, height() - dp(4)));
+    const SpinBoxStyle& s = style();
+    const int pad = dp(s.arrowColPad);
+    const int right = col.isEmpty() ? width() - pad : col.x - dp(1);
+    return Rect(pad, pad, std::max(0, right - pad), std::max(0, height() - pad * 2));
 }
 
 Rect SpinBox::upButtonRect() const {
@@ -407,57 +411,88 @@ void SpinBox::stopRepeat() {
 // ------------------------------------------------------------------ 绘制
 
 Size SpinBox::sizeHint() const {
-    const int pt = fontSize_ > 0 ? fontSize_ : theme().fontNormal;
+    const Theme& t = theme();
+    const SpinBoxStyle& s = style();
+    const int pt = fontSize_ > 0 ? fontSize_ : t.fontNormal;
     FontSpec f;
-    f.family = theme().fontFamily;
+    f.family = t.fontFamily;
     f.pointSize = pt;
     const float sc = scaleFactor();
     const std::string widest = formatValue(std::max(std::abs(min_), std::abs(max_)));
     int tw = measureTextStandalone(widest, f, sc).w;
     tw = std::max(tw, measureTextStandalone(formatValue(value_), f, sc).w);
-    const int extra = symbols_ == ButtonSymbols::NoButtons ? 0 : dp(20);
-    const Size want(tw + dp(20) + extra, dp(theme().controlHeight));
+    const int extra = symbols_ == ButtonSymbols::NoButtons ? 0 : dp(s.arrowColW + s.arrowColPad);
+    const Size want(tw + dp(20) + extra, dp(s.heightLog > 0 ? s.heightLog : t.controlHeight));
     const Size min = minimumSizeHint();
     return Size(std::max(want.w, min.w), std::max(want.h, min.h));
 }
 
 Size SpinBox::minimumSizeHint() const {
-    const int extra = symbols_ == ButtonSymbols::NoButtons ? 0 : dp(18);
-    return Size(dp(44) + extra, dp(theme().controlHeight));
+    const SpinBoxStyle& s = style();
+    const int extra = symbols_ == ButtonSymbols::NoButtons ? 0 : dp(s.arrowColW);
+    const int h = s.heightLog > 0 ? s.heightLog : theme().controlHeight;
+    return Size(dp(s.minWidth) + extra, dp(h));
+}
+
+void SpinBox::setStyle(const SpinBoxStyle& s) {
+    style_ = s;
+    hasStyle_ = true;
+    updateGeometry();
+    update();
+}
+
+void SpinBox::clearStyle() {
+    hasStyle_ = false;
+    updateGeometry();
+    update();
+}
+
+const SpinBoxStyle& SpinBox::style() const {
+    if (hasStyle_) return style_;
+    cached_ = resolveSpinBox(theme());
+    return cached_;
 }
 
 void SpinBox::paint(Canvas& c) {
     const Theme& t = theme();
+    const SpinBoxStyle& s = style();
     const Rect r = rect();
-    const int radius = dp(t.radiusSmall);
+    const int radius = dp(s.radiusLog >= 0 ? s.radiusLog : t.radiusSmall);
     const bool focused = edit_ && edit_->hasFocus();
     const bool on = isEnabled();
 
-    c.fillRoundRect(r, radius, on ? t.controlBg : t.surface);
-    c.strokeRoundRect(Rect::fromLTRB(r.left(), r.top(), r.right() - 1, r.bottom() - 1), radius,
-                      focused && on ? t.focusRing : t.border, visualStroke(c, t.borderWidth));
+    if (s.shape) {
+        VisualState vs;
+        vs.enabled = on;
+        vs.focused = focused;
+        s.shape.call(c, r, vs);
+    } else {
+        c.fillRoundRect(r, radius, on ? s.bg : s.bgDisabled);
+        c.strokeRoundRect(Rect::fromLTRB(r.left(), r.top(), r.right() - 1, r.bottom() - 1), radius,
+                          focused && on ? s.borderFocus : s.border, visualStroke(c, t.borderWidth));
+    }
 
     const Rect col = buttonColumnRect();
     if (!col.isEmpty()) {
         // 分隔线 + 上下两个箭头格
-        c.drawLine(Point(col.x, col.y), Point(col.x, col.y + col.h), t.border, visualStroke(c, 1));
-        const Color arrow = on ? t.textSecondary : t.textDisabled;
-        const Color arrowHot = on ? t.textPrimary : t.textDisabled;
+        c.drawLine(Point(col.x, col.y), Point(col.x, col.y + col.h), s.separator, visualStroke(c, 1));
+        const Color arrow = on ? s.arrow : s.arrowDisabled;
+        const Color arrowHot = on ? s.arrowHover : s.arrowDisabled;
         const int cx = col.x + col.w / 2;
         const Rect up = upButtonRect();
         const Rect dn = downButtonRect();
         if (pressedBtn_ == 1) {
-            c.fillRect(up, t.controlPressed);
+            c.fillRect(up, s.buttonPressed);
         } else if (hoverBtn_ == 1 && on) {
-            c.fillRect(up, t.controlHover);
+            c.fillRect(up, s.buttonHover);
         }
         if (pressedBtn_ == 2) {
-            c.fillRect(dn, t.controlPressed);
+            c.fillRect(dn, s.buttonPressed);
         } else if (hoverBtn_ == 2 && on) {
-            c.fillRect(dn, t.controlHover);
+            c.fillRect(dn, s.buttonHover);
         }
-        const int hw = dp(3);
-        const int hh = dp(2);
+        const int hw = dp(s.arrowW);
+        const int hh = dp(s.arrowH);
         if (symbols_ == ButtonSymbols::UpDownArrows) {
             const int uy = up.y + up.h / 2;
             const Point upPts[3] = {Point(cx - hw, uy + hh / 2), Point(cx, uy - hh), Point(cx + hw, uy + hh / 2)};
@@ -475,6 +510,13 @@ void SpinBox::paint(Canvas& c) {
             c.drawLine(Point(cx - hw, dy), Point(cx + hw, dy), hoverBtn_ == 2 ? arrowHot : arrow,
                        visualStroke(c, 1));
         }
+    }
+
+    if (s.decor) {
+        VisualState vs;
+        vs.enabled = on;
+        vs.focused = focused;
+        s.decor.call(c, r, vs);
     }
 }
 

@@ -3,6 +3,7 @@
 
 #include "widget.h"
 #include "dirty.h"
+#include "nakedui/theme/style.h"
 
 #include <functional>
 #include <memory>
@@ -104,6 +105,21 @@ public:
 
     // 请某块区域重画（**客户区坐标**，不是屏幕坐标）
     void requestRepaint(const Rect& clientRect);
+
+    // ---- 浮层样式（Tooltip / Dialog / Toast 共用一份）----
+    // 挂在窗口上而不是各控件上：这三类浮层都是"窗口级"的，一块窗口盖一次皮就够。
+    // 单个浮层仍然可以自己 setStyle 覆盖（Dialog / Tooltip 都有）。
+    void setOverlayStyle(const OverlayStyle& s);
+    void clearOverlayStyle();
+    bool hasOverlayStyle() const { return hasOverlayStyle_; }
+    const OverlayStyle& overlayStyle() const;  // 未设过 → 按主题算一份并缓存
+
+    // 视图族（TreeView/TableView）公共段：窗口级备用外观，控件自己的 setStyle 仍然最优先
+    void setItemViewStyle(const ItemViewStyle& s);
+    void clearItemViewStyle();
+    bool hasItemViewStyle() const { return hasItemViewStyle_; }
+    const ItemViewStyle& itemViewStyle() const;  // 未设过 → 按主题算一份并缓存
+    void notifyStyleChanged() override;        // 主题一换就把上面的缓存作废
 
     // ---- 浮层链 ----
     // 浮层是窗口级子控件：坐标是客户区坐标，绘制在主控件树之上，命中测试优先。
@@ -210,6 +226,8 @@ public:
     CursorShape frameCursorAt(const Point& pos);
     // 动画帧驱动：返回 true 表示还需要下一帧
     bool frameTick(double dtMs);
+    // 关闭动画时收尾：用几拍大 dt 把进行中的结构性动画一次走完
+    void finishAnimations();
 
 protected:
     virtual bool closeRequested() { return true; }
@@ -270,6 +288,20 @@ private:
     std::vector<OverlayPolicy> overlayPolicies_;
     std::vector<Widget*> pendingDelete_;
     bool inEventDispatch_ = false;
+
+    // 浮层样式：style_ 只在使用方 setOverlayStyle 后有意义；
+    // 否则 cachedStyle_ 装按主题算出来的那份（主题一换就作废重算）。
+    OverlayStyle overlayStyleData_;
+    mutable OverlayStyle overlayCached_;
+    bool hasOverlayStyle_ = false;
+
+    // 视图族公共段：未设过时 itemViewStyle() 返回缓存的主题基线；
+    // 控件只在 hasItemViewStyle() 为真时才叠加，保证默认像素不变。
+    ItemViewStyle itemViewStyleData_;
+    mutable ItemViewStyle itemViewCached_;
+    mutable bool itemViewCacheDirty_ = true;
+    bool hasItemViewStyle_ = false;
+    mutable bool overlayCacheDirty_ = true;
 
     TileGrid dirty_;
     std::vector<Rect> frameDirty_;

@@ -25,11 +25,13 @@
 #include "nakedui/widgets/lineedit.h"
 #include "nakedui/widgets/menu.h"
 #include "nakedui/widgets/treeview.h"
+#include "nakedui/widgets/commandgroup.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <set>
 #include <unordered_map>
@@ -37,6 +39,12 @@
 #include "nakedui/data/json.h"
 #include <utility>
 #include <vector>
+
+// 大按钮标签断行（定义在文件后部，RibbonPage::paint 先用）
+namespace nui {
+static void wrapLargeLabel(Canvas& c, const FontSpec& font, float sc, const std::string& text, int availW,
+                           int maxLines, std::string& l1, std::string& l2);
+}
 
 namespace nui {
 
@@ -384,7 +392,7 @@ public:
     const RibbonStyle& style() const {
         if (styleDirty_) {
             styleDirty_ = false;
-            style_ = resolveRibbon(theme());
+            style_ = resolveRibbon(theme(), RibbonDensity::Normal);
         }
         return style_;
     }
@@ -409,8 +417,16 @@ public:
         const RibbonStyle& s = style();
         const Rect all(0, 0, width(), height());
         const int radius = dp(std::max(0, s.radius));
-        if (s.popupBg.a > 0) c.fillRoundRect(all, radius, s.popupBg);
-        if (s.popupBorder.a > 0) c.strokeRoundRect(all, radius, s.popupBorder, std::max(1, visualStroke(c, 1)));
+        // 弹层底板钩子：留空走库内默认两笔（popupBg → popupBorder），像素不变
+        if (s.popupShape) {
+            VisualState vs;
+            vs.enabled = isEnabled();
+            s.popupShape.call(c, all, vs);
+        } else {
+            if (s.popupBg.a > 0) c.fillRoundRect(all, radius, s.popupBg);
+            if (s.popupBorder.a > 0)
+                c.strokeRoundRect(all, radius, s.popupBorder, std::max(1, visualStroke(c, 1)));
+        }
 
         FontSpec f;
         f.family = theme().fontFamily;
@@ -435,7 +451,7 @@ public:
             const Color fg = e.enabled ? s.text : s.textDisabled;
             int left = cell.r.x + dp(kChipPadX);
             if (e.icon != IconId::None && iconPx > 0) {
-                const PathRef g = iconGeometry(e.icon, iconPx, std::max(1.f, iconPx / 10.f));
+                const PathRef g = iconPaintGeometry(e.icon, iconPx, std::max(1.f, iconPx / 10.f));
                 if (g) {
                     c.fillPath(g,
                                Point(static_cast<float>(left),
@@ -648,7 +664,7 @@ public:
     const RibbonStyle& style() const {
         if (styleDirty_) {
             styleDirty_ = false;
-            style_ = resolveRibbon(theme());
+            style_ = resolveRibbon(theme(), RibbonDensity::Normal);
         }
         return style_;
     }
@@ -673,8 +689,16 @@ public:
         const RibbonStyle& s = style();
         const Rect all(0, 0, width(), height());
         const int radius = dp(std::max(0, s.radius));
-        if (s.popupBg.a > 0) c.fillRoundRect(all, radius, s.popupBg);
-        if (s.popupBorder.a > 0) c.strokeRoundRect(all, radius, s.popupBorder, std::max(1, visualStroke(c, 1)));
+        // 弹层底板钩子：留空走库内默认两笔（popupBg → popupBorder），像素不变
+        if (s.popupShape) {
+            VisualState vs;
+            vs.enabled = isEnabled();
+            s.popupShape.call(c, all, vs);
+        } else {
+            if (s.popupBg.a > 0) c.fillRoundRect(all, radius, s.popupBg);
+            if (s.popupBorder.a > 0)
+                c.strokeRoundRect(all, radius, s.popupBorder, std::max(1, visualStroke(c, 1)));
+        }
 
         FontSpec f;
         f.family = theme().fontFamily;
@@ -740,7 +764,7 @@ public:
                     return;
                 }
                 if (e.icon == IconId::None || px <= 0 || boxW <= 0 || boxH <= 0) return;
-                const PathRef g = iconGeometry(e.icon, px, std::max(1.f, px / 10.f));
+                const PathRef g = iconPaintGeometry(e.icon, px, std::max(1.f, px / 10.f));
                 if (!g) return;
                 c.fillPath(g, Point(static_cast<float>(left + (boxW - px) / 2),
                                     static_cast<float>(top + (boxH - px) / 2)),
@@ -1300,10 +1324,11 @@ int RibbonPage::addSeparator(int group) {
     return append(group, std::move(it));
 }
 
-int RibbonPage::addWidget(int group, Widget* w) {
+int RibbonPage::addWidget(int group, Widget* w, ItemSize size) {
     Item it;
     it.kind = Kind::Widget;
     it.widget = w;
+    it.widgetSize = size;
     if (w) w->setParent(this);
     return append(group, std::move(it));
 }
@@ -1318,10 +1343,11 @@ int RibbonPage::nextLightId() const {
     return id;
 }
 
-int RibbonPage::addLabel(int group, const std::string& text) {
+int RibbonPage::addLabel(int group, const std::string& text, ItemSize size) {
     Item it;
     it.kind = Kind::Label;
     it.text = text;
+    it.widgetSize = size;
     // 轻量项给一个页内唯一的负 id：setItemHidden/setItemSize 都按 id 找项，
     // 全用 0 会把第一个标签当成整页所有标签。
     it.id = nextLightId();
@@ -2321,6 +2347,10 @@ void RibbonPage::setContentMetricsOverride(int radiusPx, int sideMarginPx) {
 void RibbonPage::setShowAllText(bool on) {
     if (showAllText_ == on) return;
     showAllText_ = on;
+    // 这个开关决定"文字参不参与撑宽"（PipeUI sizeHint 口径），改的是**宽度**，
+    // 只 update() 会停在旧列宽上：按钮不变宽、文字却开始落字/不落字。
+    invalidate();
+    updateGeometry();
     update();
 }
 
@@ -2444,7 +2474,12 @@ int RibbonPage::titleHeightPx() const { return metrics().groupTitleHeight; }
 
 bool RibbonPage::compactRow() const { return overflow_ == RibbonOverflowMode::ScrollCompact; }
 
-bool RibbonPage::forceSmall() const { return compactRow(); }
+// 滚动档（ScrollCompact）**只决定溢出怎么办**（整页横向翻、不折叠组），
+// 不改项档位 —— PipeUI 里 overflowMode / density / itemSize 是三件正交的事：
+// H 版就是 Normal + ScrollCompact，按钮照旧是大项"图标上、文字下"竖排。
+// 以前把滚动档当成"全部降 Small"，宿主一开横向翻页大按钮就整片退化成横排小项，
+// 页高、列宽、文字位置全跟着变（"按钮大小差异很大"的主因）。
+bool RibbonPage::forceSmall() const { return false; }
 
 // PipeUI：Compact 密度下所有项统一按 Medium 排；滚动档另走 Small（Auto 小档），两者别混。
 bool RibbonPage::largeAsSmall() const {
@@ -2560,13 +2595,22 @@ int RibbonPage::itemWidthPx(const Item& it) const {
     const int tw = smallTextWidth(it);
     const int tail = menuTailW(it);
     const Kind k = fitKind(it);
+    // showAllText（PipeUI RibbonButton::_showAllText）决定"文字参不参与撑宽"：
+    //   开：整段文字量宽，按钮自己变宽，文字不被省略（H 版 setShowAllText(true) 走这条）；
+    //   关：大项按基准宽切行（最宽行必然 ≤ 基准宽）→ 宽就是基准宽，中项限 2 倍基准宽。
+    // 以前不区开关，一律按整段文字算：没开 showAllText 的宿主也会得到一排长短不齐的按钮。
+    const bool allText = showAllText_;
     if (forceSmall())
         return std::max(m.minSmallWidth, sp + (m.smallIcon + sp / 2) + tw + sp + tail);
-    if (isLarge(k) && !largeAsSmall())
-        return std::max({m.largeButtonWidth, tw + sp * 2 + tail, m.largeIcon + sp});
-    if (isMedium(k) || (isLarge(k) && largeAsSmall()))
-        return std::max(m.mediumButtonWidth,
-                        sp + m.mediumIcon + sp / 2 + std::min(tw, m.mediumButtonWidth * 2) + sp + tail);
+    if (isLarge(k) && !largeAsSmall()) {
+        const int textW = allText ? tw + sp * 2 : m.largeButtonWidth;
+        return std::max({m.largeButtonWidth, textW + tail, m.largeIcon + sp});
+    }
+    if (isMedium(k) || (isLarge(k) && largeAsSmall())) {
+        // 中项：未开 showAllText 时文字限 2 倍基准宽（PipeUI 同口径），开了就整段参与
+        const int textW = allText ? tw : std::min(tw, m.mediumButtonWidth * 2);
+        return std::max(m.mediumButtonWidth, sp + m.mediumIcon + sp / 2 + textW + sp + tail);
+    }
     return std::max(m.minSmallWidth, sp + (m.smallIcon + sp / 2) + tw + sp + tail);
 }
 
@@ -2594,6 +2638,27 @@ int RibbonPage::groupWidthPx(int group) const {
             stackedRows[0] = stackedRows[1] = 0;
             continue;
         }
+        // 真控件 / 画廊 / 轻量项的槽位档位（PipeUI buildColumns 的 EntryKind::Widget 口径）：
+        // Large 独占一列（列宽不窄于 largeButtonWidth），Medium / Small 落进中项 / 小项列堆叠。
+        const bool slotIsStripped = (it.kind == Kind::Widget || it.kind == Kind::Label) &&
+                                    it.widgetSize != ItemSize::Large && it.widgetSize != ItemSize::Auto;
+        const int slotKind = it.widgetSize == ItemSize::Medium ? 4 : 0;
+        if (slotIsStripped) {
+            const int cap = slotKind == 4 ? m.mediumCapacity() : m.smallCapacity();
+            const int cw = it.kind == Kind::Label
+                               ? labelWidthPx(it)
+                               : (it.widget ? std::max(std::max(1, it.widget->sizeHint().w),
+                                                       it.widget->minimumSize().w)
+                                            : 0);
+            if (lastKind != slotKind || stackedRows[slotKind == 4 ? 1 : 0] >= cap) {
+                flush();
+                lastKind = slotKind;
+                stackedRows[0] = stackedRows[1] = 0;
+            }
+            lastColW = std::max(lastColW, cw);
+            ++stackedRows[slotKind == 4 ? 1 : 0];
+            continue;
+        }
         if (it.kind == Kind::Widget || it.kind == Kind::Gallery) {
             flush();
             int cw = 0;
@@ -2602,12 +2667,27 @@ int RibbonPage::groupWidthPx(int group) const {
             } else if (it.widget) {
                 cw = std::max(std::max(1, it.widget->sizeHint().w), it.widget->minimumSize().w);
             }
-            x += cw + sp;
+            x += std::max(m.largeButtonWidth, cw) + sp;
             continue;
         }
         if (it.kind == Kind::Spacer) {
             flush();
             x += it.spacerW + sp;
+            continue;
+        }
+        // 槽位档位与按钮同口径：Small/Medium 的 Label 跟小项/中项列一起堆，Large 才整列。
+        const bool labelStripped = it.kind == Kind::Label &&
+                                   it.widgetSize != ItemSize::Large && it.widgetSize != ItemSize::Auto;
+        if (labelStripped) {
+            const int lk = it.widgetSize == ItemSize::Medium ? 4 : 0;
+            const int lcap = lk == 4 ? m.mediumCapacity() : m.smallCapacity();
+            if (lastKind != lk || stackedRows[lk == 4 ? 1 : 0] >= lcap) {
+                flush();
+                lastKind = lk;
+                stackedRows[0] = stackedRows[1] = 0;
+            }
+            lastColW = std::max(lastColW, labelWidthPx(it));
+            ++stackedRows[lk == 4 ? 1 : 0];
             continue;
         }
         if (it.kind == Kind::Label) {
@@ -2686,7 +2766,14 @@ void RibbonPage::ensureLayout() const {
 
     const RibbonMetrics& m = metrics();
     const int sp = m.spacing;
-    // 组不是贴在页沿上：页有一块左右各留 contentSideMargin 的圆角底板卡片（PipeUI 口径），
+    // 组里挂的命令组要跟同页按钮同一份度量（PipeUI：按钮的 sizeHint 必须来自 RibbonBar）。
+    // 每次重排都灌一次：密度 / 主题 / DPI 变了，三档按钮宽高和图标尺寸都得跟着变；
+    // 组按可用宽度自己挑档（Auto），这里只负责给口径。
+    for (const Item& it : items_) {
+        if (it.kind == Kind::Widget && it.widget) {
+            if (auto* cg = dynamic_cast<CommandGroup*>(it.widget)) cg->setRibbonMetrics(m);
+        }
+    }
     // 组再加上自己的 pageSidePadding。
     const int sidePad = (appearanceSidePx_ >= 0 ? appearanceSidePx_ : dp(std::max(0, style().contentSideMargin))) +
                         m.pageSidePadding;
@@ -2886,6 +2973,30 @@ void RibbonPage::ensureLayout() const {
                 stacked[0] = stacked[1] = 0;
                 continue;
             }
+            if ((it.kind == Kind::Widget || it.kind == Kind::Label) &&
+                it.widgetSize != ItemSize::Large && it.widgetSize != ItemSize::Auto) {
+                // 槽位 Small / Medium：跟按钮同口径落进小项 / 中项列，同列上下堆叠。
+                const int kind = it.widgetSize == ItemSize::Medium ? 4 : 0;
+                const int cap = kind == 4 ? m.mediumCapacity() : m.smallCapacity();
+                const int cw = it.kind == Kind::Label
+                                   ? labelWidthPx(it)
+                                   : (it.widget ? std::max(std::max(1, it.widget->sizeHint().w),
+                                                           it.widget->minimumSize().w)
+                                                : 0);
+                if (cols.empty() || cols.back().kind != kind ||
+                    static_cast<int>(cols.back().items.size()) >= cap) {
+                    Col c;
+                    c.kind = kind;
+                    c.capacity = cap;
+                    cols.push_back(c);
+                    stacked[0] = stacked[1] = 0;
+                }
+                Col& c = cols.back();
+                c.items.push_back(i);
+                c.width = std::max(c.width, cw);
+                ++stacked[kind == 4 ? 1 : 0];
+                continue;
+            }
             if (it.kind == Kind::Widget || it.kind == Kind::Gallery) {
                 Col c;
                 c.kind = 3;
@@ -2893,7 +3004,9 @@ void RibbonPage::ensureLayout() const {
                 if (it.kind == Kind::Gallery) {
                     c.width = galleryItemWidth(it);
                 } else if (it.widget) {
-                    c.width = std::max(std::max(1, it.widget->sizeHint().w), it.widget->minimumSize().w);
+                    c.width = std::max(m.largeButtonWidth,
+                                       std::max(std::max(1, it.widget->sizeHint().w),
+                                                it.widget->minimumSize().w));
                 }
                 cols.push_back(c);
                 stacked[0] = stacked[1] = 0;
@@ -2959,10 +3072,13 @@ void RibbonPage::ensureLayout() const {
             } else if (c.kind == 3) {
                 const Item& it = items_[static_cast<size_t>(c.single)];
                 if (it.kind == Kind::Widget && it.widget) {
-                    // 真控件按它自己的最小高走（一行高），然后在项区里纵向居中；
-                    // 不能直接撑满 contentHeight —— 输入框被拉成两行高看着很怪。
+                    // 真控件按自身高度走（PipeUI itemHeight：sizeHint 夹 minimum/maximum），
+                    // 然后在这一列里纵向居中 —— 命令组是一条"高 = 大按钮"的横带，
+                    // 不能撑满内容区（撑满后按钮变高、图标跑位）。
                     const int minH = it.widget->minimumSize().h;
-                    const int wh = (minH > 0 && minH < contentH) ? minH : contentH;
+                    const int hintH = it.widget->sizeHint().h;
+                    int wh = std::max(minH, hintH);
+                    if (wh <= 0 || wh > contentH) wh = contentH;
                     rects_[static_cast<size_t>(c.single)] =
                         Rect(x, contentTop + (contentH - wh) / 2, c.width, wh);
                 } else {
@@ -3223,8 +3339,16 @@ void RibbonPage::paint(Canvas& c) {
                     std::max(0, width() - sideMargin * 2),
                     std::max(0, height()));
     if (card.w > 0 && card.h > 0) {
-        const Color fill = s.pageSurface.a > 0 ? s.pageSurface : s.pageBg;
-        if (fill.a > 0) c.fillRoundRect(card, cardRadius, fill);
+        if (s.pageShape) {
+            // L5 外观钩子：整张页卡片交给皮肤函数。库不再铺 pageSurface，
+            // 换肤想画描边/渐变/毛玻璃都在这一处解决。
+            VisualState vs;
+            vs.enabled = isEnabled();
+            s.pageShape.call(c, card, vs);
+        } else {
+            const Color fill = s.pageSurface.a > 0 ? s.pageSurface : s.pageBg;
+            if (fill.a > 0) c.fillRoundRect(card, cardRadius, fill);
+        }
     }
 
     FontSpec font;
@@ -3294,6 +3418,18 @@ void RibbonPage::paint(Canvas& c) {
         const Group& grp = groups_[gi];
         const bool folded = !collapsedRects_[gi].isEmpty();
 
+        // 面板级钩子：整组的底板（组面板）。放在分隔线之前，主题可以画卡片/描边/渐变，
+        // 库内默认不铺任何东西 —— 留空即零像素变化。
+        if (s.groupShape) {
+            VisualState vs;
+            vs.enabled = isEnabled();
+            vs.hovered = folded && hoveredGroupBtn_ == g;
+            vs.pressed = false;
+            vs.checkT = isCollapsedGroupActive(g) ? 1.f : 0.f;
+            vs.hover01 = vs.hovered ? 1.f : 0.f;
+            s.groupShape.call(c, gr, vs);
+        }
+
         if (g + 1 < groupCount() && !groupRects_[static_cast<size_t>(g + 1)].isEmpty()) {
             if (s.divider.a > 0)
                 c.fillRect(Rect(gr.right() - lineW, dp(4), lineW, std::max(0, height() - dp(8))),
@@ -3327,7 +3463,7 @@ void RibbonPage::paint(Canvas& c) {
             int iconBox = 0;
             if (grp.icon != IconId::None && contentBottom - contentTop >= textH + dp(12)) {
                 iconBox = std::min(dp(16), std::max(dp(10), contentBottom - contentTop - textH - dp(2)));
-                const PathRef gpath = iconGeometry(grp.icon, iconBox, std::max(1.f, iconBox / 10.f));
+                const PathRef gpath = iconPaintGeometry(grp.icon, iconBox, std::max(1.f, iconBox / 10.f));
                 if (gpath) {
                     const Rect ib = gpath->bounds;
                     const int ix = cr.x + (cr.w - iconBox) / 2;
@@ -3335,7 +3471,7 @@ void RibbonPage::paint(Canvas& c) {
                     c.fillPath(gpath, Point(static_cast<float>(ix),
                                             static_cast<float>(iy) + static_cast<float>(iconBox) / 2.f -
                                                 (ib.y + static_cast<float>(ib.h) / 2.f)),
-                               hot || active ? s.icon : withAlpha(s.icon, 200));
+                               hot || active ? s.icon : s.groupIconIdle);
                 }
             }
 
@@ -3358,7 +3494,7 @@ void RibbonPage::paint(Canvas& c) {
             }
 
             // 下拉箭头：PipeUI 是 kRibbonChevronBoxWidth=14 / Height=8、线宽固定 2px
-            const Color ac = withAlpha(s.groupTitle, hot ? 217 : 166);
+            const Color ac = hot ? s.chevronHot : s.chevronIdle;
             paintChevron(Rect(cr.x + (cr.w - arrowW) / 2, cr.y + arrowTop, arrowW, arrowH), ac,
                          std::max(1, dp(2)), false);
             continue;
@@ -3374,7 +3510,7 @@ void RibbonPage::paint(Canvas& c) {
                                                     trText.w));
                 const Rect ul(trText.x + (trText.w - tw) / 2, trText.bottom() - dp(1), tw,
                               std::max(1, dp(1)));
-                c.fillRect(ul, withAlpha(s.groupTitle, 110));
+                c.fillRect(ul, s.titleUnderline);
             }
         }
         if (grp.launcher) {
@@ -3469,8 +3605,7 @@ void RibbonPage::paint(Canvas& c) {
             const int panelRadius = cornerRadiusFor(Kind::LargeButton, ir.h);
             Color panelFill = s.pageSurface;
             if (panelFill.a == 0) panelFill = s.popupBg;
-            Color edge = s.divider;
-            if (edge.a == 0) edge = withAlpha(s.groupTitle, 40);
+            const Color edge = s.galleryEdge;
             c.fillRoundRect(ir, panelRadius, panelFill);
             // ② 导轨底色：surface 混 16% 边框色（压暗一档），裁进圆角面板里。
             if (!rail.isEmpty()) {
@@ -3482,7 +3617,7 @@ void RibbonPage::paint(Canvas& c) {
             }
             // ③ 面板描边 + 内容/导轨之间的 1px 竖线（PipeUI：分隔线 alpha *1.8、下限 0.45）。
             c.strokeRoundRect(ir, panelRadius, edge, std::max(1, visualStroke(c, 1)));
-            const Color div = withAlpha(edge, std::max(115, std::min(255, edge.a * 9 / 5)));
+            const Color div = s.galleryDivider;
             if (!rail.isEmpty()) {
                 c.fillRect(Rect(rail.x - std::max(1, dp(1)), ir.y + dp(1), std::max(1, dp(1)),
                                 std::max(0, ir.h - dp(2))),
@@ -3521,7 +3656,7 @@ void RibbonPage::paint(Canvas& c) {
                 const Color ic = eChk ? s.tabIndicator : ((en && eOn) ? s.icon : s.textDisabled);
                 if (eIcon != IconId::None && chipIcon > 0) {
                     // 图标：横向上按墨迹居中（跟大按钮同一个口径），纵向居中在图标框里
-                    const PathRef gp = iconGeometry(eIcon, chipIcon, std::max(1.f, chipIcon / 12.f));
+                    const PathRef gp = iconPaintGeometry(eIcon, chipIcon, std::max(1.f, chipIcon / 12.f));
                     if (gp) {
                         const Rect b = gp->bounds;
                         const float cx = static_cast<float>(cr.x + (cr.w - b.w) / 2) - static_cast<float>(b.x);
@@ -3548,12 +3683,11 @@ void RibbonPage::paint(Canvas& c) {
                 // 格子的 hover/press 底色：**铺满整格、不带圆角**（PipeUI railCellFill 就是
                 // drawRect 一整块）。以前这里 fillRoundRect(r, 3dp)，三格各缩成小圆角块，
                 // 跟"右侧是一条竖直导轨"的观感对不上。
-                const Color accent = s.tabIndicator.a > 0 ? s.tabIndicator : s.text;
                 auto cellFill = [&](const Rect& r, int tag, bool usable) {
                     if (!usable || r.isEmpty()) return;
                     if (hovered_ != i || hoveredChip_ != tag) return;
                     const bool pressed = pressed_ == i;
-                    c.fillRect(r, withAlpha(accent, pressed ? 82 : 41));
+                    c.fillRect(r, pressed ? s.railCellPressed : s.railCellHover);
                 };
                 cellFill(upR, -3, anyUp);
                 cellFill(dnR, -4, anyDown);
@@ -3612,8 +3746,22 @@ void RibbonPage::paint(Canvas& c) {
         if (press) bg = s.btnBgPressed;
         else if (it.checked) bg = s.btnBgChecked;
         else if (hov && !arrowHov) bg = s.btnBgHover;
-        paintBackground(bg, mainRegion);
-        if (arrowHov && !press) paintBackground(s.btnBgHover, menuRect);
+        if (s.shape) {
+            // L5 外观钩子：底板整块交给皮肤函数，库里只画图标与文字。
+            // 主题要换"胶囊/描边/渐变/强调条"这类形态时不用改库代码，
+            // 也不用为外观创建控件 —— 皮肤自己按 r 和 h 算圆角。
+            VisualState vs;
+            vs.enabled = en;
+            vs.hovered = hov && !arrowHov;
+            vs.pressed = press;
+            vs.focused = false;
+            vs.hover01 = vs.hovered ? 1.f : 0.f;
+            vs.checkT = it.checked ? 1.f : 0.f;
+            s.shape.call(c, background, vs);
+        } else {
+            paintBackground(bg, mainRegion);
+            if (arrowHov && !press) paintBackground(s.btnBgHover, menuRect);
+        }
 
         const Color ic = !en ? s.textDisabled : (it.checked ? s.tabIndicator : s.icon);
         const bool hasIcon = it.icon != IconId::None;
@@ -3645,7 +3793,7 @@ void RibbonPage::paint(Canvas& c) {
                 return;
             }
             if (!hasIcon) return;
-            const PathRef g2 = iconGeometry(it.icon, px, std::max(1.f, px / 12.f));
+            const PathRef g2 = iconPaintGeometry(it.icon, px, std::max(1.f, px / 12.f));
             if (!g2) return;
             // 纵向按"墨迹包围盒"居中，不按 24 网格：每个图标的上下留白并不一样
             // （有的下沿空出两三格），按网格落位就会整体看起来靠下。横向仍按网格对齐，
@@ -3660,27 +3808,44 @@ void RibbonPage::paint(Canvas& c) {
         const Kind fk = fitKind(it);
         if (isLarge(fk) && !largeAsSmall() && !forceSmall()) {
             // 大项：图标在上、文字紧贴其下，整块在列内纵向居中。
-            // 以前按 largeTextLines(=2) 预留两行文字带，可组里的标签永远是单行（长的走省略号），
-            // 第二行那 20 多个像素就变成图标与文字之间一个空洞 —— 看起来正是
-            // "图标偏左上、文字偏下、整块偏上"。这里按"实际一行"排版，图标再放大一档。
-            const int textH = it.text.empty() ? 0 : textLineH;
+            // 标签按 PipeUI largeTextLines 排：整串装得下就一行，装不下断两行。
+            // 行数取 metrics（PipeUI：Loose 两行、Normal 一行）—— Normal 下写死两行
+            // 会把"图标 + 一行文字"的按钮撑成三行小按钮那么高，页高就降不下来。
+            const int largeLines = std::max(1, std::min(2, m.largeTextLines));
             const int iconBox = std::max(1, iconLarge + dp(3));
-            const int gap = textH > 0 ? std::max(dp(1), m.largeTextGap - dp(1)) : 0;
-            const int totalH = iconBox + gap + textH;
             // 宽松档的大项箭头是**底部横带**，它会从下面吃掉一段：整块必须让开这条带，
             // 否则高度一收紧，文字下沿就压进箭头带里（"文本与下拉按钮重叠"）。
             const int bandH = bottomArrow(it.kind) ? menuRect.h : 0;
             const int availH = std::max(1, ir.h - bandH);
-            const int top = ir.y + std::max(0, (availH - totalH) / 2) + dp(1);   // +1dp 光学补偿
             // 两行档里的大项也带"右侧竖条"箭头：图标与文字都要让开那一条，
             // 否则文字右端顶到箭头上（这就是"箭头离文本太近"）。
             const int sideTail = menuTailW(it);
-            const int boxW = std::max(0, ir.w - dp(4) - sideTail);
+            // 文字区宽与 PipeUI paint 同口径：按钮宽 - 一个 spacing（PipeUI: contentWidth - spacing）
+            // 再让开右侧箭头竖条。
+            const int boxW = std::max(0, ir.w - m.spacing - sideTail);
+            if (it.wrapText != it.text || it.wrapW != boxW || it.wrapLineH != textLineH) {
+                wrapLargeLabel(c, font, scaleFactor(), it.text, boxW, largeLines, it.wrapL1, it.wrapL2);
+                it.wrapText = it.text;
+                it.wrapW = boxW;
+                it.wrapLineH = textLineH;
+            }
+            const int nl = it.wrapL1.empty() ? 0 : (it.wrapL2.empty() ? 1 : 2);
+            const int textH = nl * textLineH;
+            const int gap = textH > 0 ? std::max(dp(1), m.largeTextGap - dp(1)) : 0;
+            const int totalH = iconBox + gap + textH;
+            const int top = ir.y + std::max(0, (availH - totalH) / 2) + dp(1);   // +1dp 光学补偿
             drawIcon(ir.x + dp(2), top, boxW, iconBox, iconBox);
             if (textH > 0) {
                 c.setFont(font);
-                c.drawText(Rect(ir.x + dp(2), top + iconBox + gap, boxW, textH),
-                           it.text, fg, AlignHCenter | AlignVCenter | TextEllipsis | TextClip);
+                const int tx = ir.x + dp(2);
+                int ty = top + iconBox + gap;
+                c.drawText(Rect(tx, ty, boxW, textLineH), it.wrapL1, fg,
+                           AlignHCenter | AlignVCenter | TextClip);
+                if (nl > 1) {
+                    ty += textLineH;
+                    c.drawText(Rect(tx, ty, boxW, textLineH), it.wrapL2, fg,
+                               AlignHCenter | AlignVCenter | TextEllipsis | TextClip);
+                }
             }
         } else {
             // 中项 / 小项同一路横排：图标左、文字右（Compact 档的大项也按中项排）
@@ -3722,7 +3887,7 @@ void RibbonPage::paint(Canvas& c) {
                 // SplitButton 的分隔线只在**悬停**时露出来：平时按钮是一整块平面，
                 // 常显一条线会把按钮"切成两个"，跟 PipeUI 的复合按钮观感不一致。
                 if (it.split && hov) {
-                    const Color sep = withAlpha(ch, 46);
+                    const Color sep = en ? s.splitSeparator : s.splitSeparatorDisabled;
                     if (bottomArrow(it.kind)) {
                         c.fillRect(Rect(ir.x + dp(1), mr.y, std::max(0, ir.w - dp(2)), std::max(1, lw2)), sep);
                     } else {
@@ -3735,6 +3900,33 @@ void RibbonPage::paint(Canvas& c) {
                 paintChevron(Rect(mr.x + (mr.w - cw) / 2, mr.y + (mr.h - chh) / 2, cw, chh), ch,
                              std::max(1, dp(2)), false);
             }
+        }
+
+        // L5 外观钩子 decor：整颗按钮（底板 + 图标 + 文字 + 箭头）画完之后追加一层。
+        // 换肤要画"选中强调条、角标、外发光"这类东西时挂这里，不用改库，也不用为它建控件。
+        if (s.decor) {
+            VisualState vs;
+            vs.enabled = en;
+            vs.hovered = hov && !arrowHov;
+            vs.pressed = press;
+            vs.hover01 = vs.hovered ? 1.f : 0.f;
+            vs.checkT = it.checked ? 1.f : 0.f;
+            s.decor.call(c, ir, vs);
+        }
+    }
+
+    // 面板级钩子（后置层）：整组的项都画完之后，按组矩形再追加一遍。
+    if (s.groupDecor) {
+        for (int g = 0; g < groupCount(); ++g) {
+            const size_t gi = static_cast<size_t>(g);
+            const Rect gr = groupRects_[gi];
+            if (gr.isEmpty()) continue;
+            VisualState vs;
+            vs.enabled = isEnabled();
+            vs.hovered = !collapsedRects_[gi].isEmpty() && hoveredGroupBtn_ == g;
+            vs.checkT = isCollapsedGroupActive(g) ? 1.f : 0.f;
+            vs.hover01 = vs.hovered ? 1.f : 0.f;
+            s.groupDecor.call(c, gr, vs);
         }
     }
 
@@ -3799,7 +3991,7 @@ void RibbonPage::paint(Canvas& c) {
         const float halfW = std::max(2.5f, std::min(static_cast<float>(gb.w) * 0.42f,
                                                     static_cast<float>(gb.h) * 0.62f));
         const float halfH = std::max(1.8f, std::min(static_cast<float>(gb.h) * 0.34f, halfW * 0.55f));
-        const Color fg = withAlpha(s.groupTitle, hov ? 230 : 158);   // secondaryColor 0.9 / 0.62
+        const Color fg = hov ? s.scrollArrowHot : s.scrollArrowIdle;   // secondaryColor 0.9 / 0.62
         const int aw = std::max(1, static_cast<int>(std::lround(1.2 * static_cast<double>(scaleFactor()))));
         if (left) {
             c.drawLine(Point(cx + halfH, cy - halfW), Point(cx - halfH, cy), fg, aw);
@@ -5691,6 +5883,46 @@ void RibbonBar::notifyStyleChanged() {
     announceHeight();
 }
 
+// 大按钮标签断行（对齐 PipeUI largeTextLines=2）。
+// 中文标签没有空格可切，逐码点找断点，取"两行里较长那行最窄"的位置；
+// 两行仍放不下时保留两行、由第二行的 TextEllipsis 收尾（与 H 版一致）。
+static void wrapLargeLabel(Canvas& c, const FontSpec& font, float sc, const std::string& text, int availW,
+                           int maxLines, std::string& l1, std::string& l2) {
+    (void)c;   // 测量走无画布环境（sizeHint 同一条路径），画布只留作接口一致
+    l1.clear();
+    l2.clear();
+    if (text.empty()) return;
+    const auto tw = [&](const std::string& t) { return measureTextStandalone(t, font, sc).w; };
+    if (maxLines < 2 || availW <= 0 || tw(text) <= availW) {
+        l1 = text;
+        return;
+    }
+    std::vector<size_t> cuts{0};
+    for (size_t i = 0; i < text.size();) {
+        const unsigned char b = static_cast<unsigned char>(text[i]);
+        const size_t n = b < 0x80 ? 1 : ((b & 0xE0) == 0xC0 ? 2 : ((b & 0xF0) == 0xE0 ? 3 : 4));
+        i = std::min(text.size(), i + n);
+        cuts.push_back(i);
+    }
+    if (cuts.size() < 3) {
+        l1 = text;
+        return;
+    }
+    size_t best = 1;
+    int bestW = std::numeric_limits<int>::max();
+    for (size_t k = 1; k + 1 < cuts.size(); ++k) {
+        const int w1 = tw(text.substr(0, cuts[k]));
+        const int w2 = tw(text.substr(cuts[k]));
+        const int m = std::max(w1, w2);
+        if (m < bestW) {
+            bestW = m;
+            best = k;
+        }
+    }
+    l1 = text.substr(0, cuts[best]);
+    l2 = text.substr(cuts[best]);
+}
+
 void RibbonBar::paint(Canvas& c) {
     ensureKeyListener();   // 第一次绘制时必定已经在窗口里：顺手挂上 Alt 的窗口级监听
     const RibbonStyle& s = style();
@@ -5749,7 +5981,7 @@ void RibbonBar::paint(Canvas& c) {
             }
         }
         if (t.icon != IconId::None) {
-            const PathRef g = iconGeometry(t.icon, iconPx, std::max(1.f, iconPx / 10.f));
+            const PathRef g = iconPaintGeometry(t.icon, iconPx, std::max(1.f, iconPx / 10.f));
             if (g) {
                 c.fillPath(g, Point(static_cast<float>(left),
                                     static_cast<float>(tr.y + (tr.h - iconPx) / 2)),
@@ -5780,7 +6012,7 @@ void RibbonBar::paint(Canvas& c) {
                     c.fillRoundRect(xr, std::max(dp(2), std::min(xr.w, xr.h) * 3 / 10), s.chipBgHover);
                 const int lw = std::max(1, visualStroke(c, 1));
                 const int pad2 = std::max(dp(3), xr.w / 4);
-                const Color fg = xhot ? s.text : withAlpha(s.tabText, 200);
+                const Color fg = xhot ? s.text : s.tabCloseIdle;
                 c.drawLine(Point(xr.x + pad2, xr.y + pad2), Point(xr.right() - pad2, xr.bottom() - pad2), fg, lw);
                 c.drawLine(Point(xr.right() - pad2, xr.y + pad2), Point(xr.x + pad2, xr.bottom() - pad2), fg, lw);
             }
@@ -5823,7 +6055,7 @@ void RibbonBar::paint(Canvas& c) {
         else if (q.checked) c.fillRoundRect(r, radius, s.btnBgChecked);
         else if (hot) c.fillRoundRect(r, radius, s.btnBgHover);
         if (q.icon == IconId::None || qatIconPx <= 0) continue;
-        const PathRef g = iconGeometry(q.icon, qatIconPx, std::max(1.f, qatIconPx / 10.f));
+        const PathRef g = iconPaintGeometry(q.icon, qatIconPx, std::max(1.f, qatIconPx / 10.f));
         if (!g) continue;
         const Rect ib = g->bounds;
         const float inkCy = ib.y + static_cast<float>(ib.h) / 2.f;
@@ -6275,7 +6507,7 @@ public:
         ls.border = Color(0, 0, 0, 0);
         ls.borderFocus = Color(0, 0, 0, 0);
         ls.text = s.text;
-        ls.placeholder = withAlpha(s.text, 110);
+        ls.placeholder = s.placeholder;
         ls.caret = s.tabIndicator;
         ls.fontPt = s.fontPt;
         ls.radius = 0;
@@ -6327,7 +6559,7 @@ public:
     const RibbonStyle& style() const {
         if (styleDirty_) {
             styleDirty_ = false;
-            style_ = resolveRibbon(theme());
+            style_ = resolveRibbon(theme(), RibbonDensity::Normal);
         }
         return style_;
     }
@@ -6352,8 +6584,16 @@ public:
         const RibbonStyle& s = style();
         const Rect all(0, 0, width(), height());
         const int radius = dp(std::max(0, s.radius));
-        if (s.popupBg.a > 0) c.fillRoundRect(all, radius, s.popupBg);
-        if (s.popupBorder.a > 0) c.strokeRoundRect(all, radius, s.popupBorder, std::max(1, visualStroke(c, 1)));
+        // 弹层底板钩子：留空走库内默认两笔（popupBg → popupBorder），像素不变
+        if (s.popupShape) {
+            VisualState vs;
+            vs.enabled = isEnabled();
+            s.popupShape.call(c, all, vs);
+        } else {
+            if (s.popupBg.a > 0) c.fillRoundRect(all, radius, s.popupBg);
+            if (s.popupBorder.a > 0)
+                c.strokeRoundRect(all, radius, s.popupBorder, std::max(1, visualStroke(c, 1)));
+        }
 
         FontSpec f;
         f.family = theme().fontFamily;
@@ -6364,7 +6604,7 @@ public:
         if (s.chipBgHover.a > 0) c.fillRoundRect(box, dp(4), s.chipBgHover);
         const int iconPx = dp(std::max(1, s.popupIcon - 1));
         // 搜索图标以前用 groupTitle 那档灰，压在半透明底片上就"虚"了；提亮 + 加粗一档
-        const Color fgIcon = withAlpha(s.text, 185);
+        const Color fgIcon = s.searchIcon;
         {
             const int lw = std::max(dp(2), visualStroke(c, 2) + dp(1) / 2);
             const int b2 = std::min(box.h - dp(8), iconPx);
@@ -6393,7 +6633,7 @@ public:
             if (idx == cursor_ && s.chipBgHover.a > 0) c.fillRoundRect(rr, dp(4), s.chipBgHover);
             int left = rr.x + dp(6);
             if (r.icon != IconId::None && iconPx > 0) {
-                const PathRef g = iconGeometry(r.icon, iconPx, std::max(1.f, iconPx / 10.f));
+                const PathRef g = iconPaintGeometry(r.icon, iconPx, std::max(1.f, iconPx / 10.f));
                 if (g) {
                     const Rect ib = g->bounds;
                     c.fillPath(g, Point(static_cast<float>(left),
@@ -8796,7 +9036,7 @@ void RibbonQuickAccessBar::setModel(RibbonQuickAccessModel* m) {
 }
 
 int RibbonQuickAccessBar::side() const {
-    const RibbonStyle s = resolveRibbon(theme());
+    const RibbonStyle s = resolveRibbon(theme(), RibbonDensity::Normal);
     return std::max(dp(20), dp(std::max(20, s.controlMedium)));
 }
 
@@ -8867,7 +9107,7 @@ void RibbonQuickAccessBar::notifyStyleChanged() {
 }
 
 void RibbonQuickAccessBar::paint(Canvas& c) {
-    const RibbonStyle& s = resolveRibbon(theme());
+    const RibbonStyle& s = resolveRibbon(theme(), RibbonDensity::Normal);
     const int sd = side();
     const int iconPx = std::max(1, sd * 3 / 5);
     auto paintCell = [&](const Rect& r, int idx, bool checked, IconId icon) {
@@ -8876,7 +9116,7 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
         else if (checked) c.fillRoundRect(r, radius, s.btnBgChecked);
         else if (hovered_ == idx) c.fillRoundRect(r, radius, s.btnBgHover);
         if (icon == IconId::None) return;
-        const PathRef g = iconGeometry(icon, iconPx, std::max(1.f, iconPx / 10.f));
+        const PathRef g = iconPaintGeometry(icon, iconPx, std::max(1.f, iconPx / 10.f));
         if (!g) return;
         const Rect ib = g->bounds;
         const float inkCy = ib.y + static_cast<float>(ib.h) / 2.f;

@@ -1,8 +1,10 @@
 #include "nakedui/theme/style.h"
 
 #include "nakedui/core/color_util.h"
+#include "nakedui/graphics/canvas.h"
 
 #include <algorithm>
+#include <string>
 
 namespace nui {
 
@@ -13,8 +15,7 @@ ButtonStyle resolveButton(const Theme& t, ButtonVariant v) {
     s.padY = t.padY;
     s.borderWidth = t.borderWidth;
     s.fontPt = t.fontNormal;
-    s.hoverMs = t.motionFastMs;
-    s.hoverEasing = t.motionStandard;
+    s.hover = Motion{t.motionFastMs, t.motionStandard};
     s.focusRing = t.focusRing;
 
     switch (v) {
@@ -102,6 +103,8 @@ LineEditStyle resolveLineEdit(const Theme& t) {
     s.padY = t.padY;
     s.borderWidth = t.borderWidth;
     s.fontPt = t.fontNormal;
+    s.gutterBg = withAlpha(t.surfaceAlt, 110);
+    s.gutterText = t.textDisabled;
     return s;
 }
 
@@ -123,8 +126,8 @@ CheckStyle resolveCheck(const Theme& t) {
     s.gap = t.padX;
     s.fontPt = t.fontNormal;
     s.borderWidth = t.borderWidth;
-    s.hoverMs = 90;
-    s.checkMs = 120;
+    s.hover = Motion{t.motionFastMs, t.motionStandard};
+    s.check = Motion{t.motionFastMs + t.motionFastMs / 3, t.motionStandard};  // 勾比悬停慢三分之一
     return s;
 }
 
@@ -152,7 +155,7 @@ ComboStyle resolveCombo(const Theme& t) {
     s.borderWidth = t.borderWidth;
     s.fontPt = t.fontNormal;
     s.popupPadY = 4;
-    s.hoverMs = 90;
+    s.hover = Motion{t.motionFastMs, t.motionStandard};
     return s;
 }
 
@@ -193,7 +196,8 @@ TabStyle resolveTab(const Theme& t) {
     return s;
 }
 
-RibbonStyle resolveRibbon(const Theme& t, RibbonDensity density) {
+RibbonStyle resolveRibbon(const Theme& t, RibbonDensity density, float scale, int tabFontHeight,
+                        int fontHeightPx, int lineSpacingPx) {
     RibbonStyle s;
     // 页签条与页面同底色：两者只隔一根 divider，和 TabWidget 一个思路
     // （Office 那种"页签条深、页面浅"的对比在暗色主题下会显得脏）
@@ -229,9 +233,53 @@ RibbonStyle resolveRibbon(const Theme& t, RibbonDensity density) {
     s.popupBorder = t.border;
     s.chipBgHover = t.controlHover;
 
+    // ---- 半透明取色（原散在 ribbon.cpp 绘制分支里的 withAlpha 字面量）----
+    // 口径与搬出来的那一版逐字相同：alpha 值不变，渲染结果必须像素级一致。
+    s.groupIconIdle = withAlpha(s.icon, 200);
+    s.chevronHot = withAlpha(s.groupTitle, 217);
+    s.chevronIdle = withAlpha(s.groupTitle, 166);
+    s.titleUnderline = withAlpha(s.groupTitle, 110);
+    // 画廊：divider 全透明（某些主题不描边）时退化成一条很淡的组名色边
+    s.galleryEdge = s.divider.a == 0 ? withAlpha(s.groupTitle, 40) : s.divider;
+    s.galleryDivider = withAlpha(s.galleryEdge, std::max(115, std::min(255, s.galleryEdge.a * 9 / 5)));
+    s.railAccent = s.tabIndicator.a > 0 ? s.tabIndicator : s.text;
+    s.railCellHover = withAlpha(s.railAccent, 41);
+    s.railCellPressed = withAlpha(s.railAccent, 82);
+    s.splitSeparator = withAlpha(s.groupTitle, 46);
+    s.splitSeparatorDisabled = withAlpha(s.textDisabled, 46);
+    s.scrollArrowHot = withAlpha(s.groupTitle, 230);
+    s.scrollArrowIdle = withAlpha(s.groupTitle, 158);
+    s.tabCloseIdle = withAlpha(s.tabText, 200);
+    s.placeholder = withAlpha(s.text, 110);
+    s.searchIcon = withAlpha(s.text, 185);
+
     // ---- 几何一律由 resolveRibbonMetrics 现算（PipeUI RibbonMetrics 的逐条移植）----
     //   style 里只留字体与几个"口径"输入；真几何按运行时字高算，换字号/换 DPI 都不失真。
-    const RibbonMetrics m = resolveRibbonMetrics(t, s, density, true, 16, 19, 1.f);
+    //
+    // 字高口径（**重要，别再混**）：
+    //   这里填的是"设计态逻辑像素"，缺省 16/19（12pt 中文的经验值）。
+    //   真正驱动布局的是 RibbonBar::metrics() —— 它有自己的无画布实测（带 scaleFactor），
+    //   算出来的 RibbonMetrics 是**物理像素**。两套数不能互相套 dp()：
+    //   `dp(style().smallRowH)` 是逻辑→物理，`metrics().smallRowHeight` 已经是物理。
+    //   宿主若想用实测值填镜像，就把实测结果从 fontHeightPx/lineSpacingPx 传进来；
+    //   传 0 则用设计态基准（默认行为，保证 theme resolve 早于字体引擎就绪时也稳定）。
+    const auto D = [scale](int v) {
+        return static_cast<int>(std::lround(static_cast<double>(v) * static_cast<double>(scale)));
+    };
+    const int fontHeight = fontHeightPx > 0 ? fontHeightPx : 16;
+    const int lineSpacing = lineSpacingPx > 0 ? lineSpacingPx : 19;
+    int tabH = tabFontHeight;
+    if (tabH <= 0) {
+        // 页签字号比正文大一号（字号派生，不是写死的像素），和 RibbonBar::tabPointSize() 同源
+        FontSpec tabFont;
+        tabFont.family = t.fontFamily;
+        tabFont.pointSize = s.tabPt;
+        tabFont.bold = true;
+        tabH = measureTextStandalone("国Ag", tabFont, scale).h;
+        if (tabH <= 0) tabH = fontHeight + 3;
+    }
+    (void)D;
+    const RibbonMetrics m = resolveRibbonMetrics(t, s, density, true, fontHeight, lineSpacing, scale, tabH);
     s.tabHeight = m.tabHeight;
     s.pageHeight = m.pageHeight;
     s.contentHeight = m.contentHeight;
@@ -261,32 +309,33 @@ RibbonMetrics resolveRibbonMetrics(const Theme& t, const RibbonStyle& s, RibbonD
     m.spacing = sp;
     m.rows = density == RibbonDensity::Compact ? 1 : (density == RibbonDensity::Normal ? 2 : 3);
 
-    // 页签条：页签字号单独派生（默认比正文大 2 号），页签高按"页签字高 / controlHeightMedium
-    // 二者取大 + 整档 spacing"，条高 = 页签高 + 整档 spacing —— 页签文字变大后条子同步长高，
-    // 页签条右侧的 QAT / 搜索 / 折叠按钮取 controlSide = 页签高 - spacing，与条子一起变大。
-    const int tfh = tabFontHeight > 0 ? tabFontHeight : std::max(fontHeight, D(s.controlSmall));
-    m.tabHeight = std::max(D(s.controlMedium), tfh) + sp;
-    m.tabBarHeight = m.tabHeight + sp;
+    // 页签条：**严格照 PipeUI RibbonMetrics::metricsFor**
+    //   tabHeight    = max(controlHeightMedium, 行高 + spacing/2)
+    //   tabBarHeight = tabHeight + 8（固定 8，不是整档 spacing —— 以前多加了一档，条子高 8px）
+    // 页签字号若被宿主调大（tabPt），行高取"正文/页签二者较大"，避免页签被裁。
+    const int tfh = std::max(fontHeight, tabFontHeight);
+    m.tabHeight = std::max(D(s.controlMedium), tfh + sp / 2);
+    m.tabBarHeight = m.tabHeight + D(8);
     m.tabTextPadX = D(9);
     m.tabMinWidth = D(42);
-    // QAT / 搜索 / 折叠按钮：跟着条高一起长，但比"条高 - 半档"再收 3dp ——
-    // 和页签同高时这几个方按钮显得比页签还重，收一点之后页签才是主角。
+    // QAT / 搜索 / 折叠按钮：PipeUI 由页签条推 controlSide，这里保持既有口径
     m.controlSide = std::max(D(18), m.tabHeight - sp / 2 - D(1));
     m.tabIcon = std::max(D(14), m.controlSide - D(7));
 
-    // 项：图标三档 → 按钮三档
+    // 项：图标三档 → 按钮三档。**每个常数都照 PipeUI 原式，不再自己加档**：
+    //   大图标 = max(28, iconMedium + spacing/2 + 2)            → 8dp 基数下 30
+    //   大按钮宽 = 大图标 + spacing*4                            → 62
+    //   中图标 = max(20, (大图标 + iconSize)/2)                  → 23
+    //   中按钮宽 = 中图标 + spacing*3                             → 47
+    //   大按钮高 = 大图标 + 3 + lineSpacing*行数 + 6               → Loose 两行
+    // 以前这几处分别加了 +9/+5/+2 之类的"补偿"，结果三档整体比 H 版大一圈
+    // （大按钮 71×~76 vs 62×~70），页高、组宽、滚动分页位置全部跟着漂。
     m.smallRowHeight = std::max(D(s.controlSmall), fontHeight + D(6));
-    // 大图标再大一档：PipeUI 的 28 是按 100% 定的，放到 125% 的屏幕上大按钮里
-    // "图标四周一圈空"特别明显（组面板高度够、图标偏小）。放大后按钮宽跟着走
-    // （largeButtonWidth = 图标 + 4 档 spacing），一次改动同时满足"图标更大 / 按钮更宽"。
-    // 大图标：PipeUI 是 28/30（100%），我们这里仍比它大一圈，但不再一路放大 ——
-    // 大按钮高 = 图标 + 文字两行，图标每大 4px，整个功能区就高 4px，三行档尤其明显。
-    // 38 → 35 是"图标看着还够大、页高收回来 3px"的那个点。
-    const int largeIconBase = std::max(D(35), D(s.iconMedium) + sp / 2 + D(9));
-    m.largeIcon = density == RibbonDensity::Normal ? std::max(D(28), largeIconBase - D(4)) : largeIconBase;
-    m.mediumIcon = std::max(D(20), (m.largeIcon + D(s.iconSmall)) / 2);
+    const int largeIconBase = std::max(D(28), D(s.iconMedium) + sp / 2 + D(2));
+    m.largeIcon = density == RibbonDensity::Normal ? std::max(D(24), largeIconBase - D(4)) : largeIconBase;
+    m.mediumIcon = std::max(D(20), (m.largeIcon + D(std::max(16, s.iconSmall))) / 2);
     m.smallIcon = std::max(D(s.iconSmall), D(16));
-    m.largeButtonWidth = m.largeIcon + sp * 4 + D(2);
+    m.largeButtonWidth = m.largeIcon + sp * 4;
     m.mediumButtonWidth = m.mediumIcon + sp * 3;
     m.largeTextLines = density == RibbonDensity::Normal ? 1 : std::max(1, s.largeTextLines);
     m.largeTextGap = D(3);
@@ -294,11 +343,11 @@ RibbonMetrics resolveRibbonMetrics(const Theme& t, const RibbonStyle& s, RibbonD
     m.minSmallWidth = D(40);
 
     m.largeButtonHeight = m.largeTextLines > 0
-                              ? m.largeIcon + m.largeTextGap + lineSpacing * m.largeTextLines + D(5)
-                              : m.largeIcon + D(5);
+                              ? m.largeIcon + m.largeTextGap + lineSpacing * m.largeTextLines + D(6)
+                              : m.largeIcon + D(6);
     m.groupTitleHeight = (density == RibbonDensity::Compact || !showTitles)
                              ? 0
-                             : fontHeight + (density == RibbonDensity::Normal ? D(1) : D(2));
+                             : fontHeight + (density == RibbonDensity::Normal ? D(1) : D(3));
     m.groupTopPadding = density == RibbonDensity::Normal ? D(2) : D(3);
     m.groupBottomPadding = D(2);
     m.contentHeight = density == RibbonDensity::Compact
@@ -310,13 +359,127 @@ RibbonMetrics resolveRibbonMetrics(const Theme& t, const RibbonStyle& s, RibbonD
     m.separatorWidth = std::max(D(7), sp + D(1));
     m.pageSidePadding = std::max(D(2), sp / 2);
     m.compactGroupMinWidth = std::max(D(44), fontHeight + sp * 3);
-    // 组启动器（右下角那个小箭头）：太小的话 45° 斜杆和箭嘴挤在一起就成了一团，
-    // 给到 12dp 起、随字高走
-    m.launcherSize = std::max(D(12), fontHeight / 2 + D(6));
+    // 组启动器（右下角那个小箭头）：PipeUI 是 max(10, 字高/2 + 4)
+    m.launcherSize = std::max(D(10), fontHeight / 2 + D(4));
     m.popupPadding = sp;
     m.flowGroupPadding = sp / 2;
     (void)t;
     return m;
+}
+
+// 命令按钮：三档几何 + 一套配色。ribbon 非空时几何直接取功能区度量，
+// 保证命令组里的按钮与同页其他按钮同高同宽口径（PipeUI 的做法）。
+CommandButtonStyle resolveCommandButton(const Theme& t, float scale, const RibbonMetrics* ribbon) {
+    CommandButtonStyle s;
+    auto D = [scale](int v) { return static_cast<int>(std::lround(static_cast<double>(v) * scale)); };
+
+    // ---- 配色（一套，三档共用）----
+    // 默认档逐值对齐旧 CommandGroup 的自绘口径：hover/pressed 取主题控制色，
+    // 选中底是"主色 22% 压在中性面上"——以前是绘制期 mixColor 现算，现在算进字段。
+    s.bg = Color(0, 0, 0, 0);
+    s.bgHover = t.controlHover;
+    s.bgPressed = t.controlPressed;
+    s.bgChecked = mixColor(t.surface, t.accent, 0.22f);
+    s.bgDisabled = Color(0, 0, 0, 0);
+    s.border = Color(0, 0, 0, 0);
+    s.fg = t.textSecondary;
+    s.fgHover = t.textPrimary;
+    s.fgChecked = t.textPrimary;
+    s.fgDisabled = t.textDisabled;
+    s.icon = t.textSecondary;
+    s.iconHover = t.textPrimary;
+    s.iconChecked = t.accent;
+    s.iconDisabled = t.textDisabled;
+    s.focusRing = t.focusRing;
+    s.radius = t.radiusSmall + 1;   // 逻辑像素；绘制时由控件按 DPI 换算
+    s.borderWidth = t.borderWidth;
+
+    if (ribbon) {
+        const RibbonMetrics& m = *ribbon;
+        const int halfGap = m.spacing / 2;
+
+        s.large.iconPx = m.largeIcon;
+        s.large.gap = halfGap;
+        s.large.padX = halfGap;
+        s.large.padY = D(4);
+        s.large.minWidth = m.largeButtonWidth;
+        s.large.height = m.largeButtonHeight;
+        s.large.fontPt = t.fontNormal;
+        s.large.iconAboveText = true;
+
+        // 中档刻意保留旧命令组的留白口径（10 / 8）：组内的视觉密度由这一档决定，
+        // 换成 spacing 派生会让整条命令带比 H 版松一圈。
+        s.medium.iconPx = m.mediumIcon;
+        s.medium.gap = D(8);
+        s.medium.padX = D(10);
+        s.medium.padY = D(4);
+        s.medium.minWidth = m.mediumButtonWidth;
+        s.medium.height = m.mediumRowHeight;
+        s.medium.fontPt = t.fontNormal;
+        s.medium.iconAboveText = false;
+
+        s.small.iconPx = m.smallIcon;
+        s.small.gap = D(6);
+        s.small.padX = D(6);
+        s.small.padY = D(2);
+        s.small.minWidth = m.minSmallWidth;
+        s.small.height = m.smallRowHeight;
+        s.small.fontPt = t.fontSmall;
+        s.small.iconAboveText = false;
+        return s;
+    }
+
+    // 没有功能区度量（独立使用 / 侧栏）：按主题给一套能自立的默认三档
+    s.large.iconPx = D(28);
+    s.large.gap = D(4);
+    s.large.padX = D(8);
+    s.large.padY = D(4);
+    s.large.minWidth = s.large.iconPx + D(24);
+    s.large.height = D(std::max(56, t.controlHeight * 2 + 8));
+    s.large.fontPt = t.fontNormal;
+    s.large.iconAboveText = true;
+
+    s.medium.iconPx = D(20);
+    s.medium.gap = D(8);
+    s.medium.padX = D(10);
+    s.medium.padY = D(4);
+    s.medium.minWidth = D(47);
+    s.medium.height = D(std::max(t.controlHeight, 28));
+    s.medium.fontPt = t.fontNormal;
+
+    s.small.iconPx = D(16);
+    s.small.gap = D(6);
+    s.small.padX = D(6);
+    s.small.padY = D(2);
+    s.small.minWidth = D(40);
+    s.small.height = D(std::max(t.controlHeight - 4, 22));
+    s.small.fontPt = t.fontSmall;
+    return s;
+}
+
+CommandGroupStyle resolveCommandGroup(const Theme& t, float scale) {
+    CommandGroupStyle s;
+    auto D = [scale](int v) { return static_cast<int>(std::lround(static_cast<double>(v) * scale)); };
+    // 分组割线与选中底：旧实现是绘制期混出来的两个色，现在落成字段
+    s.pill = mixColor(t.surface, t.accent, 0.22f);
+    s.itemHover = t.controlHover;
+    s.itemPressed = t.controlPressed;
+    s.separator = mixColor(t.border, t.accent, 0.10f);
+    s.arrow = t.textSecondary;
+    s.arrowDisabled = t.textDisabled;
+    s.arrowHover = t.textPrimary;
+    s.arrowBgHover = t.controlHover;
+    s.arrowBgPressed = t.controlPressed;
+    s.radius = t.radiusSmall + 1;
+    s.spacing = D(6);
+    s.separatorInset = D(6);
+    s.separatorWidth = std::max(1, D(1));
+    s.arrowIconPx = D(14);
+    s.arrowExtent = 0;
+    s.arrowRadius = D(4);
+    s.hover = Motion{t.motionFastMs, t.motionStandard};
+    s.scroll = Motion{t.motionNormalMs, t.motionStandard};
+    return s;
 }
 
 ToolbarStyle resolveToolbar(const Theme& t) {
@@ -382,8 +545,8 @@ SwitchStyle resolveSwitch(const Theme& t) {
     s.gap = t.gapSmall + 2;
     s.fontPt = t.fontNormal;
     s.borderWidth = t.borderWidth;
-    s.hoverMs = t.motionFastMs;
-    s.animMs = 140;
+    s.hover = Motion{t.motionFastMs, t.motionStandard};
+    s.knobMove = Motion{t.motionNormalMs, t.motionStandard};
     return s;
 }
 
@@ -504,6 +667,295 @@ StatusBarStyle resolveStatusBar(const Theme& t) {
     s.gap = 10;
     s.fontPt = std::max(8, t.fontNormal - 1);
     s.borderWidth = t.borderWidth;
+    return s;
+}
+
+// 侧栏：窄条比工作区低一档、标题带比内容区高一档，分隔线掺 12% 主色 —— 这三个层次
+// 是原来 paint 里的口径，换成字段之后仍然逐像素等价。
+SidebarStyle resolveSidebar(const Theme& t) {
+    SidebarStyle s;
+    s.frameBg = t.surface;
+    s.stripBg = t.windowBackground;
+    s.divider = mixColor(t.border, t.accent, 0.12f);
+    s.headerBg = t.surfaceAlt;
+    s.titleText = t.textPrimary;
+    s.titleTextDisabled = t.textDisabled;
+    s.closeHoverBg = t.controlHover;
+    s.closeGlyph = t.textSecondary;
+    s.closeGlyphHover = t.textPrimary;
+    s.gripDot = t.textDisabled;
+    s.frameBorder = t.border;
+    s.dividerWidth = 1;
+    s.closeRadius = 4;
+    s.headerPadX = 10;
+    s.closeGap = 6;
+    s.gripDotSize = 2;
+    s.gripDotGap = 6;
+    s.collapse = Motion{t.motionSlowMs, t.motionStandard};
+    return s;
+}
+
+FilterPanelStyle resolveFilterPanel(const Theme& t) {
+    FilterPanelStyle s;
+    s.bg = t.surface;
+    s.border = t.borderStrong;
+    s.borderWidth = 1;
+    s.radius = -1;  // 跟 theme.radius
+    s.text = t.textPrimary;
+    s.textMuted = t.textSecondary;
+    s.rowHover = t.controlHover;
+    s.rowHoverRadius = 3;
+    s.accent = t.accent;
+    s.accentText = t.textOnAccent;
+    s.barTrack = t.border.withAlpha(70);
+    s.barThumb = t.textSecondary.withAlpha(150);
+    s.barThumbActive = t.textSecondary;
+    s.barWidth = 4;
+    return s;
+}
+
+ScrollBarStyle resolveScrollBar(const Theme& t) {
+    ScrollBarStyle s;
+    s.track = t.track;
+    s.thumb = t.textSecondary;
+    s.thumbHover = t.accent;
+    // 显形时长跟主题的"快速"档走：滚动条显形属于"跟随光标"的即时反馈
+    s.reveal = Motion{t.motionFastMs + t.motionFastMs / 3, t.motionStandard};
+    return s;
+}
+
+SpinBoxStyle resolveSpinBox(const Theme& t) {
+    SpinBoxStyle s;
+    s.bg = t.controlBg;
+    s.bgDisabled = t.surface;
+    s.border = t.border;
+    s.borderFocus = t.focusRing;
+    s.separator = t.border;
+    s.arrow = t.textSecondary;
+    s.arrowHover = t.textPrimary;
+    s.arrowDisabled = t.textDisabled;
+    s.buttonHover = t.controlHover;
+    s.buttonPressed = t.controlPressed;
+    return s;
+}
+
+ScrollViewStyle resolveScrollView(const Theme& t) {
+    ScrollViewStyle s;
+    s.background = t.surface;
+    return s;
+}
+
+SplitterStyle resolveSplitter(const Theme& t) {
+    SplitterStyle s;
+    s.handleIdle = t.surfaceAlt;
+    s.handleHover = t.controlHover;
+    s.gripIdle = t.textDisabled;
+    s.gripHover = t.textSecondary;
+    return s;
+}
+
+TreeViewStyle resolveTreeView(const Theme& t) {
+    TreeViewStyle s;
+    s.headerBg = t.controlBg;
+    s.headerPressedBg = t.controlPressed;
+    s.headerText = t.textPrimary;
+    s.headerBorder = t.border;
+    s.headerBorderStrong = t.borderStrong;
+    s.sortArrow = t.textSecondary;
+    s.rowBg = Color(0, 0, 0, 0);   // 透明 = 露出滚动视图底板，与以前一致
+    // 斑马行与当前行原来是绘制期 lerp：这里落成字段，主题想换直接改两色
+    s.rowAltBg = Color::lerp(t.surface, t.controlHover, 0.35f);
+    s.rowHover = t.controlHover;
+    s.rowSelected = t.selection;
+    s.rowCurrent = Color::lerp(t.controlHover, t.accent, 0.18f);
+    s.gridLine = t.border;
+    s.text = t.textPrimary;
+    s.textDisabled = t.textDisabled;
+    s.chevron = t.textSecondary;
+    s.chevronSelected = t.textPrimary;
+    s.treeLine = t.borderStrong;
+    s.dropBg = withAlpha(t.accent, 44);
+    s.dropBorder = t.accent;
+    s.dropLine = t.accent;
+    s.rubberBg = withAlpha(t.accent, 36);
+    s.rubberBorder = t.accent;
+    return s;
+}
+
+ItemViewStyle resolveItemView(const Theme& t) {
+    ItemViewStyle s;
+    // 中性基线：表头比面板稍亮一档、行底透明（露出滚动视图底板），两控件都适用
+    s.headerBg = t.surfaceAlt;
+    s.headerBottomLine = t.borderStrong;
+    s.headerDivider = t.border;
+    s.headerText = t.textSecondary;
+    s.sortArrow = t.textSecondary;
+    s.rowBg = Color(0, 0, 0, 0);
+    s.rowAlt = Color::lerp(t.surface, t.controlHover, 0.35f);
+    s.rowHover = t.controlHover;
+    s.rowSelected = t.selection;
+    s.rowCurrent = Color::lerp(t.controlHover, t.accent, 0.18f);
+    s.gridLine = t.border;
+    s.text = t.textPrimary;
+    s.textDisabled = t.textDisabled;
+    return s;
+}
+
+void applyItemView(TreeViewStyle& s, const ItemViewStyle& iv) {
+    s.headerBg = iv.headerBg;
+    s.headerBorderStrong = iv.headerBottomLine;
+    s.headerBorder = iv.headerDivider;
+    s.headerText = iv.headerText;
+    s.sortArrow = iv.sortArrow;
+    s.rowBg = iv.rowBg;
+    s.rowAltBg = iv.rowAlt;
+    s.rowHover = iv.rowHover;
+    s.rowSelected = iv.rowSelected;
+    s.rowCurrent = iv.rowCurrent;
+    s.gridLine = iv.gridLine;
+    s.text = iv.text;
+    s.textDisabled = iv.textDisabled;
+    if (iv.headerShape) s.headerShape = iv.headerShape;
+    if (iv.rowShape) s.rowShape = iv.rowShape;
+    if (iv.decor) s.decor = iv.decor;
+}
+
+void applyItemView(TableViewStyle& s, const ItemViewStyle& iv) {
+    s.headerBg = iv.headerBg;
+    s.headerBottomLine = iv.headerBottomLine;
+    s.headerDivider = iv.headerDivider;
+    s.headerText = iv.headerText;
+    s.sortArrow = iv.sortArrow;
+    s.rowAlt = iv.rowAlt;
+    s.rowHover = iv.rowHover;
+    s.rowSelected = iv.rowSelected;
+    s.gridLine = iv.gridLine;
+    s.text = iv.text;
+    s.textDisabled = iv.textDisabled;
+    if (iv.headerShape) s.headerShape = iv.headerShape;
+    if (iv.rowShape) s.rowShape = iv.rowShape;
+    if (iv.decor) s.decor = iv.decor;
+}
+TableViewStyle resolveTableView(const Theme& t) {
+    TableViewStyle s;
+    s.headerBg = t.surfaceAlt;
+    s.headerText = t.textSecondary;
+    s.headerBottomLine = t.borderStrong;
+    s.headerDivider = t.border;
+    s.sortArrow = t.accent;
+    s.filterIcon = t.textSecondary;
+    s.filterIconHot = t.textPrimary;
+    s.filterIconActive = t.accent;
+    s.filterGlyph = t.textOnAccent;
+    s.filterBgHover = t.controlHover;
+    s.rowSelected = t.selection;
+    s.rowAlt = Color::lerp(t.surface, t.controlHover, 0.35f);
+    s.rowHover = t.controlHover;
+    s.cellSelected = t.selection;
+    s.gridLine = t.border;
+    s.text = t.textPrimary;
+    s.textDisabled = t.textDisabled;
+    s.dot = t.accent;
+    s.badge = t.accent;
+    s.badgeDisabled = t.border;
+    s.badgeText = t.textOnAccent;
+    return s;
+}
+
+DockStyle resolveDock(const Theme& t) {
+    DockStyle s;
+    s.frameBg = t.surface;
+    s.frameBorder = t.border;
+    s.frameRadius = 5;   // 设备像素，与 kFrameRadius 一致
+    s.frameBorderWidth = 1;
+    s.titleBg = t.surfaceAlt;
+    s.titleDivider = t.border;
+    s.titleBottomLine = t.border;
+    s.tabHover = t.controlHover;
+    s.tabText = t.textPrimary;
+    s.tabTextActive = t.accent;
+    s.tabIcon = t.textPrimary;
+    s.tabIconActive = t.accent;
+    s.buttonHover = t.controlHover;
+    s.buttonCloseHover = t.danger;
+    s.buttonGlyph = t.textSecondary;
+    s.buttonGlyphOnClose = Color(255, 255, 255, 255);
+    s.scrollArrow = t.textSecondary;
+    s.scrollArrowDisabled = t.textDisabled;
+    s.scrollArrowHover = t.controlHover;
+    s.insertLine = withAlpha(t.accent, 230);
+    s.dropSlotFill = withAlpha(t.accent, 26);
+    s.dropSlotEdge = withAlpha(t.accent, 140);
+    // 落点预览：命中格 24% 底 / 95% 边，未命中 12% 底 / 50% 边（与 PipeUI 三档浓度一致）
+    s.previewLitBg = withAlpha(t.accent, static_cast<int>(255 * 0.24f + 0.5f));
+    s.previewIdleBg = withAlpha(t.textSecondary, static_cast<int>(255 * 0.12f + 0.5f));
+    s.previewLitEdge = withAlpha(t.accent, static_cast<int>(255 * 0.95f + 0.5f));
+    s.previewIdleEdge = withAlpha(t.textSecondary, static_cast<int>(255 * 0.50f + 0.5f));
+    s.previewLitGlyph = withAlpha(t.accent, static_cast<int>(255 * 0.90f + 0.5f));
+    s.previewIdleGlyph = withAlpha(t.textSecondary, static_cast<int>(255 * 0.52f + 0.5f));
+    s.snapFill = withAlpha(t.accent, 36);
+    s.snapEdge = withAlpha(t.accent, 179);
+    s.railBg = t.surfaceAlt;
+    s.railEdge = t.border;
+    s.railCellHover = t.controlHover;
+    s.railIcon = t.textSecondary;
+    s.railText = t.textPrimary;
+    s.railActiveBar = t.accent;
+    s.flyoutBg = t.surface;
+    s.flyoutBorder = t.border;
+    s.flyoutHeaderBg = t.surfaceAlt;
+    s.flyoutHeaderText = t.textPrimary;
+    s.emptyBg = t.surface;
+    s.emptyText = t.textDisabled;
+    s.floatTitleBg = t.surfaceAlt;
+    s.floatTitleText = t.textPrimary;
+    s.floatBorder = t.border;
+    s.floatButtonHover = t.controlHover;
+    s.windowBg = t.windowBackground;
+    return s;
+}
+
+// 浮层卡片默认值 = 三个控件此前的字面量，逐像素等价：
+//   对话框：卡片 = surfaceAlt / border / borderWidth / radius，阴影 0,0,0,90 外扩 2 右移 0 下移 4
+//   提示气泡：卡片 = surfaceAlt / border / 1px，半径 6，阴影同色但只有 1px 偏移
+//   toast：卡片 = surfaceAlt / borderStrong，半径 radiusSmall + 2
+OverlayStyle resolveOverlay(const Theme& t) {
+    OverlayStyle s;
+    s.cardBg = t.surfaceAlt;
+    s.cardBorder = t.border;
+    s.text = t.textPrimary;
+    s.textMuted = t.textSecondary;
+    s.borderWidth = t.borderWidth;
+
+    s.dialogRadius = t.radius;
+    s.tooltipRadius = 6;
+    s.toastRadius = t.radiusSmall + 2;
+
+    // 对话框的阴影原本是"左 -2、下 +4、宽高 +4"，也就是 pad=2、dy=2；
+    // 提示气泡是 pad=0、dy=1。这里取对话框口径，气泡自己用 shadowPad=0 覆盖。
+    s.shadow = Color(0, 0, 0, 90);
+    s.shadowPad = 2;
+    s.shadowDx = 0;
+    s.shadowDy = 2;
+
+    s.scrim = t.overlay;
+    s.titleText = t.textPrimary;
+    s.closeHoverBg = t.controlHover;
+    s.closeGlyph = t.textSecondary;
+    s.closeGlyphHover = t.danger;
+    s.headerLine = t.border;
+    s.footerLine = t.border;
+    s.footerSeparator = false;
+
+    s.toastBorder = t.borderStrong;
+    s.toastInfo = t.accent;
+    s.toastSuccess = t.success;
+    s.toastWarning = t.warning;
+    s.toastError = t.danger;
+    s.toastStripe = 3;
+    s.toastStripeInset = 8;
+    s.toastGap = 8;
+
     return s;
 }
 

@@ -124,6 +124,19 @@ public:
     void setRootDecorationLines(bool on);
     void setGridLines(bool horizontal, bool vertical);
 
+    // ---- 外观（L5）----
+    void setStyle(const TreeViewStyle& s);
+    void clearStyle();
+    bool hasStyle() const { return hasStyle_; }
+
+    // 族级公共段（ItemViewStyle）：本控件设的优先，否则用窗口级（Window::itemViewStyle）作备用；
+    // 两者都没设时完全不叠加，使用上面的 resolve 默认值。
+    void setItemViewStyle(const ItemViewStyle& s) { itemView_ = s; hasItemView_ = true; update(); }
+    void clearItemViewStyle() { hasItemView_ = false; update(); }
+    bool hasItemViewStyle() const { return hasItemView_; }
+    const ItemViewStyle& itemViewStyle() const;
+    const TreeViewStyle& style() const;
+
     int visibleRowCount() const { return static_cast<int>(rows_.size()); }
     int rowOfId(int id) const;
     int idAtRow(int row) const;
@@ -319,6 +332,11 @@ private:
     int resizeStartX_ = 0;
     int resizeStartWidth_ = 0;
     int headerPressColumn_ = -1;
+    TreeViewStyle style_;
+    mutable TreeViewStyle cached_;
+    bool hasStyle_ = false;
+    ItemViewStyle itemView_;
+    bool hasItemView_ = false;
 
     bool editable_ = false;
     CellKey editing_{};

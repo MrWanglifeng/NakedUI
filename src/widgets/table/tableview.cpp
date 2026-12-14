@@ -1009,8 +1009,36 @@ void TableView::paintContent(Canvas& c, const Rect& view) {
     if (editor_) paintChildrenInView(c, view, nullptr);
 }
 
+void TableView::setStyle(const TableViewStyle& s) {
+    style_ = s;
+    hasStyle_ = true;
+    update();
+}
+
+void TableView::clearStyle() {
+    hasStyle_ = false;
+    update();
+}
+
+const ItemViewStyle& TableView::itemViewStyle() const {
+    if (hasItemView_) return itemView_;
+    return window()->itemViewStyle();
+}
+
+const TableViewStyle& TableView::style() const {
+    if (hasStyle_) return style_;   // 控件自己的样式最优先，整份接管
+    cached_ = resolveTableView(theme());
+    // 合并样式作备用：先看本实例，再看窗口级；都没设就完全不叠加
+    if (hasItemView_) {
+        applyItemView(cached_, itemView_);
+    } else if (Window* w = window(); w && w->hasItemViewStyle()) {
+        applyItemView(cached_, w->itemViewStyle());
+    }
+    return cached_;
+}
+
 void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int lastCol) {
-    const Theme& t = theme();
+    const TableViewStyle& s = style();
     const bool rangeMode = (selectionMode_ == SelectionMode::Range);
     const bool rowSel = !rangeMode && (row == selected_);
     const bool hov = !rowSel && (row == hover_);
@@ -1020,16 +1048,25 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
     const int tableW = totalColumnWidth();
     const Rect band(rr.x, rr.y, std::min(rr.w, tableW), rr.h);
 
-    if (rowSel) c.fillRect(band, t.selection);
-    else if (alternatingRows_ && (row % 2 != 0)) {
+    if (s.rowShape) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        vs.hovered = hov;
+        vs.focused = rowSel && hasFocus();
+        vs.hover01 = hov ? 1.f : 0.f;
+        vs.checkT = rowSel ? 1.f : 0.f;
+        s.rowShape.call(c, band, vs);
+    } else if (rowSel) {
+        c.fillRect(band, s.rowSelected);
+    } else if (alternatingRows_ && (row % 2 != 0)) {
         // 与 TreeView::paint 同一算式：斑马行不能比 surface 亮太多，
         // 否则和 hover 抢眼（hover 是 controlHover，斑马是它的 35% 混合）
-        c.fillRect(band, Color::lerp(t.surface, t.controlHover, 0.35f));
+        c.fillRect(band, s.rowAlt);
     }
     // hover 只染当前这一格：整行铺色会让人以为选中了整行
     if (hov && hoverCol_ >= firstCol && hoverCol_ <= lastCol) {
         const Rect hc(columnXOf(widths_, hoverCol_), rr.y, columnWidth(hoverCol_), rr.h);
-        c.fillRect(hc, t.controlHover);
+        c.fillRect(hc, s.rowHover);
     }
 
     CellState st;
@@ -1039,7 +1076,7 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
     st.enabled = isEnabled();
     st.hover01 = 0.f;
 
-    const Color textColor = st.enabled ? t.textPrimary : t.textDisabled;
+    const Color textColor = st.enabled ? s.text : s.textDisabled;
     const int padX = dp(kCellPadX);
     const int stroke = visualStroke(c, 1);
     const int gap = dp(6);
@@ -1049,7 +1086,7 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
         const Rect cell(x, rr.y, columnWidth(col), rr.h);
         ++paintedCells_;
         const bool cellSel = rangeMode && isCellSelected(row, col);
-        if (cellSel) c.fillRect(cell, t.selection);
+        if (cellSel) c.fillRect(cell, s.cellSelected);
 
         // 只有一半落在视口里的格子才需要额外裁剪；整格可见时省掉 save/clip/restore
         const bool needsClip = cell.x < scrollX() || cell.right() > scrollX() + viewport().w;
@@ -1096,13 +1133,13 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
 
     // 网格线最后画：半透明选中底色不会把线吃掉
     if (horizontalGrid_) {
-        c.drawLine(Point(band.x, rr.bottom()), Point(band.right(), rr.bottom()), t.border, stroke);
+        c.drawLine(Point(band.x, rr.bottom()), Point(band.right(), rr.bottom()), s.gridLine, stroke);
     }
     if (verticalGrid_) {
         int gx = columnXOf(widths_, firstCol);
         for (int col = firstCol; col < lastCol; ++col) {
             gx += columnWidth(col);
-            c.drawLine(Point(gx, rr.y), Point(gx, rr.bottom()), t.border, stroke);
+            c.drawLine(Point(gx, rr.y), Point(gx, rr.bottom()), s.gridLine, stroke);
         }
     }
 }
@@ -1150,6 +1187,7 @@ void TableView::paintCellNode(Canvas& c, const CellLayout& lay, int index, const
     }
 
     const Theme& t = theme();
+    const TableViewStyle& ts = style();
     VisualState st;
     st.enabled = isEnabled() && (n.flags & CellEnabled) != 0;
     const bool hov = n.id != 0 && row == hoverPartRow_ && col == hoverPartCol_ && n.id == hoverPartId_;
@@ -1162,7 +1200,7 @@ void TableView::paintCellNode(Canvas& c, const CellLayout& lay, int index, const
     case CellKind::Label:
         if (!n.text.empty()) {
             c.setFont(FontSpec{t.fontFamily, t.fontNormal, false, false});
-            c.drawText(abs, std::string(n.text), st.enabled ? t.textPrimary : t.textDisabled,
+            c.drawText(abs, std::string(n.text), st.enabled ? ts.text : ts.textDisabled,
                        AlignLeft | AlignVCenter | TextEllipsis);
         }
         break;
@@ -1181,7 +1219,7 @@ void TableView::paintCellNode(Canvas& c, const CellLayout& lay, int index, const
     }
     case CellKind::Dot: {
         const int d = std::min(abs.w, abs.h);
-        c.fillEllipse(Rect(abs.x, abs.y + (abs.h - d) / 2, d, d), st.enabled ? t.accent : t.textDisabled);
+        c.fillEllipse(Rect(abs.x, abs.y + (abs.h - d) / 2, d, d), st.enabled ? ts.dot : ts.textDisabled);
         break;
     }
     case CellKind::Badge: {
@@ -1196,9 +1234,9 @@ void TableView::paintCellNode(Canvas& c, const CellLayout& lay, int index, const
             const int flat = (abs.w - textW) / 2;   // 文字与徽标边缘之间的留白
             if (flat < radius) radius = std::max(3, std::min(radius, flat + 2));
         }
-        c.fillRoundRect(abs, radius, st.enabled ? t.accent : t.border);
+        c.fillRoundRect(abs, radius, st.enabled ? ts.badge : ts.badgeDisabled);
         if (!n.text.empty()) {
-            c.drawText(abs, std::string(n.text), t.textOnAccent, AlignHCenter | AlignVCenter);
+            c.drawText(abs, std::string(n.text), ts.badgeText, AlignHCenter | AlignVCenter);
         }
         break;
     }
@@ -1217,11 +1255,18 @@ void TableView::paintCellNode(Canvas& c, const CellLayout& lay, int index, const
 
 void TableView::paintHeader(Canvas& c, const Rect& hr, int firstCol, int lastCol) {
     const Theme& t = theme();
+    const TableViewStyle& s = style();
     const int stroke = visualStroke(c, 1);
     // 表头底色也只铺到表格宽度：右边空白不画线、也不铺表头色（否则像多出一个空格子）
     const Rect band(hr.x, hr.y, std::min(hr.w, totalColumnWidth()), hr.h);
-    c.fillRect(band, t.surfaceAlt);
-    c.drawLine(Point(band.x, band.bottom()), Point(band.right(), band.bottom()), t.borderStrong, stroke);
+    if (s.headerShape) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        s.headerShape.call(c, band, vs);
+    } else {
+        c.fillRect(band, s.headerBg);
+    }
+    c.drawLine(Point(band.x, band.bottom()), Point(band.right(), band.bottom()), s.headerBottomLine, stroke);
 
     c.setFont(FontSpec{t.fontFamily, t.fontNormal, true, false});
     const int padX = dp(kCellPadX);
@@ -1257,15 +1302,15 @@ void TableView::paintHeader(Canvas& c, const Rect& hr, int firstCol, int lastCol
                 const int need = c.measureText(std::string(sv), -1, AlignLeft).w;
                 const int flags = AlignLeft | AlignVCenter |
                                   (need > tr.w ? TextFlag::TextEllipsis : TextFlag(0)) | TextFlag::TextClip;
-                c.drawText(tr, std::string(sv), t.textSecondary, flags);
+                c.drawText(tr, std::string(sv), s.headerText, flags);
             }
         }
         // 图标条铺一层表头底色再画图标：文字绝不会从图标缝里透出来
         if (hasIcon) {
             const Rect iconBg(iconLeft - dp(2), cell.y, cell.right() - iconLeft + dp(2), cell.h);
-            c.fillRect(iconBg, t.surfaceAlt);
+            c.fillRect(iconBg, s.headerBg);
         }
-        if (sorted) paintSortArrow(c, ar, sortAsc_, t.accent);
+        if (sorted) paintSortArrow(c, ar, sortAsc_, s.sortArrow);
         if (wantsFunnel) {
             const bool active = funnelActive(col);
             const bool hot = (col == headerHoverCol_);
@@ -1274,10 +1319,10 @@ void TableView::paintHeader(Canvas& c, const Rect& hr, int firstCol, int lastCol
                 const int pad = dp(4);
                 const Rect bg = Rect::fromLTRB(fr.left() - pad, fr.top() - pad, fr.right() + pad,
                                                fr.bottom() + pad);
-                c.fillRoundRect(bg, dp(4), t.controlHover);
+                c.fillRoundRect(bg, dp(4), s.filterBgHover);
             }
-            paintFunnel(c, fr, active ? t.accent : (hot ? t.textPrimary : t.textSecondary), active,
-                        t.textOnAccent);
+            paintFunnel(c, fr, active ? s.filterIconActive : (hot ? s.filterIconHot : s.filterIcon), active,
+                        s.filterGlyph);
         }
         if (needsClip) c.restore();
         x += w;
@@ -1287,7 +1332,12 @@ void TableView::paintHeader(Canvas& c, const Rect& hr, int firstCol, int lastCol
     int gx = columnXOf(widths_, firstCol);
     for (int col = firstCol; col < lastCol; ++col) {
         gx += columnWidth(col);
-        c.drawLine(Point(gx, hr.y + dp(6)), Point(gx, hr.bottom() - dp(6)), t.border, stroke);
+        c.drawLine(Point(gx, hr.y + dp(6)), Point(gx, hr.bottom() - dp(6)), s.headerDivider, stroke);
+    }
+    if (s.decor) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        s.decor.call(c, hr, vs);
     }
 }
 

@@ -295,14 +295,39 @@ void Dialog::resizeEvent(const Size& oldSize) {
 
 // ---------------------------------------------------------------- 绘制
 
+void Dialog::setStyle(const OverlayStyle& s) {
+    style_ = s;
+    hasStyle_ = true;
+    resolvedDirty_ = true;
+    update();
+}
+
+void Dialog::clearStyle() {
+    hasStyle_ = false;
+    resolvedDirty_ = true;
+    update();
+}
+
+const OverlayStyle& Dialog::style() const {
+    if (hasStyle_) return style_;
+    if (resolvedDirty_) {
+        // 优先跟窗口走：对话框关了之后窗口上的其它浮层还要用同一份皮
+        const Window* w = const_cast<Dialog*>(this)->window();
+        resolved_ = w ? w->overlayStyle() : resolveOverlay(theme());
+        resolvedDirty_ = false;
+    }
+    return resolved_;
+}
+
 void Dialog::paint(Canvas& c) {
     const Theme& t = theme();
+    const OverlayStyle& st = style();
     const Rect r = rect();
     if (r.isEmpty()) return;
-    const float k = std::clamp(enter01_, 0.f, 1.f);
+    const float k = std::clamp(st.enter.ease(enter01_), 0.f, 1.f);
 
     // scrim：整窗压暗（主题的 overlay 已经带 alpha）
-    Color scrim = t.overlay;
+    Color scrim = st.scrim;
     scrim.a = static_cast<uint8_t>(static_cast<float>(scrim.a) * k);
     c.fillRect(r, scrim);
 
@@ -317,25 +342,32 @@ void Dialog::paint(Canvas& c) {
         card = Rect(card.x + (card.w - w) / 2, card.y + (card.h - h) / 2, w, h);
     }
 
-    const int radius = std::max(1, dp(t.radius));
-    // 阴影：只靠卡片外围一圈半透明叠色近似（本库脏区模型不支持窗内投影外溢）
-    Color shadow = Color(0, 0, 0, 90);
-    c.fillRoundRect(Rect(card.x - dp(2), card.y + dp(4), card.w + dp(4), card.h + dp(4)), radius + dp(2), shadow);
-    c.fillRoundRect(card, radius, t.surfaceAlt);
-    c.strokeRoundRect(card, radius, t.border, visualStroke(c, t.borderWidth));
+    const int radius = std::max(1, dp(st.dialogRadius));
+    VisualState vs;
+    if (st.shape) {
+        st.shape.call(c, card, vs);
+    } else {
+        // 阴影：只靠卡片外围一圈半透明叠色近似（本库脏区模型不支持窗内投影外溢）
+        const Rect sh(card.x - dp(st.shadowPad) + dp(st.shadowDx),
+                      card.y + dp(st.shadowPad) + dp(st.shadowDy),
+                      card.w + dp(st.shadowPad) * 2, card.h + dp(st.shadowPad) * 2);
+        c.fillRoundRect(sh, radius + dp(st.shadowPad), st.shadow);
+        c.fillRoundRect(card, radius, st.cardBg);
+        c.strokeRoundRect(card, radius, st.cardBorder, visualStroke(c, st.borderWidth));
+    }
 
     // 标题
     const Rect head = headerRect();
     c.setFont(titleFont(t));
     const int titleW = std::max(1, head.w - dp(48) - dp(16));
-    c.drawText(Rect(head.x + dp(16), head.y, titleW, head.h), title_, t.textPrimary,
+    c.drawText(Rect(head.x + dp(16), head.y, titleW, head.h), title_, st.titleText,
                AlignLeft | AlignVCenter | TextEllipsis | TextClip);
 
     // 右上角关闭键：两条斜线，悬停时垫一层底色
     const Rect cb = closeButtonRect();
-    if (hoverClose_) c.fillRoundRect(Rect(cb.x, cb.y, cb.w, cb.h), dp(t.radiusSmall), t.controlHover);
+    if (hoverClose_) c.fillRoundRect(Rect(cb.x, cb.y, cb.w, cb.h), dp(t.radiusSmall), st.closeHoverBg);
     const int inset = dp(10);
-    Color glyph = hoverClose_ ? t.danger : t.textSecondary;
+    Color glyph = hoverClose_ ? st.closeGlyphHover : st.closeGlyph;
     const int lw = std::max(1, dp(1));
     c.drawLine(Point(cb.x + inset, cb.y + inset), Point(cb.x + cb.w - inset, cb.y + cb.h - inset), glyph, lw);
     c.drawLine(Point(cb.x + cb.w - inset, cb.y + inset), Point(cb.x + inset, cb.y + cb.h - inset), glyph, lw);
@@ -344,12 +376,21 @@ void Dialog::paint(Canvas& c) {
     if (!content_ && !message_.empty()) {
         const Rect body = bodyRect();
         c.setFont(bodyFont(t));
-        c.drawText(body, message_, t.textSecondary, AlignLeft | AlignTop | TextWordWrap | TextClip);
+        c.drawText(body, message_, st.textMuted, AlignLeft | AlignTop | TextWordWrap | TextClip);
     }
 
     // 卡片与标题带之间的分隔线
     const Rect sep(head.x, head.y + head.h, head.w, 1);
-    c.fillRect(sep, t.border);
+    c.fillRect(sep, st.headerLine);
+
+    // 按钮区上沿（可选）：默认不开，保持既有观感
+    if (st.footerSeparator) {
+        const Rect foot = footerRect();
+        c.fillRect(Rect(foot.x + dp(st.footerSepPad), foot.y, std::max(1, foot.w - dp(st.footerSepPad) * 2), 1),
+                   st.footerLine);
+    }
+
+    if (st.decor) st.decor.call(c, card, vs);
 }
 
 // ---------------------------------------------------------------- 事件
@@ -395,7 +436,9 @@ bool Dialog::animate(double dtMs) {
         setAnimated(false);
         return false;
     }
-    enter01_ = std::min(1.f, enter01_ + static_cast<float>(dtMs) / 140.f);
+    // 入场时长走 OverlayStyle.enter（默认 140ms、线性，与改前逐帧一致）
+    const int ms = std::max(1, style().enter.ms);
+    enter01_ = std::min(1.f, enter01_ + static_cast<float>(dtMs) / static_cast<float>(ms));
     update();
     return enter01_ < 1.f;
 }

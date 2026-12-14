@@ -1,5 +1,6 @@
 #include "nakedui/widgets/dockwidget.h"
 
+#include "dockpaint.h"
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/core/visual.h"
 #include "nakedui/widgets/dockarea.h"
@@ -123,11 +124,12 @@ Size DockWidget::minimumSizeHint() const {
 
 void DockWidget::paint(Canvas& c) {
     const Theme& t = theme();
-    c.fillRect(rect(), t.surface);
+    const DockStyle& ds = detail::dockStyleOf(*this);
+    c.fillRect(rect(), ds.frameBg);
     if (!content_) {
         // 占位：标题 + 一行说明，方便先搭布局
         c.setFont(FontSpec{t.fontFamily, t.fontNormal, false});
-        c.drawText(rect(), title_ + "（未设置内容）", t.textDisabled,
+        c.drawText(rect(), title_ + "（未设置内容）", ds.emptyText,
                    AlignHCenter | AlignVCenter | TextEllipsis);
     }
 }

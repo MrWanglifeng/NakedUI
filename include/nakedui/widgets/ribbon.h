@@ -191,12 +191,15 @@ public:
     int addSmallToggle(int group, int id, const std::string& text, IconId icon,
                        const std::string& tooltip = std::string());
     int addSeparator(int group);
-    int addWidget(int group, Widget* w);   // 真控件：接管所有权，页面只摆几何
+    int addWidget(int group, Widget* w, ItemSize size = ItemSize::Large);   // 真控件：接管所有权，页面只摆几何
+    // 真控件的档位照 PipeUI 的 WidgetSlot：Large 独占一列（按自身 sizeHint 垂直居中，
+    // 列宽不窄于 largeButtonWidth）；Medium / Small 落进中项 / 小项列里上下堆叠，
+    // 行高由内容区均分 —— 「全局编号 / 当前编号」就是两个 Small 槽位同列两行。
 
     // ---- C4：轻量项 ----
     // Label：一行说明文字，跟着小按钮列的行高走，不吃点击；
     // Spacer：定宽占位（像素），用来把后面的项推到右边。
-    int addLabel(int group, const std::string& text);
+    int addLabel(int group, const std::string& text, ItemSize size = ItemSize::Large);
     int addSpacer(int group, int widthPx);
 
     // ---- C1：组图标 ----
@@ -423,6 +426,7 @@ private:
         std::vector<MenuItem> menu;                // 非空 = 下拉按钮
         bool split = false;                        // true = 只有箭头区弹菜单
         bool autoSize = false;                     // C5：页面可把 Large 降到 Small
+        ItemSize widgetSize = ItemSize::Large;      // Widget / Label 的槽位档位（PipeUI WidgetSlot 口径）
         int spacerW = 0;                           // Spacer 的固定宽度
         // C7：项外框四件
         bool borderOn = false;
@@ -431,6 +435,12 @@ private:
         int borderRadius = -1;                     // -1 = 跟随档位圆角
         // C9：弹前回调
         std::function<void(std::vector<MenuItem>&)> menuHook;
+        // 大按钮标签的两行断行缓存（绘制期懒算；标签 / 可用宽 / 行高任一变化即失效）
+        mutable std::string wrapText;
+        mutable std::string wrapL1;
+        mutable std::string wrapL2;
+        mutable int wrapW = -1;
+        mutable int wrapLineH = -1;
     };
     struct Group {
         std::string title;

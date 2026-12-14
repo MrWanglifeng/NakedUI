@@ -1,6 +1,7 @@
 // NakedUI - 提示气泡
 #include "nakedui/core/tooltip.h"
 #include "nakedui/core/visual.h"
+#include "nakedui/core/window.h"
 
 #include "nakedui/core/application.h"
 
@@ -42,22 +43,50 @@ Size Tooltip::measure(const std::string& text, float scale) {
 
 Size Tooltip::sizeHint() const { return measure(text_, scaleFactor()); }
 
+void Tooltip::setStyle(const OverlayStyle& s) {
+    style_ = s;
+    hasStyle_ = true;
+    update();
+}
+
+void Tooltip::clearStyle() {
+    hasStyle_ = false;
+    update();
+}
+
+const OverlayStyle& Tooltip::style() const {
+    if (hasStyle_) return style_;
+    // 气泡挂在窗口的浮层链上，window() 一定拿得到；真拿不到（无宿主手工 new）才现算
+    if (const Window* w = const_cast<Tooltip*>(this)->window()) return w->overlayStyle();
+    static thread_local OverlayStyle fallback;
+    fallback = resolveOverlay(theme());
+    return fallback;
+}
+
 void Tooltip::paint(Canvas& c) {
     const float s = scaleFactor();
-    const int radius = std::max(2, static_cast<int>(6.0f * s + 0.5f));
+    const OverlayStyle& st = style();
+    const int radius = std::max(2, static_cast<int>(static_cast<float>(st.tooltipRadius) * s + 0.5f));
+    // 气泡原来的阴影只占 1px：pad=0，往下错 1
     const int shadow = std::max(1, static_cast<int>(s + 0.5f));
     // adjusted() 的右下是“往里收”的正数：气泡本体要比控件矮 shadow，给底部阴影让位
     const Rect body = rect().adjusted(0, 0, 0, shadow);
     const int padX = kPadX * static_cast<int>(s + 0.5f);
 
-    // 硬阴影：软件光栅没有模糊，用错位半透明圆角块近似
-    c.fillRoundRect(body.translated(shadow, shadow), radius, Color(0, 0, 0, 90));
-    c.fillRoundRect(body, radius, theme().surfaceAlt);
-    c.strokeRoundRect(body, radius, theme().border, visualStroke(c, 1));
+    VisualState vs;
+    if (st.shape) {
+        st.shape.call(c, body, vs);
+    } else {
+        // 硬阴影：软件光栅没有模糊，用错位半透明圆角块近似
+        c.fillRoundRect(body.translated(shadow, shadow), radius, st.shadow);
+        c.fillRoundRect(body, radius, st.cardBg);
+        c.strokeRoundRect(body, radius, st.cardBorder, visualStroke(c, st.borderWidth));
+    }
 
     c.setFont(font_);
-    c.drawText(body.adjusted(padX, 0, padX, 0), text_, theme().textPrimary,
-               AlignLeft | AlignVCenter);
+    c.drawText(body.adjusted(padX, 0, padX, 0), text_, st.text, AlignLeft | AlignVCenter);
+
+    if (st.decor) st.decor.call(c, body, vs);
 }
 
 } // namespace nui

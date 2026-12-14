@@ -215,16 +215,23 @@ Size DockAutoHideBar::minimumSizeHint() const {
 
 void DockAutoHideBar::paint(Canvas& c) {
     const auto& t = theme();
+    const DockStyle& ds = detail::dockStyleOf(*this);
     const bool vertical = sideIsVertical(side_);
-    c.fillRect(rect(), t.surfaceAlt);
-    if (vertical) c.fillRect(Rect(side_ == DockSide::Left ? width() - 1 : 0, 0, 1, height()), t.border);
-    else c.fillRect(Rect(0, side_ == DockSide::Top ? height() - 1 : 0, width(), 1), t.border);
+    if (ds.railShape) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        ds.railShape.call(c, rect(), vs);
+    } else {
+        c.fillRect(rect(), ds.railBg);
+    }
+    if (vertical) c.fillRect(Rect(side_ == DockSide::Left ? width() - 1 : 0, 0, 1, height()), ds.railEdge);
+    else c.fillRect(Rect(0, side_ == DockSide::Top ? height() - 1 : 0, width(), 1), ds.railEdge);
 
     c.setFont(labelFont(t));
     for (int i = 0; i < cellCount(); ++i) {
         const Rect cell = tabRect(i);
         if (i == hover_ || cells_[i] == active_ || (i == dropCell_ && !insertMarker_))
-            c.fillRect(cell, t.controlHover);
+            c.fillRect(cell, ds.railCellHover);
         const auto* page = cells_[i];
         const bool showIcon = labelMode_ != DockAutoHideLabelMode::TextOnly && page->icon() != 0;
         const bool showText = labelMode_ != DockAutoHideLabelMode::IconOnly;
@@ -237,7 +244,7 @@ void DockAutoHideBar::paint(Canvas& c) {
             // 居中去凑，图标和文字之间的间距就是 iconGap()。
             if (showIcon) {
                 paintIcon(c, static_cast<IconId>(page->icon()),
-                          Rect(content.x, content.y, content.w, dp(kIconBox)), dp(kIconInk), t.textSecondary);
+                          Rect(content.x, content.y, content.w, dp(kIconBox)), dp(kIconInk), ds.railIcon);
                 content.y += dp(kIconBox) + dp(kIconGapV);
                 content.h -= dp(kIconBox) + dp(kIconGapV);
             }
@@ -246,7 +253,7 @@ void DockAutoHideBar::paint(Canvas& c) {
                 c.clipRect(content);
                 Rect text = content;
                 text.x += rotateCenterShift(Font(labelFont(t), scaleFactor()));
-                c.drawText(text, page->title(), t.textPrimary,
+                c.drawText(text, page->title(), ds.railText,
                            AlignHCenter | AlignVCenter | TextEllipsis | TextRotate90);
                 c.restore();
             }
@@ -254,12 +261,12 @@ void DockAutoHideBar::paint(Canvas& c) {
             // 横排（上/下边条）：图标贴左，文字从图标右边紧接开始
             if (showIcon) {
                 paintIcon(c, static_cast<IconId>(page->icon()),
-                          Rect(content.x, content.y, dp(kIconBox), content.h), dp(kIconInk), t.textSecondary);
+                          Rect(content.x, content.y, dp(kIconBox), content.h), dp(kIconInk), ds.railIcon);
                 content.x += dp(kIconBox) + dp(kIconGapH);
                 content.w -= dp(kIconBox) + dp(kIconGapH);
             }
             if (showText && !content.isEmpty()) {
-                c.drawText(content, page->title(), t.textPrimary,
+                c.drawText(content, page->title(), ds.railText,
                            AlignLeft | AlignVCenter | TextEllipsis | TextClip);
             }
         }
@@ -268,7 +275,7 @@ void DockAutoHideBar::paint(Canvas& c) {
         const Rect reference = tabRect(std::min(dropCell_, cellCount() - 1));
         const int offset = dropCell_ < cellCount() ? (vertical ? reference.y : reference.x)
             : (vertical ? reference.y + reference.h : reference.x + reference.w);
-        c.fillRect(vertical ? Rect(0, offset, width(), dp(2)) : Rect(offset, 0, dp(2), height()), t.accent);
+        c.fillRect(vertical ? Rect(0, offset, width(), dp(2)) : Rect(offset, 0, dp(2), height()), ds.railActiveBar);
     }
 }
 
@@ -411,14 +418,15 @@ Rect DockFlyout::resizeGrip() const {
 
 void DockFlyout::paint(Canvas& c) {
     const auto& t = theme();
-    c.fillRect(rect(), t.surface);
-    c.strokeRect(rect(), t.border, 1);
-    c.fillRect(Rect(1, 1, std::max(0, width() - 2), dp(30)), t.surfaceAlt);
+    const DockStyle& ds = detail::dockStyleOf(*this);
+    c.fillRect(rect(), ds.flyoutBg);
+    c.strokeRect(rect(), ds.flyoutBorder, 1);
+    c.fillRect(Rect(1, 1, std::max(0, width() - 2), dp(30)), ds.flyoutHeaderBg);
     c.setFont(labelFont(t));
     c.drawText(Rect(dp(8), 0, std::max(0, width() - dp(60)), dp(30)), dock() ? dock()->title() : "",
-               t.textPrimary, AlignVCenter | TextEllipsis);
-    detail::paintDockButtonIcon(c, IconId::DockBack, headerButton(*this, false), t.textPrimary);
-    detail::paintDockButtonIcon(c, IconId::Close, headerButton(*this, true), t.textPrimary);
+               ds.flyoutHeaderText, AlignVCenter | TextEllipsis);
+    detail::paintDockButtonIcon(c, IconId::DockBack, headerButton(*this, false), ds.flyoutHeaderText);
+    detail::paintDockButtonIcon(c, IconId::Close, headerButton(*this, true), ds.flyoutHeaderText);
 }
 
 void DockFlyout::resizeEvent(const Size& oldSize) {
@@ -476,11 +484,15 @@ bool DockFlyout::keyPressEvent(KeyEvent& e) {
 }
 
 bool DockFlyout::animate(double dtMs) {
-    progress_ = std::min(1.f, progress_ + static_cast<float>(dtMs / 140.0));
-    setGeometry(frameFor(progress_));
+    // 滑出时长/曲线走 DockStyle.flyout（默认 140ms 线性，与写死时代一致）
+    const Motion m = detail::dockStyleOf(*this).flyout;
+    const float ms = static_cast<float>(std::max(1, m.ms));
+    progress_ = std::min(1.f, progress_ + static_cast<float>(dtMs) / ms);
+    setGeometry(frameFor(m.ease(progress_)));
     animatedIn_ = progress_ >= 1.f;
     if (animatedIn_) setAnimated(false);
     return !animatedIn_;
 }
 
 } // namespace nui
+

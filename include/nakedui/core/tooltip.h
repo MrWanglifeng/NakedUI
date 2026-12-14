@@ -2,6 +2,7 @@
 #pragma once
 
 #include "widget.h"
+#include "nakedui/theme/style.h"
 
 #include <string>
 
@@ -16,6 +17,12 @@ public:
     void setText(std::string text);
     const std::string& text() const { return text_; }
 
+    // 单实例覆盖（不设就走所在窗口的 overlayStyle()）
+    void setStyle(const OverlayStyle& s);
+    void clearStyle();
+    bool hasStyle() const { return hasStyle_; }
+    const OverlayStyle& style() const;
+
     Size sizeHint() const override;
     Size minimumSizeHint() const override { return sizeHint(); }
     void paint(Canvas& c) override;
@@ -26,6 +33,8 @@ public:
 private:
     std::string text_;
     FontSpec font_;
+    OverlayStyle style_;
+    bool hasStyle_ = false;
 };
 
 } // namespace nui

@@ -327,16 +327,55 @@ void FilterPanel::ensureVisible(int shownIndex) {
     offsetY_ = std::max(0, std::min(maxListScroll(), offsetY_));
 }
 
+// ------------------------------------------------------------------ 外观
+
+void FilterPanel::setStyle(const FilterPanelStyle& s) {
+    style_ = s;
+    hasStyle_ = true;
+    styleDirty_ = false;
+    update();
+}
+
+void FilterPanel::clearStyle() {
+    if (!hasStyle_) return;
+    hasStyle_ = false;
+    styleDirty_ = true;
+    update();
+}
+
+void FilterPanel::ensureStyle() const {
+    if (!styleDirty_) return;
+    style_ = hasStyle_ ? style_ : resolveFilterPanel(theme());
+    styleDirty_ = false;
+}
+
+const FilterPanelStyle& FilterPanel::style() const {
+    ensureStyle();
+    return style_;
+}
+
+void FilterPanel::notifyStyleChanged() {
+    styleDirty_ = true;
+    Widget::notifyStyleChanged();
+}
+
 // ------------------------------------------------------------------ 绘制
 
 void FilterPanel::paint(Canvas& c) {
     const Theme& t = theme();
+    const FilterPanelStyle& fs = style();
     const Rect r = rect();
-    const int radius = dp(t.radius);
+    const int radius = dp(fs.radius >= 0 ? fs.radius : t.radius);
     const Rect body(0, 0, r.w, r.h);
-    c.fillRoundRect(body, radius, t.surface);
-    c.strokeRoundRect(Rect::fromLTRB(body.left(), body.top(), body.right() - 1, body.bottom() - 1), radius,
-                      t.borderStrong, visualStroke(c, 1));
+    if (fs.shape) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        fs.shape.call(c, body, vs);
+    } else {
+        c.fillRoundRect(body, radius, fs.bg);
+        c.strokeRoundRect(Rect::fromLTRB(body.left(), body.top(), body.right() - 1, body.bottom() - 1), radius,
+                          fs.border, visualStroke(c, fs.borderWidth));
+    }
 
     // ---- 搜索结果为空：给一句说明，别让面板看着像坏了 ----
     const Rect lr = listRect();
@@ -344,7 +383,7 @@ void FilterPanel::paint(Canvas& c) {
         c.setFont(FontSpec{t.fontFamily, t.fontNormal, false, false});
         c.drawText(lr, values_.empty() ? std::string("这一列没有可选值")
                                        : std::string("没有匹配的值"),
-                   t.textSecondary, AlignHCenter | AlignVCenter);
+                   fs.textMuted, AlignHCenter | AlignVCenter);
     }
 
     // ---- 值列表（虚拟化：只画视口里那几行）----
@@ -363,7 +402,7 @@ void FilterPanel::paint(Canvas& c) {
             const Rect row = rowRect(i);
             if (row.bottom() < lr.y || row.y > lr.bottom()) continue;
             const bool hov = (i == hoverRow_);
-            if (hov) c.fillRoundRect(row.adjusted(dp(2), 0, dp(2), 0), dp(3), t.controlHover);
+            if (hov) c.fillRoundRect(row.adjusted(dp(2), 0, dp(2), 0), dp(fs.rowHoverRadius), fs.rowHover);
 
             // 勾选框（复用外观函数，只有盒子，文字自己画以便裁剪）
             const int box = dp(kBoxSize);
@@ -381,16 +420,16 @@ void FilterPanel::paint(Canvas& c) {
             const Rect textRect(textX, row.y, std::max(0, only.x - dp(6) - textX), row.h);
             if (textRect.w > 0) {
                 c.setFont(FontSpec{t.fontFamily, t.fontNormal, false, false});
-                c.drawText(textRect, values_[static_cast<std::size_t>(vi)], t.textPrimary,
+                c.drawText(textRect, values_[static_cast<std::size_t>(vi)], fs.text,
                            AlignLeft | AlignVCenter | TextFlag::TextEllipsis | TextFlag::TextClip);
             }
 
             // 悬停那一行浮出「仅筛选此项」
             if (hov) {
                 const bool onBtn = hoverOnly_;
-                c.fillRoundRect(only, dp(3), onBtn ? t.accent : withAlpha(t.accent, 34));
+                c.fillRoundRect(only, dp(3), onBtn ? fs.accent : withAlpha(fs.accent, 34));
                 c.setFont(FontSpec{t.fontFamily, t.fontSmall, false, false});
-                c.drawText(only, std::string(kOnlyText), onBtn ? t.textOnAccent : t.accent,
+                c.drawText(only, std::string(kOnlyText), onBtn ? fs.accentText : fs.accent,
                            AlignHCenter | AlignVCenter);
             }
         }
@@ -400,9 +439,9 @@ void FilterPanel::paint(Canvas& c) {
         const Rect bar = scrollBarRect();
         const Rect thumb = scrollBarThumbRect();
         if (!thumb.isEmpty()) {
-            c.fillRoundRect(bar, dp(kBarW) / 2, t.border.withAlpha(70));
+            c.fillRoundRect(bar, dp(kBarW) / 2, fs.barTrack);
             c.fillRoundRect(thumb, dp(kBarW) / 2,
-                            draggingBar_ ? t.textSecondary : t.textSecondary.withAlpha(150));
+                            draggingBar_ ? fs.barThumbActive : fs.barThumb);
         }
     }
 
@@ -431,7 +470,7 @@ void FilterPanel::paint(Canvas& c) {
         char buf[96];
         std::snprintf(buf, sizeof buf, "已选 %d / %d", checkedCount(), static_cast<int>(values_.size()));
         c.setFont(FontSpec{t.fontFamily, t.fontSmall, false, false});
-        c.drawText(countR, std::string(buf), t.textSecondary, AlignLeft | AlignVCenter);
+        c.drawText(countR, std::string(buf), fs.textMuted, AlignLeft | AlignVCenter);
 
         const ButtonStyle primary = resolveButton(t, ButtonVariant::Primary);
         const ButtonStyle secondary = resolveButton(t, ButtonVariant::Secondary);
@@ -447,6 +486,13 @@ void FilterPanel::paint(Canvas& c) {
         stCancel.hovered = (pressedFooter_ == 1 || hoverFooter_ == 1);
         stCancel.hover01 = stCancel.hovered ? 1.f : 0.f;
         paintButtonVisual(c, cancelR, t, secondary, stCancel, std::string(kCancelText), t.fontNormal);
+    }
+
+    // 内容画完追加一次（阴影、角标、渐变）：默认不设，等于没有
+    if (fs.decor) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        fs.decor.call(c, body, vs);
     }
 }
 

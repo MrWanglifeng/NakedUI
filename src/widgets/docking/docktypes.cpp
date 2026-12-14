@@ -1,8 +1,28 @@
 #include "nakedui/widgets/docktypes.h"
 
+#include "dockpaint.h"
+#include "nakedui/widgets/dockarea.h"
+#include "nakedui/widgets/dockmanager.h"
+
 #include <algorithm>
 
 namespace nui {
+
+const DockStyle& detail::dockStyleOf(const Widget& w) {
+    // 往上找 DockManager 或 DockArea：停靠体系里所有部件的祖先链上一定有一个。
+    // 浮窗里的面板祖先链上不会经过 DockManager（那是独立的顶层窗口），
+    // 但一定经过那块浮出的 DockArea —— 它自己记着 manager，照样取到同一份 Style。
+    for (const Widget* p = &w; p; p = p->parent()) {
+        if (const auto* m = dynamic_cast<const DockManager*>(p)) return m->dockStyle();
+        if (const auto* a = dynamic_cast<const DockArea*>(p)) {
+            if (DockManager* am = a->manager()) return am->dockStyle();
+        }
+    }
+    // 独立使用的 DockArea / 自助拼的容器：按主题现算，缓存到一个 thread_local 里保证引用有效
+    static thread_local DockStyle cached;
+    cached = resolveDock(w.theme());
+    return cached;
+}
 
 Rect DockCells::forSide(DockSide s) const {
     switch (s) {

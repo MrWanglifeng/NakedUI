@@ -76,12 +76,12 @@ void Switch::ensureStyle() const {
 
 void Switch::animateHoverTo(float target) {
     if (hover01_ == target) return;
-    anim::tween(&hover01_, hover01_, target, style().hoverMs, ease::outCubic())->attach(this)->start();
+    anim::tween(&hover01_, hover01_, target, style().hover.ms, style().hover.ease)->attach(this)->start();
 }
 
 void Switch::animateKnobTo(float target) {
     if (knob01_ == target) return;
-    anim::tween(&knob01_, knob01_, target, style().animMs, ease::outCubic())->attach(this)->start();
+    anim::tween(&knob01_, knob01_, target, style().knobMove.ms, style().knobMove.ease)->attach(this)->start();
 }
 
 // ------------------------------------------------------------------ 几何

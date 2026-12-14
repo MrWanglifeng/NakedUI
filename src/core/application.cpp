@@ -6,6 +6,7 @@
 #include "platform/platform.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 namespace nui {
@@ -28,9 +29,27 @@ bool Application::init() {
     markUiThread();
     initialized_ = detail::platformInit();
     if (initialized_) {
+        // 环境变量兜底：NAKEDUI_NO_ANIM=1 直接关动效。
+        // 像素回归（要求同一界面两次截图逐像素一致）、远程桌面、录屏演示都用它，
+        // 宿主代码不用改一行。
+        if (const char* v = std::getenv("NAKEDUI_NO_ANIM")) {
+            if (v[0] == '1') setAnimationsEnabled(false);
+        }
         // 平台只负责「什么时候该出下一帧」，具体哪些控件在动由内核决定。
         // 三层动画统一在这里推进：tween 层（属性动画）→ 控件帧回调 → 浮层树。
         detail::platformSetAnimationTick([](double dtMs) {
+            // 总闸门关着：不做时间推进，把进行中的动画一次落到终态，然后不再要帧。
+            // 平台层每轮消息泵都会调到这里，所以"关闭之后新弹的对话框"也能当场落位，
+            // 不会停在淡入第一帧。
+            if (!Application::instance().animationsEnabled()) {
+                if (anim::activeCount() > 0) anim::finishAll();
+                if (Widget::animatedCount() > 0) {
+                    for (Window* w : windowRegistry()) {
+                        if (w) w->finishAnimations();
+                    }
+                }
+                return false;
+            }
             bool active = false;
             // 1) 全局 tween 队列：一次遍历推进所有属性动画，结束的自动摘除
             if (anim::tickAll(dtMs)) active = true;
@@ -66,8 +85,19 @@ void Application::setThemeDensity(Density d) {
     }
 }
 
-double Application::refreshRate() const { return detail::platformRefreshRate(); }
+void Application::setAnimationsEnabled(bool on) {
+    if (animationsEnabled_ == on) return;
+    animationsEnabled_ = on;
+    if (on) return;
+    // 关闭：进行中的动画当场落到终态。先收 tween（属性层），再收控件帧回调（结构层）；
+    // 顺序不能反——结构动画里常常在结束回调里发起新的属性过渡。
+    anim::finishAll();
+    for (Window* w : windowRegistry()) {
+        if (w) w->finishAnimations();
+    }
+}
 
+double Application::refreshRate() const { return detail::platformRefreshRate(); }
 int Application::screenCount() const { return detail::platformScreenCount(); }
 
 double Application::screenScale(int index) const {

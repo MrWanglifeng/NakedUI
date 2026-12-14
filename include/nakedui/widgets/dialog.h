@@ -41,6 +41,12 @@ public:
     void setTitle(const std::string& t);
     const std::string& title() const { return title_; }
 
+    // 浮层样式：不设就跟所在窗口的 overlayStyle() 走（Window::setOverlayStyle 能一块窗口一起换皮）
+    void setStyle(const OverlayStyle& s);
+    void clearStyle();
+    bool hasStyle() const { return hasStyle_; }
+    const OverlayStyle& style() const;
+
     // 正文：纯文字（自动换行）或一个自定义内容控件
     void setMessage(const std::string& text);
     // 接管所有权；之后再 setMessage 会把内容控件换掉（旧控件删掉）
@@ -128,6 +134,11 @@ private:
     // 入场进度 0..1：scrim 淡入 + 卡片从 96% 放大到 100%
     float enter01_ = 0.f;
     bool hoverClose_ = false;
+
+    OverlayStyle style_;
+    bool hasStyle_ = false;
+    mutable OverlayStyle resolved_;
+    mutable bool resolvedDirty_ = true;
 };
 
 // ---------------------------------------------------------------- 常用对话框

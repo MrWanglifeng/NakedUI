@@ -63,7 +63,7 @@ void Button::animateHoverTo(float target) {
     hover01_ = hover01_ < 0.f ? 0.f : (hover01_ > 1.f ? 1.f : hover01_);
     if (hover01_ == target) return;
     const ButtonStyle& s = style();
-    anim::tween(&hover01_, hover01_, target, s.hoverMs, s.hoverEasing)->attach(this)->start();
+    anim::tween(&hover01_, hover01_, target, s.hover.ms, s.hover.ease)->attach(this)->start();
 }
 
 Size Button::sizeHint() const {

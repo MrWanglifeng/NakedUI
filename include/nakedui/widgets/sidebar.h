@@ -19,6 +19,7 @@
 #include "nakedui/graphics/icon.h"
 #include "nakedui/graphics/path.h"
 #include "nakedui/core/widget.h"
+#include "nakedui/theme/style.h"
 
 #include <string>
 #include <vector>
@@ -97,6 +98,12 @@ public:
     void setCornerRadius(int dpRadius);
     int frameMargin() const { return frameMargin_; }
     void setFrameMargin(int dpMargin);
+
+    // ---- 外观（外观与对象分离：只持 Style，绘制端不反查主题）----
+    void setStyle(const SidebarStyle& s);
+    void clearStyle();
+    bool hasExplicitStyle() const { return hasStyle_; }
+    const SidebarStyle& style() const;
 
     // ---- 状态（index / collapsed / width 三项）----
     std::string saveState() const;
@@ -198,6 +205,12 @@ private:
     mutable PathRef headerPath_;
     mutable int shapeVersion_ = 1;
     mutable int builtVersion_ = 0;
+
+    // 外观缓存
+    mutable SidebarStyle style_;
+    mutable bool styleDirty_ = true;
+    bool hasStyle_ = false;
+    void ensureStyle() const;
 };
 
 } // namespace nui

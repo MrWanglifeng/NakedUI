@@ -278,6 +278,35 @@ void Sidebar::setWidthLimits(int minPx, int maxPx) {
     setExpandedWidth(expandedWidth_);
 }
 
+// ------------------------------------------------------------------ 外观
+
+void Sidebar::setStyle(const SidebarStyle& s) {
+    style_ = s;
+    hasStyle_ = true;
+    styleDirty_ = false;
+    invalidatePaths();
+    update();
+}
+
+void Sidebar::clearStyle() {
+    if (!hasStyle_) return;
+    hasStyle_ = false;
+    styleDirty_ = true;
+    invalidatePaths();
+    update();
+}
+
+void Sidebar::ensureStyle() const {
+    if (!styleDirty_) return;
+    style_ = hasStyle_ ? style_ : resolveSidebar(theme());
+    styleDirty_ = false;
+}
+
+const SidebarStyle& Sidebar::style() const {
+    ensureStyle();
+    return style_;
+}
+
 int Sidebar::stripThickness() const { return stripWidthPx(); }
 
 int Sidebar::stripWidthPx() const {
@@ -548,6 +577,7 @@ void Sidebar::updateChildGeometry() {
 }
 
 void Sidebar::notifyStyleChanged() {
+    styleDirty_ = true;
     Widget::notifyStyleChanged();
     invalidatePaths();
     updateChildGeometry();
@@ -587,11 +617,11 @@ void Sidebar::applyWidthNow(int totalWidth) {
 
 bool Sidebar::animate(double dtMs) {
     if (!animating_) return false;
-    const int duration = std::max(1, theme().motionSlowMs);
+    const Motion m = style().collapse;
+    const int duration = std::max(1, m.ms);
     animT_ += static_cast<float>(dtMs) / static_cast<float>(duration);
     const float t = std::clamp(animT_, 0.f, 1.f);
-    const Easing easing = ease::inOutCubic();
-    const int w = animFrom_ + static_cast<int>(std::lround((animTo_ - animFrom_) * easing(t)));
+    const int w = animFrom_ + static_cast<int>(std::lround((animTo_ - animFrom_) * m.ease(t)));
     applyWidthNow(w);
     // 收起动画最后把页面藏掉，避免"宽度已经到窄条、内容还挤在 1px 里"
     applyContentState();
@@ -656,32 +686,37 @@ void Sidebar::paintFrameBorder(Canvas& c) {
     if (f.isEmpty()) return;
     buildShapes();
     if (!ringPath_) return;
-    c.fillPath(ringPath_, Point(0, 0), theme().border);
+    c.fillPath(ringPath_, Point(0, 0), style().frameBorder);
 }
 
 void Sidebar::paint(Canvas& c) {
     const Theme& t = theme();
+    const SidebarStyle& st = style();
     const Rect f = frameRect();
     if (f.isEmpty()) return;
     const int radius = radiusPx();
     buildShapes();
 
-    // ---- 1. 内容区底色（只圆贴工作区那两侧的角）----
-    if (!collapsed_ || borderVisible_) {
-        if (framePath_) c.fillPath(framePath_, Point(0, 0), t.surface);
+    // 底板钩子：设了就由它接管整个侧栏（异形侧栏、图片底、毛玻璃）
+    if (st.shape) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        st.shape.call(c, Rect(0, 0, width(), height()), vs);
+    } else if (!collapsed_ || borderVisible_) {
+        // ---- 1. 内容区底色（只圆贴工作区那两侧的角）----
+        if (framePath_) c.fillPath(framePath_, Point(0, 0), st.frameBg);
     }
 
     // ---- 2. 窄条 ----
     const Rect s = stripRect();
     if (!s.isEmpty()) {
-        c.fillRect(s, t.windowBackground);
+        c.fillRect(s, st.stripBg);
         // 窄条靠内容那一条分隔线：掺一点主色，别用纯 border（两块不同中性的底会糊成一片）
-        const Color line = mixColor(t.border, t.accent, 0.12f);
-        const int lw = std::max(1, dp(1));
+        const int lw = std::max(1, dp(st.dividerWidth));
         const int x = side_ == Side::Left ? s.right() - lw : s.x;
         const int inset = (f.w <= stripWidthPx() + dp(1) && radius > 0) ? radius : 0;
         const Rect div(x, s.y + inset, lw, std::max(0, s.h - inset * 2));
-        if (!div.isEmpty()) c.fillRect(div, line);
+        if (!div.isEmpty()) c.fillRect(div, st.divider);
     }
 
     // ---- 3. 页面按钮交给窄条命令组自己画（它是本控件的子控件，压在窄条底上）----
@@ -689,15 +724,14 @@ void Sidebar::paint(Canvas& c) {
     // ---- 4. 标题带 ----
     const Rect h = headerRect();
     if (!h.isEmpty()) {
-        if (headerPath_) c.fillPath(headerPath_, Point(0, 0), t.surfaceAlt);
-        const Color line = mixColor(t.border, t.accent, 0.12f);
-        const int lw = std::max(1, dp(1));
-        c.fillRect(Rect(h.x, h.bottom() - lw, h.w, lw), line);
+        if (!st.shape && headerPath_) c.fillPath(headerPath_, Point(0, 0), st.headerBg);
+        const int lw = std::max(1, dp(st.dividerWidth));
+        c.fillRect(Rect(h.x, h.bottom() - lw, h.w, lw), st.divider);
 
         const Rect closeR = closeButtonRect();
-        const int titleLeft = h.x + dp(10);
-        const int titleRight = closeR.isEmpty() || side_ == Side::Left ? (closeR.isEmpty() ? h.right() - dp(10) : closeR.x - dp(6))
-                                                                     : closeR.right() + dp(6);
+        const int titleLeft = h.x + dp(st.headerPadX);
+        const int titleRight = closeR.isEmpty() || side_ == Side::Left ? (closeR.isEmpty() ? h.right() - dp(st.headerPadX) : closeR.x - dp(st.closeGap))
+                                                                     : closeR.right() + dp(st.closeGap);
         Rect titleRect = Rect(titleLeft, h.y, std::max(0, titleRight - titleLeft), h.h);
         if (side_ == Side::Right) titleRect = Rect(titleLeft, h.y, std::max(0, titleRight - titleLeft), h.h);
 
@@ -705,18 +739,19 @@ void Sidebar::paint(Canvas& c) {
                                                                              : nullptr;
         if (page && !page->title.empty() && titleRect.w > 0) {
             setFontOf(c, t, t.fontNormal, true);
-            c.drawText(titleRect, page->title, isEnabled() ? t.textPrimary : t.textDisabled,
+            c.drawText(titleRect, page->title,
+                       isEnabled() ? st.titleText : st.titleTextDisabled,
                        AlignLeft | AlignVCenter | TextEllipsis);
         }
 
         // 关闭键：方块按钮 + 叉号
         if (!closeR.isEmpty()) {
-            if (hoverClose_) c.fillRoundRect(closeR, std::max(1, dp(4)), t.controlHover);
+            if (hoverClose_) c.fillRoundRect(closeR, std::max(1, dp(st.closeRadius)), st.closeHoverBg);
             const int gpx = std::max(1, closeR.w / 2);
             const PathRef g = iconGeometry(IconId::Close, gpx, 1.6f);
             if (g) {
                 c.fillPath(g, Point(closeR.x + (closeR.w - gpx) / 2, closeR.y + (closeR.h - gpx) / 2),
-                           hoverClose_ ? t.textPrimary : t.textSecondary);
+                           hoverClose_ ? st.closeGlyphHover : st.closeGlyph);
             }
         }
     }
@@ -725,13 +760,21 @@ void Sidebar::paint(Canvas& c) {
     if (hoverGrip_ || draggingGrip_) {
         const Rect g = gripRect();
         if (!g.isEmpty()) {
-            const int dot = std::max(2, dp(2));
+            const int dot = std::max(2, dp(st.gripDotSize));
             const int cx = g.x + g.w / 2;
             const int cy = g.y + g.h / 2;
             for (int k = -1; k <= 1; ++k) {
-                c.fillRoundRect(Rect(cx - dot / 2, cy + k * dp(6) - dot / 2, dot, dot), dot, t.textDisabled);
+                c.fillRoundRect(Rect(cx - dot / 2, cy + k * dp(st.gripDotGap) - dot / 2, dot, dot), dot,
+                                st.gripDot);
             }
         }
+    }
+
+    // 内容画完追加一次：阴影、角标、渐变高光都走这里
+    if (st.decor) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        st.decor.call(c, Rect(0, 0, width(), height()), vs);
     }
 }
 

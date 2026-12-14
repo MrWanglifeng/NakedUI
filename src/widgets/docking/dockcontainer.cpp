@@ -1,5 +1,6 @@
 #include "nakedui/widgets/dockcontainer.h"
 
+#include "dockpaint.h"
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/core/visual.h"
 #include "nakedui/widgets/dockarea.h"
@@ -449,13 +450,14 @@ void DockContainer::resizeEvent(const Size& oldSize) {
 void DockContainer::paint(Canvas& c) {
     if (!areas().empty()) return;
     const Theme& t = theme();
-    c.fillRect(rect(), t.surface);
+    const DockStyle& ds = detail::dockStyleOf(*this);
+    c.fillRect(rect(), ds.emptyBg);
     FontSpec f;
     f.family = t.fontFamily;
     f.pointSize = t.fontNormal;
     c.setFont(f);
     c.drawText(Rect(0, 0, width(), height()), "把面板拖到这里，或从「视图」菜单重新打开",
-               t.textDisabled, AlignHCenter | AlignVCenter | TextEllipsis);
+               ds.emptyText, AlignHCenter | AlignVCenter | TextEllipsis);
 }
 
 // ---------------------------------------------------------------- 落点判定
@@ -712,8 +714,8 @@ void drawStackedPages(const Widget* host, Canvas& c, const Rect& r, const Color&
 }  // namespace
 
 void DockContainer::paintDropPreview(Canvas& c, const DockDropTarget& target, DockArea* hoverArea, bool wholeArea,
-                                     DockSides allowed) const {
-    const Theme& t = theme();
+                                             DockSides allowed) const {
+    const DockStyle& ds = detail::dockStyleOf(*this);
     const Rect host = rect();
     const int metric = dockDropMetric(dp(16), host);
     const DockCells outer = dockContainerCrossCells(host, metric);
@@ -730,12 +732,19 @@ void DockContainer::paintDropPreview(Canvas& c, const DockDropTarget& target, Do
             if (!occ.isEmpty()) box = occ;
         }
         const Rect r(box.x + 1, box.y + 1, std::max(1, box.w - 2), std::max(1, box.h - 2));
-        const Color base = lit ? t.accent : t.textSecondary;
-        c.fillRoundRect(r, dp(4), withAlpha(base, lit ? 0.24f : 0.12f));
-        c.strokeRoundRect(r, dp(4), withAlpha(base, lit ? 0.95f : 0.50f), lit ? 2 : 1);
+        if (ds.previewShape) {
+            VisualState vs;
+            vs.enabled = true;
+            vs.hovered = lit;
+            vs.hover01 = lit ? 1.f : 0.f;
+            ds.previewShape.call(c, r, vs);
+        } else {
+            c.fillRoundRect(r, dp(4), lit ? ds.previewLitBg : ds.previewIdleBg);
+            c.strokeRoundRect(r, dp(4), lit ? ds.previewLitEdge : ds.previewIdleEdge, lit ? 2 : 1);
+        }
         // 字形按"格子本身"的尺寸画，不按长大后的占用块：命中中央格时 box 会变成整块区域，
         // 拿它当字号基准会画出四个盖住半个面板的巨箭头（PipeUI 的字形尺寸只跟 metric 走）。
-        const Color glyph = withAlpha(base, lit ? 0.90f : 0.52f);
+        const Color glyph = lit ? ds.previewLitGlyph : ds.previewIdleGlyph;
         const Rect glyphRect = cell;
         if (centerCell) {
             if (wholeArea) drawStackedPages(this, c, glyphRect, glyph);

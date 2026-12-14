@@ -18,6 +18,7 @@
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/graphics/geometry.h"
 #include "nakedui/core/signal.h"
+#include "nakedui/theme/style.h"
 #include "nakedui/theme/theme.h"
 
 #include <cstdint>
@@ -82,6 +83,17 @@ public:
 
     void paint(Canvas& c, const Theme& t) const;
 
+    // ---- 外观（L5：对象与外观分离）----
+    // 不设 style 时按主题现解析；设了就整条覆盖，单实例换肤不用改全局主题。
+    void setStyle(const ScrollBarStyle& s) { style_ = s; hasStyle_ = true; }
+    void clearStyle() { hasStyle_ = false; }
+    bool hasStyle() const { return hasStyle_; }
+    const ScrollBarStyle& styleFor(const Theme& t) const {
+        if (hasStyle_) return style_;
+        cached_ = resolveScrollBar(t);
+        return cached_;
+    }
+
     // 本帧真正要画的滑块矩形：粗细按当前显形进度现算（居中于预留格子）。
     // 与 thumb 区分开 —— thumb 的粗细是布局期定值，只用于"沿轨道的位置"；
     // 绘制/自绘主题/无障碍命中都该看这个，否则拿到的宽度是陈旧的。
@@ -127,6 +139,9 @@ private:
     bool dragging_ = false;
     int grab_ = 0;  // 按下点相对滑块起始边的偏移
     Widget* host_ = nullptr;
+    ScrollBarStyle style_;
+    mutable ScrollBarStyle cached_;
+    bool hasStyle_ = false;
 };
 
 } // namespace nui

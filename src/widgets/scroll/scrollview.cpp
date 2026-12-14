@@ -240,9 +240,45 @@ void ScrollView::syncBarReveal() {
     h_.setHover(want);
 }
 
+void ScrollView::setStyle(const ScrollViewStyle& s) {
+    style_ = s;
+    hasStyle_ = true;
+    update();
+}
+
+void ScrollView::clearStyle() {
+    hasStyle_ = false;
+    update();
+}
+
+const ScrollViewStyle& ScrollView::style() const {
+    if (hasStyle_) return style_;
+    cached_ = resolveScrollView(theme());
+    return cached_;
+}
+
+void ScrollView::setScrollBarStyle(const ScrollBarStyle& s) {
+    v_.setStyle(s);
+    h_.setStyle(s);
+    update();
+}
+
+void ScrollView::clearScrollBarStyle() {
+    v_.clearStyle();
+    h_.clearStyle();
+    update();
+}
+
 void ScrollView::paint(Canvas& c) {
     // 视口底色：内容通常自己铺满，这里只是兜底，避免滚动时露出窗口背景
-    c.fillRect(rect(), theme().surface);
+    const ScrollViewStyle& s = style();
+    if (s.shape) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        s.shape.call(c, rect(), vs);
+    } else if (s.background.a > 0) {
+        c.fillRect(rect(), s.background);
+    }
 }
 
 void ScrollView::paintChildrenInView(Canvas& c, const Rect& view, int* paintedCount) {
@@ -291,6 +327,14 @@ void ScrollView::paintTreeCulled(Canvas& c, const Rect& cull) {
     syncBarReveal();   // 布局完才知道边缘带在哪，显形动画在这里推进
     v_.paint(c, theme());
     h_.paint(c, theme());
+
+    // 皮肤装饰层：画在内容与两条滚动条之后（边缘遮罩/内阴影属于"压在内容上面"的图层）
+    const ScrollViewStyle& s = style();
+    if (s.decor) {
+        VisualState vs;
+        vs.enabled = isEnabled();
+        s.decor.call(c, rect(), vs);
+    }
 }
 
 // ------------------------------------------------------------------ 事件

@@ -123,6 +123,19 @@ public:
     void setHeaderHeight(int logicalPx);
     int headerHeight() const;                      // 生效高度（设备像素，隐藏时为 0）
 
+    // ---- 外观（L5）----
+    void setStyle(const TableViewStyle& s);
+    void clearStyle();
+    bool hasStyle() const { return hasStyle_; }
+
+    // 族级公共段（ItemViewStyle）：本控件设的优先，否则用窗口级（Window::itemViewStyle）作备用；
+    // 两者都没设时完全不叠加，使用上面的 resolve 默认值。
+    void setItemViewStyle(const ItemViewStyle& s) { itemView_ = s; hasItemView_ = true; update(); }
+    void clearItemViewStyle() { hasItemView_ = false; update(); }
+    bool hasItemViewStyle() const { return hasItemView_; }
+    const ItemViewStyle& itemViewStyle() const;
+    const TableViewStyle& style() const;
+
     // 排序指示只负责画一个三角。
     // 点表头默认会"点一下排序"：Model 实现了 SortableTableModel 就由 View 切换方向并调用它；
     // 没实现就只发 headerClicked，顺序由调用方自己换。
@@ -362,6 +375,11 @@ private:
 
     SelectionMode selectionMode_ = SelectionMode::SingleRow;
     bool alternatingRows_ = false;
+    TableViewStyle style_;
+    mutable TableViewStyle cached_;
+    bool hasStyle_ = false;
+    ItemViewStyle itemView_;
+    bool hasItemView_ = false;
     // 网格默认开（对齐 QTableView 的 showGrid 默认值，也保持本控件原有观感：
     // 之前是无条件画的，加开关时默认值不能把线去掉）
     bool horizontalGrid_ = true;

@@ -105,13 +105,13 @@ void CheckBox::ensureStyle() const {
 void CheckBox::animateHoverTo(float target) {
     if (hover01_ == target) return;
     const CheckStyle& s = style();
-    anim::tween(&hover01_, hover01_, target, s.hoverMs, ease::outCubic())->attach(this)->start();
+    anim::tween(&hover01_, hover01_, target, s.hover.ms, s.hover.ease)->attach(this)->start();
 }
 
 void CheckBox::animateCheckTo(float target) {
     if (check01_ == target) return;
     const CheckStyle& s = style();
-    anim::tween(&check01_, check01_, target, s.checkMs, ease::outCubic())->attach(this)->start();
+    anim::tween(&check01_, check01_, target, s.check.ms, s.check.ease)->attach(this)->start();
 }
 
 Rect CheckBox::boxRect() const {

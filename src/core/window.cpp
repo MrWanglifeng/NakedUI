@@ -232,6 +232,55 @@ void Window::endFrame() {
     paintedOnce_ = true;
 }
 
+// ------------------------------------------------------------- 浮层样式
+
+void Window::setOverlayStyle(const OverlayStyle& s) {
+    overlayStyleData_ = s;
+    hasOverlayStyle_ = true;
+    overlayCacheDirty_ = true;
+    update();
+}
+
+void Window::setItemViewStyle(const ItemViewStyle& s) {
+    itemViewStyleData_ = s;
+    hasItemViewStyle_ = true;
+    update();
+}
+
+void Window::clearItemViewStyle() {
+    hasItemViewStyle_ = false;
+    itemViewCacheDirty_ = true;
+    update();
+}
+
+const ItemViewStyle& Window::itemViewStyle() const {
+    if (hasItemViewStyle_) return itemViewStyleData_;
+    if (itemViewCacheDirty_) {
+        itemViewCached_ = resolveItemView(theme());
+        itemViewCacheDirty_ = false;
+    }
+    return itemViewCached_;
+}
+void Window::clearOverlayStyle() {
+    hasOverlayStyle_ = false;
+    overlayCacheDirty_ = true;
+    update();
+}
+
+const OverlayStyle& Window::overlayStyle() const {
+    if (hasOverlayStyle_) return overlayStyleData_;
+    if (overlayCacheDirty_) {
+        overlayCached_ = resolveOverlay(theme());
+        overlayCacheDirty_ = false;
+    }
+    return overlayCached_;
+}
+
+void Window::notifyStyleChanged() {
+    overlayCacheDirty_ = true;
+    Widget::notifyStyleChanged();
+}
+
 // ------------------------------------------------------------- 浮层链
 
 void Window::addOverlay(Widget* overlay, OverlayPolicy policy) {
@@ -489,27 +538,40 @@ void Window::paintOverlays(Canvas& canvas) {
     }
 }
 
-namespace {
-// 深度优先推进动画，任意控件返回 true 即认为本帧仍需继续
-bool tickTree(Widget* w, double dtMs) {
-    bool active = false;
-    if (w->isAnimated() && w->animate(dtMs)) active = true;
-    const std::vector<Widget*>& kids = w->children();
-    for (Widget* k : kids) {
-        if (k && tickTree(k, dtMs)) active = true;
-    }
-    return active;
-}
-} // namespace
+// 以前这里有个 tickTree(w, dtMs)：每帧深度遍历整棵控件树去找 isAnimated 的节点。
+// 那是 O(可见树全量) 的开销，跟"有几个控件在动"无关——Ribbon/Dock 这种上千节点的
+// 界面里，每帧都要白扫一遍。现在改成扫 Widget::animatedWidgets() 登记表。
 
 bool Window::frameTick(double dtMs) {
     if (!impl_ || !shown_ || closing_ || impl_->isMinimized()) return false;
-    bool active = tickTree(this, dtMs);
-    for (Widget* o : overlayWidgets_) {
-        if (o && o->isVisible() && tickTree(o, dtMs)) active = true;
+    // 只推进"登记过动画态"的控件，不再每帧深度遍历整棵树。
+    // 登记表是全局的（一个进程里可能有多窗口/浮层窗口），所以按 window() 过滤。
+    // animate() 内部可能 setAnimated(false) 或删控件，因此先取快照。
+    bool active = false;
+    if (Widget::animatedCount() > 0) {
+        const std::vector<Widget*> snapshot = Widget::animatedWidgets();
+        for (Widget* w : snapshot) {
+            // 快照里的指针只在"本帧开始时仍存活"这一点上有保证；
+            // animate() 里删掉的控件会在自己的析构里摘表，但当前快照还指着它，
+            // 所以只走"仍在本窗口树上"的那批：window() 对已摘链的控件返回 nullptr。
+            if (!w || !w->isAnimated()) continue;
+            if (w->window() != this) continue;
+            if (w->animate(dtMs)) active = true;
+        }
     }
     // 不在帧末尾无条件 invalidate：谁动了谁自己 update()，脏区才准
     return active;
+}
+
+// 关闭动画时的收尾：给几拍大 dt 让结构性动画（侧栏宽度、停靠吸附、对话框淡入）
+// 自己走完。只拍几下而不是无限循环，是因为这些实现里有分阶段状态机，
+// 也可能按 dt 做积分；上限防止某一步把值推飞。
+void Window::finishAnimations() {
+    if (!impl_ || shown_ == false) return;
+    if (Widget::animatedCount() <= 0) return;
+    for (int i = 0; i < 6; ++i) {
+        if (!frameTick(1000.0)) break;
+    }
 }
 
 // ------------------------------------------------------------- 后端回调

@@ -25,6 +25,13 @@ struct Easing {
 
     bool valid() const { return fn != nullptr; }
 
+    // 值比较：Style 是纯值类型、按值比较来决定要不要重新解析，
+    // 曲线作为 Style 字段就必须可比（否则换曲线不刷新）。
+    bool operator==(const Easing& o) const {
+        return fn == o.fn && p[0] == o.p[0] && p[1] == o.p[1] && p[2] == o.p[2] && p[3] == o.p[3];
+    }
+    bool operator!=(const Easing& o) const { return !(*this == o); }
+
     float operator()(float t) const {
         if (!fn) return t;
         if (t <= 0.f) t = 0.f;

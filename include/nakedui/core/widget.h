@@ -51,6 +51,12 @@ public:
     Window* window() const;
     bool isWindow() const { return isWindow_; }
 
+    // 动画登记表：setAnimated(true) 的控件挂在这里。
+    // Window::frameTick 只扫这张表，不再每帧深度遍历整棵控件树——
+    // 后者是 O(可见树全量)，和"有几个控件在动"无关，是 Ribbon/Dock 这种
+    // 上千节点界面的真正瓶颈。表里的指针由 setAnimated/析构维护，保证不悬空。
+    static const std::vector<Widget*>& animatedWidgets();
+
     // 子控件坐标系相对本控件的平移（滚动视图用；默认不动）。
     // 只影响"画到哪、点到哪、脏区在哪"，不改子控件的 geometry，
     // 所以滚动一帧只是改一个整数，不触发任何重排。
@@ -122,6 +128,9 @@ public:
     // 打开后窗口每帧回调 animate()，帧率跟随显示器刷新率
     void setAnimated(bool on);
     bool isAnimated() const { return animated_; }
+    // 全库正在动画态的控件数。调度层靠它判断"要不要进帧驱动"，
+    // 也用它省掉"已经没人动还每轮消息都走一遍树"的浪费。
+    static int animatedCount();
 
     // ---- 图层缓存 ----
     // 打开后，本控件（含子树）的内容被光栅化到一张离屏位图里缓存；
@@ -159,6 +168,12 @@ public:
     // 0 表示不裁。半径按逻辑像素，跟随 DPI。
     void setClipRadius(int r);
     int clipRadius() const { return clipRadius_; }
+
+    // 子控件裁剪区（本地坐标，空 = 不裁）：只影响子控件，不影响自己画的背景。
+    // 用途：滚动带（CommandGroup 的翻页、滚动视图内容区）里"半露"的子控件要按视口裁一刀，
+    // 否则它会画到两端箭头上、也能接住视口外的鼠标。
+    void setChildrenClip(const Rect& r);
+    const Rect& childrenClip() const { return childrenClip_; }
 
     // 浮层阴影：控件矩形之外还有多少像素是需要画的（设备像素）。
     // Window::paintOverlays 默认把浮层裁到自身矩形，阴影会被整圈切掉 ——
@@ -271,11 +286,14 @@ protected:
     bool isWindow_ = false;
     bool layoutDirty_ = true;
     bool animated_ = false;
+    static int s_animatedCount;
+    static std::vector<Widget*> s_animWidgets;
     VisualPaint decor_;
     bool focusVisible_ = true;   // 程序性聚焦默认算"用户看得见"，鼠标路径会关掉
     bool layered_ = false;
     float opacity_ = 1.f;
     int clipRadius_ = 0;
+    Rect childrenClip_;   // 空 = 不裁子控件
     std::unique_ptr<Theme> themeOverride_;
     int animCount_ = 0;
     mutable int layerId_ = 0;  // 首次用到时才分配，全局唯一

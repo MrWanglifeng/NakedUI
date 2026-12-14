@@ -98,6 +98,13 @@ public:
     // 返回 false 表示播完；由全局调度器调用
     virtual bool tick(double dtMs) = 0;
 
+    // ---- 对象池协议（内部用，宿主别碰）----
+    // tween() 归还对象复用，避免"一次 hover 一次 new/delete"。
+    // pooled() 为真的对象在摘链后走 recycle()（回池）而不是 delete；
+    // 宿主自己 new 的 Animation 保持原契约（摘链即销毁）。
+    virtual bool pooled() const { return false; }
+    virtual void recycle() {}
+
 protected:
     // 一次播放跨度的真实时长（毫秒）
     virtual double durationMs() const = 0;
@@ -113,10 +120,22 @@ protected:
     std::function<void()> finished_;
 
     friend bool tickAll(double dtMs);
+    friend void finishAll();
     friend void cancelFor(const Widget* w);
 };
 
 // ---------------------------------------------------------------- Tween
+
+template <class T>
+class Tween;
+
+// 每种目标类型一条复用池：池里的对象已是"擦干净的空壳"，
+// tween() 直接从池里捞，播完自动回池 —— 稳态下 0 次堆分配。
+template <class T>
+std::vector<std::unique_ptr<Tween<T>>>& tweenPool() {
+    static std::vector<std::unique_ptr<Tween<T>>> pool;
+    return pool;
+}
 
 template <class T>
 class Tween : public Animation {
@@ -126,6 +145,37 @@ public:
 
     const Easing& easing() const { return easing_; }
     void setEasing(const Easing& e) { easing_ = e; }
+
+    // 池复用入口：把一条用完的 tween 重置成新的一条（不碰 owner，attach 时再挂）
+    void reset(T* target, T from, T to, int ms, Easing easing) {
+        target_ = target;
+        from_ = from;
+        to_ = to;
+        ms_ = ms < 1 ? 1 : ms;
+        easing_ = easing;
+    }
+
+    bool pooled() const override { return true; }
+
+    void recycle() override {
+        // 这里要擦得比 reset 更彻底：延迟/循环/回调/计时都不能带进下一条动画。
+        // 注意最后才能把自己塞回池，之后 this 可能立刻被别的 tween() 复用。
+        target_ = nullptr;
+        from_ = T{};
+        to_ = T{};
+        ms_ = 1;
+        easing_ = Easing();
+        owner_ = nullptr;
+        delayMs_ = 0;
+        loop_ = Loop::Once;
+        loopCount_ = 1;
+        playedLoops_ = 0;
+        reverse_ = false;
+        running_ = false;
+        elapsed_ = 0.0;
+        finished_ = nullptr;
+        tweenPool<T>().emplace_back(this);
+    }
 
     bool tick(double dtMs) override {
         if (!target_) return false;
@@ -179,9 +229,18 @@ private:
     Easing easing_;
 };
 
-// 便捷构造：目标指针 + 起止值 + 时长 + 曲线
+// 便捷构造：目标指针 + 起止值 + 时长 + 曲线。
+// **返回值只为链式调用**（->attach(w)->start()），不要保存：播完对象会回池被复用。
 template <class T>
 Tween<T>* tween(T* target, T from, T to, int ms, Easing easing = Easing()) {
+    auto& pool = tweenPool<T>();
+    if (!pool.empty()) {
+        std::unique_ptr<Tween<T>> up = std::move(pool.back());
+        pool.pop_back();
+        Tween<T>* t = up.release();
+        t->reset(target, from, to, ms, easing);
+        return t;
+    }
     return new Tween<T>(target, from, to, ms, easing);
 }
 
@@ -189,6 +248,8 @@ Tween<T>* tween(T* target, T from, T to, int ms, Easing easing = Easing()) {
 
 // 推进所有活跃动画；返回 true 表示"还有人要下一帧"
 bool tickAll(double dtMs);
+// 把所有活跃动画一次推到终点（关闭动画时用）。Loop::Forever 的停在当前帧。
+void finishAll();
 // 控件析构时调用，摘掉所有指向它的动画（避免悬空指针）
 void cancelFor(const Widget* w);
 int activeCount();

@@ -794,7 +794,7 @@ void Toolbar::paint(Canvas& c) {
 
         auto drawIcon = [&](const Rect& at, int px) {
             if (!hasIcon || px <= 0) return;
-            if (const PathRef g = iconGeometry(it.icon, px, std::max(1.f, px / 12.f))) {
+            if (const PathRef g = iconPaintGeometry(it.icon, px, std::max(1.f, px / 12.f))) {
                 c.fillPath(g, Point(static_cast<float>(at.x + (at.w - px) / 2),
                                     static_cast<float>(at.y + (at.h - px) / 2)),
                            fg);
@@ -864,7 +864,7 @@ void Toolbar::paint(Canvas& c) {
                 const int ap = std::max(6, dp(8));
                 const IconId glyph = orientation_ == Orientation::Horizontal ? IconId::ChevronDown
                                                                            : IconId::ChevronRight;
-                if (const PathRef g = iconGeometry(glyph, ap, std::max(1.f, ap / 9.f))) {
+                if (const PathRef g = iconPaintGeometry(glyph, ap, std::max(1.f, ap / 9.f))) {
                     c.fillPath(g, Point(static_cast<float>(ar.x + (ar.w - ap) / 2),
                                         static_cast<float>(ar.y + (ar.h - ap) / 2)),
                                !en ? s.fgDisabled : s.fg);
@@ -887,7 +887,7 @@ void Toolbar::paint(Canvas& c) {
         const int stepX = horiz ? ap / 2 : 0;
         const int stepY = horiz ? 0 : ap / 2;
         for (int k = 0; k < 2; ++k) {
-            if (const PathRef g = iconGeometry(glyph, ap, std::max(1.f, ap / 9.f))) {
+            if (const PathRef g = iconPaintGeometry(glyph, ap, std::max(1.f, ap / 9.f))) {
                 const int gx = overflowRect_.x + (overflowRect_.w - ap) / 2 - stepX + stepX * 2 * k;
                 const int gy = overflowRect_.y + (overflowRect_.h - ap) / 2 - stepY + stepY * 2 * k;
                 c.fillPath(g, Point(static_cast<float>(gx), static_cast<float>(gy)),

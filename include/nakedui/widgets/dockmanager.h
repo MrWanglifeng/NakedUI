@@ -16,6 +16,7 @@
 #pragma once
 
 #include "nakedui/core/timer.h"
+#include "nakedui/theme/style.h"
 #include "nakedui/widgets/docktypes.h"
 #include "nakedui/core/widget.h"
 
@@ -53,6 +54,14 @@ public:
     static constexpr const char* CentralDockId = "__central__";
 
     DockContainer* container() const { return container_; }
+
+    // ---- 外观（L5）----
+    // 整套停靠体系（框架/标题带/页签/按钮/落点预览/自动隐藏滑轨/浮出/浮窗标题）
+    // 共用这一份 Style：子部件都通过 detail::dockStyleOf() 取，换肤只改这一处。
+    void setStyle(const DockStyle& s);
+    void clearStyle();
+    bool hasStyle() const { return hasStyle_; }
+    const DockStyle& dockStyle() const;
 
     // ---- 面板 ----
     DockWidget* addDockWidget(DockSide side, DockWidget* dock, DockArea* ref = nullptr);
@@ -227,6 +236,9 @@ private:
     };
 
     DockContainer* container_ = nullptr;
+    DockStyle style_;
+    mutable DockStyle cachedStyle_;
+    bool hasStyle_ = false;
     Widget* central_ = nullptr;
     DockWidget* centralDock_ = nullptr;
     DockManager* workspace_ = nullptr;   // 工作区里那套内层停靠世界（可空）

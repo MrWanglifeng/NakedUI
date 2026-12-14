@@ -12,9 +12,8 @@ namespace nui {
 
 namespace {
 
-// 一条 Toast 的生命周期：淡入 120ms → 停留 → 淡出 180ms
-constexpr float kFadeInMs = 120.f;
-constexpr float kFadeOutMs = 180.f;
+// 一条 Toast 的生命周期：淡入 → 停留 → 淡出。两段时长与曲线在 OverlayStyle 里
+// （toastIn / toastOut），默认 120 / 180 线性 —— 与写死时代逐帧一致。
 constexpr int kMaxVisible = 4;
 
 struct ToastItem {
@@ -25,27 +24,29 @@ struct ToastItem {
     int w = 0;
     int h = 0;
 
-    float alpha() const {
-        if (ageMs < kFadeInMs) return ageMs / kFadeInMs;
+    float alpha(const Motion& fadeIn, const Motion& fadeOut) const {
+        const float inMs = static_cast<float>(std::max(1, fadeIn.ms));
+        if (ageMs < inMs) return fadeIn.ease(ageMs / inMs);
         if (lifeMs > 0) {
+            const float outMs = static_cast<float>(std::max(1, fadeOut.ms));
             const float left = static_cast<float>(lifeMs) - ageMs;
-            if (left < kFadeOutMs) return std::max(0.f, left / kFadeOutMs);
+            if (left < outMs) return std::max(0.f, fadeOut.ease(left / outMs));
         }
         return 1.f;
     }
     bool expired() const { return lifeMs > 0 && ageMs >= static_cast<float>(lifeMs); }
 };
 
-Color kindColor(const Theme& t, ToastKind k) {
+Color kindColor(const OverlayStyle& st, ToastKind k) {
     switch (k) {
     case ToastKind::Success:
-        return t.success;
+        return st.toastSuccess;
     case ToastKind::Warning:
-        return t.warning;
+        return st.toastWarning;
     case ToastKind::Error:
-        return t.danger;
+        return st.toastError;
     default:
-        return t.accent;
+        return st.toastInfo;
     }
 }
 
@@ -91,37 +92,50 @@ public:
 
     void paint(Canvas& c) override {
         const Theme& t = theme();
-        const int gap = dp(8);
-        const int radius = std::max(1, dp(t.radiusSmall) + 2);
+        const OverlayStyle& st = win_ ? win_->overlayStyle() : resolveOverlay(t);
+        const int gap = dp(st.toastGap);
+        const int radius = std::max(1, dp(st.toastRadius));
         int y = rect().h - dp(20);
         // 从下往上排：最新一条贴底
         for (int i = static_cast<int>(items_.size()) - 1; i >= 0; --i) {
             const ToastItem& it = items_[static_cast<size_t>(i)];
-            const float a = it.alpha();
+            const float a = it.alpha(st.toastIn, st.toastOut);
             if (a <= 0.f) continue;
             y -= it.h;
             // 底部居中：宽度各条不同，按自身宽度居中（老版本这里写死 dp(24)，
             // 结果整摞贴在左下角，和注释里的"底部居中"不符）
             const Rect card(std::max(dp(12), (rect().w - it.w) / 2), y, it.w, it.h);
 
-            Color bg = t.surfaceAlt;
-            bg.a = static_cast<uint8_t>(static_cast<float>(bg.a) * a);
-            Color border = t.borderStrong;
-            border.a = static_cast<uint8_t>(static_cast<float>(border.a) * a);
-            c.fillRoundRect(card, radius, bg);
-            c.strokeRoundRect(card, radius, border, visualStroke(c, t.borderWidth));
+            auto fade = [a](Color col) {
+                col.a = static_cast<uint8_t>(static_cast<float>(col.a) * a);
+                return col;
+            };
+            VisualState vs;
+            if (st.shape) {
+                st.shape.call(c, card, vs);
+            } else {
+                // 硬阴影：错位半透明圆角块（软件光栅没有模糊）。默认 alpha=0，不画
+                if (st.toastShadow.a > 0) {
+                    c.fillRoundRect(Rect(card.x - dp(st.shadowPad) + dp(st.shadowDx),
+                                         card.y + dp(st.shadowPad) + dp(st.shadowDy),
+                                         card.w + dp(st.shadowPad) * 2, card.h + dp(st.shadowPad) * 2),
+                                    radius + dp(st.shadowPad), fade(st.toastShadow));
+                }
+                c.fillRoundRect(card, radius, fade(st.cardBg));
+                c.strokeRoundRect(card, radius, fade(st.toastBorder), visualStroke(c, st.borderWidth));
+            }
 
             // 左侧类型竖条
-            Color bar = kindColor(t, it.kind);
-            bar.a = static_cast<uint8_t>(static_cast<float>(bar.a) * a);
-            const Rect stripe(card.x + dp(3), card.y + dp(8), std::max(2, dp(3)), std::max(1, card.h - dp(16)));
-            c.fillRoundRect(stripe, std::max(1, stripe.w / 2), bar);
+            const Rect stripe(card.x + dp(3), card.y + dp(st.toastStripeInset),
+                              std::max(2, dp(st.toastStripe)),
+                              std::max(1, card.h - dp(st.toastStripeInset) * 2));
+            c.fillRoundRect(stripe, std::max(1, stripe.w / 2), fade(kindColor(st, it.kind)));
 
-            Color fg = t.textPrimary;
-            fg.a = static_cast<uint8_t>(static_cast<float>(fg.a) * a);
             c.setFont(toastFont(t));
-            c.drawText(Rect(card.x + dp(14), card.y, std::max(1, card.w - dp(24)), card.h), it.text, fg,
-                       AlignLeft | AlignVCenter | TextWordWrap | TextClip);
+            c.drawText(Rect(card.x + dp(14), card.y, std::max(1, card.w - dp(24)), card.h), it.text,
+                       fade(st.text), AlignLeft | AlignVCenter | TextWordWrap | TextClip);
+
+            if (st.decor) st.decor.call(c, card, vs);
             y -= gap;
         }
     }

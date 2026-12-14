@@ -161,6 +161,7 @@ Rect ScrollBar::visualThumb() const {
 
 void ScrollBar::paint(Canvas& c, const Theme& t) const {
     if (!visible || thumb.isEmpty()) return;
+    const ScrollBarStyle& s = styleFor(t);
     const float k = reveal_ < 0.f ? 0.f : (reveal_ > 1.f ? 1.f : reveal_);
     // 浮层静止态：一点不画（"平时可以隐藏"），只有显形进度起来了才出现
     if (overlay_ && k <= 0.02f) return;
@@ -168,13 +169,14 @@ void ScrollBar::paint(Canvas& c, const Theme& t) const {
     const Rect bar = visualThumb();
     const int radius = std::max(1, std::min(bar.w, bar.h) / 2);
     // 轨道：两种摆放都随显形淡入（预留模式静止时那条格子就是纯背景，看不见，也不显得空）
-    const int trackA = static_cast<int>((active ? 150 : 90) * k);
+    const int trackA = static_cast<int>((active ? s.trackAlphaActive : s.trackAlphaIdle) * k);
     // 滑块：浮层完全按显形淡入；预留模式平时也看得见（只是细），悬停再抬亮度
-    int thumbA = overlay_ ? static_cast<int>((active ? 215 : 150) * k)
-                          : static_cast<int>(120 + (active ? 95 : 35) * k);
+    int thumbA = overlay_ ? static_cast<int>((active ? s.thumbAlphaOverlayActive : s.thumbAlphaOverlayIdle) * k)
+                          : static_cast<int>(s.thumbAlphaBase +
+                                             (active ? s.thumbAlphaHoverGain : s.thumbAlphaIdleGain) * k);
     if (thumbA > 255) thumbA = 255;
-    if (trackA > 0) c.fillRoundRect(track, radius, t.track.withAlpha(trackA));
-    c.fillRoundRect(bar, radius, t.textSecondary.withAlpha(thumbA));
+    if (trackA > 0) c.fillRoundRect(track, radius, s.track.withAlpha(trackA));
+    c.fillRoundRect(bar, radius, (active ? s.thumbHover : s.thumb).withAlpha(thumbA));
 }
 
 bool ScrollBar::press(const Point& p) {
@@ -248,7 +250,8 @@ void ScrollBar::syncReveal() {
         reveal_ = target;
         return;
     }
-    anim::tween(&reveal_, reveal_, target, 130, ease::outCubic())->attach(host_)->start();
+    const ScrollBarStyle& s = styleFor(host_->theme());
+    anim::tween(&reveal_, reveal_, target, s.reveal.ms, s.reveal.ease)->attach(host_)->start();
 }
 
 } // namespace nui

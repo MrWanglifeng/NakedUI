@@ -1086,8 +1086,7 @@ void PlainTextEdit::paint(Canvas& c) {
 
     // 行号栏底色：和正文区分开，但别抢眼
     if (lineNumbers_ && gutterWidth() > 0) {
-        c.fillRect(Rect(innerPadding(), area.y, gutterWidth() - dp(4), area.h),
-                   theme().surfaceAlt.withAlpha(110));
+        c.fillRect(Rect(innerPadding(), area.y, gutterWidth() - dp(4), area.h), s.gutterBg);
     }
 
     c.setFont(editFontSpec());
@@ -1187,7 +1186,7 @@ void PlainTextEdit::paintGutter(Canvas& c, const Rect& area, const LineEditStyle
     c.save();
     c.clipRect(strip);
 
-    const Color numColor = theme().textDisabled;
+    const Color numColor = s.gutterText;
     const int firstRow = scrollY_ / std::max(1, lh);
     int line = lineOfRow(firstRow);
     const int lastDocLine = lastLine();

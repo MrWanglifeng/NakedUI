@@ -106,6 +106,15 @@ public:
 
     Signal<int, int> scrolled;  // (scrollX, scrollY)
 
+    // ---- 外观（L5）----
+    void setStyle(const ScrollViewStyle& s);
+    void clearStyle();
+    bool hasStyle() const { return hasStyle_; }
+    const ScrollViewStyle& style() const;
+    // 两条滚动条单独换肤的入口（视口背景走 setStyle，条子走这里）
+    void setScrollBarStyle(const ScrollBarStyle& s);
+    void clearScrollBarStyle();
+
 protected:
     // 固定表头占据的设备像素。滚动内容与子控件都从这个位置开始。
     virtual int contentTopInset() const { return 0; }
@@ -159,6 +168,9 @@ private:
 
     ScrollBar v_{BarOrientation::Vertical};
     ScrollBar h_{BarOrientation::Horizontal};
+    ScrollViewStyle style_;
+    mutable ScrollViewStyle cached_;
+    bool hasStyle_ = false;
 };
 
 } // namespace nui

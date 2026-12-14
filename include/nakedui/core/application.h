@@ -46,6 +46,13 @@ public:
     // setTheme 的累加版：改密度 / 主色而不重建整张 token 表
     void setThemeDensity(Density d);
 
+    // ---------------- 动效总闸门 ----------------
+    // 关闭后：属性 tween 与控件帧回调都不再推进，进行中的动画当场落到终态
+    // （不是加速播完），平台层也不再请求下一帧（CPU 回到 0%）。
+    // 用途：像素回归、远程桌面/低端机降级、系统"减少动画"无障碍设置。
+    void setAnimationsEnabled(bool on);
+    bool animationsEnabled() const { return animationsEnabled_; }
+
     // 主显示器缩放（96 DPI = 1.0）
     double scaleFactor() const;
 
@@ -74,6 +81,7 @@ private:
 
     Theme theme_;
     bool initialized_ = false;
+    bool animationsEnabled_ = true;
     std::string appName_;
 };
 

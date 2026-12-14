@@ -20,6 +20,24 @@ double& lastDeltaMs() {
     return v;
 }
 
+// 从活跃表里摘出并释放一个动画。调用前必须已完成 endAnimating 等副作用。
+// pooled() 的对象不销毁，回池复用；宿主自己 new 的仍按原契约 delete。
+void releaseOne(std::vector<std::unique_ptr<Animation>>& list, Animation* a) {
+    if (!a) return;
+    std::unique_ptr<Animation> keep;
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (list[i].get() == a) {
+            keep = std::move(list[i]);
+            list.erase(list.begin() + static_cast<std::ptrdiff_t>(i));
+            break;
+        }
+    }
+    if (keep && keep->pooled()) {
+        Animation* raw = keep.release();
+        raw->recycle();   // 之后 raw 可能立刻被 tween() 复用，不能再碰
+    }
+}
+
 } // namespace
 
 Color lerp(const Color& a, const Color& b, float t) {
@@ -72,14 +90,11 @@ void Animation::start() {
 void Animation::stop() {
     if (!running_) return;
     running_ = false;
-    auto& list = registry();
-    for (size_t i = 0; i < list.size(); ++i) {
-        if (list[i].get() == this) {
-            list.erase(list.begin() + static_cast<std::ptrdiff_t>(i));
-            break;  // 此时 this 已销毁，后面不能再碰成员
-        }
-    }
-    if (owner_) owner_->endAnimating();
+    Widget* o = owner_;
+    owner_ = nullptr;
+    if (o) o->endAnimating();
+    // 先摘链再回收：回收后 this 可能被别人复用，不能再碰成员
+    releaseOne(registry(), this);
 }
 
 bool tickAll(double dtMs) {
@@ -105,14 +120,9 @@ bool tickAll(double dtMs) {
         a->running_ = false;
         if (a->owner_) a->owner_->endAnimating();
         auto fn = a->finished_;
-        // 从表里摘掉并销毁
-        for (size_t i = 0; i < list.size(); ++i) {
-            if (list[i].get() == a) {
-                list.erase(list.begin() + static_cast<std::ptrdiff_t>(i));
-                break;
-            }
-        }
-        if (fn) fn();  // 对象此刻已销毁，fn 只能捕获外部状态
+        // 回调放在回收之前：fn 里若再发起 tween，不该复用"刚死、fn 还闭着它状态"的对象
+        if (fn) fn();
+        releaseOne(list, a);
     }
     return !registry().empty();
 }
@@ -124,7 +134,7 @@ void cancelFor(const Widget* w) {
         if (a && a->owner_ == w) {
             a->running_ = false;
             a->owner_ = nullptr;  // 不再回调 endAnimating：控件正在析构
-            list.erase(list.begin() + static_cast<std::ptrdiff_t>(i));
+            releaseOne(list, a);  // 摘链 + 池化（不会碰 owner_）
             continue;
         }
         ++i;
@@ -132,6 +142,31 @@ void cancelFor(const Widget* w) {
 }
 
 int activeCount() { return static_cast<int>(registry().size()); }
+
+// 一次性把所有 tween 推到终点（关动画时用）。
+// 这里的 dt 刻意不走 tickAll 的 100ms 夹取：关闭动画的语义是"直接到终态"，
+// 不是"快进播放"。无限循环的动画停在当前帧，否则会永远推不完。
+void finishAll() {
+    auto& list = registry();
+    if (list.empty()) return;
+    std::vector<Animation*> snapshot;
+    snapshot.reserve(list.size());
+    for (const auto& a : list) snapshot.push_back(a.get());
+
+    std::vector<Animation*> done;
+    for (Animation* a : snapshot) {
+        if (!a || !a->running_) continue;
+        if (!a->tick(1e6)) done.push_back(a);
+        else a->stop();   // Loop::Forever：停在这里，不再循环
+    }
+    for (Animation* a : done) {
+        a->running_ = false;
+        if (a->owner_) a->owner_->endAnimating();
+        auto fn = a->finished_;
+        if (fn) fn();
+        releaseOne(list, a);
+    }
+}
 
 namespace presets {
 

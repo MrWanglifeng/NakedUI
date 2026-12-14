@@ -212,29 +212,71 @@ Size Splitter::minimumSizeHint() const {
     return Size(w, h + hw);
 }
 
+void Splitter::setStyle(const SplitterStyle& s) {
+    style_ = s;
+    hasStyle_ = true;
+    // 厚度在布局期就要用（relayout/sizeHint 都读 handleLogical_），所以设 style 时同步一次；
+    // 之后宿主仍可调 setHandleWidth 覆盖。
+    if (s.handleLogical > 0) handleLogical_ = s.handleLogical;
+    updateGeometry();
+    update();
+}
+
+void Splitter::clearStyle() {
+    hasStyle_ = false;
+    updateGeometry();
+    update();
+}
+
+const SplitterStyle& Splitter::style() const {
+    if (hasStyle_) return style_;
+    cached_ = resolveSplitter(theme());
+    // 宿主用老 API 调过的两个开关仍然要生效
+    cached_.showGrip = cached_.showGrip && gripVisible_;
+    if (!handleBg_) cached_.handleIdle = Color(0, 0, 0, 0);
+    return cached_;
+}
+
 void Splitter::paint(Canvas& c) {
-    const Theme& t = theme();
+    const SplitterStyle& s = style();
     for (int i = 0; i < count() - 1; ++i) {
         const Rect r = handleRect(i);
         if (r.isEmpty()) continue;
         const bool hot = (i == hoverHandle_ || i == dragHandle_);
-        if (handleBg_) c.fillRect(r, hot ? t.controlHover : t.surfaceAlt);
-        if (!gripVisible_) continue;
-        // 三颗小点：横分隔条画成一行点，竖分隔条画成一列点
-        const int dot = dp(3);
-        const Color col = hot ? t.textSecondary : t.textDisabled;
-        if (orientation_ == Orientation::Horizontal) {
+        if (s.shape) {
+            VisualState vs;
+            vs.enabled = isEnabled();
+            vs.hovered = hot;
+            vs.hover01 = hot ? 1.f : 0.f;
+            s.shape.call(c, r, vs);
+        } else if (handleBg_) {
+            const Color bg = hot ? s.handleHover : s.handleIdle;
+            if (bg.a > 0) c.fillRect(r, bg);
+        }
+        if (s.showGrip) {
+            // 抓握点：横分隔条排成一行点，竖分隔条排成一列点
+            const int dot = dp(std::max(1, s.dotSize));
+            const int gap = dp(std::max(1, s.dotGap));
+            const int n = std::max(1, std::min(5, s.dotCount));
+            const Color col = hot ? s.gripHover : s.gripIdle;
             const int cx = r.x + r.w / 2;
             const int cy = r.y + r.h / 2;
-            for (int k = -1; k <= 1; ++k) {
-                c.fillRoundRect(Rect(cx - dot / 2, cy + k * dp(6) - dot / 2, dot, dot), dot, col);
+            const int first = -((n - 1) / 2);
+            for (int k = 0; k < n; ++k) {
+                const int off = (first + k) * gap;
+                if (orientation_ == Orientation::Horizontal) {
+                    c.fillRoundRect(Rect(cx - dot / 2, cy + off - dot / 2, dot, dot), dot, col);
+                } else {
+                    c.fillRoundRect(Rect(cx + off - dot / 2, cy - dot / 2, dot, dot), dot, col);
+                }
             }
-        } else {
-            const int cx = r.x + r.w / 2;
-            const int cy = r.y + r.h / 2;
-            for (int k = -1; k <= 1; ++k) {
-                c.fillRoundRect(Rect(cx + k * dp(6) - dot / 2, cy - dot / 2, dot, dot), dot, col);
-            }
+        }
+        if (s.decor) {
+            VisualState vs;
+            vs.enabled = isEnabled();
+            vs.hovered = hot;
+            vs.hover01 = hot ? 1.f : 0.f;
+            s.decor.call(c, r, vs);
         }
     }
 }

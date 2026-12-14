@@ -77,7 +77,7 @@ public:
 #endif
     }
 
-    void showSnap(Window* host, const Rect& zone, float scale, Color accent) {
+    void showSnap(Window* host, const Rect& zone, float scale, Color fill, Color edge) {
 #ifdef _WIN32
         const Rect frame = zone.adjusted(2, 2, 2, 2);
         if (snap_ && visibleAt(frame)) return;
@@ -85,16 +85,15 @@ public:
         present(host, frame, scale, [&](Canvas& canvas) {
             const Rect bounds(1, 1, frame.w - 2, frame.h - 2);
             const int radius = static_cast<int>(8 * scale);
-            accent.a = 36;
-            canvas.fillRoundRect(bounds, radius, accent);
-            accent.a = 179;
-            canvas.strokeRoundRect(bounds, radius, accent, std::max(1, static_cast<int>(1.5f * scale)));
+            canvas.fillRoundRect(bounds, radius, fill);
+            canvas.strokeRoundRect(bounds, radius, edge, std::max(1, static_cast<int>(1.5f * scale)));
         });
 #else
         (void)host;
         (void)zone;
         (void)scale;
-        (void)accent;
+        (void)fill;
+        (void)edge;
 #endif
     }
 
@@ -242,21 +241,22 @@ public:
 
     void paint(Canvas& c) override {
         const auto& colors = theme();
-        c.fillRect(rect(), colors.surfaceAlt);
+        const DockStyle& ds = manager_->dockStyle();
+        c.fillRect(rect(), ds.floatTitleBg);
         c.setFont(FontSpec{colors.fontFamily, colors.fontNormal, true});
         const int left = dp(14);
         const Rect title(left, 0, std::max(0, button(0).x - dp(8) - left), height() - 1);
         if (!title.isEmpty()) {
-            c.drawText(title, floating_->title(), colors.textPrimary, AlignLeft | AlignVCenter | TextEllipsis | TextClip);
+            c.drawText(title, floating_->title(), ds.floatTitleText, AlignLeft | AlignVCenter | TextEllipsis | TextClip);
         }
         const IconId icons[] = {IconId::DockBack, IconId::Minimize,
                                 floating_->isMaximized() ? IconId::Restore : IconId::Maximize, IconId::Close};
         for (int i = 0; i < 4; ++i) {
             const Rect box = button(i);
-            if (i == hover_) c.fillRect(box, colors.controlHover);
-            detail::paintDockButtonIcon(c, icons[i], box, colors.textPrimary);
+            if (i == hover_) c.fillRect(box, ds.floatButtonHover);
+            detail::paintDockButtonIcon(c, icons[i], box, ds.floatTitleText);
         }
-        c.fillRect(Rect(0, height() - 1, width(), 1), colors.border);
+        c.fillRect(Rect(0, height() - 1, width(), 1), ds.floatBorder);
     }
 
     bool mousePressEvent(MouseEvent& e) override {
@@ -1215,7 +1215,24 @@ void DockManager::layoutBars() {
 
 Size DockManager::sizeHint() const { return Size(dp(800), dp(520)); }
 
-void DockManager::paint(Canvas& c) { c.fillRect(rect(), theme().windowBackground); }
+void DockManager::setStyle(const DockStyle& s) {
+    style_ = s;
+    hasStyle_ = true;
+    update();
+}
+
+void DockManager::clearStyle() {
+    hasStyle_ = false;
+    update();
+}
+
+const DockStyle& DockManager::dockStyle() const {
+    if (hasStyle_) return style_;
+    cachedStyle_ = resolveDock(theme());
+    return cachedStyle_;
+}
+
+void DockManager::paint(Canvas& c) { c.fillRect(rect(), dockStyle().windowBg); }
 
 void DockManager::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
@@ -1579,7 +1596,7 @@ void DockManager::refreshDragTargetImpl(const Point& globalPos) {
     if (!target_.valid() && !snap.frame.isEmpty()) {
         dragSnap_ = snap.frame;
         dragSnapMaximize_ = snap.maximize;
-        preview_->showSnap(window(), snap.frame, scaleFactor(), theme().accent);
+        preview_->showSnap(window(), snap.frame, scaleFactor(), dockStyle().snapFill, dockStyle().snapEdge);
     } else if (rect().contains(mapFromGlobal(globalPos))) {
         preview_->show(*container_, target_, hoverArea_, dragWholeArea_, allowed);
     } else {
