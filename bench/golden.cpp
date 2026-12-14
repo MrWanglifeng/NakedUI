@@ -58,6 +58,11 @@ constexpr int kW = 1280;
 constexpr int kH = 720;
 constexpr uint32_t kBg = 0xFFEFF1F4u;  // 浅灰底：不透明，任何 alpha 错误都会显形
 
+// 实际渲染尺寸 = 逻辑尺寸 × dpi。--dpi 2 专门用来盯 HiDPI：dp() 取整、缩放插值、
+// 九宫格 insets 换算这些地方只在倍率 != 1 时才会暴露，1 倍基线看不到。
+int gW = kW;
+int gH = kH;
+
 // 字体引擎：必须和 Application::init 走同一条路（默认自研 TTF，NAKEDUI_FONT_ENGINE=gdi
 // 才回退 GDI），否则这里画出的文本和真实窗口里的不是同一套光栅，文本基线就失去意义。
 //
@@ -299,13 +304,17 @@ struct Args {
     bool mt = true;
     bool gamma = false;
     int tile = 256;
+    int dpi = 1;  // 设备倍率：2 = HiDPI 基线（尺寸 x2，另存一份基线）
 };
 
 void render(std::vector<uint32_t>& px, const Args& a) {
     ensureFontEngine();
-    Surface s = Surface::fromBuffer(px.data(), kW, kH, kW, PixelFormat::BGRA8);
+    Surface s = Surface::fromBuffer(px.data(), gW, gH, gW, PixelFormat::BGRA8);
     DisplayList list;
-    DisplayListCanvas cv(list, Rect(0, 0, kW, kH), 1.f);
+    // 倍率必须烘进录制（Canvas 把逻辑坐标直接换算成设备坐标写进指令），
+    // 只把表面放大是没用的 —— 那只会把 1 倍画面留在左上角。
+    DisplayListCanvas cv(list, Rect(0, 0, gW, gH), static_cast<float>(a.dpi));
+    cv.scale(static_cast<float>(a.dpi), static_cast<float>(a.dpi));
     scene(cv);
 
     EngineConfig cfg = engineConfig();  // 必须读回现有配置再改，不能默认构造
@@ -322,7 +331,7 @@ bool writeRaw(const std::string& path, const std::vector<uint32_t>& px) {
     FILE* fp = std::fopen(path.c_str(), "wb");
     if (!fp) return false;
     const char magic[8] = {'N', 'U', 'G', 'O', 'L', 'D', '1', '\n'};
-    int32_t w = kW, h = kH;
+    int32_t w = gW, h = gH;
     bool ok = std::fwrite(magic, 1, 8, fp) == 8 && std::fwrite(&w, 4, 1, fp) == 1 &&
               std::fwrite(&h, 4, 1, fp) == 1 &&
               std::fwrite(px.data(), 4, px.size(), fp) == px.size();
@@ -336,8 +345,8 @@ bool writeRaw(const std::string& path, const std::vector<uint32_t>& px) {
 //   *.bin   原始像素（本地生成、.gitignore 掉，用来算最大差值/包围盒/写 diff 图）
 //   *.hash  每个 256x256 tile 一个 FNV-1a，纯文本几十行（进 git）
 // 只有 .bin 时退化成纯指纹比对，照样能指出"哪一块、哪几个 tile 变了"。
-constexpr int kTilesX = (kW + 255) / 256;
-constexpr int kTilesY = (kH + 255) / 256;
+int tilesX() { return (gW + 255) / 256; }
+int tilesY() { return (gH + 255) / 256; }
 
 uint64_t fnv1a(const uint32_t* p, size_t n) {
     uint64_t h = 1469598103934665603ull;
@@ -351,17 +360,18 @@ uint64_t fnv1a(const uint32_t* p, size_t n) {
     return h;
 }
 
-void tileHashes(const std::vector<uint32_t>& px, uint64_t* out) {
-    for (int ty = 0; ty < kTilesY; ++ty) {
-        for (int tx = 0; tx < kTilesX; ++tx) {
+void tileHashes(const std::vector<uint32_t>& px, std::vector<uint64_t>& out) {
+    out.assign(static_cast<size_t>(tilesX()) * tilesY(), 0);
+    for (int ty = 0; ty < tilesY(); ++ty) {
+        for (int tx = 0; tx < tilesX(); ++tx) {
             const int x0 = tx * 256, y0 = ty * 256;
-            const int x1 = std::min(x0 + 256, kW), y1 = std::min(y0 + 256, kH);
+            const int x1 = std::min(x0 + 256, gW), y1 = std::min(y0 + 256, gH);
             uint64_t h = 1469598103934665603ull;
             for (int y = y0; y < y1; ++y) {
-                h = fnv1a(px.data() + static_cast<size_t>(y) * kW + x0, static_cast<size_t>(x1 - x0)) ^ h;
+                h = fnv1a(px.data() + static_cast<size_t>(y) * gW + x0, static_cast<size_t>(x1 - x0)) ^ h;
                 h *= 1099511628211ull;
             }
-            out[ty * kTilesX + tx] = h;
+            out[static_cast<size_t>(ty) * tilesX() + tx] = h;
         }
     }
 }
@@ -369,20 +379,22 @@ void tileHashes(const std::vector<uint32_t>& px, uint64_t* out) {
 bool writeHash(const std::string& path, const std::vector<uint32_t>& px) {
     FILE* fp = std::fopen(path.c_str(), "wb");
     if (!fp) return false;
-    uint64_t th[kTilesX * kTilesY];
+    std::vector<uint64_t> th;
     tileHashes(px, th);
-    std::fprintf(fp, "# NakedUI golden fingerprint  %dx%d  tile=256  FNV-1a64 per tile\n", kW, kH);
+    std::fprintf(fp, "# NakedUI golden fingerprint  %dx%d  tile=256  FNV-1a64 per tile\n", gW, gH);
     std::fprintf(fp, "# format: <tileX> <tileY> <hex16>   （tile 行列从 0 起，尺寸不足的边块按实际范围算）\n");
-    for (int ty = 0; ty < kTilesY; ++ty) {
-        for (int tx = 0; tx < kTilesX; ++tx) {
-            std::fprintf(fp, "%d %d %016llx\n", tx, ty, static_cast<unsigned long long>(th[ty * kTilesX + tx]));
+    for (int ty = 0; ty < tilesY(); ++ty) {
+        for (int tx = 0; tx < tilesX(); ++tx) {
+            std::fprintf(fp, "%d %d %016llx\n", tx, ty,
+                         static_cast<unsigned long long>(th[static_cast<size_t>(ty) * tilesX() + tx]));
         }
     }
     std::fclose(fp);
     return true;
 }
 
-bool readHash(const std::string& path, uint64_t* out) {
+bool readHash(const std::string& path, std::vector<uint64_t>& out) {
+    out.assign(static_cast<size_t>(tilesX()) * tilesY(), 0);
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return false;
     char line[256];
@@ -391,14 +403,14 @@ bool readHash(const std::string& path, uint64_t* out) {
         if (line[0] == '#') continue;
         int tx = 0, ty = 0;
         unsigned long long h = 0;
-        if (std::sscanf(line, "%d %d %llx", &tx, &ty, &h) == 3 && tx >= 0 && tx < kTilesX && ty >= 0 &&
-            ty < kTilesY) {
-            out[ty * kTilesX + tx] = static_cast<uint64_t>(h);
+        if (std::sscanf(line, "%d %d %llx", &tx, &ty, &h) == 3 && tx >= 0 && tx < tilesX() && ty >= 0 &&
+            ty < tilesY()) {
+            out[static_cast<size_t>(ty) * tilesX() + tx] = static_cast<uint64_t>(h);
             ++seen;
         }
     }
     std::fclose(fp);
-    return seen == kTilesX * kTilesY;
+    return seen == tilesX() * tilesY();
 }
 
 std::string hashPathOf(const std::string& f) {
@@ -412,7 +424,7 @@ bool readRaw(const std::string& path, std::vector<uint32_t>& out) {
     char magic[8] = {};
     int32_t w = 0, h = 0;
     bool ok = std::fread(magic, 1, 8, fp) == 8 && std::memcmp(magic, "NUGOLD1\n", 8) == 0 &&
-              std::fread(&w, 4, 1, fp) == 1 && std::fread(&h, 4, 1, fp) == 1 && w == kW && h == kH;
+              std::fread(&w, 4, 1, fp) == 1 && std::fread(&h, 4, 1, fp) == 1 && w == gW && h == gH;
     if (ok) {
         out.resize(static_cast<size_t>(w) * h);
         ok = std::fread(out.data(), 4, out.size(), fp) == out.size();
@@ -422,25 +434,26 @@ bool readRaw(const std::string& path, std::vector<uint32_t>& out) {
 }
 
 int check(const Args& a) {
-    std::vector<uint32_t> got(static_cast<size_t>(kW) * kH, kBg);
+    std::vector<uint32_t> got(static_cast<size_t>(gW) * gH, kBg);
     render(got, a);
 
     std::vector<uint32_t> want;
     if (!readRaw(a.file, want)) {
         // 退化路径：只有指纹（进 git 的那份）
-        uint64_t wantH[kTilesX * kTilesY] = {};
+        std::vector<uint64_t> wantH;
+        wantH.assign(static_cast<size_t>(tilesX()) * tilesY(), 0);
         const std::string hp = hashPathOf(a.file);
         if (!readHash(hp, wantH)) {
             std::printf("golden: 读不到基线 %s，也没有 %s（先跑 --store）\n", a.file.c_str(), hp.c_str());
             return 2;
         }
-        uint64_t gotH[kTilesX * kTilesY];
+        std::vector<uint64_t> gotH;
         tileHashes(got, gotH);
         int bad = 0;
         std::string where;
-        for (int ty = 0; ty < kTilesY; ++ty) {
-            for (int tx = 0; tx < kTilesX; ++tx) {
-                const size_t i = ty * kTilesX + tx;
+        for (int ty = 0; ty < tilesY(); ++ty) {
+            for (int tx = 0; tx < tilesX(); ++tx) {
+                const size_t i = static_cast<size_t>(ty) * tilesX() + tx;
                 if (gotH[i] == wantH[i]) continue;
                 ++bad;
                 char buf[32];
@@ -449,24 +462,24 @@ int check(const Args& a) {
             }
         }
         if (bad == 0) {
-            std::printf("golden: 0/%d tile differ（指纹一致, mt=%d gamma=%d tile=%d）\n", kTilesX * kTilesY,
-                        a.mt ? 1 : 0, a.gamma ? 1 : 0, a.tile);
+            std::printf("golden: 0/%d tile differ（指纹一致, mt=%d gamma=%d tile=%d dpi=%d）\n",
+                        tilesX() * tilesY(), a.mt ? 1 : 0, a.gamma ? 1 : 0, a.tile, a.dpi);
             return 0;
         }
         std::printf("golden: %d/%d tile differ: %s (mt=%d gamma=%d tile=%d)\n"
                     "        想看像素级差异就本地跑一次 --store 生成 .bin\n",
-                    bad, kTilesX * kTilesY, where.c_str(), a.mt ? 1 : 0, a.gamma ? 1 : 0, a.tile);
+                    bad, tilesX() * tilesY(), where.c_str(), a.mt ? 1 : 0, a.gamma ? 1 : 0, a.tile);
         return 1;
     }
 
     long diff = 0;
     int maxDelta = 0;
-    int x0 = kW, y0 = kH, x1 = -1, y1 = -1;
+    int x0 = gW, y0 = gH, x1 = -1, y1 = -1;
     std::vector<uint32_t> mask;
     if (!a.diff.empty()) mask.assign(got.size(), 0xFF000000u);
-    for (int y = 0; y < kH; ++y) {
-        for (int x = 0; x < kW; ++x) {
-            const size_t i = static_cast<size_t>(y) * kW + x;
+    for (int y = 0; y < gH; ++y) {
+        for (int x = 0; x < gW; ++x) {
+            const size_t i = static_cast<size_t>(y) * gW + x;
             if (got[i] == want[i]) continue;
             ++diff;
             if (x < x0) x0 = x;
@@ -483,14 +496,14 @@ int check(const Args& a) {
     }
     if (!mask.empty() && diff > 0) writeRaw(a.diff, mask);
 
-    const double pct = 100.0 * static_cast<double>(diff) / (static_cast<double>(kW) * kH);
+    const double pct = 100.0 * static_cast<double>(diff) / (static_cast<double>(gW) * gH);
     if (diff == 0) {
-        std::printf("golden: 0 px differ (%dx%d, mt=%d gamma=%d tile=%d)\n", kW, kH, a.mt ? 1 : 0,
-                    a.gamma ? 1 : 0, a.tile);
+        std::printf("golden: 0 px differ (%dx%d, mt=%d gamma=%d tile=%d dpi=%d)\n", gW, gH, a.mt ? 1 : 0,
+                    a.gamma ? 1 : 0, a.tile, a.dpi);
         return 0;
     }
-    std::printf("golden: %ld px differ (%.4f%%), max delta %d, bbox (%d,%d)-(%d,%d), mt=%d gamma=%d tile=%d\n",
-                diff, pct, maxDelta, x0, y0, x1, y1, a.mt ? 1 : 0, a.gamma ? 1 : 0, a.tile);
+    std::printf("golden: %ld px differ (%.4f%%), max delta %d, bbox (%d,%d)-(%d,%d), mt=%d gamma=%d tile=%d dpi=%d\n",
+                diff, pct, maxDelta, x0, y0, x1, y1, a.mt ? 1 : 0, a.gamma ? 1 : 0, a.tile, a.dpi);
     return 1;
 }
 
@@ -583,9 +596,14 @@ int main(int argc, char** argv) {
             std::string v;
             next(v);
             a.tile = std::atoi(v.c_str());
+        } else if (k == "--dpi") {
+            std::string v;
+            next(v);
+            a.dpi = std::atoi(v.c_str());
+            if (a.dpi < 1 || a.dpi > 4) a.dpi = 1;
         } else if (k == "--help" || k == "-h") {
             std::printf("usage: nakedui_golden --store <f> | --check <f> [--diff <f>] | --bench | --selfcheck\n"
-                        "       [--mt 0|1] [--gamma 0|1] [--tile N]\n");
+                        "       [--mt 0|1] [--gamma 0|1] [--tile N] [--dpi 1..4]\n");
             return 0;
         }
     }
@@ -594,28 +612,36 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    gW = kW * a.dpi;
+    gH = kH * a.dpi;
+
     if (a.mode == "check") return check(a);
 
     if (a.mode == "selfcheck") {
-        std::vector<uint32_t> px(static_cast<size_t>(kW) * kH, kBg);
+        // 自检的块坐标是逻辑坐标，只在 1 倍下统计（倍率由 check 覆盖）
+        gW = kW;
+        gH = kH;
+        a.dpi = 1;
+        std::vector<uint32_t> px(static_cast<size_t>(gW) * gH, kBg);
         render(px, a);
         return selfCheck(px) == 0 ? 0 : 1;
     }
 
     if (a.mode == "bench") {
-        std::vector<uint32_t> px(static_cast<size_t>(kW) * kH, kBg);
+        std::vector<uint32_t> px(static_cast<size_t>(gW) * gH, kBg);
         render(px, a);  // 预热（首帧要建字形/遮罩缓存）
         constexpr int kIters = 20;
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < kIters; ++i) render(px, a);
         const auto t1 = std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
-        std::printf("golden scene %dx%d: %.3f ms/frame (mt=%d tile=%d)\n", kW, kH, ms, a.mt ? 1 : 0, a.tile);
+        std::printf("golden scene %dx%d: %.3f ms/frame (mt=%d tile=%d dpi=%d)\n", gW, gH, ms, a.mt ? 1 : 0,
+                    a.tile, a.dpi);
         return 0;
     }
 
     // store
-    std::vector<uint32_t> px(static_cast<size_t>(kW) * kH, kBg);
+    std::vector<uint32_t> px(static_cast<size_t>(gW) * gH, kBg);
     render(px, a);
     if (!writeRaw(a.file, px)) {
         std::printf("golden: 写不了 %s\n", a.file.c_str());
@@ -626,7 +652,7 @@ int main(int argc, char** argv) {
         std::printf("golden: 写不了 %s\n", hp.c_str());
         return 2;
     }
-    std::printf("golden: 已写入 %s (%dx%d, mt=%d gamma=%d tile=%d) + 指纹 %s\n", a.file.c_str(), kW, kH,
-                a.mt ? 1 : 0, a.gamma ? 1 : 0, a.tile, hp.c_str());
+    std::printf("golden: 已写入 %s (%dx%d, mt=%d gamma=%d tile=%d dpi=%d) + 指纹 %s\n", a.file.c_str(), gW,
+                gH, a.mt ? 1 : 0, a.gamma ? 1 : 0, a.tile, a.dpi, hp.c_str());
     return 0;
 }

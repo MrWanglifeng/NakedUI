@@ -21,12 +21,20 @@ build\nakedui_golden.exe --bench
 ```
 
 可选参数：`--mt 0|1`（默认 1）、`--gamma 0|1`（默认 0）、`--tile N`（默认 256）、
-`--diff <file>`（不一致时把差异掩码写出来）。
+`--dpi 1..4`（默认 1，设备倍率）、`--diff <file>`（不一致时把差异掩码写出来）。
 
 `--gamma 1` 走的是另一套混合数学，必须用**单独的基线**：
 `--store bench\golden\scene-gamma.bin --gamma 1`。
 
-## 两份基线
+## 三份基线
+
+| 文件 | 倍率 | 用途 |
+| --- | --- | --- |
+| `scene.hash` | 1× | 日常门禁 |
+| `scene-gamma.hash` | 1×，gamma 开 | gamma 混合路径 |
+| `scene@2x.hash` | 2×（2560×1440） | HiDPI：`dp()` 取整、缩放插值、九宫格 insets 只在倍率 != 1 时暴露 |
+
+## 两份资产
 
 | 文件 | 进 git | 作用 |
 | --- | --- | --- |
@@ -60,3 +68,13 @@ build\nakedui_golden.exe --bench
 
 抗锯齿档位变化（`kSubSamples` 4 → 16 之类）会大面积改像素，属于"按预期更新基线"：
 确认差异方向对之后重跑 `--store`，并把新旧两张 `.bin` 都留一份用于对比。
+
+**已知缺陷（2× 基线抓到的，见 docs/CANVAS-GAP.md §10.20）**：`--dpi 2` 下输出**与 tile 尺寸有关**，
+差异全在文本行。所以 2× 基线只在 `--tile 256`（默认）下有效：
+
+```
+--dpi 2                  -> 0 px differ
+--dpi 2 --tile 128       -> 9864 px differ (0.2676%)，max delta 212
+```
+
+1× 基线不受影响（tile 64/128/256 逐字节相同）。

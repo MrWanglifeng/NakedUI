@@ -941,3 +941,42 @@ SSE2 档没有 `pmulld`（32 位 lane 乘法），用 16 位 lane 又过不了"�
 双子像素内核 —— 两者都会让代码复杂一档，等有真实场景卡住再说。
 
 
+
+---
+
+### 10.20 新发现：`dpi != 1` 时**文本输出与 tile 尺寸有关**（未修，需要授权）
+
+**现象**（`nakedui_golden` 抓到的，2 倍基线）：
+
+```
+nakedui_golden --check bench\golden\scene@2x.bin --dpi 2              -> 0 px differ
+nakedui_golden --check bench\golden\scene@2x.bin --dpi 2 --tile 128   -> 9864 px differ (0.2676%), max delta 212
+nakedui_golden --check bench\golden\scene@2x.bin --dpi 2 --tile 64    -> 30136 px differ (0.8175%)
+nakedui_golden --check bench\golden\scene@2x.bin --dpi 2 --tile 512   -> 1544 px differ (0.0419%)
+```
+
+- **1 倍下 tile 64/128/256 逐字节相同**（这也是仓库一直以来的口径），**2 倍下不一样**。
+- 差异全部落在文本行：bbox `(56,892)-(1023,1145)`（= 逻辑 y 446..573 的三行字）；
+  `tile=512` 时只剩 `(48,1280)-(433,1283)`，正好是下划线那一行。
+- 与线程数无关：`--mt 0` 与 `--mt 1` 的差异像素数、bbox、最大差值完全一样 → 不是竞态，是
+  "同一个绘制在 tile 边界不同时被算成了不同结果"。
+
+**是不是整体位移？** 不是。把 `tile=128` 与 `tile=256` 的两张图在 dx = -2..2 上逐个错位比对：
+dx=0 差异最小（9864），±1 就到 3.7 万，±2 到 4.7 万。字形位置没动，动的是**边缘覆盖值**。
+
+**推测原因**（未验证，需要读 `renderer.cpp::emitText` + 字形缓存键）：字形位图按
+(font, gid, 设备字号, 亚像素相位) 缓存；1 倍下字形落点基本是整数像素，相位恒定，所以与 tile 无关；
+2 倍下字号/推进都是分数（16pt → 42.67px），相位每字不同，而相位（或"缓存的建立顺序"）受
+tile 内的裁剪原点影响，于是同一行字在不同 tile 划分下命中不同的缓存条目。
+
+**为什么必须修**：`nakedui_bench --verify` 和各处验收都依赖"tile 尺寸不影响输出"这个前提；
+PDF 路线（docs/PDF-RENDER-PLAN.md §9）要把 tile 位图做 L1 缓存、并且要在换倍率时保持视觉一致，
+一旦文本随 tile 变，缓存与倍率切换都会出"同一个字两块不一样"的接缝。
+
+**复现**（不需要看代码）：
+
+```powershell
+cmake --build build --target nakedui_golden
+build\nakedui_golden.exe --store bench\golden\scene@2x.bin --dpi 2
+build\nakedui_golden.exe --check bench\golden\scene@2x.bin --dpi 2 --tile 128 --diff %TEMP%\d.bin
+```
