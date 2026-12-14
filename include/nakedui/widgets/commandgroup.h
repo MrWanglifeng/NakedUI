@@ -1,28 +1,35 @@
 // NakedUI - 命令组（CommandGroup）
 //
 // PipeUI CommandGroup 的对应物：一排（或一列）互斥命令按钮。
-// **组本身只是容器**：不画底板、不画边框/阴影，边距为零；唯一定期自绘的是
-// "选中滑块"——当前按钮底下一块 22% 主色的圆角淡底（`itemCornerRadius`）。
+// **组本身只是容器**：不画底板、不画边框/阴影，边距为零；只画两样组级装饰——
+// 分类分割线、溢出两端的翻页箭头。
 //
-// 取舍与 SegmentedControl / Toolbar 一致：**按钮不建子控件**，一枚按钮就是一次绘制
-// 加一个矩形命中；命令多也不会把控件树撑大，hover 也不会有 N 个动画在跑。
+// 组里承载的是**真正的 CommandButton 控件**（v1.5x 起，之前是一排自绘假按钮）。
+// 差别是实打实的：每枚按钮有独立的 hover 过渡、焦点、键盘激活、可单独 setStyle()，
+// 命中测试与无障碍都把它当元素；组的代码只剩"选档 + 排列 + 互斥"。
+//
+// 三档自动适配（Ribbon 的能力，不是组的私事）：
+//   宿主通过 setRibbonMetrics() 灌下功能区度量，组据此换算出 Large / Medium / Small
+//   三档的按钮度量；`Auto` 下按可用宽度挑"能放下的最大档"，放不下就降档，
+//   最终降不动就开溢出（两头箭头 + 滚轮）。
+//   宽度是**自由宽度**：按"图标 / 文字"二者的较大值算，不把按钮钉成固定宽。
 //
 // 两个可调的行为位（照 PipeUI 的口径）：
 //   - `scrollable`（默认 true）：内容放不下时整条带子平移，两头出现箭头、滚轮可滚；
 //     关掉之后最小尺寸 = 内容总长，按钮永远不被挤压。
 //   - `addSeparator()`：按分类插一条 1px 分割线（两侧留出完整间距），分割线不参与按钮索引。
-//
-// 横竖两向：`Orientation::Vertical` 就是侧栏那条窄轨（按钮见方、只画图标）。
-// 交叉方向放不下"图标 + 文字"时自动退化成只画图标，文字进 tooltip。
 #pragma once
 
 #include "nakedui/graphics/icon.h"
+#include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
 
 #include <string>
 #include <vector>
 
 namespace nui {
+
+class CommandButton;
 
 class CommandGroup : public Widget {
 public:
@@ -32,11 +39,12 @@ public:
     explicit CommandGroup(Orientation orientation, Widget* parent = nullptr);
 
     // ---- 内容 ----
-    int addButton(std::string text, IconId icon = IconId::None);
+    CommandButton* addButton(std::string text, IconId icon = IconId::None);
     void addSeparator();
     void clearItems();
     int count() const;              // 按钮数（分割线不算）
     int separatorCount() const;
+    CommandButton* button(int index) const;
     std::string buttonText(int index) const;
     IconId buttonIcon(int index) const;
     void setButtonText(int index, std::string text);
@@ -48,6 +56,32 @@ public:
     // true（默认）单选：点已选项不改选择；false：点已选项取消选择
     bool isExclusive() const { return exclusive_; }
     void setExclusive(bool on);
+
+    // ---- 档位 ----
+    // Auto（默认）：按可用宽度自动挑档。显式设档则钉死，不再降级。
+    void setItemSize(CommandButtonSize sz);
+    CommandButtonSize itemSize() const { return itemSize_; }
+    void setAutoItemSize(bool on);
+    bool isAutoItemSize() const { return autoSize_; }
+    // 上一次实际排出来的档（Auto 时可能与 itemSize() 不同）
+    CommandButtonSize resolvedItemSize() const { return resolvedSize_; }
+
+    // ---- 度量：宿主（Ribbon）灌功能区度量，组换算三档再灌给按钮 ----
+    void setRibbonMetrics(const RibbonMetrics& m);
+    void clearRibbonMetrics();
+    bool hasRibbonMetrics() const { return hasRibbon_; }
+
+    // ---- 样式 ----
+    // 组级外观（选中底之外的分割线、箭头、组底板钩子）。
+    // 按钮外观在 CommandButtonStyle 里，单枚可用 button(i)->setStyle() 覆盖。
+    void setStyle(const CommandGroupStyle& s);
+    void clearStyle();
+    bool hasExplicitStyle() const { return hasStyle_; }
+    const CommandGroupStyle& style() const;
+    // 组的按钮共用样式（解析结果；测量与"统一样式"都用它）
+    const CommandButtonStyle& itemStyle() const;
+
+    void notifyStyleChanged() override;
 
     // ---- 尺寸 ----
     int spacing() const { return spacing_; }           // 逻辑像素，默认 6
@@ -69,11 +103,15 @@ public:
     int buttonAt(const Point& local) const;
     int scrollOffset() const { return scrollOffset_; }
     bool hasOverflow() const;
+    // 翻一页（PipeUI 同名 API）：dir<0 往起始端，dir>0 往结束端，按可见区宽度走。
+    // 走样式里的 CommandGroupStyle::scroll 动画；ms=0 则直接落位。
+    void scrollPage(int dir);
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
 
     void paint(Canvas& c) override;
+    bool animate(double dtMs) override;
     void resizeEvent(const Size& oldSize) override;
 
     bool mousePressEvent(MouseEvent& e) override;
@@ -81,51 +119,76 @@ public:
     bool mouseMoveEvent(MouseEvent& e) override;
     bool wheelEvent(MouseEvent& e) override;
     void leaveEvent() override;
-    bool keyPressEvent(KeyEvent& e) override;
-    bool acceptsFocus() const override { return true; }
-    void focusInEvent() override { update(); }
-    void focusOutEvent() override { update(); }
 
     Signal<int> currentIndexChanged;   // 选择变了
     Signal<int> buttonClicked;         // 点了某枚按钮（含点已选项）
 
 private:
     struct Item {
-        bool separator = false;
-        std::string text;
-        IconId icon = IconId::None;
+        CommandButton* button = nullptr;   // nullptr = 分割线
     };
 
-    const Item* itemByButton(int button) const;
-    int buttonIndexOf(const Item* item) const;   // 分割线返回 -1
-    int iconPx() const;
+    void ensureStyle() const;
+    void applyItemStyles();
+    void relayout();
+    void syncChecked();
+    void onButtonClicked(int button);
+    int buttonIndexOf(const CommandButton* b) const;   // 分割线返回 -1
+    int itemCount() const { return static_cast<int>(items_.size()); }
+    int buttonCountTotal() const;
+
+    const CommandButtonMetrics& metricsOf(CommandButtonSize sz) const;
+    int itemExtentPx(int itemIndex, CommandButtonSize sz) const;
+    int totalExtentPx(CommandButtonSize sz) const;
+    CommandButtonSize layoutSize(int avail) const;
     int arrowExtentPx() const;
-    int contentExtentPx() const;                 // 扣掉两头箭头后的可视长度
-    int totalExtentPx() const;
+    int contentStart() const;
+    int contentEnd() const;
     int maxScrollPx() const;
     void clampScroll();
-    int itemExtentPx(int itemIndex) const;       // 沿轴长度
     int crossExtentPx() const;
-    bool textFits(int itemIndex) const;
-    Rect itemRectAt(int itemIndex) const;        // 含分割线，已含滚动平移
+    Rect itemRectAt(int itemIndex) const;
     void scrollBy(int px);
-    int hitArrow(const Point& local) const;      // -1 起始端 / +1 结束端 / 0 无
+    int hitArrow(const Point& local) const;            // -1 起始端 / +1 结束端 / 0 无
+    void animateArrowFade();                            // 按 hoverArrow_ 把两头底片渐变到位
 
     std::vector<Item> items_;
     int current_ = -1;
-    int hovered_ = -1;         // 按钮索引
-    int pressed_ = -1;
     int hoverArrow_ = 0;
     int pressedArrow_ = 0;
+    // 两端箭头底片的渐显进度：下标 dir+1（0 = 起始端，1 = 中，2 = 结束端）。
+    // 走 CommandGroupStyle::hover（Motion），关掉动画时直接 0/1。
+    float arrowFade_[3] = {0.f, 0.f, 0.f};
     int scrollOffset_ = 0;
+    // 翻页动画：scrollOffset_ 是**当前**位置，scrollTarget_ 是落点；
+    // scrollAnimMs_ < 0 表示没有动画在跑。时长/曲线取 CommandGroupStyle::scroll。
+    int scrollTarget_ = 0;
+    float scrollAnimMs_ = -1.f;
+    int scrollFrom_ = 0;
 
     Orientation orientation_ = Orientation::Horizontal;
     bool exclusive_ = true;
     bool scrollable_ = true;
+    bool autoSize_ = true;
+    CommandButtonSize itemSize_ = CommandButtonSize::Medium;
+    CommandButtonSize resolvedSize_ = CommandButtonSize::Medium;
+
     int spacing_ = 6;
     int iconSize_ = 16;
     int itemRadius_ = 6;
     int minExtent_ = 30;
+    // 旧接口的"显式覆盖"语义：>=0 表示调用方 set 过，压过样式解析结果
+    int spacingOverride_ = -1;
+    int iconOverride_ = -1;
+    int radiusOverride_ = -1;
+
+    bool hasRibbon_ = false;
+    RibbonMetrics ribbon_;
+
+    mutable CommandGroupStyle style_;
+    mutable CommandButtonStyle itemStyle_;
+    mutable bool styleDirty_ = true;
+    bool hasStyle_ = false;
 };
 
 }   // namespace nui

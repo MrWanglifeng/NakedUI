@@ -172,6 +172,15 @@ elseif(MINGW)
     target_link_options(treeview_demo PRIVATE -static)
 endif()
 
+# 命令组示例：专盯 CommandGroup 的三档自动适配 + 组内真 CommandButton 控件
+add_executable(commandgroup_demo WIN32 examples/commandgroup_demo/main.cpp)
+target_link_libraries(commandgroup_demo PRIVATE nakedui)
+if(MSVC)
+    target_compile_options(commandgroup_demo PRIVATE /utf-8)
+elseif(MINGW)
+    target_link_options(commandgroup_demo PRIVATE -static)
+endif()
+
 # ---------------------------------------------------------------- 内核基准
 add_executable(nakedui_bench bench/bench.cpp)
 target_include_directories(nakedui_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

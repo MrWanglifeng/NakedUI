@@ -1,0 +1,114 @@
+// NakedUI - 命令按钮（CommandButton）
+//
+// 与 Button 的分工：
+//   Button         —— 通用按钮，靠 ButtonStyle 的单档外观（对话框、表单、工具条）。
+//   CommandButton  —— **命令单元**，专给 CommandGroup / Sidebar / Toolbar 用：
+//                     三档几何（Large 竖排 / Medium 横排 / Small 小横排）、
+//                     选中态（互斥组当前项）、可只画图标、可单独换皮。
+//
+// 为什么是控件而不是"画出来的一排假按钮"：
+//   - 每枚按钮有自己的 hover 过渡、焦点、键盘激活，组不必代管任何动画状态；
+//   - 能单独 setStyle()（L4 单项覆盖），假按钮做不到；
+//   - 能被无障碍/命中测试当成真实元素，组的代码只剩"排列 + 互斥"。
+//
+// 尺寸从哪来：三档几何在 CommandButtonStyle 的 large/medium/small 里。组按可用空间
+// 选档，再把这档的度量灌下来（setMetrics，设备像素，与 RibbonMetrics 同口径）。
+// 宽度是**自由宽度**：max(图标, 文字) + 两侧内边距，下限是 minWidth —— 不把按钮
+// 钉死成固定宽，字长的命令自然更宽（PipeUI 的 Large 按钮同一个行为）。
+#pragma once
+
+#include "nakedui/graphics/icon.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
+
+#include <string>
+
+namespace nui {
+
+class CommandButton : public Widget {
+public:
+    explicit CommandButton(std::string text = std::string(), IconId icon = IconId::None,
+                           Widget* parent = nullptr);
+
+    // ---- 内容 ----
+    void setText(std::string text);
+    const std::string& text() const { return text_; }
+    void setIcon(IconId icon);
+    IconId icon() const { return icon_; }
+    // 是否画文字（Sidebar 的窄轨、Small 档挤不下时置 false，文字改走 tooltip）
+    void setShowText(bool on);
+    bool showText() const { return showText_; }
+
+    // ---- 档位 ----
+    void setSize(CommandButtonSize sz);
+    CommandButtonSize size() const { return size_; }
+
+    // ---- 选中（互斥由 CommandGroup 管，这里只负责显示）----
+    void setChecked(bool on);
+    bool isChecked() const { return checked_; }
+
+    // ---- 度量注入（设备像素）----
+    // 组每次重排灌一次：密度 / 主题 / DPI 变了，按钮几何跟着变。
+    void setMetrics(const CommandButtonMetrics& m);
+    void clearMetrics();
+    bool hasMetrics() const { return hasMetrics_; }
+    // 生效度量：注入了用注入的，否则取样式里对应档
+    const CommandButtonMetrics& metrics() const;
+
+    // ---- 样式 ----
+    void setStyle(const CommandButtonStyle& s);
+    void clearStyle();
+    bool hasExplicitStyle() const { return hasStyle_; }
+    const CommandButtonStyle& style() const;
+
+    void notifyStyleChanged() override;
+
+    bool acceptsFocus() const override { return true; }
+
+    Size sizeHint() const override;
+    Size minimumSizeHint() const override;
+    // 按一份**候选**度量测尺寸，不改自身状态。
+    // 命令组选档时要用它把三档各试一遍（Large / Medium / Small），
+    // 而不能为了试算去改按钮的 size —— 那会触发一轮假的几何通知。
+    Size sizeForMetrics(const CommandButtonMetrics& m) const;
+    void paint(Canvas& c) override;
+
+    bool mousePressEvent(MouseEvent& e) override;
+    bool mouseReleaseEvent(MouseEvent& e) override;
+    bool mouseMoveEvent(MouseEvent& e) override;
+    bool keyPressEvent(KeyEvent& e) override;
+    void enterEvent() override;
+    void leaveEvent() override;
+    void focusInEvent() override { update(); }
+    void focusOutEvent() override { update(); }
+
+    Signal<> clicked;    // 鼠标点中
+    Signal<> activated;  // 键盘激活（空格 / 回车）
+
+private:
+    void animateHoverTo(float target);
+    void ensureStyle() const;
+    void applyMetricsOverride() const;
+    int textWidthPx() const;
+    int lineHeightPx() const;
+
+    std::string text_;
+    IconId icon_ = IconId::None;
+    CommandButtonSize size_ = CommandButtonSize::Medium;
+    bool showText_ = true;
+    bool checked_ = false;
+    bool hovered_ = false;
+    bool pressed_ = false;
+
+    bool hasMetrics_ = false;
+    CommandButtonMetrics metrics_;
+
+    mutable CommandButtonStyle style_;
+    mutable bool styleDirty_ = true;
+    bool hasStyle_ = false;
+
+    // hover 过渡系数：由 anim::tween 每帧推进，paint 只做一次取色
+    float hover01_ = 0.f;
+};
+
+}   // namespace nui

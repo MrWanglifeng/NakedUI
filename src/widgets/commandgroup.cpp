@@ -1,6 +1,9 @@
 #include "nakedui/widgets/commandgroup.h"
 
+#include "nakedui/widgets/commandbutton.h"
+
 #include "nakedui/graphics/canvas.h"
+#include "nakedui/anim/anim.h"
 #include "nakedui/core/color_util.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/theme/theme.h"
@@ -12,9 +15,6 @@ namespace nui {
 
 namespace {
 
-constexpr int kPadX = 10;      // 按钮内左右留白（dp）
-constexpr int kGap = 8;        // 图标与文字之间（dp）
-
 int clampInt(int v, int lo, int hi) { return std::max(lo, std::min(hi, v)); }
 
 }   // namespace
@@ -25,262 +25,410 @@ CommandGroup::CommandGroup(Orientation orientation, Widget* parent) : Widget(par
     setCursor(CursorShape::Arrow);
 }
 
-// ------------------------------------------------------------------ 内容
+// ------------------------------------------------------------------ 样式
 
-int CommandGroup::addButton(std::string text, IconId icon) {
-    Item item;
-    item.text = std::move(text);
-    item.icon = icon;
-    items_.push_back(std::move(item));
+void CommandGroup::ensureStyle() const {
+    if (!styleDirty_) return;
+    styleDirty_ = false;
+    const float sc = scaleFactor();
+    if (!hasStyle_) style_ = resolveCommandGroup(theme(), sc);
+    itemStyle_ = resolveCommandButton(theme(), sc, hasRibbon_ ? &ribbon_ : nullptr);
+
+    // 显式设过的几项继续压过解析结果（旧接口的语义：set 过就以调用方为准）
+    if (spacingOverride_ >= 0) style_.spacing = dp(spacingOverride_);
+    if (radiusOverride_ >= 0) {
+        style_.radius = std::max(1, dp(radiusOverride_));
+        itemStyle_.radius = radiusOverride_;
+    }
+    if (iconOverride_ >= 0) {
+        itemStyle_.small.iconPx = dp(iconOverride_);
+        itemStyle_.medium.iconPx = dp(iconOverride_);
+    }
+}
+
+void CommandGroup::setStyle(const CommandGroupStyle& s) {
+    style_ = s;
+    hasStyle_ = true;
+    styleDirty_ = false;
+    update();
+}
+
+void CommandGroup::clearStyle() {
+    if (!hasStyle_) return;
+    hasStyle_ = false;
+    styleDirty_ = true;
+    update();
+}
+
+const CommandGroupStyle& CommandGroup::style() const {
+    ensureStyle();
+    return style_;
+}
+
+const CommandButtonStyle& CommandGroup::itemStyle() const {
+    ensureStyle();
+    return itemStyle_;
+}
+
+void CommandGroup::notifyStyleChanged() {
+    styleDirty_ = true;
+    for (const Item& it : items_) {
+        if (it.button) it.button->notifyStyleChanged();
+    }
+    Widget::notifyStyleChanged();
+}
+
+// ------------------------------------------------------------------ 度量
+
+void CommandGroup::setRibbonMetrics(const RibbonMetrics& m) {
+    if (hasRibbon_ && ribbon_.largeIcon == m.largeIcon && ribbon_.mediumIcon == m.mediumIcon &&
+        ribbon_.smallIcon == m.smallIcon && ribbon_.largeButtonWidth == m.largeButtonWidth &&
+        ribbon_.mediumButtonWidth == m.mediumButtonWidth && ribbon_.largeButtonHeight == m.largeButtonHeight &&
+        ribbon_.mediumRowHeight == m.mediumRowHeight && ribbon_.smallRowHeight == m.smallRowHeight &&
+        ribbon_.minSmallWidth == m.minSmallWidth && ribbon_.spacing == m.spacing)
+        return;
+    hasRibbon_ = true;
+    ribbon_ = m;
+    styleDirty_ = true;
+    relayout();
     updateGeometry();
     update();
-    return count() - 1;
+}
+
+void CommandGroup::clearRibbonMetrics() {
+    if (!hasRibbon_) return;
+    hasRibbon_ = false;
+    styleDirty_ = true;
+    relayout();
+    updateGeometry();
+    update();
+}
+
+const CommandButtonMetrics& CommandGroup::metricsOf(CommandButtonSize sz) const { return itemStyle().metricsFor(sz); }
+
+// ------------------------------------------------------------------ 内容
+
+CommandButton* CommandGroup::addButton(std::string text, IconId icon) {
+    auto* b = new CommandButton(std::move(text), icon, this);
+    b->setShowText(orientation_ == Orientation::Horizontal);
+    b->setSize(resolvedSize_);
+    b->clicked.connect([this, b]() {
+        const int idx = buttonIndexOf(b);
+        if (idx >= 0) onButtonClicked(idx);
+    });
+    items_.push_back(Item{b});
+    relayout();
+    updateGeometry();
+    update();
+    return b;
 }
 
 void CommandGroup::addSeparator() {
-    Item item;
-    item.separator = true;
-    items_.push_back(std::move(item));
+    items_.push_back(Item{});
+    relayout();
     updateGeometry();
     update();
 }
 
 void CommandGroup::clearItems() {
-    if (items_.empty()) return;
+    for (const Item& it : items_) {
+        if (!it.button) continue;
+        releaseChild(it.button);
+        delete it.button;
+    }
     items_.clear();
     current_ = -1;
-    hovered_ = -1;
-    pressed_ = -1;
     scrollOffset_ = 0;
+    relayout();
     updateGeometry();
     update();
 }
 
 int CommandGroup::count() const {
     int n = 0;
-    for (const Item& it : items_) {
-        if (!it.separator) ++n;
-    }
+    for (const Item& it : items_)
+        if (it.button) ++n;
     return n;
 }
 
-int CommandGroup::separatorCount() const { return static_cast<int>(items_.size()) - count(); }
+int CommandGroup::separatorCount() const { return itemCount() - count(); }
 
-const CommandGroup::Item* CommandGroup::itemByButton(int button) const {
-    if (button < 0) return nullptr;
+int CommandGroup::buttonCountTotal() const { return count(); }
+
+int CommandGroup::buttonIndexOf(const CommandButton* b) const {
+    if (!b) return -1;
     int n = 0;
     for (const Item& it : items_) {
-        if (it.separator) continue;
-        if (n == button) return &it;
+        if (!it.button) continue;
+        if (it.button == b) return n;
+        ++n;
+    }
+    return -1;
+}
+
+CommandButton* CommandGroup::button(int index) const {
+    if (index < 0) return nullptr;
+    int n = 0;
+    for (const Item& it : items_) {
+        if (!it.button) continue;
+        if (n == index) return it.button;
         ++n;
     }
     return nullptr;
 }
 
-int CommandGroup::buttonIndexOf(const Item* item) const {
-    if (!item) return -1;
-    int n = 0;
-    for (const Item& it : items_) {
-        if (&it == item) return it.separator ? -1 : n;
-        if (!it.separator) ++n;
-    }
-    return -1;
-}
-
 std::string CommandGroup::buttonText(int index) const {
-    const Item* it = itemByButton(index);
-    return it ? it->text : std::string();
+    const CommandButton* b = button(index);
+    return b ? b->text() : std::string();
 }
 
 IconId CommandGroup::buttonIcon(int index) const {
-    const Item* it = itemByButton(index);
-    return it ? it->icon : IconId::None;
+    const CommandButton* b = button(index);
+    return b ? b->icon() : IconId::None;
 }
 
 void CommandGroup::setButtonText(int index, std::string text) {
-    Item* it = const_cast<Item*>(itemByButton(index));
-    if (!it || it->text == text) return;
-    it->text = std::move(text);
-    updateGeometry();
-    update();
+    if (CommandButton* b = button(index)) {
+        b->setText(std::move(text));
+        relayout();
+        update();
+    }
 }
 
 void CommandGroup::setButtonIcon(int index, IconId icon) {
-    Item* it = const_cast<Item*>(itemByButton(index));
-    if (!it || it->icon == icon) return;
-    it->icon = icon;
-    update();
+    if (CommandButton* b = button(index)) {
+        b->setIcon(icon);
+        relayout();
+        update();
+    }
 }
 
 // ------------------------------------------------------------------ 选择
 
 void CommandGroup::setCurrentIndex(int index) {
-    if (index < -1 || index >= count()) return;
-    if (index == current_) return;
-    current_ = index;
+    const int n = count();
+    const int v = (index < 0 || index >= n) ? -1 : index;
+    if (v == current_) return;
+    current_ = v;
+    syncChecked();
     update();
     currentIndexChanged.emit(current_);
 }
 
 void CommandGroup::setExclusive(bool on) {
-    if (on == exclusive_) return;
+    if (exclusive_ == on) return;
     exclusive_ = on;
-    if (exclusive_ && current_ < 0 && count() > 0) {
-        current_ = 0;
-        currentIndexChanged.emit(current_);
-    }
     update();
 }
 
-// ------------------------------------------------------------------ 尺寸
+void CommandGroup::syncChecked() {
+    int n = 0;
+    for (const Item& it : items_) {
+        if (!it.button) continue;
+        it.button->setChecked(n == current_);
+        ++n;
+    }
+}
+
+void CommandGroup::onButtonClicked(int buttonIndex) {
+    buttonClicked.emit(buttonIndex);
+    if (exclusive_) setCurrentIndex(buttonIndex);
+    else setCurrentIndex(buttonIndex == current_ ? -1 : buttonIndex);
+}
+
+// ------------------------------------------------------------------ 档位
+
+void CommandGroup::setItemSize(CommandButtonSize sz) {
+    if (itemSize_ == sz && !autoSize_) return;
+    itemSize_ = sz;
+    autoSize_ = false;
+    relayout();
+    updateGeometry();
+    update();
+}
+
+void CommandGroup::setAutoItemSize(bool on) {
+    if (autoSize_ == on) return;
+    autoSize_ = on;
+    relayout();
+    updateGeometry();
+    update();
+}
+
+// ------------------------------------------------------------------ 尺寸开关（旧口径）
 
 void CommandGroup::setSpacing(int dpValue) {
-    const int v = std::max(0, dpValue);
-    if (v == spacing_) return;
-    spacing_ = v;
+    if (spacingOverride_ == dpValue) return;
+    spacing_ = dpValue;
+    spacingOverride_ = dpValue;
+    styleDirty_ = true;
+    relayout();
     updateGeometry();
     update();
 }
 
 void CommandGroup::setIconSize(int dpValue) {
-    const int v = std::max(0, dpValue);
-    if (v == iconSize_) return;
-    iconSize_ = v;
+    if (iconOverride_ == dpValue) return;
+    iconSize_ = dpValue;
+    iconOverride_ = dpValue;
+    styleDirty_ = true;
+    relayout();
     updateGeometry();
     update();
 }
 
 void CommandGroup::setItemCornerRadius(int dpValue) {
-    const int v = std::max(0, dpValue);
-    if (v == itemRadius_) return;
-    itemRadius_ = v;
+    if (radiusOverride_ == dpValue) return;
+    itemRadius_ = dpValue;
+    radiusOverride_ = dpValue;
+    styleDirty_ = true;
+    relayout();
     update();
 }
 
 void CommandGroup::setItemMinExtent(int dpValue) {
-    const int v = std::max(0, dpValue);
-    if (v == minExtent_) return;
-    minExtent_ = v;
+    if (minExtent_ == dpValue) return;
+    minExtent_ = dpValue;
+    relayout();
     updateGeometry();
     update();
 }
 
 void CommandGroup::setScrollable(bool on) {
-    if (on == scrollable_) return;
+    if (scrollable_ == on) return;
     scrollable_ = on;
-    clampScroll();
+    scrollOffset_ = 0;
+    relayout();
     updateGeometry();
     update();
 }
 
 void CommandGroup::setOrientation(Orientation o) {
-    if (o == orientation_) return;
+    if (orientation_ == o) return;
     orientation_ = o;
+    for (const Item& it : items_) {
+        if (!it.button) continue;
+        it.button->setShowText(o == Orientation::Horizontal);
+    }
     scrollOffset_ = 0;
+    relayout();
     updateGeometry();
     update();
 }
 
 // ------------------------------------------------------------------ 几何
 
-int CommandGroup::iconPx() const {
-    const int want = dp(iconSize_);
-    return std::max(1, std::min(want, crossExtentPx() - dp(4)));
+int CommandGroup::arrowExtentPx() const {
+    // 样式给了正数就按样式的（dp），否则沿用自动口径
+    const int fixed = style().arrowExtent;
+    if (fixed > 0) return dp(fixed);
+    return std::max(dp(12), dp(14));
 }
 
-int CommandGroup::arrowExtentPx() const { return std::max(dp(12), dp(14)); }
+int CommandGroup::itemExtentPx(int itemIndex, CommandButtonSize sz) const {
+    const Item& it = items_[static_cast<size_t>(itemIndex)];
+    if (!it.button) return std::max(1, dp(1));
+    const Size s = it.button->sizeForMetrics(metricsOf(sz));
+    return orientation_ == Orientation::Horizontal ? s.w : s.h;
+}
+
+int CommandGroup::totalExtentPx(CommandButtonSize sz) const {
+    int total = 0;
+    const int gap = dp(spacing_);
+    for (int i = 0; i < itemCount(); ++i) {
+        total += itemExtentPx(i, sz);
+        if (i + 1 < itemCount()) total += gap;
+    }
+    return total;
+}
+
+CommandButtonSize CommandGroup::layoutSize(int avail) const {
+    if (autoSize_) {
+        if (orientation_ == Orientation::Vertical) return CommandButtonSize::Small;
+        // 命令组是一条横带：Auto 的候选顺序是 Medium → Small（横排），**不会自动升 Large**。
+        // Large（图标上、文字下）要宿主显式 setItemSize(Large)，因为那是"大按钮阵列"，
+        // 不是命令带的形态；而且它的行高比一条带子高得多，条件式升档只会把文字裁掉。
+        // 除宽度外还要卡高度：宿主给的高度装不下这一档的行高，就继续往下降。
+        const int cross = crossExtentPx();
+        const CommandButtonSize order[2] = {CommandButtonSize::Medium, CommandButtonSize::Small};
+        for (int pass = 0; pass < 2; ++pass) {
+            const int room = pass == 0 ? avail : std::max(0, avail - arrowExtentPx() * 2);
+            for (CommandButtonSize sz : order) {
+                if (cross > 0 && metricsOf(sz).height > cross) continue;
+                if (totalExtentPx(sz) <= room) return sz;
+            }
+        }
+        return CommandButtonSize::Small;
+    }
+    return itemSize_;
+}
 
 int CommandGroup::crossExtentPx() const {
     const Rect r = rect();
     return orientation_ == Orientation::Horizontal ? r.h : r.w;
 }
 
-bool CommandGroup::textFits(int itemIndex) const {
-    const Item& it = items_[static_cast<size_t>(itemIndex)];
-    if (it.text.empty()) return false;
-    if (orientation_ == Orientation::Horizontal) return true;   // 横向：文字占的是轴向，总能放
-    FontSpec f;
-    f.family = theme().fontFamily;
-    f.pointSize = theme().fontNormal;
-    const int tw = measureTextStandalone(it.text, f, scaleFactor()).w;
-    return crossExtentPx() >= tw + iconPx() + dp(kGap) + dp(kPadX) * 2;
-}
-
-int CommandGroup::itemExtentPx(int itemIndex) const {
-    const Item& it = items_[static_cast<size_t>(itemIndex)];
-    if (it.separator) return std::max(1, dp(1));
-    const int pad = dp(kPadX);
-    int extent = 0;
-    if (it.icon != IconId::None) extent += iconPx();
-    if (textFits(itemIndex)) {
-        FontSpec f;
-        f.family = theme().fontFamily;
-        f.pointSize = theme().fontNormal;
-        const int tw = measureTextStandalone(it.text, f, scaleFactor()).w;
-        if (extent > 0) extent += dp(kGap);
-        extent += tw;
-    }
-    if (extent == 0) extent = iconPx();
-    return std::max(dp(minExtent_), extent + pad * 2);
-}
-
-int CommandGroup::totalExtentPx() const {
-    int total = 0;
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-        total += itemExtentPx(i);
-        if (i + 1 < static_cast<int>(items_.size())) total += dp(spacing_);
-    }
-    return total;
-}
-
 bool CommandGroup::hasOverflow() const {
     if (!scrollable_) return false;
     const Rect r = rect();
     const int full = orientation_ == Orientation::Horizontal ? r.w : r.h;
-    return totalExtentPx() > full;
+    return totalExtentPx(resolvedSize_) > full;
 }
 
-int CommandGroup::contentExtentPx() const {
+int CommandGroup::contentStart() const { return hasOverflow() ? arrowExtentPx() : 0; }
+
+int CommandGroup::contentEnd() const {
     const Rect r = rect();
     const int full = orientation_ == Orientation::Horizontal ? r.w : r.h;
-    if (!hasOverflow()) return full;
-    return std::max(0, full - arrowExtentPx() * 2);
+    return hasOverflow() ? std::max(contentStart(), full - arrowExtentPx()) : full;
 }
 
 int CommandGroup::maxScrollPx() const {
     if (!hasOverflow()) return 0;
-    return std::max(0, totalExtentPx() - contentExtentPx());
+    const int vis = std::max(0, contentEnd() - contentStart());
+    return std::max(0, totalExtentPx(resolvedSize_) - vis);
 }
 
-void CommandGroup::clampScroll() { scrollOffset_ = clampInt(scrollOffset_, 0, maxScrollPx()); }
+void CommandGroup::clampScroll() {
+    scrollTarget_ = clampInt(scrollTarget_, 0, maxScrollPx());
+    scrollOffset_ = clampInt(scrollOffset_, 0, maxScrollPx());
+    if (scrollAnimMs_ >= 0.f && scrollOffset_ == scrollTarget_) {
+        scrollAnimMs_ = -1.f;
+        setAnimated(false);
+    }
+}
 
 Rect CommandGroup::itemRectAt(int itemIndex) const {
-    const Rect r = rect();
-    const int cross = orientation_ == Orientation::Horizontal ? r.h : r.w;
-    const int start = hasOverflow() ? arrowExtentPx() : 0;
-    int at = start - scrollOffset_;
-    for (int i = 0; i < itemIndex && i < static_cast<int>(items_.size()); ++i) {
-        at += itemExtentPx(i) + dp(spacing_);
+    const int cross = crossExtentPx();
+    int at = contentStart() - scrollOffset_;
+    const int gap = dp(spacing_);
+    for (int i = 0; i < itemIndex && i < itemCount(); ++i) at += itemExtentPx(i, resolvedSize_) + gap;
+    const int extent = itemExtentPx(itemIndex, resolvedSize_);
+    if (orientation_ == Orientation::Horizontal) {
+        // 与 relayout 同口径：按钮高是"这一档的行高"，不是组高；比组矮就垂直居中
+        const Item& it = items_[static_cast<size_t>(itemIndex)];
+        int bh = cross;
+        if (it.button) bh = std::min(cross, std::max(1, it.button->sizeForMetrics(metricsOf(resolvedSize_)).h));
+        return Rect(at, (cross - bh) / 2, extent, bh);
     }
-    const int extent = itemExtentPx(itemIndex);
-    if (orientation_ == Orientation::Horizontal) return Rect(at, 0, extent, cross);
     return Rect(0, at, cross, extent);
 }
 
 Rect CommandGroup::buttonRect(int index) const {
-    const Item* it = itemByButton(index);
-    if (!it) return Rect();
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-        if (&items_[static_cast<size_t>(i)] == it) return itemRectAt(i);
+    if (index < 0) return Rect();
+    int n = 0;
+    for (int i = 0; i < itemCount(); ++i) {
+        if (!items_[static_cast<size_t>(i)].button) continue;
+        if (n == index) return itemRectAt(i);
+        ++n;
     }
     return Rect();
 }
 
 int CommandGroup::buttonAt(const Point& local) const {
     int n = 0;
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-        const Item& it = items_[static_cast<size_t>(i)];
-        if (it.separator) continue;
+    for (int i = 0; i < itemCount(); ++i) {
+        if (!items_[static_cast<size_t>(i)].button) continue;
         if (itemRectAt(i).contains(local)) return n;
         ++n;
     }
@@ -303,150 +451,192 @@ int CommandGroup::hitArrow(const Point& local) const {
 
 void CommandGroup::scrollBy(int px) {
     if (!hasOverflow()) return;
-    const int before = scrollOffset_;
-    scrollOffset_ = clampInt(scrollOffset_ + px, 0, maxScrollPx());
-    if (scrollOffset_ != before) {
-        hovered_ = -1;
+    const int target = clampInt(scrollTarget_ + px, 0, maxScrollPx());
+    if (target == scrollTarget_ && scrollAnimMs_ < 0.f) return;
+    scrollTarget_ = target;
+    const CommandGroupStyle& s = style();
+    if (s.scroll.ms <= 0) {
+        // 样式里把时长设成 0：直接落位，不留动画
+        scrollAnimMs_ = -1.f;
+        if (scrollOffset_ != scrollTarget_) {
+            scrollOffset_ = scrollTarget_;
+            relayout();
+            update();
+        }
+        return;
+    }
+    scrollFrom_ = scrollOffset_;
+    scrollAnimMs_ = 0.f;
+    setAnimated(true);
+    update();
+}
+
+void CommandGroup::scrollPage(int dir) {
+    if (dir == 0) return;
+    const int page = std::max(dp(40), (contentEnd() - contentStart()) - dp(20));
+    scrollBy(dir < 0 ? -page : page);
+}
+
+// 翻页滑动：自己按 dt 积分（不加对象），每帧把按钮挪到位。
+// 子控件靠 Widget::childrenClip 裁到视口里，半露的那一枚是"被切一半"而不是整颗消失。
+bool CommandGroup::animate(double dtMs) {
+    if (scrollAnimMs_ < 0.f) {
+        setAnimated(false);
+        return false;
+    }
+    const CommandGroupStyle& s = style();
+    const float ms = static_cast<float>(std::max(1, s.scroll.ms));
+    scrollAnimMs_ += static_cast<float>(dtMs);
+    float u = scrollAnimMs_ / ms;
+    if (u >= 1.f) u = 1.f;
+    const float t = s.scroll.ease.valid() ? s.scroll.ease(u) : u;
+    const int v = static_cast<int>(std::lround(static_cast<float>(scrollFrom_) +
+                                              static_cast<float>(scrollTarget_ - scrollFrom_) * t));
+    if (v != scrollOffset_) {
+        scrollOffset_ = v;
+        relayout();
         update();
+    }
+    if (u >= 1.f) {
+        scrollAnimMs_ = -1.f;
+        scrollOffset_ = scrollTarget_;
+        relayout();
+        update();
+        setAnimated(false);
+        return false;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ 布局（真子控件）
+
+void CommandGroup::relayout() {
+    const Rect r = rect();
+    const bool horiz = orientation_ == Orientation::Horizontal;
+    const int avail = horiz ? r.w : r.h;
+
+    resolvedSize_ = layoutSize(std::max(1, avail));
+    const CommandButtonMetrics& m = metricsOf(resolvedSize_);
+    const int gap = dp(spacing_);
+    const int start = contentStart();
+    const int end = contentEnd();
+
+    // 内容视口：滚到两头箭头之间那块。childrenClip 一设，半露的按钮就被裁着显示
+    const Rect clipArea = horiz ? Rect(start, 0, std::max(0, end - start), r.h)
+                                : Rect(0, start, r.w, std::max(0, end - start));
+    setChildrenClip(hasOverflow() ? clipArea : Rect());
+
+    int at = start - scrollOffset_;
+    for (int i = 0; i < itemCount(); ++i) {
+        Item& it = items_[static_cast<size_t>(i)];
+        const int extent = itemExtentPx(i, resolvedSize_);
+        if (it.button) {
+            it.button->setSize(resolvedSize_);
+            it.button->setMetrics(m);
+            // 按钮底板就是"这一档的行高"，不是宿主给的整块高：
+            // 组被拉高时（功能区内容区比按钮行高、或宿主给 stretch）按钮必须保持自己那一档，
+            // 否则选中底会拉成一条竖直长条。横向时垂直居中，竖向时按行高往下排。
+            Rect cell;
+            if (horiz) {
+                const int bh = std::min(r.h, std::max(1, it.button->sizeForMetrics(m).h));
+                cell = Rect(at, (r.h - bh) / 2, extent, bh);
+            } else {
+                cell = Rect(0, at, r.w, extent);
+            }
+            // 子控件不参与父的裁剪：靠 childrenClip 把内容裁到两头箭头之间，
+            // 半露的那一枚只显示露出来的部分（滑动时才有东西可看），也不会接住视口外的鼠标。
+            const bool inside = !cell.intersected(clipArea).isEmpty();
+            it.button->setVisible(inside);
+            if (inside) it.button->setGeometry(cell);
+        }
+        at += extent + gap;
     }
 }
 
+void CommandGroup::resizeEvent(const Size& oldSize) {
+    Widget::resizeEvent(oldSize);
+    relayout();
+    clampScroll();
+}
+
+// ------------------------------------------------------------------ 尺寸
+
 Size CommandGroup::sizeHint() const {
-    int extent = 0;
-    int cross = 0;
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-        extent += itemExtentPx(i);
-        if (i + 1 < static_cast<int>(items_.size())) extent += dp(spacing_);
+    const bool horiz = orientation_ == Orientation::Horizontal;
+    if (!horiz) {
+        // 竖轨（侧栏）：宽由宿主给，高按 Small 档累加
+        const int gap = dp(spacing_);
+        int h = 0;
+        for (int i = 0; i < itemCount(); ++i) {
+            h += itemExtentPx(i, CommandButtonSize::Small);
+            if (i + 1 < itemCount()) h += gap;
+        }
+        const int w = std::max(dp(minExtent_), metricsOf(CommandButtonSize::Small).minWidth);
+        return Size(std::max(1, w), std::max(1, h));
     }
-    cross = std::max(dp(minExtent_), iconPx() + dp(kPadX) * 2);
-    if (items_.empty()) extent = std::max(dp(60), extent);
-    return orientation_ == Orientation::Horizontal ? Size(extent, cross) : Size(cross, extent);
+    const CommandButtonSize sz = autoSize_ ? CommandButtonSize::Medium : itemSize_;
+    int w = totalExtentPx(sz);
+    if (items_.empty()) w = std::max(dp(60), w);
+    return Size(std::max(1, w), std::max(1, metricsOf(sz).height));
 }
 
 Size CommandGroup::minimumSizeHint() const {
     if (scrollable_) {
-        const int cross = std::max(dp(minExtent_), iconPx() + dp(kPadX) * 2);
+        const int icon = metricsOf(CommandButtonSize::Medium).iconPx;
+        const int cross = std::max(dp(minExtent_), icon + dp(10) * 2);
         return orientation_ == Orientation::Horizontal ? Size(dp(40), cross) : Size(cross, dp(40));
     }
     return sizeHint();
 }
 
-void CommandGroup::resizeEvent(const Size& oldSize) {
-    Widget::resizeEvent(oldSize);
-    clampScroll();
-}
-
-// ------------------------------------------------------------------ 绘制
+// ------------------------------------------------------------------ 绘制（组级装饰）
 
 void CommandGroup::paint(Canvas& c) {
-    const Theme& t = theme();
     const Rect r = rect();
     if (r.isEmpty()) return;
-    const int radius = std::max(1, dp(itemRadius_));
+    const CommandGroupStyle& s = style();
     const int cross = crossExtentPx();
-    const int icon = iconPx();
 
-    // ---- 1. 未选中按钮的 hover / 按下底 ----
-    int n = 0;
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-        if (items_[static_cast<size_t>(i)].separator) continue;
-        const int button = n++;
-        if (button == current_ || !isEnabled()) continue;
+    // ---- 1. 组底板（默认不画；设了 shape 才铺）----
+    VisualState st;
+    st.enabled = isEnabled();
+    st.hovered = false;
+    st.pressed = false;
+    st.focused = hasFocus() && focusVisible();
+    if (s.shape) s.shape.call(c, r, st);
+
+    // ---- 2. 分割线（贯通交叉方向，两端内缩）----
+    const int inset = std::max(0, s.separatorInset);
+    const int lw = std::max(1, dp(std::max(1, s.separatorWidth)));
+    for (int i = 0; i < itemCount(); ++i) {
+        if (items_[static_cast<size_t>(i)].button) continue;
         const Rect b = itemRectAt(i);
-        if (button == pressed_) c.fillRoundRect(b, radius, t.controlPressed);
-        else if (button == hovered_) c.fillRoundRect(b, radius, t.controlHover);
-    }
-
-    // ---- 2. 选中滑块（唯一的"实体"）----
-    const Rect pill = buttonRect(current_);
-    if (!pill.isEmpty() && isEnabled()) {
-        c.fillRoundRect(pill, radius, mixColor(t.surface, t.accent, 0.22f));
-    }
-
-    // ---- 3. 图标 + 文字 ----
-    FontSpec f;
-    f.family = t.fontFamily;
-    f.pointSize = t.fontNormal;
-    c.setFont(f);
-    n = 0;
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-        const Item& it = items_[static_cast<size_t>(i)];
-        if (it.separator) continue;
-        const int button = n++;
-        const Rect b = itemRectAt(i);
-        if (b.isEmpty()) continue;
-        // 滚出可视区的按钮直接跳过
         if (orientation_ == Orientation::Horizontal) {
-            if (b.right() <= 0 || b.x >= r.w) continue;
+            c.fillRect(Rect(b.x, inset, lw, std::max(0, cross - inset * 2)), s.separator);
         } else {
-            if (b.bottom() <= 0 || b.y >= r.h) continue;
-        }
-
-        const bool selected = (button == current_);
-        const bool hot = (button == hovered_) || (button == pressed_);
-        const Color textColor = !isEnabled() ? t.textDisabled
-                                : selected ? t.textPrimary
-                                : hot      ? t.textPrimary
-                                           : t.textSecondary;
-        const Color iconColor = !isEnabled() ? t.textDisabled
-                                : selected ? t.accent
-                                : hot      ? t.textPrimary
-                                           : t.textSecondary;
-
-        const bool withText = textFits(i);
-        int content = (it.icon != IconId::None ? icon : 0);
-        const int tw = withText ? measureTextStandalone(it.text, f, scaleFactor()).w : 0;
-        if (withText) content += (content > 0 ? dp(kGap) : 0) + tw;
-
-        if (orientation_ == Orientation::Horizontal) {
-            int x = b.x + (b.w - content) / 2;
-            if (it.icon != IconId::None) {
-                const PathRef g = iconGeometry(it.icon, icon, 1.6f);
-                if (g) c.fillPath(g, Point(x, b.y + (b.h - icon) / 2), iconColor);
-                x += icon + (withText ? dp(kGap) : 0);
-            }
-            if (withText) {
-                c.drawText(Rect(x, b.y, tw, b.h), it.text, textColor, AlignLeft | AlignVCenter | TextEllipsis);
-            }
-        } else {
-            // 竖向：先竖向排列（图标在上、文字在下行不通），所以只画图标或图标 + 右侧文字
-            if (withText) {
-                int x = b.x + (b.w - content) / 2;
-                if (it.icon != IconId::None) {
-                    const PathRef g = iconGeometry(it.icon, icon, 1.6f);
-                    if (g) c.fillPath(g, Point(x, b.y + (b.h - icon) / 2), iconColor);
-                    x += icon + dp(kGap);
-                }
-                c.drawText(Rect(x, b.y, tw, b.h), it.text, textColor, AlignLeft | AlignVCenter | TextEllipsis);
-            } else if (it.icon != IconId::None) {
-                const PathRef g = iconGeometry(it.icon, icon, 1.6f);
-                if (g) c.fillPath(g, Point(b.x + (b.w - icon) / 2, b.y + (b.h - icon) / 2), iconColor);
-            } else if (!it.text.empty()) {
-                c.drawText(b, it.text, textColor, AlignHCenter | AlignVCenter | TextEllipsis);
-            }
+            c.fillRect(Rect(inset, b.y, std::max(0, cross - inset * 2), lw), s.separator);
         }
     }
 
-    // ---- 4. 分割线（贯通交叉方向，两侧留出完整间距）----
-    const Color line = mixColor(t.border, t.accent, 0.10f);
-    const int lw = std::max(1, dp(1));
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-        if (!items_[static_cast<size_t>(i)].separator) continue;
-        const Rect b = itemRectAt(i);
-        if (orientation_ == Orientation::Horizontal) {
-            c.fillRect(Rect(b.x, dp(6), lw, std::max(0, cross - dp(12))), line);
-        } else {
-            c.fillRect(Rect(dp(6), b.y, std::max(0, cross - dp(12)), lw), line);
-        }
-    }
-
-    // ---- 5. 两头的滚动箭头 ----
+    // ---- 3. 两头的溢出箭头 ----
     if (hasOverflow()) {
         const int a = arrowExtentPx();
-        const int g = std::max(dp(8), icon / 2);
+        const int g = std::max(dp(8), metricsOf(resolvedSize_).iconPx / 2);
+        const int ar = dp(std::max(0, s.arrowRadius));
         for (int dir = -1; dir <= 1; dir += 2) {
             const bool canScroll = dir < 0 ? scrollOffset_ > 0 : scrollOffset_ < maxScrollPx();
-            const Color col = !canScroll ? t.textDisabled : (hoverArrow_ == dir ? t.textPrimary : t.textSecondary);
+            // 悬停/按下底片：以前什么都不画，箭头孤零零浮着，看不出这一块能点
+            const float ft = arrowFade_[static_cast<size_t>(dir + 1)];
+            const bool pressed = pressedArrow_ == dir;
+            const Rect box = orientation_ == Orientation::Horizontal
+                                 ? Rect(dir < 0 ? 0 : r.w - a, 0, a, cross)
+                                 : Rect(0, dir < 0 ? 0 : r.h - a, cross, a);
+            const Color bg = pressed ? s.arrowBgPressed
+                                     : s.arrowBgHover.withAlpha(static_cast<int>(
+                                           static_cast<float>(s.arrowBgHover.a) * ft));
+            if (canScroll && bg.a > 0) c.fillRoundRect(box, ar, bg);
+            const Color col = !canScroll ? s.arrowDisabled
+                                         : Color::lerp(s.arrow, s.arrowHover, ft);
             const IconId arrow = orientation_ == Orientation::Horizontal
                                      ? (dir < 0 ? IconId::ChevronLeft : IconId::ChevronRight)
                                      : (dir < 0 ? IconId::ChevronUp : IconId::ChevronDown);
@@ -458,15 +648,20 @@ void CommandGroup::paint(Canvas& c) {
         }
     }
 
-    // ---- 6. 焦点环：只圈当前滑块 ----
-    if (hasFocus() && focusVisible() && !pill.isEmpty()) {
-        const int ring = std::max(1, dp(2));
-        c.strokeRoundRect(Rect(pill.x, pill.y, std::max(0, pill.w - ring), std::max(0, pill.h - ring)), radius,
-                          t.focusRing, ring);
-    }
+    // ---- 4. 自定义装饰 ----
+    if (s.decor) s.decor.call(c, r, st);
 }
 
-// ------------------------------------------------------------------ 交互
+void CommandGroup::animateArrowFade() {
+    const CommandGroupStyle& s = style();
+    for (int dir = -1; dir <= 1; dir += 2) {
+        float& v = arrowFade_[static_cast<size_t>(dir + 1)];
+        const float target = (hoverArrow_ == dir || pressedArrow_ == dir) ? 1.f : 0.f;
+        if (v == target) continue;
+        anim::tween(&v, v, target, s.hover.ms, s.hover.ease)->attach(this)->start();
+    }
+}
+// ------------------------------------------------------------------ 交互（按钮自己的事件在 CommandButton 里）
 
 bool CommandGroup::mousePressEvent(MouseEvent& e) {
     if (!isEnabled()) return false;
@@ -480,52 +675,27 @@ bool CommandGroup::mousePressEvent(MouseEvent& e) {
         e.accept();
         return true;
     }
-    const int idx = buttonAt(e.pos());
-    if (idx < 0) return false;
-    pressed_ = idx;
+    return false;
+}
+
+bool CommandGroup::mouseReleaseEvent(MouseEvent& e) {
+    if (pressedArrow_ == 0) return false;
+    const int dir = pressedArrow_;
+    pressedArrow_ = 0;
+    animateArrowFade();
+    if (hitArrow(e.pos()) == dir) scrollPage(dir);
     update();
     e.accept();
     return true;
 }
 
-bool CommandGroup::mouseReleaseEvent(MouseEvent& e) {
-    if (pressedArrow_ != 0) {
-        const int dir = pressedArrow_;
-        pressedArrow_ = 0;
-        if (hitArrow(e.pos()) == dir) {
-            const int page = std::max(dp(40), contentExtentPx() - dp(20));
-            scrollBy(dir < 0 ? -page : page);
-        }
-        update();
-        e.accept();
-        return true;
-    }
-    if (pressed_ < 0) return false;
-    const int was = pressed_;
-    pressed_ = -1;
-    if (buttonAt(e.pos()) == was) {
-        buttonClicked.emit(was);
-        if (exclusive_) {
-            setCurrentIndex(was);
-        } else {
-            setCurrentIndex(was == current_ ? -1 : was);
-        }
-        update();
-        e.accept();
-        return true;
-    }
-    update();
-    return false;
-}
-
 bool CommandGroup::mouseMoveEvent(MouseEvent& e) {
     if (!isEnabled()) return false;
     const int arrow = hitArrow(e.pos());
-    const int idx = arrow != 0 ? -1 : buttonAt(e.pos());
-    if (arrow != hoverArrow_ || idx != hovered_) {
+    if (arrow != hoverArrow_) {
         hoverArrow_ = arrow;
-        hovered_ = idx;
-        setCursor((idx >= 0 || arrow != 0) ? CursorShape::Hand : CursorShape::Arrow);
+        setCursor(arrow != 0 ? CursorShape::Hand : CursorShape::Arrow);
+        animateArrowFade();
         update();
     }
     return false;
@@ -542,56 +712,11 @@ bool CommandGroup::wheelEvent(MouseEvent& e) {
 }
 
 void CommandGroup::leaveEvent() {
-    if (hovered_ < 0 && hoverArrow_ == 0 && pressed_ < 0 && pressedArrow_ == 0) return;
-    hovered_ = -1;
+    if (hoverArrow_ == 0 && pressedArrow_ == 0) return;
     hoverArrow_ = 0;
     setCursor(CursorShape::Arrow);
+    animateArrowFade();
     update();
-}
-
-bool CommandGroup::keyPressEvent(KeyEvent& e) {
-    if (!isEnabled()) return false;
-    const int n = count();
-    if (n == 0) return false;
-    const int cur = current_ < 0 ? 0 : current_;
-    const bool vertical = orientation_ == Orientation::Vertical;
-    switch (e.key()) {
-        case Key_Left:
-            if (vertical) return false;
-            setCurrentIndex(std::max(0, cur - 1));
-            e.accept();
-            return true;
-        case Key_Right:
-            if (vertical) return false;
-            setCurrentIndex(std::min(n - 1, cur + 1));
-            e.accept();
-            return true;
-        case Key_Up:
-            if (!vertical) return false;
-            setCurrentIndex(std::max(0, cur - 1));
-            e.accept();
-            return true;
-        case Key_Down:
-            if (!vertical) return false;
-            setCurrentIndex(std::min(n - 1, cur + 1));
-            e.accept();
-            return true;
-        case Key_Home:
-            setCurrentIndex(0);
-            e.accept();
-            return true;
-        case Key_End:
-            setCurrentIndex(n - 1);
-            e.accept();
-            return true;
-        case Key_Return:
-        case Key_Space:
-            if (current_ >= 0) buttonClicked.emit(current_);
-            e.accept();
-            return true;
-        default:
-            return false;
-    }
 }
 
 }   // namespace nui
