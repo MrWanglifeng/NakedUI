@@ -83,6 +83,11 @@ const char* iconName(IconId id);
 
 // 取（并缓存）几何。sizePx / strokePx 都是设备像素；strokePx <= 0 时按 sizePx 的 1/12 取。
 PathRef iconGeometry(IconId id, int sizePx, float strokePx = 0.f);
+// 绘制用几何：注册的填充图标返回"轮廓直接填充"，其余返回"中心线描边外扩"。
+// 内置图标与业务图标混排的控件（Ribbon / Toolbar / Menu）一律用它取几何 ——
+// 拿 iconGeometry 直接画填充字形，等于把一条闭合轮廓当中心线再描一遍，
+// 外边界与内边界各描一道，屏幕上就是"双线"。
+PathRef iconPaintGeometry(IconId id, int sizePx, float strokePx = 0.f);
 // 实心几何：把 path 的闭合轮廓直接填出来（不加描边外扩），用于"选中/激活"态图标。
 // 只对本身是闭合轮廓的图标有意义（漏斗、播放三角这类）。
 PathRef iconFilledGeometry(IconId id, int sizePx);
@@ -103,7 +108,21 @@ void clearIconCache();
 IconId registerIcon(const char* const* paths, int count, float viewBox, bool filled);
 // 单段 path 的便捷版
 IconId registerIcon(const char* path, float viewBox, bool filled);
-bool iconIsFilled(IconId id);   // 只有注册项可能为 true
+
+// 逐图元的注册规格：一个图标里可以既有实心块、又有描边线（"软盘 + 铅笔"这类复合图标）。
+//
+// 为什么必须逐图元：SVG 图标包（FontAwesome / Lucide / MingCute ...）一半是 fill 画的、
+// 一半是 stroke 画的。把 stroke 的中心线当闭合轮廓去 fill，屏幕上就是空心细线/双线 ——
+// 这正是"业务图标一半画错"的根因。strokeUnits 用 viewBox 单位给（原 SVG 的 stroke-width），
+// 绘制时按 sizePx / viewBox 折算成设备像素；填 0 表示"用调用方给的 strokePx"。
+struct IconPathSpec {
+    const char* d = nullptr;
+    bool filled = true;
+    float strokeUnits = 0.f;
+};
+IconId registerIconPaths(const IconPathSpec* specs, int count, float viewBox);
+
+bool iconIsFilled(IconId id);   // 只有"全部图元都是实心"的注册项才为 true
 int registeredIconCount();
 void clearRegisteredIcons();    // 测试用；会让已发出的注册 IconId 失效
 

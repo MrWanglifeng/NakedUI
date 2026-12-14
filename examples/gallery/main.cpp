@@ -2,6 +2,8 @@
 #include "nakedui/nakedui.h"
 #include "nakedui/widgets/spinbox.h"
 #include "nakedui/widgets/splitter.h"
+#include "nakedui/widgets/dialog.h"
+#include "nakedui/widgets/toast.h"
 #include "nakedui/core/visual.h"
 
 #include <windows.h>
@@ -9,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <cstdint>
 #include <cwchar>
@@ -515,6 +518,26 @@ Panel* makeMeterCard() {
 }
 
 Panel* makeIconCard() {
+    // ---- 业务字形自检：逐图元 fill / stroke 语义（registerIconPaths）----
+    // 图标包里一半图标是 stroke 画的（线宽 2~6 / 64 网格）。把中心线当轮廓填，
+    // 屏幕上就是空心双线；这里的三个示例用来肉眼确认"描边按 viewBox 线宽外扩"。
+    static IconId strokeDemo = IconId::None;
+    static IconId mixedDemo = IconId::None;
+    if (strokeDemo == IconId::None) {
+        // 纯描边：64 网格上 stroke-width 4 的圆 + 斜十字
+        const IconPathSpec strokeOnly[] = {
+            {"M32,4 A28,28 0 1 1 31.9,4 Z", false, 4.f},
+            {"M12,12 L52,52", false, 4.f},
+            {"M52,12 L12,52", false, 4.f},
+        };
+        strokeDemo = registerIconPaths(strokeOnly, 3, 64.f);
+        // 复合：实心圆角方块 + 描边对角线（模拟"软盘 + 铅笔"这类角标图标）
+        const IconPathSpec mixed[] = {
+            {"M6,6 L58,6 L58,58 L6,58 Z", true, 0.f},
+            {"M16,48 L48,16", false, 6.f},
+        };
+        mixedDemo = registerIconPaths(mixed, 2, 64.f);
+    }
     auto* card = new Panel();
     card->setBackground(theme().surface);
     card->setBorderColor(theme().border);
@@ -568,6 +591,20 @@ Panel* makeIconCard() {
     big->setColor(theme().accent);
     big->setToolTip("同一个图标 28dp：按设备像素重新生成几何，边缘依旧干净");
     rl->addWidget(big);
+
+    // 业务字形：注册通道的两种画法（描边 / 实心+描边），与内置图标同一个 Icon 控件
+    for (int size : {16, 24, 40}) {
+        auto* s1 = new Icon(strokeDemo, row);
+        s1->setIconSize(size);
+        s1->setColor(theme().accent);
+        s1->setToolTip("registerIconPaths：纯描边字形（stroke-width 4 / 64 网格）");
+        rl->addWidget(s1);
+        auto* s2 = new Icon(mixedDemo, row);
+        s2->setIconSize(size);
+        s2->setColor(theme().success);
+        s2->setToolTip("registerIconPaths：实心块 + 描边线混排");
+        rl->addWidget(s2);
+    }
     rl->addStretch(1);
     lay->addWidget(row);
 
@@ -2406,6 +2443,46 @@ void buildUi(Window* win) {
     rootLayout->addWidget(footerRow);
 }
 
+// L5 自检：一份高对比的 OverlayStyle，验证"浮层换皮"是否真的落在绘制上。
+// 只在环境变量 NAKEDUI_OVERLAY_DEMO=1 时启用（不走参数，避免 Start-Process 引号问题）。
+void applyOverlaySkinDemo() {
+    OverlayStyle s = g_window->overlayStyle();
+    s.cardBg = Color(18, 26, 46);
+    s.cardBorder = Color(0, 180, 220);
+    s.borderWidth = 3;
+    s.text = Color(235, 244, 255);
+    s.textMuted = Color(150, 178, 210);
+
+    s.dialogRadius = 14;
+    s.tooltipRadius = 10;
+    s.toastRadius = 12;
+
+    s.shadow = Color(0, 0, 0, 130);
+    s.shadowPad = 6;
+    s.shadowDx = 4;
+    s.shadowDy = 6;
+
+    s.scrim = Color(2, 6, 14, 190);
+    s.titleText = Color(255, 196, 74);
+    s.closeHoverBg = Color(60, 30, 20);
+    s.closeGlyph = Color(160, 190, 225);
+    s.closeGlyphHover = Color(255, 120, 90);
+    s.headerLine = Color(0, 140, 180);
+    s.footerSeparator = true;
+    s.footerLine = Color(0, 140, 180);
+
+    s.toastBorder = Color(0, 200, 240);
+    s.toastShadow = Color(0, 0, 0, 120);
+    s.toastStripe = 5;
+    s.toastStripeInset = 6;
+    s.toastInfo = Color(0, 200, 240);
+    s.toastSuccess = Color(80, 220, 140);
+    s.toastWarning = Color(255, 196, 74);
+    s.toastError = Color(255, 110, 90);
+
+    g_window->setOverlayStyle(s);
+}
+
 int runApp() {
     Application& app = Application::instance();
     if (!app.init()) return 1;
@@ -2416,6 +2493,21 @@ int runApp() {
     g_window->resize(1760, 1100);
     g_window->centerOnScreen();
     g_window->show();
+
+    // 浮层自检：换一份浮层皮，同时弹一个对话框 + 一条 toast（toast 抬在模态之上）
+    if (const char* mode = std::getenv("NAKEDUI_OVERLAY_DEMO")) {
+        applyOverlaySkinDemo();
+        if (std::string(mode) != "toast") {
+            auto* dlg = new Dialog(g_window.get(), "浮层与窗口级样式 · OverlayStyle");
+            dlg->setMessage("卡片底、描边、圆角、投影、标题色、分隔线、按钮区上沿都来自 OverlayStyle；\n"
+                            "这一份是 Window::setOverlayStyle 一次性盖到整块窗口的浮层上的。");
+            dlg->addButton("知道了", ButtonVariant::Primary, {});
+            dlg->open();
+        }
+        if (std::string(mode) != "dialog") {
+            Toast::show(g_window.get(), "Toast 也吃同一份皮：底/边/圆角/左竖条颜色", ToastKind::Success, 60000);
+        }
+    }
 
     const int code = app.exec();
     g_window.reset();

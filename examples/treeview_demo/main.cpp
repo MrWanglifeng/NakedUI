@@ -13,6 +13,7 @@
 #include <windows.h>
 
 #include <cwctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -217,8 +218,78 @@ public:
             }
         }
         if (hasArg(L"--demo-json")) message(dock_->restoreState(dock_->saveState()) ? "快照往返成功" : "快照恢复失败");
+        // 换肤自检：命令行 --demo-dock-skin 或环境变量 NAKEDUI_DOCK_SKIN=1 都行
+        // （验收脚本只设环境变量，省得和外层引号打架）
+        if (hasArg(L"--demo-dock-skin") || std::getenv("NAKEDUI_DOCK_SKIN")) applyDockSkin();
+        if (hasArg(L"--demo-itemview-skin") || std::getenv("NAKEDUI_ITEMVIEW_SKIN")) applyItemViewSkin();
         if (hasArg(L"--demo-save")) saveLayout();
         syncChrome();
+    }
+
+    // 换肤自检：给停靠区套一份高对比的自定义 DockStyle（L5 的"单实例 setStyle"）
+    void applyDockSkin() {
+        DockStyle s = resolveDock(theme());
+        s.frameBg = Color(28, 34, 48);
+        s.frameBorder = Color(96, 148, 255);
+        s.frameRadius = 10;
+        s.frameBorderWidth = 2;
+        s.titleBg = Color(38, 48, 68);
+        s.titleDivider = Color(72, 92, 130);
+        s.titleBottomLine = Color(96, 148, 255);
+        s.tabHover = Color(52, 66, 94);
+        s.tabText = Color(178, 196, 226);
+        s.tabTextActive = Color(255, 214, 120);
+        s.tabIcon = Color(150, 172, 208);
+        s.tabIconActive = Color(255, 214, 120);
+        s.buttonHover = Color(62, 82, 118);
+        s.buttonCloseHover = Color(210, 78, 78);
+        s.buttonGlyph = Color(178, 196, 226);
+        s.railBg = Color(32, 40, 56);
+        s.railEdge = Color(96, 148, 255);
+        s.railCellHover = Color(52, 66, 94);
+        s.railText = Color(214, 228, 248);
+        s.railIcon = Color(150, 172, 208);
+        s.railActiveBar = Color(255, 214, 120);
+        s.flyoutBg = Color(28, 34, 48);
+        s.flyoutBorder = Color(96, 148, 255);
+        s.flyoutHeaderBg = Color(38, 48, 68);
+        s.flyoutHeaderText = Color(255, 214, 120);
+        s.emptyBg = Color(24, 30, 42);
+        s.emptyText = Color(140, 162, 196);
+        s.floatTitleBg = Color(38, 48, 68);
+        s.floatTitleText = Color(255, 214, 120);
+        s.floatBorder = Color(96, 148, 255);
+        s.floatButtonHover = Color(62, 82, 118);
+        s.windowBg = Color(20, 25, 36);
+        s.insertLine = Color(255, 214, 120);
+        s.dropSlotFill = Color(96, 148, 255, 40);
+        s.dropSlotEdge = Color(96, 148, 255, 190);
+        s.previewLitBg = Color(96, 148, 255, 70);
+        s.previewIdleBg = Color(150, 172, 208, 26);
+        s.previewLitEdge = Color(96, 148, 255, 240);
+        s.previewIdleEdge = Color(150, 172, 208, 130);
+        s.previewLitGlyph = Color(255, 214, 120);
+        s.previewIdleGlyph = Color(150, 172, 208, 140);
+        dock_->setStyle(s);
+        message("已套用自定义 DockStyle");
+    }
+
+    // 族级样式自检：窗口级 ItemViewStyle 当"合并备用"，控件自己没 setStyle 时才生效
+    void applyItemViewSkin() {
+        ItemViewStyle iv = resolveItemView(theme());
+        iv.headerBg = Color(46, 30, 66);
+        iv.headerBottomLine = Color(214, 120, 255);
+        iv.headerDivider = Color(120, 70, 150);
+        iv.headerText = Color(240, 214, 255);
+        iv.sortArrow = Color(255, 214, 120);
+        iv.rowAlt = Color(46, 30, 66);
+        iv.rowHover = Color(70, 44, 98);
+        iv.rowSelected = Color(120, 70, 170);
+        iv.rowCurrent = Color(88, 56, 124);
+        iv.gridLine = Color(90, 60, 120);
+        iv.text = Color(236, 226, 248);
+        setItemViewStyle(iv);
+        message("已套用窗口级 ItemViewStyle（族级备用外观）");
     }
 
 private:

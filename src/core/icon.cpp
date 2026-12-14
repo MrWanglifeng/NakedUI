@@ -18,8 +18,11 @@ namespace {
 // 几何缓存与同一个 IconId 通道，上层控件不需要区分。
 struct RegIcon {
     std::vector<std::string> paths;
+    std::vector<uint8_t> filled;      // 逐图元：1 = 填轮廓，0 = 描边
+    std::vector<float> strokeUnits;   // 逐图元：viewBox 单位的线宽，0 = 用绘制方给的
     float viewBox = 24.f;
-    bool filled = false;
+    bool allFilled = true;            // 全部图元都是实心 → 可以走纯填充路线
+    bool anyStroke = false;
 };
 
 std::vector<RegIcon>& registry() {
@@ -38,34 +41,69 @@ bool regIndex(IconId id, size_t* out) {
     return true;
 }
 
+// 展平注册项后的两组几何：实心图元直接填，描边图元按各自线宽外扩成一圈轮廓。
+// 线宽分档合并 —— 一次 strokeToFill 只能用一个宽度，同宽的图元合成一批。
+struct RegFlat {
+    std::vector<std::vector<PointF>> fills;
+    std::vector<std::pair<float, std::vector<std::vector<PointF>>>> strokes;  // 设备像素线宽 → 中心线
+};
+
 // 展平注册项的全部 path 并归一到 sizePx 方框。
 // fit 对应 Qt 那边的 fitGlyphPaths：越界或贴满网格时整体收 90%，再按包围盒中心对中。
 // 64 网格的字形普遍顶到边（见 FolderOpen 的 0..64），不收会在 16px 下糊成一团。
-void flattenRegIcon(const RegIcon& ri, int sizePx, std::vector<std::vector<PointF>>& out) {
-    const float s = static_cast<float>(sizePx) / (ri.viewBox > 1.f ? ri.viewBox : 24.f);
-    for (const std::string& d : ri.paths) {
+void flattenRegIcon(const RegIcon& ri, int sizePx, float fallbackStrokePx, RegFlat& out) {
+    const float vb = ri.viewBox > 1.f ? ri.viewBox : 24.f;
+    const float s = static_cast<float>(sizePx) / vb;
+    for (size_t i = 0; i < ri.paths.size(); ++i) {
+        const std::string& d = ri.paths[i];
         if (d.empty()) continue;
+        const bool filled = i < ri.filled.size() ? ri.filled[i] != 0 : ri.allFilled;
+        const float units = i < ri.strokeUnits.size() ? ri.strokeUnits[i] : 0.f;
         auto polys = svg::flatten(svg::parse(d));
+        std::vector<std::vector<PointF>>* sink = &out.fills;
+        if (!filled) {
+            // 原 SVG 的 stroke-width 是 viewBox 单位，跟着一起缩放到设备像素
+            const float w = units > 0.f ? units * s : fallbackStrokePx;
+            const int wq = static_cast<int>(std::lround(w * 16.f));
+            std::vector<std::vector<PointF>>* bucket = nullptr;
+            for (auto& g : out.strokes) {
+                if (static_cast<int>(std::lround(g.first * 16.f)) == wq) { bucket = &g.second; break; }
+            }
+            if (!bucket) {
+                out.strokes.emplace_back(static_cast<float>(wq) / 16.f,
+                                         std::vector<std::vector<PointF>>{});
+                bucket = &out.strokes.back().second;
+            }
+            sink = bucket;
+        }
         for (auto& pl : polys) {
-            if (pl.size() < 3) continue;
+            // 填充要闭合轮廓（>=3 点）；描边只要两个点就是一条合法线段，
+            // 这里按 3 点过滤会把"十字、箭头、加号"这类开放线条整根丢掉 ——
+            // 屏幕上就是"图标只剩外框、里面的笔画不见了"。
+            const size_t minPts = filled ? 3u : 2u;
+            if (pl.size() < minPts) continue;
             for (PointF& pt : pl) {
                 pt.x *= s;
                 pt.y *= s;
             }
-            out.push_back(std::move(pl));
+            sink->push_back(std::move(pl));
         }
     }
-    if (out.empty()) return;
+    if (out.fills.empty() && out.strokes.empty()) return;
 
     float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
-    for (const auto& pl : out) {
-        for (const PointF& pt : pl) {
-            x0 = std::min(x0, pt.x);
-            y0 = std::min(y0, pt.y);
-            x1 = std::max(x1, pt.x);
-            y1 = std::max(y1, pt.y);
+    auto grow = [&](const std::vector<std::vector<PointF>>& lists) {
+        for (const auto& pl : lists) {
+            for (const PointF& pt : pl) {
+                x0 = std::min(x0, pt.x);
+                y0 = std::min(y0, pt.y);
+                x1 = std::max(x1, pt.x);
+                y1 = std::max(y1, pt.y);
+            }
         }
-    }
+    };
+    grow(out.fills);
+    for (const auto& g : out.strokes) grow(g.second);
     const float side = static_cast<float>(sizePx);
     const float full = (x1 - x0 >= side * 0.985f || y1 - y0 >= side * 0.985f) ? 1.f : 0.f;
     const bool outside = x0 < -0.01f || y0 < -0.01f || x1 > side + 0.01f || y1 > side + 0.01f;
@@ -73,12 +111,16 @@ void flattenRegIcon(const RegIcon& ri, int sizePx, std::vector<std::vector<Point
     const float tx = side * 0.5f - (x0 + x1) * 0.5f * k;
     const float ty = side * 0.5f - (y0 + y1) * 0.5f * k;
     if (k == 1.f && std::fabs(tx) < 0.01f && std::fabs(ty) < 0.01f) return;
-    for (auto& pl : out) {
-        for (PointF& pt : pl) {
-            pt.x = pt.x * k + tx;
-            pt.y = pt.y * k + ty;
+    auto shift = [&](std::vector<std::vector<PointF>>& lists) {
+        for (auto& pl : lists) {
+            for (PointF& pt : pl) {
+                pt.x = pt.x * k + tx;
+                pt.y = pt.y * k + ty;
+            }
         }
-    }
+    };
+    shift(out.fills);
+    for (auto& g : out.strokes) shift(g.second);
 }
 
 struct Entry {
@@ -254,17 +296,29 @@ PathRef iconGeometry(IconId id, int sizePx, float strokePx) {
     if (id == IconId::None || sizePx <= 0) return PathRef();
     size_t regIdx = 0;
     if (regIndex(id, &regIdx)) {
-        // 注册项 filled=false 时才走这里：按描边展开成轮廓
+        // 注册项：实心图元填轮廓、描边图元按各自 viewBox 线宽外扩，两者合进一条 PathData
         if (strokePx <= 0.f) strokePx = static_cast<float>(sizePx) / 10.f;
         const int strokeQ = static_cast<int>(std::lround(strokePx * 16.f));
         const uint64_t key = cacheKey(id, sizePx, strokeQ);
         auto& c = cache();
         auto it = c.find(key);
         if (it != c.end()) return it->second;
-        std::vector<std::vector<PointF>> polys;
-        flattenRegIcon(registry()[regIdx], sizePx, polys);
+        RegFlat flat;
+        flattenRegIcon(registry()[regIdx], sizePx, strokePx, flat);
         auto out = std::make_shared<PathData>();
-        if (!polys.empty()) svg::strokeToFill(polys, static_cast<float>(strokeQ) / 16.f, *out);
+        // strokeToFill 会先 clear 目标，多档线宽必须一档一档落到临时对象再拼进来
+        for (const auto& g : flat.strokes) {
+            if (g.second.empty()) continue;
+            PathData tmp;
+            svg::strokeToFill(g.second, g.first, tmp);
+            out->pts.insert(out->pts.end(), tmp.pts.begin(), tmp.pts.end());
+            out->counts.insert(out->counts.end(), tmp.counts.begin(), tmp.counts.end());
+        }
+        for (const auto& pl : flat.fills) {
+            if (pl.size() < 3) continue;
+            out->beginContour();
+            for (const PointF& pt : pl) out->addPoint(pt.x, pt.y);
+        }
         out->computeBounds(0);
         out->bounds = Rect(0, 0, sizePx, sizePx);
         c.emplace(key, out);
@@ -329,15 +383,19 @@ PathRef iconFilledGeometry(IconId id, int sizePx) {
     if (id == IconId::None || sizePx <= 0) return PathRef();
     size_t regIdx = 0;
     if (regIndex(id, &regIdx)) {
-        // 业务图标的实心几何：多段轮廓一次填，镂空靠绕向（光栅器按非零环绕收边）
+        // 业务图标的"实心"几何：多段轮廓一次填，镂空靠绕向（光栅器按非零环绕收边）。
+        // 只要里面有描边图元，就必须走 iconGeometry 把中心线外扩 —— 直接填中心线等于
+        // 把一条线填成零面积，屏幕上就是"只有一个角标、其余不见了"。
+        const RegIcon& ri = registry()[regIdx];
+        if (ri.anyStroke) return iconGeometry(id, sizePx);
         const uint64_t key = cacheKey(id, sizePx, 0xFFFF);
         auto& c = cache();
         auto it = c.find(key);
         if (it != c.end()) return it->second;
-        std::vector<std::vector<PointF>> polys;
-        flattenRegIcon(registry()[regIdx], sizePx, polys);
+        RegFlat flat;
+        flattenRegIcon(ri, sizePx, static_cast<float>(sizePx) / 10.f, flat);
         auto out = std::make_shared<PathData>();
-        for (const auto& poly : polys) {
+        for (const auto& poly : flat.fills) {
             out->beginContour();
             for (const PointF& pt : poly) out->addPoint(pt.x, pt.y);
         }
@@ -384,31 +442,58 @@ PathRef iconFilledGeometry(IconId id, int sizePx) {
     return out;
 }
 
-int iconCacheSize() { return static_cast<int>(cache().size()); }
-void clearIconCache() { cache().clear(); }
+// 统一几何入口：填充字形直接填轮廓，描边字形才做 strokeToFill。
+// 调用方（Ribbon / Toolbar / Menu）自己算 origin，仍要拿 PathRef 来 fillPath，
+// 所以这里只负责"选对几何"，绘制方式与 paintIcon 等价。
+PathRef iconPaintGeometry(IconId id, int sizePx, float strokePx) {
+    if (id == IconId::None || sizePx <= 0) return PathRef();
+    return iconIsFilled(id) ? iconFilledGeometry(id, sizePx)
+                            : iconGeometry(id, sizePx, strokePx);
+}
+
+int iconCacheSize() { return static_cast<int>(cache().size()); }void clearIconCache() { cache().clear(); }
 
 // ---------------------------------------------------------------- 外部图标集
 
 IconId registerIcon(const char* const* paths, int count, float viewBox, bool filled) {
     if (!paths || count <= 0) return IconId::None;
-    RegIcon ri;
-    ri.viewBox = viewBox > 1.f ? viewBox : 24.f;
-    ri.filled = filled;
+    std::vector<IconPathSpec> specs(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
-        if (paths[i] && paths[i][0]) ri.paths.emplace_back(paths[i]);
+        specs[static_cast<size_t>(i)].d = paths[i];
+        specs[static_cast<size_t>(i)].filled = filled;
+        specs[static_cast<size_t>(i)].strokeUnits = 0.f;
     }
-    if (ri.paths.empty()) return IconId::None;
-    registry().push_back(std::move(ri));
-    return static_cast<IconId>(kRegBase + static_cast<int>(registry().size()) - 1);
+    return registerIconPaths(specs.data(), count, viewBox);
 }
 
 IconId registerIcon(const char* path, float viewBox, bool filled) {
     return registerIcon(&path, 1, viewBox, filled);
 }
 
+IconId registerIconPaths(const IconPathSpec* specs, int count, float viewBox) {
+    if (!specs || count <= 0) return IconId::None;
+    RegIcon ri;
+    ri.viewBox = viewBox > 1.f ? viewBox : 24.f;
+    ri.allFilled = true;
+    for (int i = 0; i < count; ++i) {
+        const char* d = specs[i].d;
+        if (!d || !d[0]) continue;
+        ri.paths.emplace_back(d);
+        ri.filled.push_back(specs[i].filled ? 1 : 0);
+        ri.strokeUnits.push_back(specs[i].filled ? 0.f : specs[i].strokeUnits);
+        if (!specs[i].filled) {
+            ri.allFilled = false;
+            ri.anyStroke = true;
+        }
+    }
+    if (ri.paths.empty()) return IconId::None;
+    registry().push_back(std::move(ri));
+    return static_cast<IconId>(kRegBase + static_cast<int>(registry().size()) - 1);
+}
+
 bool iconIsFilled(IconId id) {
     size_t i = 0;
-    return regIndex(id, &i) && registry()[i].filled;
+    return regIndex(id, &i) && registry()[i].allFilled;
 }
 
 int registeredIconCount() { return static_cast<int>(registry().size()); }
