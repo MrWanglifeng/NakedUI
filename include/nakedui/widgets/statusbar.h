@@ -42,6 +42,12 @@ public:
     Rect messageRect() const;
     int rightAreaX() const { return rightStart_; }
 
+    // 右下角缩放柄（那三条斜点）。只是"指示" + 顺手把光标换成 \ 箭头：
+    // 真正拖窗口大小还是靠窗口自己报的 HTBOTTOMRIGHT，这里不接受拖动。
+    void setSizeGripEnabled(bool on);
+    bool isSizeGripEnabled() const { return sizeGrip_; }
+    Rect sizeGripRect() const;
+
     void setFontSize(int pointSize);   // 0 = 跟随样式
 
     // ---- 样式 ----
@@ -56,10 +62,13 @@ public:
 
     void paint(Canvas& c) override;
     void resizeEvent(const Size& oldSize) override;
+    bool mouseMoveEvent(MouseEvent& e) override;
+    void leaveEvent() override;
 
 private:
     void ensureStyle() const;
     int fontPt() const;
+    int gripExtent() const;
     void relayoutSlots();
 
     std::vector<Widget*> left_;
@@ -67,6 +76,7 @@ private:
     std::string message_;
     int fontSize_ = 0;
     int rightStart_ = 0;
+    bool sizeGrip_ = true;
 
     mutable StatusBarStyle style_;
     mutable bool styleDirty_ = true;

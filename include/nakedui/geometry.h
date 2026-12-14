@@ -124,6 +124,7 @@ enum class CursorShape {
     SizeWE,
     SizeNS,
     SizeAll,
+    SizeNWSE,   // 右下角缩放柄（\ 方向箭头）
 };
 
 } // namespace nui

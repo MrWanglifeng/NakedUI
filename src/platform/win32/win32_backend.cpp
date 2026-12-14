@@ -115,6 +115,9 @@ HCURSOR cursorFor(CursorShape shape) {
     case CursorShape::SizeAll:
         id = IDC_SIZEALL;
         break;
+    case CursorShape::SizeNWSE:
+        id = IDC_SIZENWSE;
+        break;
     }
     return LoadCursorW(nullptr, id);
 }

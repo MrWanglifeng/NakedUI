@@ -96,6 +96,29 @@ void StatusBar::notifyStyleChanged() {
 
 int StatusBar::fontPt() const { return fontSize_ > 0 ? fontSize_ : style().fontPt; }
 
+int StatusBar::gripExtent() const { return sizeGrip_ ? dp(14) : 0; }
+
+Rect StatusBar::sizeGripRect() const {
+    if (!sizeGrip_) return Rect();
+    const int e = std::min(gripExtent(), std::min(width(), height()));
+    if (e <= 0) return Rect();
+    return Rect(width() - e, height() - e, e, e);
+}
+
+void StatusBar::setSizeGripEnabled(bool on) {
+    if (sizeGrip_ == on) return;
+    sizeGrip_ = on;
+    relayoutSlots();
+    update();
+}
+
+bool StatusBar::mouseMoveEvent(MouseEvent& e) {
+    setCursor(sizeGripRect().contains(e.pos()) ? CursorShape::SizeNWSE : CursorShape::Arrow);
+    return false;
+}
+
+void StatusBar::leaveEvent() { setCursor(CursorShape::Arrow); }
+
 void StatusBar::setFontSize(int pointSize) {
     if (pointSize == fontSize_) return;
     fontSize_ = std::max(0, pointSize);
@@ -104,21 +127,23 @@ void StatusBar::setFontSize(int pointSize) {
 
 Rect StatusBar::messageRect() const {
     const int pad = dp(style().padX);
-    const int right = right_.empty() ? width() - pad : rightStart_ - dp(style().gap);
-    return Rect(pad, 0, std::max(0, right - pad), height());
+    const int limit = width() - pad - gripExtent();
+    const int right = right_.empty() ? limit : rightStart_ - dp(style().gap);
+    return Rect(pad, 0, std::max(0, std::min(right, limit) - pad), height());
 }
 
 void StatusBar::relayoutSlots() {
     const int pad = dp(style().padX);
     const int gap = dp(style().gap);
     const int h = height();
+    const int rightLimit = std::max(pad, width() - pad - gripExtent());
 
     // 右侧从右往左排
-    int cursor = width() - pad;
+    int cursor = rightLimit;
     for (int i = static_cast<int>(right_.size()) - 1; i >= 0; --i) {
         Widget* w = right_[static_cast<size_t>(i)];
         const Size sh = w->sizeHint();
-        const int ww = std::max(0, std::min(sh.w, std::max(0, width() - pad * 2)));
+        const int ww = std::max(0, std::min(sh.w, std::max(0, rightLimit - pad)));
         const int hh = std::max(0, std::min(sh.h, h));
         cursor -= ww;
         const Rect r(cursor, (h - hh) / 2, ww, hh);
@@ -179,6 +204,22 @@ void StatusBar::paint(Canvas& c) {
         if (style().border.a > 0 && style().borderWidth > 0) {
             const int bw = std::max(1, dp(style().borderWidth));
             c.fillRect(Rect(r.x, r.y, r.w, bw), style().border);
+        }
+    }
+
+    // 右下角缩放柄：三道斜点，靠角那一行最长，往上收成尖。纯指示，拖动仍由窗口的
+    // HTBOTTOMRIGHT 接。
+    if (const Rect g = sizeGripRect(); !g.isEmpty()) {
+        const int step = std::max(2, dp(4));
+        const int dot = std::max(1, dp(2));
+        const Color col = style().textDisabled.a > 0 ? style().textDisabled : style().text;
+        const int xEnd = g.x + g.w - dp(3) - dot;
+        const int yEnd = g.y + g.h - dp(3) - dot;
+        for (int row = 0; row < 3; ++row) {
+            const int count = 3 - row;
+            for (int i = 0; i < count; ++i) {
+                c.fillRect(Rect(xEnd - i * step, yEnd - row * step, dot, dot), col);
+            }
         }
     }
 
