@@ -730,6 +730,29 @@ void testFloatSplitTabs() {
 
     // 窗内切一刀之后每格都留着页签带（副格单页的页签目前还不能拖：把它拖出来/并回去
     // 要走"整扇窗"或标题栏，这条留作已知限制，见 docs/OVERVIEW.md §4.2）
+
+    // 整扇浮窗（窗内两格）拖回主窗：两格必须**一起**回来。以前只搬被按下的那一格，
+    // 另一格留在原地变成一扇只剩一页的浮窗——"拖回来只回来一个标签"。
+    DockArea* pane = layers->area();
+    if (pane && pane->currentDock()) {
+        const Rect fr = floating->frameGeometry();
+        const Point fromFloat(fr.x + floating->dp(72), fr.y + floating->dp(16));
+        const Point inMain = manager->mapToGlobal(Point(manager->width() / 2, manager->height() - 8));
+        check(manager->beginFloatingWindowMove(pane->currentDock(), fromFloat), "整扇浮窗拖动起手", "");
+        manager->updateDockDrag(inMain);
+        manager->endDockDrag(inMain);
+        check(!manager->isFloating(layers) && !manager->isFloating(browser), "整组拖回：两格都回主窗",
+              std::string("l=") + (manager->isFloating(layers) ? "float" : "main") + " b=" +
+                  (manager->isFloating(browser) ? "float" : "main"));
+        check(layers->window() == &win && browser->window() == &win, "整组拖回：宿主场窗",
+              std::string("lw=") + (layers->window() == &win ? "main" : "float") + " bw=" +
+                  (browser->window() == &win ? "main" : "float"));
+        const int pages = layers->area() ? layers->area()->count() : 0;
+        check(layers->area() && layers->area() == browser->area() && pages == 2,
+              "整组拖回：并成一格两页",
+              std::string("count=") + std::to_string(pages) + " same=" +
+                  (layers->area() == browser->area() ? "1" : "0"));
+    }
 }
 
 void testGroupLifecycleAndSnapshots() {

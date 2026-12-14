@@ -1596,11 +1596,37 @@ void DockManager::endDockDrag(const Point& globalPos) {
                 refreshAutoHideBars();
             }
         }
-    } else if (target.valid() && source && target.area != source && whole) {
-        unfloatSource(source);
-        for (DockWidget* page : source->docks()) modes_[page] = landedMode;
-        dropInto->applyAreaDrop(target, source);
-        syncFloatTabs(dropInto);
+    } else if (target.valid() && source && whole) {
+        // 整组拖动 = **这一整扇浮窗**一起回来。浮窗窗内可能切了好几格，以前只搬被按下的
+        // 那一格，另一格就留在原地变成一扇只剩一页的浮窗——"拖回来只回来一个标签"。
+        std::vector<DockArea*> group{source};
+        if (dropInto == container_ && floatWindows_.contains(source)) {
+            if (DockContainer* fc = source->container(); fc && fc != container_) {
+                const auto live = fc->areas();
+                if (live.size() > 1) {
+                    group = live;
+                    std::erase(group, source);          // 主格排第一：落点方位由它占
+                    group.insert(group.begin(), source);
+                }
+            }
+        }
+        if (group.size() == 1 && target.area == source) {
+            // 整组压回自己这一格（并组到自己身上）：原地不动
+        } else {
+            // 副格先摘、主格最后摘：主格摘掉时浮窗才会发现容器空了并关掉自己
+            for (size_t i = 1; i < group.size(); ++i) {
+                unfloatSource(group[i]);
+                for (DockWidget* page : group[i]->docks()) modes_[page] = landedMode;
+            }
+            unfloatSource(source);
+            for (DockWidget* page : source->docks()) modes_[page] = landedMode;
+            dropInto->applyAreaDrop(target, source);
+            // 其余格子的页并进第一格当页签：整组回来就是"一组面板"
+            for (size_t i = 1; i < group.size(); ++i) {
+                dropInto->applyAreaDrop(DockDropTarget{source, DockSide::Center, {}, -1}, group[i]);
+            }
+            syncFloatTabs(dropInto);
+        }
     } else if (target.valid() && source) {
         unfloatSource(source);
         modes_[dock] = landedMode;
