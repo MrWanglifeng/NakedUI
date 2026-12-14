@@ -63,7 +63,13 @@ public:
 
     void notifyStyleChanged() override;
 
-    bool acceptsFocus() const override { return true; }
+    // 是否自己占一个 Tab 停留点。默认 true（独立使用时就是一个普通可聚焦按钮）。
+    // 挂在 CommandGroup 里时由组置 false：整组只算**一个** Tab 停留点，
+    // 组内用方向键移动 —— 否则 Tab 会把组里七枚按钮一个个走一遍，
+    // 键盘用户在功能区长带上要按十几次 Tab 才能过一条命令带。
+    void setFocusable(bool on);
+    bool isFocusable() const { return focusable_; }
+    bool acceptsFocus() const override { return focusable_; }
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
@@ -96,6 +102,7 @@ private:
     IconId icon_ = IconId::None;
     CommandButtonSize size_ = CommandButtonSize::Medium;
     bool showText_ = true;
+    bool focusable_ = true;
     bool checked_ = false;
     bool hovered_ = false;
     bool pressed_ = false;

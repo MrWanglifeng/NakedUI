@@ -54,6 +54,22 @@ void CommandButton::setChecked(bool on) {
     update();
 }
 
+void CommandButton::setFocusable(bool on) {
+    if (focusable_ == on) return;
+    focusable_ = on;
+    // 摘掉 Tab 停留点后，若焦点正停在自己身上（比如刚被鼠标点过），
+    // 把焦点交回父级（命令组），键盘导航才不会掉到"没人接"的控件上。
+    if (!on && window() && hasFocus()) {
+        for (Widget* p = parent(); p; p = p->parent()) {
+            if (p->acceptsFocus()) {
+                p->setFocus();
+                break;
+            }
+        }
+    }
+    update();
+}
+
 // ------------------------------------------------------------------ 度量 / 样式
 
 void CommandButton::setMetrics(const CommandButtonMetrics& m) {

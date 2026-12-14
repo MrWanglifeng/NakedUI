@@ -248,6 +248,7 @@ nui_unit_test(ninepatch_test        tests/raster/ninepatch_test.cpp)
 nui_unit_test(roundrect_tile_test   tests/raster/roundrect_tile_test.cpp)
 nui_unit_test(roundclip_mask_test   tests/raster/roundclip_mask_test.cpp)
 nui_unit_test(roundrect_corners_test tests/raster/roundrect_corners_test.cpp)
+nui_unit_test(canvas_caps_test       tests/raster/canvas_caps_test.cpp)
 nui_unit_test(ellipse_tile_test     tests/raster/ellipse_tile_test.cpp)
 nui_unit_test(grad_hrow_test        tests/raster/grad_hrow_test.cpp)
 nui_unit_test(shadow_test           tests/raster/shadow_test.cpp)
@@ -285,6 +286,7 @@ nui_unit_test(plaintext_edit_test   tests/widgets/plaintext_edit_test.cpp)
 nui_unit_test(colorpicker_test      tests/widgets/colorpicker_test.cpp)
 nui_unit_test(groupbox_test         tests/widgets/groupbox_test.cpp)
 nui_unit_test(expander_test         tests/widgets/expander_test.cpp)
+nui_unit_test(commandgroup_test      tests/widgets/commandgroup_test.cpp)
 
 # 同一套模板的导航类控件（导览条 / 分页控制 / 面包屑 / 侧栏）
 # statusbar_test 已按用户决定删除：唯一一条断言（sizeGrip 右槽按 dp(14) 算）与现行

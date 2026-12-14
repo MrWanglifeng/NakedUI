@@ -112,6 +112,8 @@ CommandButton* CommandGroup::addButton(std::string text, IconId icon) {
     auto* b = new CommandButton(std::move(text), icon, this);
     b->setShowText(orientation_ == Orientation::Horizontal);
     b->setSize(resolvedSize_);
+    // 组内按钮不占 Tab 停留点：整组算一个（见头文件"键盘"一节）
+    b->setFocusable(false);
     b->clicked.connect([this, b]() {
         const int idx = buttonIndexOf(b);
         if (idx >= 0) onButtonClicked(idx);
@@ -231,9 +233,11 @@ void CommandGroup::syncChecked() {
 }
 
 void CommandGroup::onButtonClicked(int buttonIndex) {
+    cursor_ = buttonIndex;
     buttonClicked.emit(buttonIndex);
     if (exclusive_) setCurrentIndex(buttonIndex);
     else setCurrentIndex(buttonIndex == current_ ? -1 : buttonIndex);
+    update();   // 游标环可能换位
 }
 
 // ------------------------------------------------------------------ 档位
@@ -250,6 +254,21 @@ void CommandGroup::setItemSize(CommandButtonSize sz) {
 void CommandGroup::setAutoItemSize(bool on) {
     if (autoSize_ == on) return;
     autoSize_ = on;
+    relayout();
+    updateGeometry();
+    update();
+}
+
+void CommandGroup::setHost(Host h) {
+    if (host_ == h) return;
+    host_ = h;
+    // 宿主类型只决定 Auto 的默认朝向（功能区横排大按钮、侧栏竖轨小按钮）。
+    // 档位本身不在这里钉死 —— 由 sizeOrder() 给顺序、layoutSize() 按空间试。
+    if (h == Host::Ribbon) {
+        if (orientation_ != Orientation::Horizontal) setOrientation(Orientation::Horizontal);
+    } else if (h == Host::Sidebar) {
+        if (orientation_ != Orientation::Vertical) setOrientation(Orientation::Vertical);
+    }
     relayout();
     updateGeometry();
     update();
@@ -342,25 +361,51 @@ int CommandGroup::totalExtentPx(CommandButtonSize sz) const {
     return total;
 }
 
-CommandButtonSize CommandGroup::layoutSize(int avail) const {
-    if (autoSize_) {
-        if (orientation_ == Orientation::Vertical) return CommandButtonSize::Small;
-        // 命令组是一条横带：Auto 的候选顺序是 Medium → Small（横排），**不会自动升 Large**。
-        // Large（图标上、文字下）要宿主显式 setItemSize(Large)，因为那是"大按钮阵列"，
-        // 不是命令带的形态；而且它的行高比一条带子高得多，条件式升档只会把文字裁掉。
-        // 除宽度外还要卡高度：宿主给的高度装不下这一档的行高，就继续往下降。
-        const int cross = crossExtentPx();
-        const CommandButtonSize order[2] = {CommandButtonSize::Medium, CommandButtonSize::Small};
-        for (int pass = 0; pass < 2; ++pass) {
-            const int room = pass == 0 ? avail : std::max(0, avail - arrowExtentPx() * 2);
-            for (CommandButtonSize sz : order) {
-                if (cross > 0 && metricsOf(sz).height > cross) continue;
-                if (totalExtentPx(sz) <= room) return sz;
-            }
-        }
-        return CommandButtonSize::Small;
+void CommandGroup::sizeOrder(CommandButtonSize out[3]) const {
+    // 「从大到小依次优先」是命令组这个特殊部件的口径：
+    // 先按放得下的**最大**档试，放不下才往下降 —— 反过来（小档优先）在功能区里
+    // 永远长不成大按钮阵列，在侧栏窄轨里又会整天溢出。
+    // 侧栏是唯一反向的宿主：那是一条 3x 像素宽的竖轨，只要 Small。
+    if (host_ == Host::Sidebar) {
+        out[0] = CommandButtonSize::Small;
+        out[1] = CommandButtonSize::Medium;
+        out[2] = CommandButtonSize::Large;
+        return;
     }
-    return itemSize_;
+    out[0] = CommandButtonSize::Large;
+    out[1] = CommandButtonSize::Medium;
+    out[2] = CommandButtonSize::Small;
+}
+
+CommandButtonSize CommandGroup::layoutSize(int avail) const {
+    if (!autoSize_) return itemSize_;
+
+    CommandButtonSize order[3];
+    sizeOrder(order);
+    // 交叉方向（横排是高、竖排是宽）装不下这一档就不试：功能区给的高度就是"行高"，
+    // 硬升上去只会把文字裁掉；竖轨给的宽度不够就把文字省掉。
+    const int cross = crossExtentPx();
+    const auto fitsCross = [&](CommandButtonSize sz) {
+        if (cross <= 0) return true;
+        const CommandButtonMetrics& m = metricsOf(sz);
+        if (orientation_ == Orientation::Horizontal) return m.height <= cross;
+        // 竖排：宽度不够时按钮仍可"只画图标"（showText 由 setOrientation 置好），
+        // 所以只卡 minWidth，不卡文字宽。
+        return m.minWidth <= cross;
+    };
+    // 两轮：先按"还不一定溢出"算满宽，再按"两头要留箭头"扣掉箭头区。
+    for (int pass = 0; pass < 2; ++pass) {
+        const int room = pass == 0 ? avail : std::max(0, avail - arrowExtentPx() * 2);
+        for (int i = 0; i < 3; ++i) {
+            const CommandButtonSize sz = order[static_cast<size_t>(i)];
+            if (!fitsCross(sz)) continue;
+            if (totalExtentPx(sz) <= room) return sz;
+        }
+    }
+    // 都放不下（常见于宿主还没给几何、avail 只有 1）：先按最小档排，
+    // 下次拿到真实空间再升级。这里必须显式取 Small —— 不能取 order[2]，
+    // 侧栏的 order 是反的（Small 在 [0]），取 [2] 会让窄轨一上来就按 Large 排。
+    return CommandButtonSize::Small;
 }
 
 int CommandGroup::crossExtentPx() const {
@@ -564,17 +609,25 @@ void CommandGroup::resizeEvent(const Size& oldSize) {
 Size CommandGroup::sizeHint() const {
     const bool horiz = orientation_ == Orientation::Horizontal;
     if (!horiz) {
-        // 竖轨（侧栏）：宽由宿主给，高按 Small 档累加
+        // 竖轨（侧栏）：宽由宿主给，高按当前档累加。
+        // 竖轨按定义就是窄的，hint 取 Small（Auto 时；功能区里的竖排才取最大档）。
         const int gap = dp(spacing_);
+        const CommandButtonSize sz = autoSize_ ? (host_ == Host::Ribbon ? CommandButtonSize::Large
+                                                                        : CommandButtonSize::Small)
+                                               : itemSize_;
         int h = 0;
         for (int i = 0; i < itemCount(); ++i) {
-            h += itemExtentPx(i, CommandButtonSize::Small);
+            h += itemExtentPx(i, sz);
             if (i + 1 < itemCount()) h += gap;
         }
-        const int w = std::max(dp(minExtent_), metricsOf(CommandButtonSize::Small).minWidth);
+        const int w = std::max(dp(minExtent_), metricsOf(sz).minWidth);
         return Size(std::max(1, w), std::max(1, h));
     }
-    const CommandButtonSize sz = autoSize_ ? CommandButtonSize::Medium : itemSize_;
+    // 横排：Auto 的 hint 用**最大档**（Large）。
+    // 这里不能沿用"上一档"的 hint：宿主是照 hint 给高度的，hint 要是 Medium，
+    // 组只拿到 43dp 高，再按"高度装不下 Large"降档 —— 自己把自己锁死在 Medium，
+    // 永远吃不到大按钮阵列（这就是"怎么改都是中按钮"的来路）。
+    const CommandButtonSize sz = autoSize_ ? CommandButtonSize::Large : itemSize_;
     int w = totalExtentPx(sz);
     if (items_.empty()) w = std::max(dp(60), w);
     return Size(std::max(1, w), std::max(1, metricsOf(sz).height));
@@ -587,6 +640,47 @@ Size CommandGroup::minimumSizeHint() const {
         return orientation_ == Orientation::Horizontal ? Size(dp(40), cross) : Size(cross, dp(40));
     }
     return sizeHint();
+}
+
+// ------------------------------------------------------------------ 键盘游标
+
+void CommandGroup::setCursorIndex(int index) {
+    const int n = count();
+    const int v = (index < 0 || index >= n) ? -1 : index;
+    if (v == cursor_) return;
+    cursor_ = v;
+    if (cursor_ >= 0) ensureCursorVisible();
+    update();
+}
+
+// 第 itemIndex 项沿轴的内容坐标（含分割线，未减 scrollOffset_）。
+int CommandGroup::itemContentOffset(int itemIndex) const {
+    const int gap = dp(spacing_);
+    int at = 0;
+    for (int i = 0; i < itemIndex && i < itemCount(); ++i) at += itemExtentPx(i, resolvedSize_) + gap;
+    return at;
+}
+
+// 游标被方向键移到视口外时把它拉回来：只走"刚好露出"的距离，
+// 不做居中对齐 —— 键盘连续按的时候画面会来回弹，居中对齐反而晃。
+void CommandGroup::ensureCursorVisible() {
+    if (cursor_ < 0 || !hasOverflow()) return;
+    int itemIndex = -1;
+    int n = 0;
+    for (int i = 0; i < itemCount(); ++i) {
+        if (!items_[static_cast<size_t>(i)].button) continue;
+        if (n == cursor_) {
+            itemIndex = i;
+            break;
+        }
+        ++n;
+    }
+    if (itemIndex < 0) return;
+    const int vis = std::max(0, contentEnd() - contentStart());
+    const int start = itemContentOffset(itemIndex);
+    const int end = start + itemExtentPx(itemIndex, resolvedSize_);
+    if (start - scrollTarget_ < 0) scrollBy(start - scrollTarget_);
+    else if (end - scrollTarget_ > vis) scrollBy(end - scrollTarget_ - vis);
 }
 
 // ------------------------------------------------------------------ 绘制（组级装饰）
@@ -650,6 +744,26 @@ void CommandGroup::paint(Canvas& c) {
 
     // ---- 4. 自定义装饰 ----
     if (s.decor) s.decor.call(c, r, st);
+
+    // ---- 5. 键盘游标环 ----
+    // 组自己持焦点（组内按钮不占 Tab 点），所以环由组画：画在游标那一枚的矩形上，
+    // 颜色/粗细取按钮样式的 focusRing —— 换 CommandButtonStyle 时环跟着变。
+    if (cursor_ >= 0 && hasFocus() && focusVisible() && isEnabled()) {
+        int n = 0;
+        for (int i = 0; i < itemCount(); ++i) {
+            if (!items_[static_cast<size_t>(i)].button) continue;
+            if (n == cursor_) {
+                const Rect b = itemRectAt(i);
+                if (!b.isEmpty()) {
+                    const int ring = std::max(1, dp(2));
+                    c.strokeRoundRect(Rect(b.x, b.y, std::max(0, b.w - ring), std::max(0, b.h - ring)),
+                                      std::max(1, dp(itemStyle().radius)), itemStyle().focusRing, ring);
+                }
+                break;
+            }
+            ++n;
+        }
+    }
 }
 
 void CommandGroup::animateArrowFade() {
@@ -717,6 +831,54 @@ void CommandGroup::leaveEvent() {
     setCursor(CursorShape::Arrow);
     animateArrowFade();
     update();
+}
+
+void CommandGroup::focusInEvent() {
+    if (cursor_ < 0) cursor_ = current_ >= 0 ? current_ : (count() > 0 ? 0 : -1);
+    if (cursor_ >= 0) ensureCursorVisible();
+    update();
+}
+
+void CommandGroup::focusOutEvent() { update(); }
+
+// 键盘：整组一个 Tab 点，组内用方向键走。
+// 走位不循环（到头停住）：功能区里 7 条命令带首尾相接时，循环会让用户
+// 从最后一组按右键直接跳回第一组，看不出"已经到头了"。
+bool CommandGroup::keyPressEvent(KeyEvent& e) {
+    if (!isEnabled() || count() == 0) return false;
+    const bool horiz = orientation_ == Orientation::Horizontal;
+    const int k = e.key();
+
+    int delta = 0;
+    if (k == (horiz ? Key_Left : Key_Up)) delta = -1;
+    else if (k == (horiz ? Key_Right : Key_Down)) delta = +1;
+    if (delta != 0) {
+        const int from = cursor_ >= 0 ? cursor_ : (current_ >= 0 ? current_ : (delta > 0 ? -1 : count()));
+        const int to = clampInt(from + delta, 0, count() - 1);
+        if (to != cursor_) setCursorIndex(to);
+        e.accept();
+        return true;
+    }
+    if (k == Key_Home || k == Key_End) {
+        setCursorIndex(k == Key_Home ? 0 : count() - 1);
+        e.accept();
+        return true;
+    }
+    if (k == Key_Space || k == Key_Return) {
+        const int idx = cursor_ >= 0 ? cursor_ : current_;
+        if (idx >= 0 && idx < count()) onButtonClicked(idx);
+        e.accept();
+        return true;
+    }
+    if (k == Key_PageUp || k == Key_PageDown) {
+        if (hasOverflow()) {
+            scrollPage(k == Key_PageUp ? -1 : 1);
+            e.accept();
+            return true;
+        }
+        return false;
+    }
+    return false;
 }
 
 }   // namespace nui

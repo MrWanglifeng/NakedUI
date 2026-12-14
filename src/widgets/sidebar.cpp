@@ -78,6 +78,8 @@ Sidebar::Sidebar(Side side, Widget* parent) : Widget(parent), side_(side) {
     setCursor(CursorShape::Arrow);
     // 窄条上的切页按钮就是一条竖向命令组：互斥、可滚动、点已选项要能"再点一次收起"
     strip_ = new CommandGroup(CommandGroup::Orientation::Vertical, this);
+    // 告诉命令组"你在侧栏窄轨里"：Auto 档直接 Small（图标为主、不排文字），竖排。
+    strip_->setHost(CommandGroup::Host::Sidebar);
     strip_->setSpacing(kButtonGap);
     strip_->setIconSize(iconSize_);
     strip_->setItemCornerRadius(6);

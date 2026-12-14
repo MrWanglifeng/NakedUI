@@ -35,6 +35,14 @@ class CommandGroup : public Widget {
 public:
     enum class Orientation { Horizontal, Vertical };
 
+    // 宿主类型：命令组是"特殊部件"，档位与朝向随**嵌入它的部件**走，
+    // 而不是自己猜（以前 Auto 一律 Medium 优先，功能区里怎么都长不成大按钮阵列）。
+    //   Ribbon  —— 功能区：Auto 从 Large 起挑（图标上、文字下的大按钮阵列），横排；
+    //   Sidebar —— 窄轨切页条：Auto 直接 Small（图标为主、不排文字），竖排；
+    //   None    —— 未知宿主：Auto 仍按"从大到小"试档，横排，由宿主给的高度卡住。
+    // 显式 setItemSize() / setOrientation() 永远优先于宿主默认值。
+    enum class Host { None, Ribbon, Sidebar };
+
     explicit CommandGroup(Widget* parent = nullptr);
     explicit CommandGroup(Orientation orientation, Widget* parent = nullptr);
 
@@ -58,13 +66,28 @@ public:
     void setExclusive(bool on);
 
     // ---- 档位 ----
-    // Auto（默认）：按可用宽度自动挑档。显式设档则钉死，不再降级。
+    // Auto（默认）：按可用空间自动挑档 —— **从大到小**依次试（Large → Medium → Small），
+    // 装不下的档跳过。显式设档则钉死，不再降级。
     void setItemSize(CommandButtonSize sz);
     CommandButtonSize itemSize() const { return itemSize_; }
     void setAutoItemSize(bool on);
     bool isAutoItemSize() const { return autoSize_; }
     // 上一次实际排出来的档（Auto 时可能与 itemSize() 不同）
     CommandButtonSize resolvedItemSize() const { return resolvedSize_; }
+
+    // ---- 宿主 ----
+    // 只管"Auto 时的默认档位与朝向"，显式设过的档位/朝向不受影响。
+    void setHost(Host h);
+    Host host() const { return host_; }
+
+    // ---- 键盘 ----
+    // 整组是**一个** Tab 停留点：Tab 进来落在当前项（没有当前项就落第一枚），
+    // 方向键在组内移动（横排走左右、竖排走上下，遇分割线跳过，到头不循环），
+    // Home / End 到两端，空格 / 回车激活，PageUp / PageDown 翻页。
+    // 游标移出视口时自动滚回来（走样式里的 scroll 动画）。
+    bool acceptsFocus() const override { return count() > 0; }
+    int cursorIndex() const { return cursor_; }       // 键盘游标（-1 = 没有）
+    void setCursorIndex(int index);
 
     // ---- 度量：宿主（Ribbon）灌功能区度量，组换算三档再灌给按钮 ----
     void setRibbonMetrics(const RibbonMetrics& m);
@@ -118,6 +141,9 @@ public:
     bool mouseReleaseEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
     bool wheelEvent(MouseEvent& e) override;
+    bool keyPressEvent(KeyEvent& e) override;
+    void focusInEvent() override;
+    void focusOutEvent() override;
     void leaveEvent() override;
 
     Signal<int> currentIndexChanged;   // 选择变了
@@ -141,6 +167,11 @@ private:
     int itemExtentPx(int itemIndex, CommandButtonSize sz) const;
     int totalExtentPx(CommandButtonSize sz) const;
     CommandButtonSize layoutSize(int avail) const;
+    // Auto 时的试档顺序（从大到小；侧栏窄轨反向，永远先试 Small）
+    void sizeOrder(CommandButtonSize out[3]) const;
+    // 第 itemIndex 项内容起点的坐标（含分割线，未减 scrollOffset_）
+    int itemContentOffset(int itemIndex) const;
+    void ensureCursorVisible();
     int arrowExtentPx() const;
     int contentStart() const;
     int contentEnd() const;
@@ -167,6 +198,8 @@ private:
     int scrollFrom_ = 0;
 
     Orientation orientation_ = Orientation::Horizontal;
+    Host host_ = Host::None;
+    int cursor_ = -1;                  // 键盘游标（按钮索引，不是项索引）
     bool exclusive_ = true;
     bool scrollable_ = true;
     bool autoSize_ = true;

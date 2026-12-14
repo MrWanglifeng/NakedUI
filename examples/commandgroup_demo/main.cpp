@@ -100,8 +100,10 @@ void buildUi(Window* win) {
     lay->addWidget(title);
 
     auto* desc = new Label(
-        "三档由组按可用宽度自动挑：放得下 Large 就用 Large（图标上、文字下），否则降 Medium（图标左、文字右），"
-        "再降 Small；还放不下就开溢出（两端箭头 + 滚轮）。宽度是自由宽度：max(图标宽, 文字宽) + 两侧内边距。",
+        "Auto 档从大到小依次优先：装得下 Large（图标上、文字下）就用 Large，装不下降 Medium（图标左、文字右），"
+        "再降 Small；都放不下就开溢出（两端箭头 + 滚轮）。宽度是自由宽度：max(图标宽, 文字宽) + 两侧内边距。"
+        "键盘：Tab 进组 → 左右（竖排上下）移动 → 空格/回车激活 → Home/End 到两端 → PageUp/PageDown 翻页，"
+        "整组只占一个 Tab 停留点。",
         root);
     desc->setWordWrap(true);
     desc->setColor(theme().textSecondary);
@@ -172,6 +174,8 @@ void buildUi(Window* win) {
     auto* railLay = new Layout(Layout::Vertical, Margins(4), 0);
     rail->setLayout(std::unique_ptr<Layout>(railLay));
     auto* v = new CommandGroup(CommandGroup::Orientation::Vertical, rail);
+    // 这就是侧栏那条窄轨：告诉组宿主类型，Auto 直接 Small、竖排（不用自己钉档）
+    v->setHost(CommandGroup::Host::Sidebar);
     v->setScrollable(false);
     v->addButton("", IconId::Grid);
     v->addButton("", IconId::NewSymbol);
@@ -204,7 +208,7 @@ void buildUi(Window* win) {
         });
         opsLay->addWidget(btn);
     };
-    addOp("自动（按宽度挑档）", CommandButtonSize::Medium, true);
+    addOp("自动（从大到小挑档）", CommandButtonSize::Medium, true);
     addOp("强制 Large（图标上、文字下）", CommandButtonSize::Large, false);
     addOp("强制 Medium（图标左、文字右）", CommandButtonSize::Medium, false);
     addOp("强制 Small（小横排）", CommandButtonSize::Small, false);

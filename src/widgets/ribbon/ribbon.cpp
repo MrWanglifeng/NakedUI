@@ -1330,6 +1330,18 @@ int RibbonPage::addWidget(int group, Widget* w, ItemSize size) {
     it.widget = w;
     it.widgetSize = size;
     if (w) w->setParent(this);
+    // 命令组是"特殊部件"：档位/朝向往宿主身上挂。功能区里它就该是大按钮横排，
+    // 所以这里告诉组"你在功能区里"，并把调用方给的 ItemSize 当显式档位
+    // （Auto 时组自己从 Large 起按可用宽度试档）。
+    if (auto* cg = dynamic_cast<CommandGroup*>(w)) {
+        cg->setHost(CommandGroup::Host::Ribbon);
+        switch (size) {
+            case ItemSize::Small: cg->setItemSize(CommandButtonSize::Small); break;
+            case ItemSize::Medium: cg->setItemSize(CommandButtonSize::Medium); break;
+            case ItemSize::Large: cg->setItemSize(CommandButtonSize::Large); break;
+            case ItemSize::Auto: cg->setAutoItemSize(true); break;
+        }
+    }
     return append(group, std::move(it));
 }
 
