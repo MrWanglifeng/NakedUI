@@ -196,6 +196,8 @@ void Sidebar::clearPages() {
     }
     pages_.clear();
     currentIndex_ = -1;
+    // 没页了 = 标题带/抓手都该消失，同 setCollapsed 一样必须作废路径缓存
+    invalidatePaths();
     applyContentState();
     update();
 }
@@ -249,6 +251,9 @@ void Sidebar::setCollapsed(bool on) {
     if (on == collapsed_) return;
     collapsed_ = on;
     if (on) draggingGrip_ = false;
+    // collapsed_ 决定 headerRect()/gripRect()：标题带在收起态是空的，展开必须重建路径，
+    // 否则"点窄条展开"只改宽度、路径缓存还命中的是空标题带（历史 bug）
+    invalidatePaths();
     const int to = totalWidthFor(on ? 0 : expandedWidth_);
     if (parent() == nullptr && width() > 0) {
         applyWidthNow(to);
@@ -643,13 +648,21 @@ bool Sidebar::animate(double dtMs) {
 void Sidebar::invalidatePaths() { ++shapeVersion_; }
 
 void Sidebar::buildShapes() const {
-    if (builtVersion_ == shapeVersion_ && framePath_ && ringPath_ && headerPath_) return;
-    builtVersion_ = shapeVersion_;
-
     const Rect f = frameRect();
+    const Rect h = headerRect();
     const int radius = radiusPx();
-    const float r = static_cast<float>(radius);
-    const bool innerRight = (side_ == Side::Left);
+    // 缓存键 = 版本号 + 真正喂进路径的几何输入。只认版本号时，任何"改了影响几何的
+    // 状态却忘了 invalidatePaths()"的地方都会把旧路径（尤其是空标题带）一直画下去。
+    if (builtVersion_ == shapeVersion_ && builtFrame_ == f && builtHeader_ == h &&
+        builtRadius_ == radius && builtSide_ == side_)
+        return;
+    builtVersion_ = shapeVersion_;
+    builtFrame_ = f;
+    builtHeader_ = h;
+    builtRadius_ = radius;
+    builtSide_ = side_;
+
+    const float r = static_cast<float>(radius);    const bool innerRight = (side_ == Side::Left);
     const float rtl = innerRight ? 0.f : r;
     const float rtr = innerRight ? r : 0.f;
     const float rbr = innerRight ? r : 0.f;
@@ -674,8 +687,9 @@ void Sidebar::buildShapes() const {
     ring->computeBounds();
     ringPath_ = ring;
 
-    // 标题带底板：只圆靠工作区那一侧的上角
-    const Rect h = headerRect();
+    // 标题带底板：只圆靠工作区那一侧的上角。h 就是上面算好的 headerRect()；
+    // 空标题带时 makePath 得到空路径，collapsed_/currentIndex_ 一变，上面的几何比对
+    // 会判定缓存失效并重建出真正的标题带。
     headerPath_ = makePath(h, static_cast<float>(h.w), static_cast<float>(h.h), innerRight ? 0.f : r,
                            innerRight ? r : 0.f, 0.f, 0.f, true);
 }

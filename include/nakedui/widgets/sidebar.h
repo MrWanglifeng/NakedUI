@@ -200,11 +200,17 @@ private:
     bool applyingGeometry_ = false;
 
     // 形状缓存（路径按"失效版本"缓存，静态重绘不重建几何）
+    // 版本号之外还比对建路径时用到的几何输入：漏调 invalidatePaths() 的旧洞
+    // （典型是 setCollapsed 改了 collapsed_ 却没作废）靠这一层兜住。
     mutable PathRef framePath_;
     mutable PathRef ringPath_;
     mutable PathRef headerPath_;
     mutable int shapeVersion_ = 1;
     mutable int builtVersion_ = 0;
+    mutable Rect builtFrame_;
+    mutable Rect builtHeader_;
+    mutable int builtRadius_ = -1;
+    mutable Side builtSide_ = Side::Left;
 
     // 外观缓存
     mutable SidebarStyle style_;
