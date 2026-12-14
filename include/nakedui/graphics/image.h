@@ -1,0 +1,136 @@
+// NakedUI - 位图（内核自有，零第三方）
+//
+// 存储格式与 Surface 一致：预乘 BGRA（0xAARRGGBB），行紧凑无 padding。
+// 选预乘不是随手决定的：纹理采样要在"预乘空间"插值才正确（否则透明像素的
+// 颜色会渗进边缘），而混合公式本来就用预乘，解码时一次乘法换掉每帧的换算。
+//
+// 对外 API（pixelColor）给出的是直通 RGBA —— 与"内部预乘、对外直通"的全局约定一致。
+#pragma once
+
+#include "nakedui/core/color.h"
+#include "geometry.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace nui {
+
+struct ImageData {
+    int width = 0;
+    int height = 0;
+    std::vector<uint32_t> pixels;  // 预乘 BGRA
+
+    bool empty() const { return width <= 0 || height <= 0 || pixels.empty(); }
+    size_t bytes() const { return pixels.size() * sizeof(uint32_t); }
+    // 预乘值（内部用）
+    uint32_t at(int x, int y) const { return pixels[static_cast<size_t>(y) * width + x]; }
+};
+
+using ImageRef = std::shared_ptr<const ImageData>;
+
+// 直通 RGBA（解预乘），用于取色、灰化、调试
+Color pixelColor(const ImageData& img, int x, int y);
+// 生成一张纯色图（占位符 / 单测素材）
+ImageRef makeSolidImage(int w, int h, const Color& c);
+
+// ---------------------------------------------------------------- 绘制期采样档位
+//
+// 只管"画的时候怎么取源像素"，与 Bitmap::Sampling（CPU 侧造图工具）分开，互不牵动。
+// Nearest / Bilinear 就是原来的两条路，逐位不变；另外三档走核加权的重采样：
+//   · 缩小时核按 1/scale 自动加宽 —— Box 退化成面积平均，CatmullRom/Lanczos3 退化成
+//     "带抗锯齿的低通"，这才是消除摩尔纹的关键（只取 4 邻点的双线性做不到）；
+//   · 放大时 CatmullRom 无过冲、边缘干净，Lanczos3 更锐但会 ring。
+// UI 资源（九宫格底、装饰图、图标底图）尺寸都很小，质量优先；大图（PDF 页面）
+// 仍建议 Nearest/Bilinear，或者走 Bitmap 预缩放 + 1:1 贴。
+enum class ImageQuality : uint8_t {
+    Nearest,
+    Bilinear,
+    Box,
+    CatmullRom,
+    Lanczos3,
+};
+
+// ---------------------------------------------------------------- 值语义位图
+//
+// 三层分工，别混：
+//   ImageData  预乘 BGRA 的像素块（纯数据，谁都不拥有）
+//   ImageRef   shared_ptr<const ImageData>，绘制接口收的就是它（零拷贝共享）
+//   Bitmap     带值语义的位图句柄（内部 shared_ptr + COW），负责"造图"：
+//              解码 / 缩放 / 旋转 / 翻转 / 裁剪 / 存盘
+//
+// 名字不叫 Image 是因为 nui::Image 已经是贴图控件（widgets/image.h）；这层是给
+// 内核与宿主用的像素工具，和控件无关。
+class Bitmap {
+public:
+    Bitmap() = default;
+    // 空白画布（全透明），w/h 非正数时得到空图
+    Bitmap(int w, int h);
+
+    // 从一段"预乘 BGRA"内存拷一份。strideBytes <= 0 表示行紧凑（w*4）。
+    // pdfium 的 FPDFBitmap_BGRA 缓冲区直接喂进来即可（它已经是预乘）。
+    static Bitmap fromBuffer(int w, int h, int strideBytes, const void* pixels);
+
+    // 按内容（魔数）识别 PNG / BMP，失败返回空图。解码器不抛异常、不打日志。
+    static Bitmap load(const std::string& path);
+    static Bitmap loadMemory(const uint8_t* data, size_t size);
+
+    bool savePng(const std::string& path) const;
+
+    bool valid() const { return data_ && !data_->empty(); }
+    int width() const { return data_ ? data_->width : 0; }
+    int height() const { return data_ ? data_->height : 0; }
+    size_t bytes() const { return data_ ? data_->bytes() : 0; }
+    bool empty() const { return !valid(); }
+
+    // 预乘 BGRA，行紧凑
+    const uint32_t* pixels() const { return valid() ? data_->pixels.data() : nullptr; }
+    // 写指针：内部先 detach（COW），拿到的缓冲归调用方独占
+    uint32_t* mutablePixels();
+    // 直通 RGBA（解预乘），越界返回透明
+    Color colorAt(int x, int y) const;
+
+    // 共享只读视图：不拷贝，交给 Canvas::drawImage 用
+    ImageRef ref() const { return data_; }
+
+    // ---- 变换 ----
+    // Box = 面积平均（缩小时唯一正确的档，放大退化为 Bilinear）
+    enum class Sampling : uint8_t { Nearest, Bilinear, Box };
+    Bitmap scaled(int w, int h, Sampling s = Sampling::Box) const;
+    Bitmap mirrored(bool horizontal, bool vertical = false) const;
+    Bitmap cropped(const Rect& r) const;
+    // 顺时针旋转，只认 90 的整数倍（其余按最近的 90 倍处理）。
+    // 页面旋转、竖排前处理这类场景一律走这条，不碰重采样。
+    Bitmap rotated90(int degrees) const;
+
+    // 通道换算：预乘 ↔ 直通（导出、交给外部工具时用）
+    Bitmap unpremultiplied() const;
+    Bitmap premultiplied() const;
+
+private:
+    std::shared_ptr<ImageData> data_;
+    void detach();
+};
+
+// ---------------------------------------------------------------- 解码
+namespace png {
+
+// 解 PNG（8/16 位；灰度 / RGB / 调色板 / 带 alpha 五种颜色类型；非隔行）。
+// 失败返回 nullptr —— 解码器不抛异常，也不打印：坏图应该让界面退化，而不是崩。
+ImageRef decodePng(const uint8_t* data, size_t size);
+// 最近一次失败原因（调试 / 界面提示用，静态字符串）
+const char* lastError();
+
+} // namespace png
+
+namespace bmp {
+
+// 解 BMP（未压缩：24/32 位 BI_RGB，8 位调色板）。其余格式返回 nullptr。
+ImageRef decodeBmp(const uint8_t* data, size_t size);
+const char* lastError();
+
+} // namespace bmp
+
+} // namespace nui

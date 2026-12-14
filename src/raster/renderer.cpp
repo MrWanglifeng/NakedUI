@@ -1,8 +1,11 @@
 #include "renderer.h"
 
-#include "nakedui/engine.h"
-#include "nakedui/font.h"
-#include "shapes.h"
+#include "nakedui/core/clock.h"
+#include "nakedui/core/engine.h"
+#include "nakedui/graphics/font.h"
+#include "graphics/shapes.h"
+#include "resample.h"
+#include "simd.h"
 
 #include <algorithm>
 #include <chrono>
@@ -101,18 +104,26 @@ uint64_t hashCmd(const DrawCmd& c) {
         h.mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.path.get())));
         h.mix(static_cast<uint64_t>(c.path ? c.path->pointCount() : 0));
     }
-    // 位图：指针代表"哪张图"，源矩形/alpha/采样方式决定像素，三者都要参与
+    // 位图：指针代表"哪张图"，源矩形/alpha/采样方式决定像素，三者都要参与。
+    // 任意变换的六个分量也必须是哈希的一部分：方形图转 90°/180° 时 AABB 不变，
+    // 只比 rect 会把"转了"和"没转"判成同一条指令，命中旧 prim 后画面停在上一帧方向。
     if (c.type == CmdType::Image) {
         h.mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.image.get())));
         h.mixRect(c.srcRect);
         h.mixU32(static_cast<uint32_t>(c.imageAlpha * 4096.f + 0.5f));
-        h.mix(c.smooth ? 1u : 0u);
+        h.mix(static_cast<uint64_t>(c.quality));
+        h.mix(c.hasXform ? 1u : 0u);
+        if (c.hasXform) {
+            h.mixRect(c.localRect);
+            h.mixF32(c.xform.a);
+            h.mixF32(c.xform.b);
+            h.mixF32(c.xform.c);
+            h.mixF32(c.xform.d);
+            h.mixF32(c.xform.e);
+            h.mixF32(c.xform.f);
+        }
     }
     return h.h;
-}
-
-double msSince(const std::chrono::steady_clock::time_point& t0) {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 // 预乘像素整体缩放 alpha（组透明合成用）：四个通道同乘 a/255
@@ -193,6 +204,7 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
             // 遮罩要在 blit 时生效，否则角上会顶出一块方形
             p.roundCount = cmd.roundCount;
             for (int k = 0; k < 2; ++k) p.rounds[k] = cmd.rounds[k];
+            p.pathClip = cmd.pathClip;
             resolveMasks(p);
             p.layer = prepareLayer(cmd, format, gamma);
             if (!p.layer && cmd.layer) {
@@ -343,7 +355,7 @@ void Renderer::flushPendingLayers(bool gamma) {
 
     const EngineConfig& cfg = engineConfig();
     TaskScheduler* scheduler = effectiveScheduler();
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = nui::nowMs();
 
     const int n = static_cast<int>(pendingLayers_.size());
     // 一层内部是逐条指令顺序画的，层与层之间完全独立——按层并行，天然无锁
@@ -353,7 +365,7 @@ void Renderer::flushPendingLayers(bool gamma) {
         for (Layer* L : pendingLayers_) rasterizeLayerPixels(*L, gamma);
     }
 
-    const double ms = msSince(t0);
+    const double ms = nui::nowMs() - t0;
     lastLayerMs_ = ms;
     layerBudgetSpentMs_ += ms;
 
@@ -400,6 +412,7 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
     p.brush = cmd.brush;
     p.roundCount = cmd.roundCount;
     for (int i = 0; i < 2; ++i) p.rounds[i] = cmd.rounds[i];
+    p.pathClip = cmd.pathClip;
     p.contours.clear();
     p.glyphs.clear();
     p.glyphImages.clear();
@@ -426,7 +439,10 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
         p.image = cmd.image;
         p.srcRect = cmd.srcRect;
         p.imageAlpha = cmd.imageAlpha;
-        p.smooth = cmd.smooth;
+        p.quality = cmd.quality;
+        p.localRect = cmd.localRect;
+        p.xform = cmd.xform;
+        p.hasXform = cmd.hasXform;
         p.bounds = cmd.rect;
         break;
 
@@ -520,6 +536,71 @@ void Renderer::resolveMasks(Prim& p) {
         p.cm.oy[at] = rc.rect.y;
         p.cm.count = at + 1;
     }
+    // 路径裁剪作为最后一层：与圆角层相乘，语义等价于"先裁圆角再裁路径"
+    if (p.pathClip.valid() && p.cm.count < 3) {
+        const Mask* m = maskForPath(p.pathClip);
+        if (m) {
+            const int at = p.cm.count;
+            p.cm.bits[at] = m->bits.data();
+            p.cm.stride[at] = m->w;
+            p.cm.ox[at] = p.pathClip.bounds.x;
+            p.cm.oy[at] = p.pathClip.bounds.y;
+            p.cm.count = at + 1;
+        }
+    }
+}
+
+// 路径裁剪遮罩：几何整体平移到包围盒原点后铺成 8 位覆盖率。
+// 缓存键 = 几何指针 + 落点 + 尺寸 —— 同一个几何在不同落点各一张，滚动时落点会变，
+// 但一个控件的裁剪路径通常只有几条，缓存量可控。
+const Renderer::Mask* Renderer::maskForPath(const PathClip& pc) {
+    const Rect& b = pc.bounds;
+    if (b.isEmpty()) return nullptr;
+    // 只遮可见区：bounds 已经与 clip 求过交，这里再按需截断（超大裁剪路径不必铺整屏）
+    const uint64_t key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pc.path.get()) >> 4) ^
+                         (static_cast<uint64_t>(static_cast<uint32_t>(b.x)) << 17) ^
+                         (static_cast<uint64_t>(static_cast<uint32_t>(b.y)) << 33) ^
+                         (static_cast<uint64_t>(static_cast<uint32_t>(b.w)) << 3) ^
+                         (static_cast<uint64_t>(static_cast<uint32_t>(b.h)) << 47);
+    auto it = masks_.find(key);
+    if (it != masks_.end()) {
+        it->second.frame = frameNo_;
+        return &it->second;
+    }
+
+    // 平移到 (0,0) 起的局部坐标再求覆盖率
+    Contours cs;
+    cs.resize(pc.path->counts.size());
+    const float ox = static_cast<float>(pc.at.x - b.x);
+    const float oy = static_cast<float>(pc.at.y - b.y);
+    size_t at = 0;
+    for (size_t i = 0; i < pc.path->counts.size(); ++i) {
+        const int n = pc.path->counts[i];
+        std::vector<PointF>& c = cs[i];
+        c.resize(static_cast<size_t>(n));
+        for (int k = 0; k < n; ++k) {
+            const PointF& s = pc.path->pts[at + static_cast<size_t>(k)];
+            c[static_cast<size_t>(k)] = PointF{s.x + ox, s.y + oy};
+        }
+        at += static_cast<size_t>(n);
+    }
+
+    Mask m;
+    m.w = b.w;
+    m.h = b.h;
+    m.radius = -1.f;  // 标记：这是路径遮罩（不是圆角矩形），排障时一眼能分
+    m.frame = frameNo_;
+    Rasterizer::coverage(cs, b.w, b.h, m.bits);
+    // 覆盖率全 0 = 整块被裁掉，直接给空遮罩让调用方跳过（不留一整块 0）
+    bool any = false;
+    for (uint8_t v : m.bits)
+        if (v != 0) {
+            any = true;
+            break;
+        }
+    if (!any) return nullptr;
+    auto res = masks_.emplace(key, std::move(m));
+    return &res.first->second;
 }
 
 void Renderer::pruneMasks() {
@@ -889,7 +970,7 @@ void Renderer::render(Surface& target, const DisplayList& list, const std::vecto
     if (rendering_) return;
     ReentryGuard reentry{rendering_};
 
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = nui::nowMs();
 
     const EngineConfig& cfg = engineConfig();
     const bool gamma = cfg.gammaCorrectBlend;
@@ -897,7 +978,7 @@ void Renderer::render(Surface& target, const DisplayList& list, const std::vecto
     prepare(list, target.format, gamma);
     // 层必须先落像素，后面的 tile 才可能 blit 到它
     flushPendingLayers(gamma);
-    lastPrepareMs_ = msSince(t0) - lastLayerMs_;
+    lastPrepareMs_ = nui::nowMs() - t0 - lastLayerMs_;
 
     int tileSize = cfg.tileSize;
     if (tileSize < 64) tileSize = 64;
@@ -917,7 +998,7 @@ void Renderer::render(Surface& target, const DisplayList& list, const std::vecto
 
     if (tiles_.empty() || prims_.empty()) {
         lastParallel_ = false;
-        lastRasterMs_ = msSince(t0) - lastPrepareMs_ - lastLayerMs_;
+        lastRasterMs_ = nui::nowMs() - t0 - lastPrepareMs_ - lastLayerMs_;
         return;
     }
 
@@ -932,7 +1013,7 @@ void Renderer::render(Surface& target, const DisplayList& list, const std::vecto
         lastParallel_ = false;
         for (const Rect& t : tiles_) drawTile(target, t, gamma);
     }
-    lastRasterMs_ = msSince(t0) - lastPrepareMs_ - lastLayerMs_;
+    lastRasterMs_ = nui::nowMs() - t0 - lastPrepareMs_ - lastLayerMs_;
 }
 
 void Renderer::drawTile(Surface& target, const Rect& tile, bool gamma) const {
@@ -1039,50 +1120,112 @@ void Renderer::drawGroup(Surface& target, const Rect& tileClip, size_t begin, si
         return;
     }
 
+    // 单图元 + 不透明纯色矩形：组 alpha 可以逐位无损地折进笔刷 alpha，
+    // 从而整块省掉离屏缓冲（清零 + 绘制 + 读回 + 写回，四趟内存）。
+    // 等价的依据：组路径 = buf 写入 premul(c,255)=c，再合成 scalePremul(c,a) 后 over；
+    // 折叠路径 = 直接用 srgb=scalePremul(c,a)、cov=255 走 blendPremultiplied，
+    // 两者在 cov==255 时展开是同一个式子（见 surface.h 注释），因此逐位相等。
+    // 覆盖率遮罩（p.cm）、渐变、半透明源都会让"先乘覆盖率还是先乘组 alpha"的
+    // 取整顺序不同，一律不走这条快路。
+    if (!gamma) {
+        size_t only = 0;
+        int count = 0;
+        for (size_t i = begin; i < end; ++i) {
+            const Prim& p = prims_[i];
+            if (!p.ready) continue;
+            if (p.type == CmdType::PopOpacity) continue;
+            if (p.type == CmdType::PushOpacity) { count = 2; break; }  // 有嵌套组，放弃
+            if (++count > 1) break;
+            only = i;
+        }
+        if (count == 1) {
+            const Prim& p = prims_[only];
+            if (p.type == CmdType::FillRect && p.cm.empty() && !p.brush.isGradient() &&
+                p.color.a == 255) {
+                const uint32_t a = static_cast<uint32_t>(alpha * 255.f + 0.5f);
+                if (a == 0) return;
+                Surface s = target;
+                s.clip = tileClip.intersected(p.clip);
+                if (s.clip.isEmpty()) return;
+                RasterBrush b = makeBrush(p.color, s.format, false);
+                b.srgb = scalePremul(packPremultiplied(p.color, s.format), a);
+                b.alpha = static_cast<float>(a) / 255.f;
+                static thread_local Rasterizer raster;
+                raster.fillRectFast(s, p.rect, b, nullptr);
+                return;
+            }
+        }
+    }
+
     if (static_cast<int>(bufs.size()) <= depth) bufs.resize(static_cast<size_t>(depth) + 1);
+    // 组内容的包围盒：只需清零、绘制、合成这一块。
+    // 原来固定按整块 tile（256x256 = 256 KB）清零 + 全幅合成，一张 120x40 的半透明卡片
+    // 也要付出整个 tile 的代价 —— 这是组透明比直绘慢 8 倍的主要来源之一。
+    // 包围盒取"所有子图元 bounds ∩ clip"的并集，再和 tileClip 求交（多留 1 px 余量兜边界取整）。
+    Rect g;
+    for (size_t i = begin; i < end; ++i) {
+        const Prim& p = prims_[i];
+        if (!p.ready) continue;
+        if (p.type == CmdType::PushOpacity || p.type == CmdType::PopOpacity) continue;
+        const Rect r = p.bounds.intersected(p.clip);
+        if (r.isEmpty()) continue;
+        g = g.isEmpty() ? r : g.united(r);
+    }
+    if (g.isEmpty()) return;
+    g = Rect(g.x - 1, g.y - 1, g.w + 2, g.h + 2).intersected(tileClip);
+    if (g.isEmpty()) return;
+
     std::vector<uint32_t>& buf = bufs[static_cast<size_t>(depth)];
-    const size_t need = static_cast<size_t>(tileClip.w) * static_cast<size_t>(tileClip.h);
+    const size_t need = static_cast<size_t>(g.w) * static_cast<size_t>(g.h);
     if (buf.size() < need) buf.resize(need);
     std::fill(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(need), 0u);
 
     Surface sc;
-    sc.width = tileClip.w;
-    sc.height = tileClip.h;
-    sc.stride = tileClip.w;
+    sc.width = g.w;
+    sc.height = g.h;
+    sc.stride = g.w;
     sc.format = target.format;
     sc.pixels = buf.data();
-    sc.ox = tileClip.x;  // 让设备坐标的指令可以直接画进这块 tile 级缓冲
-    sc.oy = tileClip.y;
-    sc.clip = tileClip;
+    sc.ox = g.x;  // 让设备坐标的指令可以直接画进这块缓冲
+    sc.oy = g.y;
+    sc.clip = g;
 
     for (size_t i = begin; i < end; ++i) {
         const Prim& p = prims_[i];
         if (!p.ready) continue;
         if (p.type == CmdType::PushOpacity) {
             if (p.opacity < 0.999f && p.pair > i) {
-                drawGroup(sc, tileClip, i + 1, p.pair, p.opacity, gamma, depth + 1);
+                drawGroup(sc, g, i + 1, p.pair, p.opacity, gamma, depth + 1);
                 i = p.pair;
             }
             continue;
         }
         if (p.type == CmdType::PopOpacity) continue;
         Surface s = sc;
-        s.clip = tileClip.intersected(p.clip);
+        s.clip = g.intersected(p.clip);
         if (s.clip.isEmpty()) continue;
-        drawPrimClipped(p, s, tileClip, gamma);
+        drawPrimClipped(p, s, g, gamma);
     }
 
     // 合成：预乘色整体乘 alpha，再 source-over 到目标
     const uint32_t a = static_cast<uint32_t>(alpha * 255.f + 0.5f);
     if (a == 0) return;
-    for (int y = tileClip.top(); y < tileClip.bottom(); ++y) {
-        const uint32_t* src = buf.data() + static_cast<size_t>(y - tileClip.y) * static_cast<size_t>(tileClip.w);
+    if (!gamma) {
+        // 走 SIMD 分发（AVX-512BW → AVX2 → 标量），逐位等价于下面的标量循环
+        for (int y = g.top(); y < g.bottom(); ++y) {
+            const uint32_t* src = buf.data() + static_cast<size_t>(y - g.y) * static_cast<size_t>(g.w);
+            simd::compositePremulRow(target.row(y) + g.left(), src, g.w, a);
+        }
+        return;
+    }
+    for (int y = g.top(); y < g.bottom(); ++y) {
+        const uint32_t* src = buf.data() + static_cast<size_t>(y - g.y) * static_cast<size_t>(g.w);
         uint32_t* drow = target.row(y);
-        for (int x = tileClip.left(); x < tileClip.right(); ++x) {
-            const uint32_t s = src[x - tileClip.x];
+        for (int x = g.left(); x < g.right(); ++x) {
+            const uint32_t s = src[x - g.x];
             if ((s >> 24) == 0) continue;
             const uint32_t sp = scalePremul(s, a);
-            drow[x] = gamma ? blendPremulLinear(drow[x], sp, 255u) : overPremultiplied(drow[x], sp);
+            drow[x] = blendPremulLinear(drow[x], sp, 255u);
         }
     }
 }
@@ -1183,7 +1326,19 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
 
     case CmdType::Image: {
         if (!p.image || p.image->empty()) break;
-        blitImage(s, *p.image, p.srcRect, p.rect, p.imageAlpha, cm, p.smooth, gamma);
+        if (p.hasXform) {
+            // 任意角度：逆向映射 + 双线性。几何是仿射的，所以逐像素反算本地坐标
+            // 再落到源像素上，边缘精度与轴对齐路径一致（都是 4 邻点双线性）。
+            blitImageQuad(s, *p.image, p.srcRect, p.localRect, p.xform, p.imageAlpha, cm,
+                          p.quality != ImageQuality::Nearest, gamma);
+        } else if (p.quality == ImageQuality::Box || p.quality == ImageQuality::CatmullRom ||
+                   p.quality == ImageQuality::Lanczos3) {
+            // 高质量档：核加权两遍可分离滤波（缩小时核自动加宽，真正抗锯齿）
+            resampleImage(s, *p.image, p.srcRect, p.rect, p.imageAlpha, cm, p.quality, gamma);
+        } else {
+            blitImage(s, *p.image, p.srcRect, p.rect, p.imageAlpha, cm,
+                      p.quality != ImageQuality::Nearest, gamma);
+        }
         break;
     }
 

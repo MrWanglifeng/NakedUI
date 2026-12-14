@@ -1,10 +1,10 @@
-#include "nakedui/window.h"
+#include "nakedui/core/window.h"
 
-#include "nakedui/application.h"
-#include "nakedui/engine.h"
-#include "nakedui/layout.h"
-#include "nakedui/placement.h"
-#include "nakedui/tooltip.h"
+#include "nakedui/core/application.h"
+#include "nakedui/core/engine.h"
+#include "nakedui/core/layout.h"
+#include "nakedui/core/placement.h"
+#include "nakedui/core/tooltip.h"
 #include "platform/platform.h"
 #include "platform/platform_window.h"
 
@@ -597,24 +597,9 @@ Widget* Window::dispatchMouseTo(Widget* target, const Point& windowPos, MouseAct
         const Point off = offsetWithinWindow(w, this);
         MouseEvent e(action, Point(windowPos.x - off.x, windowPos.y - off.y), mapToGlobal(windowPos), button, buttons,
                      wheelDelta, modifiers);
-        bool handled = false;
-        switch (action) {
-        case MousePress:
-            handled = w->mousePressEvent(e);
-            break;
-        case MouseRelease:
-            handled = w->mouseReleaseEvent(e);
-            break;
-        case MouseMove:
-            handled = w->mouseMoveEvent(e);
-            break;
-        case MouseDoubleClick:
-            handled = w->mouseDoubleClickEvent(e);
-            break;
-        case MouseWheel:
-            handled = w->wheelEvent(e);
-            break;
-        }
+        // 统一走 sendEvent：过滤器先跑，再按 EventType 落到对应虚函数。返回值仍是老的
+        // "有人认领了吗"，冒泡行为不变。
+        const bool handled = w->sendEvent(e);
         if (handled || e.isAccepted()) return w;
     }
     return nullptr;
@@ -869,6 +854,31 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
     flushPendingOverlayDeletes();
 }
 
+// 文件拖入：命中控件 → 逐层向父控件冒泡，第一个 accept 的吃掉。
+// 为什么不走 dispatchMouseTo：那条路会顺手改 hover / 焦点 / 抓取，而"松手放下文件"
+// 不该改变任何输入状态（尤其不能把焦点从正在编辑的输入框里抢走）。
+bool Window::dropFiles(const std::vector<std::string>& files, const Point& clientPos) {
+    if (files.empty()) return false;
+    if (hasModalOverlay()) return false;   // 模态期间不接新文档
+
+    Widget* target = childAt(clientPos);
+    if (!target) target = this;
+
+    inEventDispatch_ = true;
+    bool accepted = false;
+    for (Widget* w = target; w != nullptr; w = (w == this ? nullptr : w->parent())) {
+        const Point origin = (w == this) ? Point(0, 0) : offsetWithinWindow(w, this);
+        DropEvent ev(files, Point(clientPos.x - origin.x, clientPos.y - origin.y), 0);
+        if (w->sendEvent(ev) || ev.isAccepted()) {
+            accepted = true;
+            break;
+        }
+    }
+    inEventDispatch_ = false;
+    flushPendingOverlayDeletes();
+    return accepted;
+}
+
 void Window::framePointerLeave() {
     clearHover();
 }
@@ -917,9 +927,9 @@ void Window::frameKeyPress(int key, int modifiers) {
     // 焦点控件不要的键，沿祖先链往上冒：对话框里焦点落在某个按钮上时，Esc 仍然
     // 该被对话框接住（否则"按 Esc 关对话框"只在焦点恰好在对话框自己身上时有效）。
     for (Widget* p = f; p && p != this && !handled; p = p->parent()) {
-        if (p->keyPressEvent(e)) handled = true;
+        if (p->sendEvent(e)) handled = true;
     }
-    if (!handled && focus_ && keyPressEvent(e)) handled = true;
+    if (!handled && focus_ && sendEvent(e)) handled = true;
 
     // Tab / Shift+Tab：控件自己不要（编辑框要 Tab 就自己 return true），走焦点链。
     // 这一条是"这个库还没有 Tab 导航"的那个缺口 —— 从 v1.41 起补上了。
@@ -934,9 +944,9 @@ void Window::frameKeyPress(int key, int modifiers) {
 
 void Window::frameCharInput(const std::string& text) {
     if (text.empty()) return;
-    KeyEvent e(0, 0, text);
+    KeyEvent e(0, 0, text, EventType::CharInput);
     Widget* f = focus_ ? focus_ : this;
-    if (f) f->charInputEvent(e);
+    if (f) f->sendEvent(e);
 }
 
 void Window::frameComposition(const std::string& preedit, bool commit, int cursorUtf16) {
@@ -953,11 +963,19 @@ Rect Window::imeCaretRect() const {
 
 void Window::frameClose() { close(); }
 
-void Window::frameDpiChanged(float scale) {
+void Window::frameDpiChanged(float scale, const Rect& suggested) {
     if (scale <= 0.f) return;
     if (std::fabs(scale - scale_) < 0.001f) return;
+    const float oldScale = scale_;
     scale_ = scale;
     layoutDirty_ = true;
+
+    // 先通知、再失效：自绘位图的控件要趁自己的缓存还完整的时候把它丢掉，
+    // 否则它会在 invalidateAll 之后的下一帧里拿旧 DPR 的位图重新贴上去。
+    DpiChangeEvent ev(oldScale, scale, suggested);
+    broadcastEvent(ev);
+    dpiChanged.emit(oldScale, scale);
+
     // DPI 变了等于换了一套物理度量。只标脏是不够的：
     // 控件按旧 scale 算出的 sizeHint、样式缓存里的 dp 派生量、以及按旧 scale
     // 栅格化的图层，都会保留下来，结果就是"一部分元素按新 DPI、一部分还是旧尺寸"。
@@ -967,6 +985,31 @@ void Window::frameDpiChanged(float scale) {
         if (o) o->notifyStyleChanged();
     }
     invalidateAll();
+}
+
+void Window::broadcastEventTo(Widget* w, Event& e) {
+    if (!w) return;
+    w->sendEvent(e);   // 认不认领都不影响继续往下传：这是通知，不是可冒泡的输入
+    // children() 是活数组：控件的槽里可能删控件（例如"DPI 变了关掉缩略图栏"），
+    // 先拷一份再遍历，避免迭代器失效。
+    const std::vector<Widget*> kids = w->children();
+    for (Widget* c : kids) broadcastEventTo(c, e);
+}
+
+void Window::broadcastEvent(Event& e) {
+    broadcastEventTo(this, e);
+    const std::vector<Widget*> ov = overlays();
+    for (Widget* o : ov) broadcastEventTo(o, e);
+}
+
+void Window::frameScreenChanged(int screenIndex, const Rect& screenRect, float scale,
+                                const Rect& windowRect) {
+    ScreenChangeEvent ev(screenIndex, screenRect, scale, windowRect);
+    broadcastEvent(ev);
+    screenChanged.emit(screenIndex, screenRect, scale);
+    // 换屏但 DPI 不变时，界面尺寸不用重算（逻辑像素没变），只重画一遍即可；
+    // DPI 变了的那条路会另发 WM_DPICHANGED，由 frameDpiChanged 负责全量失效。
+    if (std::fabs(scale - scale_) < 0.001f) invalidateAll();
 }
 
 CursorShape Window::frameCursorAt(const Point& pos) {

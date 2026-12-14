@@ -10,8 +10,8 @@
 // （程序设置也发，宿主据此切内容）；-1 表示不选。键盘 ←/→/Home/End 可切换。
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <string>
 #include <vector>

@@ -1,4 +1,4 @@
-#include "nakedui/image.h"
+#include "nakedui/graphics/image.h"
 
 namespace nui {
 

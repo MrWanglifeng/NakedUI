@@ -9,10 +9,10 @@
 //      "刚好差 20px 时不溢出、但溢出按钮把最后一项盖住"。
 #include "nakedui/widgets/toolbar.h"
 
-#include "nakedui/color_util.h"
-#include "nakedui/font.h"
-#include "nakedui/visual.h"
-#include "nakedui/window.h"
+#include "nakedui/core/color_util.h"
+#include "nakedui/graphics/font.h"
+#include "nakedui/core/visual.h"
+#include "nakedui/core/window.h"
 
 #include <algorithm>
 #include <utility>

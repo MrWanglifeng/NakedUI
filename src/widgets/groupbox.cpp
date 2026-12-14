@@ -1,7 +1,7 @@
 #include "nakedui/widgets/groupbox.h"
 
-#include "nakedui/layout.h"
-#include "nakedui/visual.h"
+#include "nakedui/core/layout.h"
+#include "nakedui/core/visual.h"
 
 #include <algorithm>
 #include <utility>
@@ -87,6 +87,15 @@ void GroupBox::setStyle(const GroupBoxStyle& s) {
     update();
 }
 
+void GroupBox::setBandHeight(int dpHeight) {
+    const int v = std::max(0, dpHeight);
+    if (v == bandHeightDp_) return;
+    bandHeightDp_ = v;
+    updateContentMargins();
+    updateGeometry();
+    update();
+}
+
 const GroupBoxStyle& GroupBox::style() const {
     if (styleDirty_) {
         styleDirty_ = false;
@@ -118,6 +127,7 @@ int GroupBox::titleRowHeight() const {
 }
 
 int GroupBox::bandHeightPx() const {
+    if (bandHeightDp_ > 0) return dp(bandHeightDp_);
     if (look_ == GroupBoxLook::Card) return titleRowHeight() + dp(style().bandPadY) * 2;
     return titleRowHeight();
 }
@@ -211,7 +221,8 @@ void GroupBox::paint(Canvas& c) {
     VisualState st;
     st.enabled = isEnabled();
     paintGroupBoxVisual(c, r, t, s, st, title_, look_, bandH, titleRect, accentVisible_,
-                        std::min(headerHighlightHeightPx(), r.h), headerHighlight01());
+                        std::min(headerHighlightHeightPx(), r.h), headerHighlight01(),
+                        headerHighlightRadiusDp());
 }
 
 // ------------------------------------------------------------------ CardGroupBox
@@ -223,3 +234,4 @@ CardGroupBox::CardGroupBox(std::string title, Widget* parent) : GroupBox(std::mo
 }
 
 } // namespace nui
+

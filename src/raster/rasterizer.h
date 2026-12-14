@@ -1,9 +1,10 @@
 // NakedUI 内核：软件光栅器（与平台无关、无状态、可多线程并发调用）
 #pragma once
 
-#include "nakedui/brush.h"
-#include "nakedui/image.h"
-#include "nakedui/surface.h"
+#include "nakedui/graphics/brush.h"
+#include "nakedui/graphics/image.h"
+#include "nakedui/graphics/surface.h"
+#include "nakedui/graphics/transform.h"
 
 #include <cstdint>
 #include <vector>
@@ -13,7 +14,7 @@ namespace nui {
 using Contours = std::vector<std::vector<PointF>>;
 
 // 纯色画刷：同时准备"预乘 sRGB"（不透明快路径）与"线性预乘"（gamma 路径）两套值。
-// 注意：这是内核内部给光栅器用的定值化结构，对外的用户级画刷是 nakedui/brush.h 的 Brush。
+// 注意：这是内核内部给光栅器用的定值化结构，对外的用户级画刷是 nakedui/graphics/brush.h 的 Brush。
 struct RasterBrush {
     uint32_t srgb = 0;   // 预乘 sRGB
     float l0 = 0.f;      // 预乘线性, bit0..7
@@ -25,25 +26,37 @@ struct RasterBrush {
 
 RasterBrush makeBrush(const Color& c, PixelFormat format, bool gamma);
 
-// 圆角裁剪遮罩：最多两层，坐标为设备坐标，值是 0..255 的覆盖率
+// 裁剪遮罩：最多三层，坐标为设备坐标，值是 0..255 的覆盖率。
+// 层 0/1 是圆角矩形（按尺寸缓存），层 2 是任意路径（按几何+落点缓存）。
+// 全乘起来就是最终覆盖率 —— 单一机制，不再为"路径裁剪"单开一条合成路径。
 struct ClipMask {
-    const uint8_t* bits[2] = {nullptr, nullptr};
-    int stride[2] = {0, 0};
-    int ox[2] = {0, 0};
-    int oy[2] = {0, 0};
+    const uint8_t* bits[3] = {nullptr, nullptr, nullptr};
+    int stride[3] = {0, 0, 0};
+    int ox[3] = {0, 0, 0};
+    int oy[3] = {0, 0, 0};
     int count = 0;
 
     bool empty() const { return count == 0; }
-    // 像素 (x,y) 处的裁剪覆盖率（两层相乘）
+    // 整行取基址：p[x] 就等于 at(x,y) 里该层的取值。热路径每行只算一次，
+    // 避免 at() 逐像素重算 (y-oy)*stride。
+    inline const uint8_t* rowBase(int y, int layer) const {
+        return bits[layer] + static_cast<ptrdiff_t>(y - oy[layer]) * stride[layer] - ox[layer];
+    }
+    // 像素 (x,y) 处的裁剪覆盖率（各层相乘）
     inline uint32_t at(int x, int y) const {
         if (count == 0) return 255u;
         uint32_t v = bits[0][static_cast<size_t>(y - oy[0]) * static_cast<size_t>(stride[0]) + (x - ox[0])];
-        if (count > 1) {
+        for (int i = 1; i < count; ++i) {
             const uint32_t v2 =
-                bits[1][static_cast<size_t>(y - oy[1]) * static_cast<size_t>(stride[1]) + (x - ox[1])];
+                bits[i][static_cast<size_t>(y - oy[i]) * static_cast<size_t>(stride[i]) + (x - ox[i])];
             v = (v * v2) / 255u;
         }
         return v;
+    }
+    // 热路径省一次除法：x*y/255 的整数近似（误差 < 1/255，肉眼不可见）
+    static inline uint32_t mulCoverage(uint32_t a, uint32_t b) {
+        const uint32_t t = a * b + 0x80u;
+        return (t + (t >> 8)) >> 8;
     }
 };
 
@@ -93,6 +106,11 @@ void blitPremulMasked(Surface& dst, const uint32_t* src, int sw, int sh, const P
 // smooth=false 走最近邻；true 在预乘空间做双线性 —— 预乘插值才不会让透明边缘渗出黑边。
 void blitImage(Surface& dst, const ImageData& img, const Rect& src, const Rect& dstRect, float alpha,
                const ClipMask* cm, bool smooth, bool gamma);
+
+// 同上，但目标被任意仿射变换（旋转/斜切）摆过：localDst 是本地目标矩形，
+// xform 是本地→设备的矩阵。内部逐像素逆向映射 + 双线性（预乘空间）。
+void blitImageQuad(Surface& dst, const ImageData& img, const Rect& src, const Rect& localDst, const Mat2x3& xform,
+                   float alpha, const ClipMask* cm, bool smooth, bool gamma);
 
 // 生成一张圆角矩形的 8 位覆盖率遮罩（渲染器按尺寸缓存它）
 void makeRoundRectMask(int w, int h, float radius, std::vector<uint8_t>& out);

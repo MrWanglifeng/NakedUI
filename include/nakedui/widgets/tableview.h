@@ -12,7 +12,7 @@
 //   3. 单元格不建控件：默认委托直接画，进编辑态才建那一个控件（第 5 步）
 #pragma once
 
-#include "../table_model.h"
+#include "nakedui/model/table_model.h"
 #include "scrollview.h"
 
 #include <memory>
@@ -59,6 +59,15 @@ public:
     int columnWidth(int col) const;                // 设备像素
     int totalColumnWidth() const;
     int columnCount() const;                       // 来自 Model
+
+    // ---- 行底与网格（对齐 QTableView 的同名 API / TreeView 的同一套视觉）----
+    // 斑马行：奇数行铺一层比 surface 略亮的底（与 TreeView 完全同一算式）。
+    // 网格线：1px，颜色取 theme.border，只画到表格实际宽度为止。
+    void setAlternatingRowColors(bool on);
+    bool alternatingRowColors() const { return alternatingRows_; }
+    void setGridLines(bool horizontal, bool vertical);
+    bool gridLinesHorizontal() const { return horizontalGrid_; }
+    bool gridLinesVertical() const { return verticalGrid_; }
 
     // ---- 列宽模式（对齐 QHeaderView::ResizeMode）----
     //   Interactive       用户可拖列边界，尺寸持久（默认，Qt 默认也是它）
@@ -231,6 +240,7 @@ public:
     int liveChildren() const;                               // 常驻子控件数，恒 0
     int modelResets() const { return resets_; }             // 收到几次整表失效
     int repaintedCells() const { return repaintedCells_; }  // 收到几次单格失效
+    int repaintedRanges() const { return repaintedRanges_; }  // 收到几次区间失效（一条信号一次）
 
     Signal<int> rowSelected;      // 选择落到某一行（键盘/点击都发）
     Signal<int> rowClicked;       // 左键按下与松开在同一行
@@ -278,6 +288,8 @@ private:
     void setRangeFrom(int anchorRow, int anchorCol, int activeRow, int activeCol);
     void onModelChanged();
     void onModelCellChanged(int row, int col);
+    // 区间变化：只脏"可见窗口 ∩ 区间"，一整段（例如一页缩略图）一次算完
+    void onModelDataChanged(int firstRow, int lastRow, int firstCol, int lastCol);
     int visibleRowCount() const;
     // 表头里命中列边界则返回列号（用于拖列宽），否则 -1
     int columnEdgeAt(int localX) const;
@@ -349,6 +361,11 @@ private:
     bool applyHeaderSort(int col);                       // 点表头时切换方向并交给 Model
 
     SelectionMode selectionMode_ = SelectionMode::SingleRow;
+    bool alternatingRows_ = false;
+    // 网格默认开（对齐 QTableView 的 showGrid 默认值，也保持本控件原有观感：
+    // 之前是无条件画的，加开关时默认值不能把线去掉）
+    bool horizontalGrid_ = true;
+    bool verticalGrid_ = true;
     int selected_ = -1;
     int hover_ = -1;
     int hoverCol_ = -1;      // 悬停高亮只落在这一格（不再整行铺色）
@@ -370,6 +387,7 @@ private:
     int layoutNodes_ = 0;
     int resets_ = 0;
     int repaintedCells_ = 0;
+    int repaintedRanges_ = 0;
 
     bool filterEnabled_ = false;
     bool filterCascade_ = true;
@@ -393,6 +411,9 @@ private:
 
     int changedConn_ = 0;
     int cellConn_ = 0;
+    int dataConn_ = 0;
+    int rowsInsertedConn_ = 0;
+    int rowsRemovedConn_ = 0;
 };
 
 } // namespace nui

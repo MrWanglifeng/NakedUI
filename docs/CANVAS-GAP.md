@@ -1,0 +1,374 @@
+# Canvas 能力欠账（NakedUI 视角）
+
+> 标尺不是"能不能渲染 PDF"，而是**拿 NakedUI 写一个 2026 年的现代桌面应用够不够用**。
+> 基线：`include/nakedui/graphics/canvas.h` + `src/graphics|raster|image|core` 当前代码。
+>
+> 图例：**P0** 使用者写不出来、只能丑绕；**P1** 能做但观感/性能不达标；**P2** 现代框架标配，晚补要返工；
+> **P3** 可选。`[多核]` = 直接影响多核利用率。预估 = 我实现含单测的工作量（人日）。
+>
+> **2026-12-14 去重复核**：与代码逐条对照，**删掉 6 条"基础设施别的文件里已经实现"的**、
+> 修正 4 条口径，合计从 101 人日降到 **89**。账目见第九节，别再重报这几条。
+
+---
+
+## 一、已经具备的（不要重复造）
+
+变换栈（`save/translate/scale/rotate/setTransform`，录制期烘进几何）、描边样式（cap/join/miter/dash）、
+`clipPath` 覆盖率裁剪、渐变跟随变换（`Brush::toDevice`）、`beginOpacity` 真组透明、`beginLayer` 图层缓存、
+`drawImage` 双线性/最近邻、`Bitmap` + PNG/BMP 解码、可变字体 + COLR + 双向 + 竖排 + 下划线/删除线、
+`TextLayout`（`font.h:203`）命中与选区、`Renderer::stats()` 观测。
+
+**去重后补进本节的七项（原清单误记为缺）**：
+
+| 能力 | 落在哪 | 说明 |
+|---|---|---|
+| 单行省略号 elide | `canvas.h:66 TextEllipsis` + `renderer.cpp:630` | 已在用 50 处（tableview / treeview / dockarea / colorpicker…），**控件早已不手切字符串** |
+| 位图任意变换（旋转/镜像/斜切） | `display_list_canvas.cpp::drawImage` + `renderer.h Prim.hasXform` | 变换非轴对齐时自动写 `localRect/xform`，渲染端逆映射 + 双线性；另有 `Bitmap::rotated90/mirrored` |
+| 九宫格拉伸 | `image.h` `ImageFit::NinePatch` / `setNinePatch` / `paintNinePatch(Canvas&, Rect)` | 作为 `Image` 控件能力存在，**不在 Canvas 基类**；用法见该头注释 |
+| 亚像素文字落位 | `text_tuning.h subpixel`（默认 on）+ `font.cpp:350` | `textTuning().subpixel=false` 才是整像素退化档 |
+| 图层容量策略 + 命中率回报 | `core/engine.h` 三个 layer 预算 + `Renderer::Stats{layerRebuilds,layerBlits,layerDeferredStale,layerFallback,layerMs}` | 含 `layerAdaptiveCap_` 按上帧耗时回灌 |
+| 组透明离屏缓冲复用 | `renderer.cpp::drawGroup` 的 `static thread_local bufs` | 已经是按线程池化，不是每 tile 新分配 |
+| tile 尺寸/并行粒度可调 | `EngineConfig{tileSize, minTilesPerTask, minTilesForParallel}` | 只是"不会自己按内容挑档"，不是没有 |
+
+**"Canvas 缺什么"不要再往"PDF 需要什么"上靠**。下面只列**任何 UI 都会被卡住**的。
+
+---
+
+## 二、P0 —— 现代 UI 写不出来，合计 **17.5 人日**
+
+### S1 阴影与发光（drop shadow / inner shadow / glow）—— 2.5 天
+
+**现状**：`Widget::shadowExtent()` 只是"告诉父层我要外扩多少"，**没有任何绘制支持**。
+`filterpanel.cpp` 里是"底部硬阴影"（几条半透明矩形），菜单干脆没有投影（OVERVIEW 4.5 已记）。
+**后果**：卡片、弹层、菜单、悬浮工具栏、焦点光晕全部要各控件自己画硬边。
+**做什么**：`Canvas::drawShadow(Rect, radius, ShadowSpec{offset, blur, spread, color, inset})`；
+内部用可分离盒式模糊（3 次 box ≈ 高斯）生成 8 位 alpha 遮罩并缓存（键 = 尺寸 ^ 圆角 ^ 模糊半径）。
+**验收**：单测验"外扩不越界 / 内阴影只裁在形状内 / 同尺寸二次调用命中缓存"；bench 加一档 96 张卡片带阴影。
+
+### S2 四角独立圆角 + 描边画在内部 —— 1.5 天
+
+**现状**：`fillRoundRect(r, radius, …)` 只有一个 `radius`；描边恒为"以边界为中心线"外扩。
+**后果**：卡片"上圆下直"、页签"上圆下直"、气泡"三角角"，都得拼两个矩形 + 两个圆角。
+**做什么**：`CornerRadius{tl, tr, br, bl}` 重载；`StrokeStyle` 加 `StrokeAlign{Inside, Center, Outside}`。
+**验收**：四角各画一个不同半径的卡片，四角像素与解析解误差 ≤ 1；`Inside` 描边不越出矩形一像素。
+
+### S3b 富文本片段 —— 2 天
+
+**现状**：一次 `drawText` 只能一个颜色、一个字号。`visuals` 里的"高亮关键字"是叠画两遍。
+**后果**：代码高亮、搜索结果高亮、@昵称着色、单位混排（"12<small>px</small>"）都写不出来。
+**做什么**：`TextRun{text, color, fontSpec}` + `drawRichText(Rect, spans, flags)`，内部仍走同一套排版，
+保证 baseline 一致、换行按 run 边界。
+**验收**：一行三个颜色 + 两种字号的文本，与"分开三次 drawText 手工定位"的像素差 ≤ 1；
+`measureText` 版本与绘制版本宽度一致。
+
+### S5 遮罩层 `beginMask` —— 2 天
+
+**现状**：只有 `clipRect` / `clipRoundRect` / `clipPath`，全是**硬裁剪**（`ClipMask` 三层都是几何）。
+**后果**：渐变淡出（长列表上下边缘）、抗锯齿圆形头像、镂空图标、噪声边缘，全都做不出来。
+**做什么**：`beginMask(ImageRef alphaMask)` / `beginMask(Brush 渐变)`，复用现有 `ClipMask` 结构，
+把"几何遮罩"扩成"几何 + 图像"第三层。
+**验收**：线性渐变遮罩下画纯色矩形，边缘 alpha 单调递减且与 stop 对齐；嵌套（遮罩 + 圆角裁剪）乘积正确。
+
+### S6 后端能力查询 `caps()` —— 0.5 天
+
+**现状**：所有新能力都是"默认实现空转"，上层无法知道拿到的是真实现还是静默降级
+（例如 `clipPath`、`drawTextRotated`、`beginLayer` 的默认实现就是空转）。
+**做什么**：`struct CanvasCaps { bool clipPath, mask, blendModes, imageXform, shadow, mipmap, subpixel; int maxGradientStops; }` + `virtual CanvasCaps caps() const`。
+**验收**：每个 `true` 都有对应单测能跑通；`false` 的降级路径也有测试。
+
+### M1 `[多核]` tile 内命令分片 —— 4 天
+
+**现状**：并行粒度 = 一个 tile（`renderer.cpp:997 parallelFor(tileCount, …)`）；一条 tile 内的上千条命令仍单线程顺序光栅化。
+**后果**：`nakedui_bench` 的 3840×2160 / 1041 cmd 看着很均匀，但真实场景（一张大图表、一个 2 万行的表）
+是"1 个 tile 里塞满命令"，此时 20 线程只有 1 个在干活。
+**做什么**：tile 内按"无重叠 + 无依赖"切 2–8 个 band，命令先按 band 裁剪剔除（现在只裁到 tile 级）。
+**验收**：bench 新增"1 tile / 8000 cmd"档，1→8 线程 speedup ≥ 4x。
+
+### M2 `[多核]` 显式 task graph —— 5 天
+
+**现状**：`TaskScheduler` 只有 `parallelFor(count, fn)`（`core/engine.h:10`）；`TaskQueue` 是"每线程一条队列"。
+无 DAG、无优先级、无统一取消。
+**后果**：所有调用方各写一套调度，无法共享核、无法统一取消（PDFWidget 的瓦片 + OCR + 缩略图就是三套）。
+**做什么**：`nui::Tasks`：提交时带 `deps` / `priority` / `cancelToken`，按核数自动扩缩，
+支持 `wait()` 与"提交即忘"；`TaskQueue` / `TaskScheduler` 作为底层实现保留。
+**验收**：`tests/task_graph_test.cpp`：菱形依赖顺序、取消后不再启动新节点、优先级插队、10 万节点 < 20ms。
+
+---
+
+## 三、P1 —— 观感与性能，合计 **26.5 人日**
+
+| 条目 | 现状（代码事实） | 使用者的痛 | 天 |
+|---|---|---|---|
+| S7 模糊（backdrop / 高斯） | 无（OVERVIEW 记 `BlurUtils` 缺） | 弹层"磨砂玻璃"、Mica 背景、模态遮罩虚化 | 3 |
+| G3 子像素坐标 | 几何是整数 `Rect`，`display_list_canvas` 用 `lround` 取整（`RectF/PointF` 已有，Canvas API 不收） | 125%/150% 缩放下细线闪、1px 边框忽有忽无 | 2 |
+| G8 浮点线宽 | `strokePath(..., int width)`、`drawLine(..., int width)` | 0.5px 分隔线画不出来，只能取整 | 1 |
+| G9 dash offset | `StrokeStyle.dashes` 有、`offset` 无（`stroke.cpp::splitByDash` 从 0 相位起） | 虚线动画（跑马灯边框）、PDF/图表里的相位都丢了 | 0.5 |
+| G7 even-odd 填充 | `fillPath` 只有非零环绕 | 自交轮廓（星形、齿轮、镂空图标）留洞留错 | 1 |
+| C4 渐变多 stop + midpoint | `brush.h:45 GradientStop stops[4]` 定长 | 现代渐变（分层阴影、金属、玻璃）4 个 stop 不够；无 midpoint 出现灰带 | 1.5 |
+| C2 混合模式 | 无 `BlendMode`，只有 source-over | 高亮、荧光笔、正片叠底做不了 | 2 |
+| C6 渐变描边 | `strokePath` 只吃 `Color`（`fillRect/fillRoundRect/fillEllipse` 才有 `Brush` 重载） | 霓虹描边、渐变边框只能拿两个形状差集模拟 | 1.5 |
+| I1 mipmap | `drawImage(smooth)` 只有双线性 | 缩略图、大图预览摩尔纹 | 3 |
+| I3 `[多核]` 缩放可调度 | `Bitmap::scaled` 同步跑完 | UI 线程缩 4000×3000 掉 3 帧 | 2 |
+| I4 采样档暴露 | `drawImage(..., bool smooth)` 只有两档；`Bitmap::Sampling{Nearest,Bilinear,Box}` 三档只在 `Bitmap::scaled` | `drawImage` 表达不了"图标锐、照片柔" | 0.5 |
+| I2 各向异性 | 无 | 斜看的表格线/图纸糊成一片 | 2 |
+| I5 图像版本标识 | `ImageData` 无 id/version（只有 `ImageRef` 指针比较） | 换内容后图层哈希/缓存无法判定可复用 | 1 |
+| T2 `[多核]` 字形缓存预热 | 首绘时同步栅格化（无预热路径） | 新字号首次显示卡一下 | 2 |
+| T3 旋转文字缓存 | `drawTextRotated` 非 90° 每帧取轮廓→旋转→填充（`canvas.h:198` 注释已声明） | 旋转标题多时 CPU 明显 | 1.5 |
+| M3 `[多核]` 录制/渲染无锁交接 | `Renderer::rendering_` 重入保护 + 调用方 `wait()` 靠同步 | 高刷屏偶发 UI 被渲染拖住 | 2 |
+
+---
+
+## 四、P2 —— 标配，晚补要返工，合计 **38.5 人日**
+
+| 条目 | 天 |
+|---|---|
+| M6 `[多核]` SIMD 热点（blit/缩放/alpha/扫描线）—— 代码里**零** intrinsics | 6 |
+| T5 复杂脚本整形（阿拉伯/印度语系） | 5 |
+| G5 路径布尔运算（并/交/差）—— `path.h` 无任何 op | 4 |
+| C3 颜色管理 sRGB → ICC —— 只有 `srgbToLinearChannel` 近似 | 4 |
+| M4 `[多核]` 字形/路径/图像缓存并发 | 4 |
+| R5 GPU / Direct2D 后端 | 10+ |
+| C5 图案填充 `PatternBrush` —— `BrushKind` 只有 Solid/Linear/Radial/Sweep | 2 |
+| R4 命令层优化（同色合并、裁剪剔除） | 2 |
+| M5 `[多核]` tile→线程亲和 | 1 |
+| M8 `[多核]` tile 尺寸自适应 —— `tileSize` 可配但不会按内容自选 | 0.5 |
+
+---
+
+## 五、P3 —— 可选，**6.5 人日**
+
+高位深/浮点/CMYK 像素格式 3、HDR 标记 2、竖排文本装饰 0.5、噪声填充 1。
+
+**明确不做**：JPEG 解码（保持零第三方）。
+
+---
+
+## 六、不属于 Canvas 但同属"地基欠账"的
+
+指向 `docs/OVERVIEW.md` §4.3（`effects` 零实现、`WidgetAnimator` 控件动画编排、多色图标、
+`ThemeEditor`、资源打包、i18n），以及 §4.5（菜单真投影、焦点链无障碍语义）。
+滚动惯性/回弹、控件间拖放（现在只有 `WM_DROPFILES` 文件拖入）也在那一类里，不算 Canvas 的账。
+
+---
+
+## 七、建议顺序
+
+1. **S1 + S2**（阴影、分角圆角）—— 4 天，视觉档次的一半在这两条。
+2. **M2 → M1**（先调度再分片）—— 9 天，决定大页面/大表格是否丝滑。
+3. **S5 + S6**（遮罩、caps）—— 2.5 天，把降级路径立规矩。
+4. **I1 + I3 + I4 / G3 + G8 + G9**（图像缩放、几何精度）—— 10 天。
+5. **S7 + C2 + C6**（模糊、混合、渐变描边）—— 6.5 天，现代观感。
+6. **S3b** 富文本 2 天，然后 M4/M5/M6。
+
+**总计约 89 人日**（P0 17.5 / P1 26.5 / P2 38.5 / P3 6.5）。P0 做完，"能不能写出一个像样的现代 UI"就过了。
+
+---
+
+## 八、验收（每条都要能跑）
+
+- 视觉：`nakedui_bench --verify` 仍是 `0 / 8294400 px differ`；新能力另建基准图。
+- 性能：`nakedui_bench` 的 `scale:` 段（1/2/4/8/16 线程），且必须含两档"极端不均"场景。
+- 一致性：每条都要有 `build/ut/*.exe` 单测；`-Wall -Wextra` 零告警。
+
+---
+
+## 九、2026-12-14 去重记录（原清单 → 代码事实）
+
+| 原条目 | 原判 | 实际 | 代码位置 | 省下 |
+|---|---|---|---|---|
+| S3a 文字省略号 | 缺 1 天 | **已实现** | `canvas.h:66` / `renderer.cpp:630`，50 处在用 | 1 |
+| S4a 图像变换 | 缺 3 天 | **已实现** | `display_list_canvas.cpp::drawImage` + `Prim.hasXform` | 3 |
+| S4b 九宫格 | 缺 1.5 天 | **已实现**（在 `Image` 层） | `image.h::NinePatch/paintNinePatch` | 1.5 |
+| T4 亚像素文字 | 缺 2 天 | **已实现** | `text_tuning.h subpixel` / `font.cpp:350` | 2 |
+| R2 图层容量 + 命中回报 | 缺 1 天 | **已实现** | `engine.h` 三预算 + `Renderer::Stats` | 1 |
+| R3 离屏缓冲池 | 缺 1.5 天 | **已实现** | `renderer.cpp::drawGroup` 的 thread_local 池 | 1.5 |
+| G3 子像素坐标 | 3 天 | 改 2 天（`RectF/PointF` 已有，只缺 API 与光栅保留小数） | `geometry.h` | 1 |
+| M8 tile 自适应 | 1.5 天 | 改 0.5 天（`tileSize` 已可配） | `core/engine.h` | 1 |
+| I4 采样档暴露 | 0.5 天 | **已落地**：`ImageQuality` 五档（Nearest/Bilinear/Box/CatmullRom/Lanczos3），`bool smooth` 保留为兼容重载 | `image.h` / `canvas.h` / `raster/resample.cpp` | 0.5 |
+
+净减 **12 人日**：101 → 89。
+
+---
+
+## 十、性能与正确性总纲（2026-12-14 定调，动手前先读这一节）
+
+三条总纲，后续所有 Canvas 改动都必须服从，违反其一即为缺陷：
+
+**① 坐标默认物理 1:1，DPI 是显式选择，不是隐式缩放。**
+Canvas 收到的坐标**永远**是设备像素；库不做"逻辑像素 × 显示比例"的隐式换算。
+UI 资源（图标、装饰位图）需要跟 DPI 时，由资源自己声明密度（`Image::setPixelRatio(dpr)`），
+换算发生在**资源侧**，不污染 Canvas 契约。理由：OnePDF 一类"页面位图 = 设备像素"的负载
+在 1:1 下命中 exact 快路（实测 9 倍于重采样路径），而隐式缩放会把这条快路整体废掉。
+
+**② SIMD 三级分发，逐级回退，一份源码。**
+`NAKEDUI_SIMD`（编译期强制档）→ 运行期 CPUID 探测 → SSE2 保底 / AVX2 主力 / AVX-512BW 顶档。
+AVX-512 启用条件必须**同时**满足 CPUID 与 XCR0 的 bit5/6/7（否则 `zmm` 上跑出非法指令）。
+内核用 `__attribute__((target(...)))` + `#pragma GCC target` 分 TU，不做全工程 `-march=native`；
+编译加 `-mprefer-vector-width=256` 防 AVX-512 降频。NT store（`_mm256_stream_*`）只用于
+最终上屏缓冲，不能用于会被重读的中间表面（绕过缓存反而变慢）。
+
+**③ 0 像素差是硬指标，近似必须走显式开关。**
+多线程/分片/SIMD 都必须与单线程标量参考**逐位一致**。为达成这点，扫描线覆盖率改为**定点**
+（浮点加法重排会破坏逐位一致性）；重采样在预乘空间用固定顺序 float 累加（顺序固定即可复现）。
+任何"更快但差 1 bit"的路径只允许挂在 `EngineConfig::fastApprox` 后面，默认关闭。
+
+### 10.1 采样档位规格（`nui::ImageQuality`，已落地）
+
+| 档 | 用途 | 缩小 | 放大 |
+|---|---|---|---|
+| `Nearest` | 像素画、1:1 精确位图 | 最近邻 | 最近邻 |
+| `Bilinear` | 默认、UI 小图 | 双线性（有摩尔纹） | 双线性 |
+| `Box` | UI 缩小首选 | 面积平均（核随 1/scale 加宽） | 退化为双线性 |
+| `CatmullRom` | 高质量缩放、锐利 | 可分离核 + 负瓣 | 同上 |
+| `Lanczos3` | "质量拉满" | 可分离核 a=3 | 同上 |
+
+实现：`src/raster/resample.cpp`，两遍可分离、预乘空间 float 累加、权重归一化、clamp-to-edge、
+负瓣后 RGB 压到 A 以内（防过冲黑边）；合成公式与 `rasterizer.cpp::blitImage` **完全一致**
+（否则同一张图两条路径出不同像素）。`Image` 控件的 `quality()==Auto` 时按
+"缩小超过 1.5× → CatmullRom，其余 Bilinear"自动选档。
+
+### 10.2 UI 资源 DPI 口径（已落地）
+
+- `Image::setPixelRatio(0)` = 物理 1:1（默认，老行为不变）；`>0` = 资源密度，
+  设备尺寸 = 图像尺寸 × `scaleFactor / pixelRatio`。
+- 九宫格边宽随密度折算（否则 150% 下边框会变细一半）。
+- **SVG 图标强制按像素尺寸重渲染**：`iconGeometry(id, sizePx, strokeQ)` 的缓存键含 `sizePx`，
+  DPI 变化 → `sizePx` 变化 → 必然重新展开路径，绝不缩放旧几何（缩放会糊边且线宽失真）。
+  契约由 `tests/raster/icon_dpi_test.cpp` 钉住。
+
+### 10.3 已修缺陷（本轮）
+
+- `hashCmd` 对 `CmdType::Image` 只哈希 image/srcRect/alpha/smooth，**漏了 hasXform/localRect/xform**：
+  方形图旋转 90°/180° 时 AABB 不变 → 哈希相同 → 复用旧 prim → 画面停在上一个方向。
+  现已补全 xform 六分量与 `quality`。
+- `bench --verify` 比的是"同进程单线程 vs 多线程"，**仓库没有 golden 参考图**，
+  所以 0 px differ 只证明线程确定性，**挡不住视觉回归**。补 `--golden` 仍是欠账（见 §八）。
+
+### 10.4 待办优先级（在 §七 之上，按"先算法后 SIMD"）
+
+0. ~~单层遮罩快路径~~ **已落地**：`ClipMask::rowBase` 每行只算一次基址，多层遮罩先按精确 `/255` 合成到线程缓冲，内层按"255 连续段"批量覆写。
+
+   实测（同一台机器、同一次运行）：圆角遮罩 + 单色 2.169 ms → **0.893 ms**，相对单色铺满的倍数 10.8x → **2.93x**，`--verify` 仍 0 px differ。
+1. 组透明单图元降级：`beginOpacity` 只包一个图元时直接乘 alpha，不建离屏层（实测 54 倍差距的主因，仍是最大单笔）。
+
+3. 图标覆盖缓存：同位置连续帧的图标区域直接 memcpy。
+4. 上述三条做完再上 SIMD —— 否则是"给已经跑满内存带宽的循环加宽指令"，
+   实测单色铺满 1080p 已达 41 GB/s（写带宽上限），SIMD 在该档**零收益**。
+5. `CmdType::NinePatch` 单指令化（现在 `Image` 控件靠 9 条 `drawImage` 拼，见 §一 表）。
+
+### 10.5 SIMD 分发底座（已落地）
+
+`src/raster/simd.{h,cpp}` + `src/raster/blend_simd.cpp`：
+
+- 档位：`Scalar / Sse2 / Avx2 / Avx512(AVX-512BW)`。`cpuLevel()` 走 CPUID + XCR0，
+  AVX2 要 XCR0 bit1/2，AVX-512 还要 bit5/6/7；`NAKEDUI_SIMD=scalar|sse2|avx2|avx512`
+  只能往下压，不能越级。
+- 内核按 TU 用 `__attribute__((target(...)))` 单独编译，全局编译选项不动。
+- **开机自检降档**：每个档位首次使用前，用 16 个人工挑选的像素跑一遍内核与标量参考比对，
+  不一致就自动降到下一档。这样"本机没有 AVX-512、没法实测"不会变成"在 AVX-512 机器上花屏"。
+- 关键算术：`floor(x/255)` 在 SIMD 里写成 `(x * 0x8081) >> 23`（x ∈ [0, 65025]），
+  由 `tests/raster/simd_blend_test.cpp` 穷举 3.5 亿像素验证与整数除法逐位相等。
+
+已接入：`drawGroup` 的组透明合成行（gamma=off 分支）。gamma=on 仍走标量（那条是浮点线性混合，
+等覆盖率定点化一起做）。
+
+**实测（同一台机器，单色铺满 0.210 ms ≈ 9.9 GPix/s 作为基准）**：
+
+| 场景 | 改造前 | 改造后 | 相对单色 |
+|---|---|---|---|
+| 组透明 0.5 + 单色 | 11.02 ms | **1.72 ms** | 36.2x → **8.1x** |
+| 其中纯 SIMD 贡献（NAKEDUI_SIMD=scalar 对比） | — | 7.79 ms → 1.72 ms | **4.5x** |
+
+`--verify` 仍 0 px differ；bench 内已有的像素断言 `组透明 单圆=FF4B6BA7 重叠=FF4B6BA7` 不变。
+
+### 10.6 SIMD 后续清单（按收益排序）
+
+1. ~~`blitImage` 双线性/最近邻~~ → 已完成，见 §10.8。
+2. ~~`fill`/`fillRectFast` 的半透明 `blendPixel` 行（半透明纯色、圆角半透明卡片）~~ → 已完成，见 §10.9。
+3. ~~组透明的离屏缓冲按"组内容包围盒"裁剪~~ → 已完成，见 §10.9。
+4. 覆盖率扫描线改定点（0 差前提下的浮点重排问题，见总纲③）。
+5. 真 SSE2 内核（32 位乘法要拆 16 位，收益被拆解开销吃掉，暂缓）。
+6. `CmdType::NinePatch` 单指令化（九宫格目前仍是 9 条 `drawImage`，属命令数/清晰度问题，
+   不是像素吞吐问题）。
+7. `fillGradient` 的半透明 + 渐变行（渐变铺满已只有 1.33x 单色，优先级低）。
+
+### 10.7 图片路径实测结论（2026-12-14，含一次被回退的改动）
+
+```
+1024² → 1024² 1:1        : 0.167~0.183 ms   ≈ 22 GB/s
+1024² → 1920×1080 双线性 : 1.53~1.79 ms     ≈ 1.3 GPix/s
+1024² → 1920×1080 最近邻 : 0.36~0.41 ms     ≈ 5 GPix/s
+1024² → 480×270  缩小    : 0.45~0.49 ms
+```
+
+- **1:1 已经跑在内存带宽上**（4 MB 读 + 4 MB 写 / 0.18 ms ≈ 22 GB/s），对它做 SIMD 没有收益。
+  我一度把 exact 路径改成"整行交给 compositePremulRow"，AVX2 档与原来打平，但标量档从
+  0.18 ms 掉到 0.53 ms（函数指针挡住跨行内联与 GCC 自动向量化），**已回退**。
+  教训写在这里：exact 路径不要再碰。
+- 真正低效的是**双线性缩放**（1.3 GPix/s，不到 1:1 的 1/17）。它是 4 点插值，每像素要 4 次
+  非连续取源像素；SIMD 化必须用 `vpgatherdd`，估收益 2x 左右（gather 吞吐是瓶颈）。
+  另一条路是把放大档改成可分离两遍（连续访存，能到 3~4 GPix/s），但两遍会多一次取整，
+  **像素会变**，只能在显式质量档（Box/CatmullRom/Lanczos3）下用，不能替换默认 Bilinear。
+
+### 10.8 双线性缩放的 SIMD（已落地）
+
+`simd::bilinearRowPremul()`：AVX2 内核用 4 次 `vpgatherdd` 取四个源点，32 位整数加权和
+（权重 (256-fx)(256-fy) 等，和 ≤ 65536，通道和 ≤ 16.7M，不溢出），再走与 `overPremultiplied`
+同式的合成。仅在 `无遮罩 && gamma off && 整体 alpha 满档 && sx16 不溢出 int32` 时启用，
+其余仍走标量循环。AVX-512 版**没有单独写**：这台机器没有 AVX-512，写出来只能靠 16 像素自检兜底，
+是纯风险；AVX-512 机器落到 AVX2 内核，gather 吞吐本来就吃满，差别很小。
+
+| 场景 | 改造前 | 改造后 |
+|---|---|---|
+| 1024² → 1920×1080 双线性 | 1.53~1.79 ms | **0.54~0.62 ms**（2.8x） |
+| 1024² → 480×270 双线性 | 0.45~0.49 ms | **0.17~0.26 ms**（2.4x） |
+| 1024² → 1024² 1:1 | 0.17 ms | 不动（已在带宽上） |
+
+**一个真 bug（已修）**：4 点插值的源像素若不是合法预乘（通道 > alpha，例如随机噪声图），
+插值结果可能 `alpha == 0` 而通道非 0。标量路径靠 `composite()` 里的 `(c>>24)==0` 提前返回挡住，
+SIMD 内核算出 `ia = 255` 会把它当"全透明源"合成，把颜色写进目标 —— 表现为噪点图放大后个别像素
+变成饱和色。修法：`ca == 0` 的 lane 用 `blendv` 保留原目标。`bilinear_simd_test` 的
+"放大 3x" 用例（故意用随机像素）就是照这条抓出来的，别把它改成"合法预乘"。
+
+### 10.9 组透明的两刀（2026-12-14，已落地）
+
+**第一刀：离屏缓冲按"组内容包围盒"裁剪。** 原来每个 group 在每个 tile 上都按整块
+`tileClip`（256×256 = 256 KB）清零、绘制、合成，一张 120×40 的半透明卡片也要付整个 tile 的钱。
+现在 `drawGroup` 先扫一遍组内图元的 `bounds ∩ clip` 求并集（外扩 1 px 兜边界取整），
+只用 `g` 这一块当离屏坐标原点；`g` 为空直接返回。
+
+**第二刀：单图元 + 不透明纯色矩形的"alpha 折叠"。** 组里只有一个"无遮罩、非渐变、
+`color.a == 255` 的 `FillRect`"时，把组 alpha 折进笔刷 alpha 直接画进目标，整块省掉离屏缓冲
+（清零 + 绘制 + 读回 + 写回四趟内存）。等价的依据：`cov == 255` 时
+`blendPremultiplied(dst, src, 255)` 与 `overPremultiplied(dst, src)` 展开是同一个式子；
+`floor(c*a/255)` 的取整顺序也与 `scalePremul` 一致，所以是**逐位相等**，不是"看起来一样"。
+带遮罩 / 渐变 / 半透明源的组不走这条（先乘覆盖率还是先乘组 alpha，取整顺序不同）。
+
+**第三刀：半透明纯色的行级 SIMD（`simd::fillRowPremul`）。**
+`dst = overPremultiplied(dst, srgb)` 的常量色覆盖行，AVX2 内核用**16 位车道**
+（一个 ymm 8 像素，`vpmulhuw(x,0x8081)>>7` 复用同一个 `floor(x/255)` 恒等式），
+AVX-512BW 版 16 像素一组；两档都要过 16 像素自检，否则降档。接入点三处：
+`fillRectFast` 无遮罩半透明行、`fillRectFast` 遮罩里的"255 连续段"、
+`fill` 扫描线实心段。`sa == 0` 一律提前返回（哪怕通道非 0 这种非法预乘也不许写目标）。
+
+**实测（同一台机器，单色铺满 0.21 ms ≈ 9.6 GPix/s 为基准）**：
+
+| 场景 | 原始 | 第一刀后 | 全部三刀后 | 标量档对照 |
+|---|---|---|---|---|
+| 组透明 0.5 + 单色（铺满） | 11.02 ms | 1.72 ms | **0.41 ms** | 3.52 ms |
+| 200 张 120×40 卡片 组透明 0.5 | ~52 ms | 0.95 ms | **0.42 ms** | 1.76 ms |
+| 半透明单色 50%（铺满） | — | — | **0.40 ms** | 3.57 ms |
+| 圆角半透明填充 | — | — | **0.91 ms** | 4.09 ms |
+| 圆角遮罩 + 半透明 | — | — | **1.10 ms** | 4.20 ms |
+
+> 那条 ~52 ms 不是笔误：整块 tile 语义下，200 个小组每个都要清零 + 合成 65536 像素，
+> 实际工作量是组内容的 27 倍。包围盒裁剪把这一项直接抹掉，是这一轮最大的一刀。
+
+**验收**：新增 `tests/raster/group_fold_test.cpp`（折叠路径 / 多图元离屏路径 / 嵌套组 / 空组，
+共 397040 像素全部与手算参考逐位相等）；`simd_blend_test` 增加 [5] 常量覆盖行，
+含 `sa=0/1/128/254/255` 与"sa=0 但通道非 0"的非法预乘探针。全部 57 个单测退出码 0，
+`--verify` 0 / 8294400 px differ，`gamma off/on` 差异仍是 4.9970%（未受本轮改动扰动）。
+
+**踩到的坑**：`sa == 0` 的非法预乘（通道非 0）在 `overPremultiplied` 里是"原样返回 dst"的
+提前返回语义，SIMD 的 `dst + 0 = dst` 推导在这个输入下会把通道加进目标 —— 由 [5] 的
+"sa=0 但通道非 0"用例当场抓住，修法是入口处 `(srgb >> 24) == 0` 直接返回。

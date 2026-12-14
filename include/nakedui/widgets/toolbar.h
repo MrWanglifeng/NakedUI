@@ -12,9 +12,9 @@
 // 条目 id 相当于 `QAction`，`clicked/toggled` 相当于 `triggered/toggled`。
 #pragma once
 
-#include "nakedui/icon.h"
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/graphics/icon.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 #include "nakedui/widgets/menu.h"
 
 #include <string>
@@ -162,7 +162,6 @@ private:
     int hovered_ = -1;
     int pressed_ = -1;
     int current_ = -1;     // 键盘当前项（-1 = 没进过键盘导航）
-    bool arrowPressed_ = false;  // 按在箭头那一小块上
 
     // 布局缓存：宽度/内容/样式任一变化都作废
     mutable std::vector<Rect> rects_;

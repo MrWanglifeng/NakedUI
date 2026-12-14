@@ -1,5 +1,6 @@
 #include "rasterizer.h"
 
+#include "simd.h"
 #include "text_tuning.h"
 
 #include <algorithm>
@@ -401,25 +402,108 @@ void Rasterizer::fillRectFast(Surface& s, const Rect& r, const RasterBrush& brus
     const Rect d = r.intersected(s.safeClip());
     if (d.isEmpty()) return;
     const uint32_t a = (brush.srgb >> 24) & 0xFFu;
+    // 遮罩分母：单层直接读原表；多层每行先合成到本线程缓冲，再走同一段内循环。
+    // 合成仍用精确 /255（与 ClipMask::at 逐位一致），不做近似。
+    static thread_local std::vector<uint8_t> covRow;
+    const int w = d.width();
     for (int y = d.top(); y < d.bottom(); ++y) {
         uint32_t* row = s.row(y);
         if (!cm) {
             if (a == 255u) {
                 std::fill(row + d.left(), row + d.right(), brush.srgb);
+            } else if (!brush.gamma) {
+                // 半透明纯色（高亮底、蒙层、禁用态、组透明折叠）：走 SIMD 常量覆盖，
+                // 逐位等于 blendPixel → blendPremultiplied(dst, srgb, 255)。
+                simd::fillRowPremul(row + d.left(), w, brush.srgb);
             } else {
                 for (int x = d.left(); x < d.right(); ++x) row[x] = blendPixel(row[x], brush, 255u);
             }
             continue;
         }
-        for (int x = d.left(); x < d.right(); ++x) {
-            const uint32_t cov = cm->at(x, y);
-            if (cov == 0) continue;
-            // 不透明笔刷 + 遮罩：覆盖率直接当 over 的 alpha 用，省掉 RasterBrush 那一套
-            if (a == 255u && !brush.gamma) {
-                row[x] = cov >= 255u ? brush.srgb : blendPremultiplied(row[x], brush.srgb, cov);
+        if (a != 255u && !brush.gamma) {
+            // 半透明笔刷 + 遮罩：圆角卡片/半透明蒙层是 UI 里的常客。
+            // 内部仍是"255 连续段"，这些段直接走 SIMD 常量覆盖（与 cov==255 的
+            // blendPremultiplied 逐位一致），只有边缘的亚像素覆盖率逐像素算。
+            const uint8_t* p0;
+            if (cm->count == 1) {
+                p0 = cm->rowBase(y, 0) + d.left();
             } else {
+                covRow.resize(static_cast<size_t>(w));
+                p0 = covRow.data();
+                const int c = cm->count;
+                const uint8_t* b0 = cm->rowBase(y, 0) + d.left();
+                const uint8_t* b1 = c > 1 ? cm->rowBase(y, 1) + d.left() : nullptr;
+                const uint8_t* b2 = c > 2 ? cm->rowBase(y, 2) + d.left() : nullptr;
+                for (int k = 0; k < w; ++k) {
+                    uint32_t v = b0[k];
+                    if (b1) v = (v * b1[k]) / 255u;
+                    if (b2) v = (v * b2[k]) / 255u;
+                    covRow[static_cast<size_t>(k)] = static_cast<uint8_t>(v);
+                }
+            }
+            const uint32_t srgb = brush.srgb;
+            int x = d.left();
+            const int xe = d.right();
+            int i = 0;
+            while (x < xe) {
+                const uint32_t cov = p0[i];
+                if (cov == 255u) {
+                    const int start = x;
+                    while (x < xe && p0[i] == 255u) { ++x; ++i; }
+                    simd::fillRowPremul(row + start, x - start, srgb);
+                    continue;
+                }
+                if (cov != 0) row[x] = blendPremultiplied(row[x], srgb, cov);
+                ++x;
+                ++i;
+            }
+            continue;
+        }
+        if (a != 255u || brush.gamma) {
+            for (int x = d.left(); x < d.right(); ++x) {
+                const uint32_t cov = cm->at(x, y);
+                if (cov == 0) continue;
                 row[x] = blendPixel(row[x], brush, cov);
             }
+            continue;
+        }
+        // 不透明笔刷 + 遮罩：覆盖率直接当 over 的 alpha 用，省掉 RasterBrush 那一套。
+        // 内层按"255 连续段"批量覆写 —— 圆角矩形遮罩内部几乎全是 255，
+        // 逐像素调 blendPremultiplied 是纯浪费（实测这一档占了遮罩填充的大头）。
+        const uint8_t* p0;
+        const uint8_t* p1 = nullptr;
+        const uint8_t* p2 = nullptr;
+        if (cm->count == 1) {
+            p0 = cm->rowBase(y, 0) + d.left();
+        } else {
+            covRow.resize(static_cast<size_t>(w));
+            p0 = covRow.data();
+            const int c = cm->count;
+            const uint8_t* b0 = cm->rowBase(y, 0) + d.left();
+            const uint8_t* b1 = c > 1 ? cm->rowBase(y, 1) + d.left() : nullptr;
+            const uint8_t* b2 = c > 2 ? cm->rowBase(y, 2) + d.left() : nullptr;
+            for (int i = 0; i < w; ++i) {
+                uint32_t v = b0[i];
+                if (b1) v = (v * b1[i]) / 255u;
+                if (b2) v = (v * b2[i]) / 255u;
+                covRow[static_cast<size_t>(i)] = static_cast<uint8_t>(v);
+            }
+        }
+        int x = d.left();
+        const int xe = d.right();
+        const uint32_t srgb = brush.srgb;
+        int i = 0;
+        while (x < xe) {
+            const uint32_t cov = p0[i];
+            if (cov == 255u) {
+                const int start = x;
+                while (x < xe && p0[i] == 255u) { ++x; ++i; }
+                std::fill(row + start, row + x, srgb);
+                continue;
+            }
+            if (cov != 0) row[x] = blendPremultiplied(row[x], srgb, cov);
+            ++x;
+            ++i;
         }
     }
 }
@@ -443,6 +527,9 @@ void Rasterizer::fill(Surface& s, const Contours& cs, const Rect& boundsHint, co
         if (iEnd > iStart) {
             if (opaque) {
                 std::fill(row + iStart, row + iEnd, brush.srgb);
+            } else if (!brush.gamma && !cm) {
+                // 半透明纯色 + 无遮罩的实心段：SIMD 常量覆盖（逐位等于 blendPixel(..., 255)）
+                simd::fillRowPremul(row + iStart, iEnd - iStart, brush.srgb);
             } else {
                 for (int x = iStart; x < iEnd; ++x) {
                     const uint32_t m = cm ? cm->at(x, y) : 255u;
@@ -851,6 +938,14 @@ void blitImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect
         return;
     }
 
+    // 双线性缩放：无遮罩 / gamma off / 整体 alpha 满档时整行走 SIMD（4 点 gather）。
+    // 逐位等价由 simd_blend_test 的 [5] 段验证；不满足条件仍走下面的标量循环。
+    const bool simdRow = !cm && !gamma && a8 == 255u;
+    const int64_t sx16First64 = (static_cast<int64_t>(src.x) << 16) +
+                                static_cast<int64_t>(area.left() - dstIn.x) * stepX + (stepX - (1 << 16)) / 2;
+    const int64_t sx16Last64 = sx16First64 + static_cast<int64_t>(area.width() - 1) * stepX;
+    const bool simdSafe = sx16First64 > -2147483647LL && sx16Last64 < 2147483647LL;
+
     for (int y = area.top(); y < area.bottom(); ++y) {
         // +0.5 像素的中心采样：源坐标 = src.y + (dy + 0.5) * step - 0.5
         const int32_t sy16 = (src.y << 16) + static_cast<int32_t>(static_cast<int64_t>(y - dstIn.y) * stepY) +
@@ -866,6 +961,11 @@ void blitImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect
         const uint32_t* r0 = base + static_cast<size_t>(iy) * static_cast<size_t>(img.width);
         const uint32_t* r1 = base + static_cast<size_t>(iy1) * static_cast<size_t>(img.width);
         uint32_t* drow = dst.row(y);
+        if (simdRow && simdSafe) {
+            simd::bilinearRowPremul(drow + area.left(), r0, r1, static_cast<int32_t>(sx16First64), stepX, src.x,
+                                    xMax, static_cast<uint32_t>(fy), area.width());
+            continue;
+        }
         for (int x = area.left(); x < area.right(); ++x) {
             const int32_t sx16 = (src.x << 16) + static_cast<int32_t>(static_cast<int64_t>(x - dstIn.x) * stepX) +
                                  (stepX - (1 << 16)) / 2;
@@ -879,6 +979,89 @@ void blitImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect
             const int ix1 = ix + 1 > xMax ? xMax : ix + 1;
             composite(drow, x, y, bilerp(r0[ix], r0[ix1], r1[ix], r1[ix1], static_cast<uint32_t>(fx),
                                          static_cast<uint32_t>(fy)));
+        }
+    }
+}
+
+// 任意仿射变换下的位图：逐目标像素逆向映射回"本地目标矩形"，再按比例落到源像素。
+// 为什么不先变换四角再做四点透视：仿射变换的逆仍然是仿射，逐像素两次乘加就够，
+// 四分块做透视插值不但更慢，还会在近退化情形（大角度 + 极小缩放）抖。
+void blitImageQuad(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect& localDst, const Mat2x3& xform,
+                   float alpha, const ClipMask* cm, bool smooth, bool gamma) {
+    if (img.empty() || srcIn.isEmpty() || localDst.isEmpty() || dst.isEmpty()) return;
+    Mat2x3 inv;
+    if (!xform.invert(inv)) return;   // 退化矩阵（缩放为 0）：什么都不画
+
+    Rect area = xform.mapRectF(localDst).isEmpty()
+                    ? Rect()
+                    : Rect(static_cast<int>(std::floor(xform.mapRectF(localDst).x)),
+                           static_cast<int>(std::floor(xform.mapRectF(localDst).y)),
+                           static_cast<int>(std::ceil(xform.mapRectF(localDst).right())) -
+                               static_cast<int>(std::floor(xform.mapRectF(localDst).x)),
+                           static_cast<int>(std::ceil(xform.mapRectF(localDst).bottom())) -
+                               static_cast<int>(std::floor(xform.mapRectF(localDst).y)));
+    area = area.intersected(dst.safeClip());
+    if (area.isEmpty()) return;
+
+    const Rect src = srcIn.intersected(Rect(0, 0, img.width, img.height));
+    if (src.isEmpty()) return;
+
+    const uint32_t a8 = static_cast<uint32_t>(std::min(std::max(alpha, 0.f), 1.f) * 255.f + 0.5f);
+    if (a8 == 0) return;
+
+    const int xMax = src.x + src.w - 1;
+    const int yMax = src.y + src.h - 1;
+    const uint32_t* base = img.pixels.data();
+    const float lw = static_cast<float>(localDst.w) > 0.f ? static_cast<float>(localDst.w) : 1.f;
+    const float lh = static_cast<float>(localDst.h) > 0.f ? static_cast<float>(localDst.h) : 1.f;
+    // 本地 → 源像素的线性部分（合并进一次矩阵乘法，循环里只做两次乘加）
+    const float kx = static_cast<float>(src.w) / lw;
+    const float ky = static_cast<float>(src.h) / lh;
+
+    const auto composite = [&](uint32_t* drow, int x, int y, uint32_t c) {
+        if ((c >> 24) == 0) return;
+        uint32_t cov = cm ? cm->at(x, y) : 255u;
+        if (a8 != 255u) cov = cov * a8 / 255u;
+        if (cov == 0) return;
+        drow[x] = gamma ? blendPremulLinear(drow[x], c, cov) : blendPremultiplied(drow[x], c, cov);
+    };
+
+    for (int y = area.top(); y < area.bottom(); ++y) {
+        uint32_t* drow = dst.row(y);
+        const float dy = static_cast<float>(y) + 0.5f;
+        for (int x = area.left(); x < area.right(); ++x) {
+            const float dx = static_cast<float>(x) + 0.5f;
+            // 设备 → 本地
+            const float lx = inv.a * dx + inv.c * dy + inv.e;
+            const float ly = inv.b * dx + inv.d * dy + inv.f;
+            // 本地 → 源像素（含 0.5 中心采样）
+            const float u = (lx - static_cast<float>(localDst.x)) * kx + static_cast<float>(src.x) - 0.5f;
+            const float v = (ly - static_cast<float>(localDst.y)) * ky + static_cast<float>(src.y) - 0.5f;
+            if (u < static_cast<float>(src.x) - 1.f || v < static_cast<float>(src.y) - 1.f ||
+                u > static_cast<float>(src.x + src.w) || v > static_cast<float>(src.y + src.h)) {
+                continue;
+            }
+            if (!smooth) {
+                const int ix = std::max(src.x, std::min(xMax, static_cast<int>(std::lround(u))));
+                const int iy = std::max(src.y, std::min(yMax, static_cast<int>(std::lround(v))));
+                composite(drow, x, y, base[static_cast<size_t>(iy) * static_cast<size_t>(img.width) + ix]);
+                continue;
+            }
+            const float fu = std::floor(u);
+            const float fv = std::floor(v);
+            const int ix = static_cast<int>(fu);
+            const int iy = static_cast<int>(fv);
+            const int fx = static_cast<int>((u - fu) * 256.f);
+            const int fy = static_cast<int>((v - fv) * 256.f);
+            const int ix0 = std::max(src.x, std::min(xMax, ix));
+            const int ix1 = std::max(src.x, std::min(xMax, ix + 1));
+            const int iy0 = std::max(src.y, std::min(yMax, iy));
+            const int iy1 = std::max(src.y, std::min(yMax, iy + 1));
+            const uint32_t* r0 = base + static_cast<size_t>(iy0) * static_cast<size_t>(img.width);
+            const uint32_t* r1 = base + static_cast<size_t>(iy1) * static_cast<size_t>(img.width);
+            composite(drow, x, y,
+                      bilerp(r0[ix0], r0[ix1], r1[ix0], r1[ix1], static_cast<uint32_t>(fx),
+                             static_cast<uint32_t>(fy)));
         }
     }
 }

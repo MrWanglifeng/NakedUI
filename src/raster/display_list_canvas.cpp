@@ -1,37 +1,76 @@
 #include "display_list_canvas.h"
 
-#include "nakedui/font.h"
+#include "nakedui/graphics/font.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 namespace nui {
 
+// ---------------------------------------------------------------- 变换策略
+//
+// 所有命令最终都是**设备像素**，所以变换在录制阶段就烘进几何，渲染端只有一套坐标系：
+//   · 纯平移（控件树 99% 的调用）：整数平移，逐像素与以前完全一致；
+//   · 轴对齐（缩放、90° 整数倍旋转）：矩形仍是矩形，继续走矩形/椭圆/描边快路；
+//   · 任意角度：矩形→填充路径、描边→轮廓路径、位图→带矩阵的采样指令、文字→角度+字号。
+// 为什么不把矩阵一路带到光栅器：那样每条掩码/裁剪/图层缓存都要感知矩阵，代价是把
+// 已经跑通的 tile 化、图层缓存、字形图集全部重写一遍，收益只是"少烘一次点"。
+
 DisplayListCanvas::DisplayListCanvas(DisplayList& list, const Rect& bounds, float scale)
     : list_(list), cur_(&list), scale_(scale), clip_(bounds), bounds_(bounds) {}
 
+namespace {
+
+Rect inflateToPixels(const RectF& b) {
+    const int x0 = static_cast<int>(std::floor(b.x));
+    const int y0 = static_cast<int>(std::floor(b.y));
+    const int x1 = static_cast<int>(std::ceil(b.right()));
+    const int y1 = static_cast<int>(std::ceil(b.bottom()));
+    return Rect(x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0));
+}
+
+Point translationOf(const Mat2x3& m) {
+    return Point(static_cast<int>(std::lround(m.e)), static_cast<int>(std::lround(m.f)));
+}
+
+} // namespace
+
+Rect DisplayListCanvas::toDevice(const Rect& r) const {
+    // 纯平移走整数快路：这一步每次绘制都要过，别让它变成浮点四角变换
+    if (m_.isTranslation()) return r.translated(translationOf(m_));
+    return inflateToPixels(m_.mapRectF(r));
+}
+
 void DisplayListCanvas::save() {
     State st;
-    st.origin = origin_;
+    st.m = m_;
     st.clip = clip_;
     st.roundCount = roundCount_;
     for (int i = 0; i < 2; ++i) st.rounds[i] = rounds_[i];
+    st.pathClip = pathClip_;
+    st.stroke = stroke_;
     stack_.push_back(st);
 }
 
 void DisplayListCanvas::restore() {
     if (stack_.empty()) return;
-    origin_ = stack_.back().origin;
+    m_ = stack_.back().m;
     clip_ = stack_.back().clip;
     roundCount_ = stack_.back().roundCount;
     for (int i = 0; i < 2; ++i) rounds_[i] = stack_.back().rounds[i];
+    pathClip_ = stack_.back().pathClip;
+    stroke_ = stack_.back().stroke;
     stack_.pop_back();
 }
 
 void DisplayListCanvas::translate(int dx, int dy) {
-    origin_.x += dx;
-    origin_.y += dy;
+    m_ = m_ * Mat2x3::translation(static_cast<float>(dx), static_cast<float>(dy));
 }
+
+void DisplayListCanvas::scale(float sx, float sy) { m_ = m_ * Mat2x3::scaling(sx, sy); }
+
+void DisplayListCanvas::rotate(float degrees) { m_ = m_ * Mat2x3::rotation(degrees); }
 
 void DisplayListCanvas::clipRect(const Rect& r) { clip_ = toDevice(r).intersected(clip_); }
 
@@ -39,7 +78,10 @@ void DisplayListCanvas::clipRoundRect(const Rect& r, int radius) {
     const Rect d = toDevice(r);
     if (d.isEmpty()) return;
     clip_ = clip_.intersected(d);
-    const float rad = static_cast<float>(dp(radius));
+    // 旋转后"轴对齐矩形 + 一个半径"表达不了圆角：退化成矩形裁剪，
+    // 视觉上只是角变方，不会切掉内容（宁可少切，不可多切）
+    if (m_.hasRotation()) return;
+    const float rad = static_cast<float>(dp(radius)) * m_.scaleAvg();
     if (rad <= 0.f) return;
     // 只留两层：第三层起退化成矩形裁剪（调用方最多是"卡片 > 内部小圆角"）
     if (roundCount_ < 2) {
@@ -72,12 +114,40 @@ bool DisplayListCanvas::visible(const Rect& deviceRect) const {
     return !deviceRect.isEmpty() && !deviceRect.intersected(clip_).isEmpty();
 }
 
+// 任意路径裁剪：几何整体过当前变换，求**变换后**的包围盒（旋转下也准），
+// 与 clip 求交得到有效区；路径本体与落点一起记进指令，渲染端按它开覆盖率遮罩。
+// 已有一层路径裁剪时，内层退化成"外层包围盒 ∩ 本层包围盒"（不多露内容，最多少切）。
+void DisplayListCanvas::clipPath(const PathRef& path, const Point& at) {
+    if (!path || path->empty()) return;
+    const float ox = static_cast<float>(at.x);
+    const float oy = static_cast<float>(at.y);
+    float minX = 3.4e38f, minY = 3.4e38f, maxX = -3.4e38f, maxY = -3.4e38f;
+    for (const PointF& p : path->pts) {
+        const PointF d = m_.apply(PointF{p.x + ox, p.y + oy});
+        if (d.x < minX) minX = d.x;
+        if (d.y < minY) minY = d.y;
+        if (d.x > maxX) maxX = d.x;
+        if (d.y > maxY) maxY = d.y;
+    }
+    if (maxX < minX || maxY < minY) return;
+    const Rect box(static_cast<int>(std::floor(minX)), static_cast<int>(std::floor(minY)),
+                   std::max(1, static_cast<int>(std::ceil(maxX - minX))),
+                   std::max(1, static_cast<int>(std::ceil(maxY - minY))));
+    clip_ = clip_.intersected(box);
+    // 已经有路径裁剪 → 不再叠第三层（遮罩只有三层，够用且不爆缓存）
+    if (pathClip_.valid()) return;
+    pathClip_.path = path;
+    pathClip_.at = at;
+    pathClip_.bounds = box;
+}
+
 DrawCmd& DisplayListCanvas::push(CmdType t) {
     DrawCmd& c = cur_->push(t);
     c.clip = clip_;
     // 圆角裁剪跟着每条指令走：渲染器据此挂遮罩，指令之间互不干扰
     c.roundCount = roundCount_;
     for (int i = 0; i < roundCount_ && i < 2; ++i) c.rounds[i] = rounds_[i];
+    c.pathClip = pathClip_;
     return c;
 }
 
@@ -95,7 +165,7 @@ bool DisplayListCanvas::beginLayer(int layerId, const Rect& localRect) {
     LayerFrame f;
     f.id = layerId;
     f.deviceRect = toDevice(localRect);
-    f.prevOrigin = origin_;
+    f.prevM = m_;
     f.prevClip = clip_;
     f.prevRoundCount = roundCount_;
     for (int i = 0; i < 2; ++i) f.prevRounds[i] = rounds_[i];
@@ -105,7 +175,8 @@ bool DisplayListCanvas::beginLayer(int layerId, const Rect& localRect) {
     cur_ = slot.get();
     // 图层内部以 localRect 左上角为原点，坐标系与控件本地坐标一致，
     // 于是"控件没变、只是被平移"时整层内容完全一致，可以命中缓存。
-    origin_ = Point(-localRect.x, -localRect.y);
+    // 层内不继承外部变换：图层缓存按"局部像素"哈希，带矩阵会让缓存永不命中。
+    m_ = Mat2x3::translation(static_cast<float>(-localRect.x), static_cast<float>(-localRect.y));
     clip_ = Rect(0, 0, localRect.w, localRect.h);
     roundCount_ = 0;
     return true;
@@ -118,7 +189,7 @@ void DisplayListCanvas::endLayer() {
     layerStack_.pop_back();
 
     cur_ = layerStack_.empty() ? &list_ : layerStack_.back().owned.get();
-    origin_ = f.prevOrigin;
+    m_ = f.prevM;
     clip_ = f.prevClip;
     roundCount_ = f.prevRoundCount;
     for (int i = 0; i < 2; ++i) rounds_[i] = f.prevRounds[i];
@@ -132,6 +203,66 @@ void DisplayListCanvas::endLayer() {
     c.layer = f.owned;
 }
 
+// ---------------------------------------------------------------- 路径烘焙
+
+void DisplayListCanvas::transformPath(const PathData& src, const Mat2x3& m, PathData& out) {
+    out.clear();
+    int offset = 0;
+    for (int n : src.counts) {
+        out.beginContour();
+        for (int i = 0; i < n; ++i) {
+            const PointF p = m.apply(src.pts[static_cast<size_t>(offset + i)]);
+            out.addPoint(p.x, p.y);
+        }
+        offset += n;
+    }
+    out.computeBounds(1);
+}
+
+void DisplayListCanvas::emitPath(const PathData& geometry, const Color& c, bool deviceCoords, const Point& at) {
+    PathData mapped;
+    const PathData* use = &geometry;
+    if (!deviceCoords) {
+        transformPath(geometry, m_, mapped);
+        use = &mapped;
+    }
+    if (use->empty()) return;
+    const Rect b = use->bounds.translated(at);
+    if (!visible(b)) return;
+
+    auto shared = std::make_shared<PathData>(*use);
+    DrawCmd& cmd = push(CmdType::FillPath);
+    cmd.path = shared;
+    cmd.p0 = at;
+    cmd.rect = b;
+    cmd.color = c;
+}
+
+void DisplayListCanvas::strokePath(const PathRef& path, const Point& at, const Color& c, int width) {
+    if (!path || path->empty()) return;
+    const float w = static_cast<float>(std::max(1, width));
+    PathData outline;
+    std::vector<PointF> pts;
+    int offset = 0;
+    // 多子轮廓按"每条独立折线"描边（是否闭合由 StrokeStyle 之外的信息决定不了，
+    // 这里一律按开放折线处理：闭合图形应该直接用 strokeEllipse/strokeRoundRect 或自带闭合路径）
+    for (int n : path->counts) {
+        pts.assign(path->pts.begin() + offset, path->pts.begin() + offset + n);
+        offset += n;
+        if (pts.size() < 2) continue;
+        PathData one;
+        strokeOutline(pts.data(), static_cast<int>(pts.size()), w, stroke_, false, one);
+        for (int cnt : one.counts) outline.counts.push_back(cnt);
+        outline.pts.insert(outline.pts.end(), one.pts.begin(), one.pts.end());
+    }
+    if (outline.counts.empty()) return;
+    outline.computeBounds(1);
+    outline.translate(static_cast<float>(at.x), static_cast<float>(at.y));
+    emitPath(outline, c, false, Point(0, 0));
+}
+
+// ---------------------------------------------------------------- 填充
+
 void DisplayListCanvas::fillRect(const Rect& r, const Brush& b) {
     if (!b.valid()) return;
     if (b.kind == BrushKind::Solid) {
@@ -142,7 +273,8 @@ void DisplayListCanvas::fillRect(const Rect& r, const Brush& b) {
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::FillRect);
     cmd.rect = d;
-    cmd.brush = b.toDevice(origin_);
+    // 渐变按"变换后的包围盒"采样（旋转时角度会跟着变，不会错位到画面外）
+    cmd.brush = b.toDevice(m_);
 }
 
 void DisplayListCanvas::fillRoundRect(const Rect& r, int radius, const Brush& b) {
@@ -155,8 +287,8 @@ void DisplayListCanvas::fillRoundRect(const Rect& r, int radius, const Brush& b)
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::FillRoundRect);
     cmd.rect = d;
-    cmd.radius = static_cast<float>(dp(radius));
-    cmd.brush = b.toDevice(origin_);
+    cmd.radius = static_cast<float>(dp(radius)) * m_.scaleAvg();
+    cmd.brush = b.toDevice(m_);
 }
 
 void DisplayListCanvas::fillEllipse(const Rect& r, const Brush& b) {
@@ -169,10 +301,16 @@ void DisplayListCanvas::fillEllipse(const Rect& r, const Brush& b) {
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::FillEllipse);
     cmd.rect = d;
-    cmd.brush = b.toDevice(origin_);
+    cmd.brush = b.toDevice(m_);
 }
 
 void DisplayListCanvas::fillRect(const Rect& r, const Color& c) {
+    if (m_.hasRotation()) {
+        PathData quad;
+        fillRectPath(r, quad);
+        emitPath(quad, c, false, Point(0, 0));
+        return;
+    }
     const Rect d = toDevice(r).intersected(clip_);
     if (d.isEmpty()) return;
     DrawCmd& cmd = push(CmdType::FillRect);
@@ -181,34 +319,65 @@ void DisplayListCanvas::fillRect(const Rect& r, const Color& c) {
 }
 
 void DisplayListCanvas::fillRoundRect(const Rect& r, int radius, const Color& c) {
+    if (m_.hasRotation()) {
+        PathData rr;
+        fillRoundRectPath(r, static_cast<float>(dp(radius)), rr);
+        emitPath(rr, c, false, Point(0, 0));
+        return;
+    }
     const Rect d = toDevice(r);
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::FillRoundRect);
     cmd.rect = d;
-    cmd.radius = static_cast<float>(dp(radius));
+    cmd.radius = static_cast<float>(dp(radius)) * m_.scaleAvg();
     cmd.color = c;
 }
 
 void DisplayListCanvas::strokeRect(const Rect& r, const Color& c, int width) {
+    const float scaledW = static_cast<float>(std::max(1, width)) * m_.scaleAvg();
+    if (m_.hasRotation() || stroke_.dashed() || stroke_.cap != StrokeCap::Butt ||
+        stroke_.join != StrokeJoin::Miter) {
+        PathData outline;
+        strokeRectOutline(r, scaledW, stroke_, outline);
+        emitPath(outline, c, false, Point(0, 0));
+        return;
+    }
     const Rect d = toDevice(r);
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::StrokeRect);
     cmd.rect = d;
-    cmd.thickness = static_cast<float>(width < 1 ? 1 : width);
+    cmd.thickness = scaledW;
     cmd.color = c;
 }
 
 void DisplayListCanvas::strokeRoundRect(const Rect& r, int radius, const Color& c, int width) {
+    const float scaledW = static_cast<float>(std::max(1, width)) * m_.scaleAvg();
+    if (m_.hasRotation() || stroke_.dashed()) {
+        PathData outline;
+        strokeRoundRectPath(r, static_cast<float>(dp(radius)), scaledW, stroke_, outline);
+        emitPath(outline, c, false, Point(0, 0));
+        return;
+    }
     const Rect d = toDevice(r);
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::StrokeRoundRect);
     cmd.rect = d;
-    cmd.radius = static_cast<float>(dp(radius));
-    cmd.thickness = static_cast<float>(width < 1 ? 1 : width);
+    cmd.radius = static_cast<float>(dp(radius)) * m_.scaleAvg();
+    cmd.thickness = scaledW;
     cmd.color = c;
 }
 
 void DisplayListCanvas::drawLine(const Point& a, const Point& b, const Color& c, int width) {
+    const float w = static_cast<float>(std::max(1, width));
+    const float scaledW = w * m_.scaleAvg();
+    if (m_.hasRotation() || stroke_.dashed() || stroke_.cap != StrokeCap::Butt) {
+        const PointF pts[2] = {PointF{static_cast<float>(a.x), static_cast<float>(a.y)},
+                               PointF{static_cast<float>(b.x), static_cast<float>(b.y)}};
+        PathData outline;
+        strokeOutline(pts, 2, scaledW, stroke_, false, outline);
+        emitPath(outline, c, false, Point(0, 0));
+        return;
+    }
     const Point p0 = toDevice(a);
     const Point p1 = toDevice(b);
     const Rect bound(std::min(p0.x, p1.x), std::min(p0.y, p1.y), std::abs(p1.x - p0.x) + 1,
@@ -217,11 +386,17 @@ void DisplayListCanvas::drawLine(const Point& a, const Point& b, const Color& c,
     DrawCmd& cmd = push(CmdType::Line);
     cmd.p0 = p0;
     cmd.p1 = p1;
-    cmd.thickness = static_cast<float>(width < 1 ? 1 : width);
+    cmd.thickness = scaledW;
     cmd.color = c;
 }
 
 void DisplayListCanvas::fillEllipse(const Rect& r, const Color& c) {
+    if (m_.hasRotation()) {
+        PathData el;
+        fillEllipsePath(r, el);
+        emitPath(el, c, false, Point(0, 0));
+        return;
+    }
     const Rect d = toDevice(r);
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::FillEllipse);
@@ -230,40 +405,73 @@ void DisplayListCanvas::fillEllipse(const Rect& r, const Color& c) {
 }
 
 void DisplayListCanvas::strokeEllipse(const Rect& r, const Color& c, int width) {
+    const float scaledW = static_cast<float>(std::max(1, width)) * m_.scaleAvg();
+    if (m_.hasRotation() || stroke_.dashed()) {
+        PathData outline;
+        strokeEllipsePath(r, scaledW, stroke_, outline);
+        emitPath(outline, c, false, Point(0, 0));
+        return;
+    }
     const Rect d = toDevice(r);
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::StrokeEllipse);
     cmd.rect = d;
-    cmd.thickness = static_cast<float>(width < 1 ? 1 : width);
+    cmd.thickness = scaledW;
     cmd.color = c;
 }
 
 void DisplayListCanvas::drawPolyline(const Point* pts, int count, const Color& c, int width) {
     if (!pts || count < 2) return;
+    if (stroke_.dashed() || m_.hasRotation()) {
+        // 虚线必须整段算相位：拆成单段的话每段都从"实"重新开始，看起来是点阵而不是虚线
+        std::vector<PointF> v;
+        v.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            v.push_back(PointF{static_cast<float>(pts[i].x), static_cast<float>(pts[i].y)});
+        }
+        const float scaledW = static_cast<float>(std::max(1, width)) * m_.scaleAvg();
+        PathData outline;
+        strokeOutline(v.data(), count, scaledW, stroke_, false, outline);
+        emitPath(outline, c, false, Point(0, 0));
+        return;
+    }
     for (int i = 1; i < count; ++i) drawLine(pts[i - 1], pts[i], c, width);
 }
 
 void DisplayListCanvas::fillPath(const PathRef& path, const Point& at, const Color& c) {
     if (!path || path->empty()) return;
-    const Rect b = path->bounds.translated(at).translated(origin_);
-    if (!visible(b)) return;
-    DrawCmd& cmd = push(CmdType::FillPath);
-    cmd.path = path;  // 共享：不做任何点变换
-    cmd.p0 = Point(at.x + origin_.x, at.y + origin_.y);
-    cmd.rect = b;     // 包围盒顺便记进 rect，命中裁剪与调试都方便
-    cmd.color = c;
+    if (m_.isTranslation()) {
+        const Rect b = path->bounds.translated(at).translated(translationOf(m_));
+        if (!visible(b)) return;
+        DrawCmd& cmd = push(CmdType::FillPath);
+        cmd.path = path;  // 共享：不做任何点变换
+        cmd.p0 = Point(at.x + translationOf(m_).x, at.y + translationOf(m_).y);
+        cmd.rect = b;     // 包围盒顺便记进 rect，命中裁剪与调试都方便
+        cmd.color = c;
+        return;
+    }
+    PathData moved = *path;
+    moved.translate(static_cast<float>(at.x), static_cast<float>(at.y));
+    emitPath(moved, c, false, Point(0, 0));
 }
 
-void DisplayListCanvas::drawImage(const ImageRef& img, const Rect& src, const Rect& dst, float alpha, bool smooth) {
+void DisplayListCanvas::drawImage(const ImageRef& img, const Rect& src, const Rect& dst, float alpha,
+                                  ImageQuality quality) {
     if (!img || img->empty()) return;
     const Rect d = toDevice(dst);
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::Image);
     cmd.image = img;
     cmd.srcRect = src;
-    cmd.rect = d;  // 目标矩形（设备像素）
+    cmd.rect = d;  // 设备目标矩形；带变换时是包围盒，真正的映射看 xform
     cmd.imageAlpha = alpha;
-    cmd.smooth = smooth;
+    cmd.quality = quality;
+    if (!m_.isAxisAligned()) {
+        // 90° 整数倍也会换长宽：不带 xform 的画法会把图躺倒/翻错方向
+        cmd.localRect = dst;
+        cmd.xform = m_;
+        cmd.hasXform = true;
+    }
 }
 
 void DisplayListCanvas::drawText(const Rect& r, const std::string& utf8, const Color& c, int flags) {
@@ -271,10 +479,23 @@ void DisplayListCanvas::drawText(const Rect& r, const std::string& utf8, const C
     const Rect d = toDevice(r);
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::Text);
-    cmd.rect = d;
+    if (!m_.isAxisAligned()) {
+        // 旋转文字绕"变换后的中心"转，尺寸取未旋转的框 × 缩放：
+        // 直接把 AABB 当矩形再转，会得到长宽互换的错位结果
+        const int nw = std::max(1, static_cast<int>(std::lround(static_cast<float>(r.w) * m_.scaleX())));
+        const int nh = std::max(1, static_cast<int>(std::lround(static_cast<float>(r.h) * m_.scaleY())));
+        const RectF box = m_.mapRectF(r);
+        const int cx = static_cast<int>(std::lround(box.x + box.w * 0.5f));
+        const int cy = static_cast<int>(std::lround(box.y + box.h * 0.5f));
+        cmd.rect = Rect(cx - nw / 2, cy - nh / 2, nw, nh);
+        cmd.angle = m_.angleDegrees();
+        cmd.scale = scale_ * m_.scaleAvg();
+    } else {
+        cmd.rect = d;
+        cmd.scale = scale_ * m_.scaleAvg();
+    }
     cmd.color = c;
     cmd.textFlags = flags;
-    cmd.scale = scale_;
     cmd.text = utf8;
     cmd.family = fontSpec_.family;
     cmd.pointSize = fontSpec_.pointSize;
@@ -291,7 +512,8 @@ void DisplayListCanvas::drawTextRotated(const Rect& r, const std::string& utf8, 
     drawText(r, utf8, c, flags);
     if (cur_->cmds.size() == before + 1) {
         DrawCmd& cmd = cur_->cmds.back();
-        if (cmd.type == CmdType::Text) cmd.angle = degrees;
+        // 与当前变换的角度叠加：变换已经把矩形转过去了，这里只补"文字自己的"那部分
+        if (cmd.type == CmdType::Text) cmd.angle += degrees;
     }
 }
 
@@ -299,7 +521,9 @@ Size DisplayListCanvas::measureText(const std::string& utf8, int maxWidth, int f
     const Font f(fontSpec_, scale_);
     if (!f.valid()) return Size(0, 0);
     const TextLayout l = layoutText(utf8, f, maxWidth, (flags & TextWordWrap) != 0);
-    return Size(l.width, l.height);
+    const float k = m_.scaleAvg();
+    return Size(static_cast<int>(std::lround(static_cast<float>(l.width) * k)),
+                static_cast<int>(std::lround(static_cast<float>(l.height) * k)));
 }
 
 } // namespace nui

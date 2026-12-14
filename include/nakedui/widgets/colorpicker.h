@@ -13,7 +13,7 @@
 //     否则把明度拖到底再拖回来，色相就跳回 0 了。
 #pragma once
 
-#include "nakedui/color_hsv.h"
+#include "nakedui/core/color_hsv.h"
 #include "nakedui/widgets/lineedit.h"
 #include "nakedui/widgets/popover.h"
 

@@ -5,8 +5,8 @@
 // Esc 关闭、焦点归还全部由既有机制承担，ComboBox 只负责"选择"这件事。
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <chrono>
 #include <string>

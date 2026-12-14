@@ -1,8 +1,8 @@
 // NakedUI - 提示气泡
-#include "nakedui/tooltip.h"
-#include "nakedui/visual.h"
+#include "nakedui/core/tooltip.h"
+#include "nakedui/core/visual.h"
 
-#include "nakedui/application.h"
+#include "nakedui/core/application.h"
 
 #include <algorithm>
 

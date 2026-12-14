@@ -1,5 +1,5 @@
 #include "nakedui/widgets/label.h"
-#include "nakedui/visual.h"
+#include "nakedui/core/visual.h"
 
 
 namespace nui {

@@ -8,9 +8,9 @@
 // 子控件照常 addContentWidget 加。
 #pragma once
 
-#include "nakedui/layout.h"
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/core/layout.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 namespace nui {
 

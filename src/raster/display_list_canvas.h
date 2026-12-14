@@ -1,8 +1,8 @@
 // NakedUI 内核：把绘制调用记录成 DisplayList（不碰像素）
 #pragma once
 
-#include "nakedui/canvas.h"
-#include "nakedui/display_list.h"
+#include "nakedui/graphics/canvas.h"
+#include "nakedui/graphics/display_list.h"
 
 #include <memory>
 #include <unordered_map>
@@ -14,13 +14,28 @@ class DisplayListCanvas : public Canvas {
 public:
     DisplayListCanvas(DisplayList& list, const Rect& bounds, float scale);
 
+    // 覆盖了 drawImage(…, ImageQuality) 会把基类的 bool 兼容重载一起藏起来，
+    // 这里显式拉回来，老的 drawImage(…, true/false) 调用点不用改。
+    using Canvas::drawImage;
+
     float scaleFactor() const override { return scale_; }
 
     void save() override;
     void restore() override;
     void translate(int dx, int dy) override;
+    // 变换：全部烘进几何（见 .cpp 顶部说明），渲染端拿到的永远是设备像素
+    void scale(float sx, float sy) override;
+    void rotate(float degrees) override;
+    Mat2x3 transform() const override { return m_; }
+    void setTransform(const Mat2x3& m) override { m_ = m; }
+
+    void setStrokeStyle(const StrokeStyle& s) override { stroke_ = s; }
+    StrokeStyle strokeStyle() const override { return stroke_; }
+    void strokePath(const PathRef& path, const Point& at, const Color& c, int width) override;
+
     void clipRect(const Rect& r) override;
     void clipRoundRect(const Rect& r, int radius) override;
+    void clipPath(const PathRef& path, const Point& at) override;
     Rect clip() const override { return clip_; }
     void beginOpacity(float alpha) override;
     void endOpacity() override;
@@ -41,7 +56,8 @@ public:
     void strokeEllipse(const Rect& r, const Color& c, int width) override;
     void drawPolyline(const Point* pts, int count, const Color& c, int width) override;
     void fillPath(const PathRef& path, const Point& at, const Color& c) override;
-    void drawImage(const ImageRef& img, const Rect& src, const Rect& dst, float alpha, bool smooth) override;
+    void drawImage(const ImageRef& img, const Rect& src, const Rect& dst, float alpha,
+                   ImageQuality quality) override;
 
     void setFont(const FontSpec& f) override { fontSpec_ = f; }
     FontSpec font() const override { return fontSpec_; }
@@ -51,23 +67,33 @@ public:
     Size measureText(const std::string& utf8, int maxWidth, int flags) override;
 
 private:
-    Rect toDevice(const Rect& r) const { return r.translated(origin_); }
-    Point toDevice(const Point& p) const { return Point(p.x + origin_.x, p.y + origin_.y); }
+    Rect toDevice(const Rect& r) const;
+    Point toDevice(const Point& p) const { return m_.apply(p); }
+    // 本地点 → 设备点（浮点，不走整像素取整：路径/折线要保住几何精度）
+    PointF toDeviceF(float x, float y) const { return m_.apply(PointF{x, y}); }
     bool visible(const Rect& deviceRect) const;
     DrawCmd& push(CmdType t);
 
+    // 把"填充/描边"烘成一条 FillPath（旋转后的矩形、虚线、任意角度圆角矩形都走这条）
+    void emitPath(const PathData& geometry, const Color& c, bool deviceCoords, const Point& at);
+    void emitStroke(const PathData& outlineLocal, const Color& c, int width);
+    // 本地坐标的轮廓整体过一遍当前变换，写进 out
+    static void transformPath(const PathData& src, const Mat2x3& m, PathData& out);
+
     struct State {
-        Point origin;
+        Mat2x3 m;
         Rect clip;
         int roundCount = 0;
         RoundClip rounds[2];
+        PathClip pathClip;
+        StrokeStyle stroke;
     };
 
     // 正在录制的图层帧：cur_ 指向它的子列表
     struct LayerFrame {
         int id = 0;
         Rect deviceRect;
-        Point prevOrigin;
+        Mat2x3 prevM;
         Rect prevClip;
         int prevRoundCount = 0;
         RoundClip prevRounds[2];
@@ -79,13 +105,15 @@ private:
     std::vector<LayerFrame> layerStack_;
     std::unordered_map<int, std::shared_ptr<DisplayList>> layerPool_;  // 按 id 复用，避免每帧新建
     float scale_ = 1.f;
-    Point origin_;
+    Mat2x3 m_;
     Rect clip_;
     Rect bounds_;
     RoundClip rounds_[2];
     int roundCount_ = 0;
+    PathClip pathClip_;
     std::vector<bool> opacityStack_;  // 每次 beginOpacity 压一位：这条是否真的产生了 Push 指令
     FontSpec fontSpec_;
+    StrokeStyle stroke_;
     std::vector<State> stack_;
 };
 

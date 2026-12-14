@@ -1,4 +1,4 @@
-#include "nakedui/font.h"
+#include "nakedui/graphics/font.h"
 
 #include "nfont/bidi.h"
 #include "nfont/linebreak.h"

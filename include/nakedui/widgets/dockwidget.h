@@ -10,7 +10,7 @@
 #pragma once
 
 #include "nakedui/widgets/docktypes.h"
-#include "nakedui/widget.h"
+#include "nakedui/core/widget.h"
 
 #include <string>
 

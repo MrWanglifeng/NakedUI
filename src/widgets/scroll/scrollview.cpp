@@ -1,0 +1,436 @@
+#include "nakedui/widgets/scrollview.h"
+
+#include "nakedui/core/layout.h"
+#include "nakedui/core/window.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace nui {
+
+namespace {
+int dpOf(const Widget& w, int v) {
+    const float s = w.scaleFactor();
+    const int r = static_cast<int>(std::lround(static_cast<float>(v) * s));
+    return r < 1 ? 1 : r;
+}
+int clampI(int v, int lo, int hi) {
+    if (hi < lo) return lo;
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+} // namespace
+
+ScrollView::ScrollView(Widget* parent) : Widget(parent) {
+    setCursor(CursorShape::Arrow);
+    setMinimumSize(Size(dpOf(*this, 80), dpOf(*this, 60)));
+    v_.setHost(this);
+    h_.setHost(this);
+    v_.setThickness(barIdleLogical_, barShownLogical_);
+    h_.setThickness(barIdleLogical_, barShownLogical_);
+    v_.setHitThickness(barHitLogical_);
+    h_.setHitThickness(barHitLogical_);
+    // 条子自己算出"该滚到哪"，容器只负责把它变成滚动偏移（夹范围、通知派生类）
+    v_.valueChanged.connect([this](int value) { setScrollOffset(scrollX_, value); });
+    h_.valueChanged.connect([this](int value) { setScrollOffset(value, scrollY_); });
+}
+
+int ScrollView::barMargin() const { return dpOf(*this, 3); }
+
+int ScrollView::barIdleThickness() const { return v_.idleThickness(); }
+int ScrollView::barThickness() const { return v_.thickness(); }
+int ScrollView::barReserveThickness() const { return v_.reserveThickness(); }
+float ScrollView::barReveal() const { return std::max(v_.reveal(), h_.reveal()); }
+
+void ScrollView::setBarThickness(int idleLogicalPx, int shownLogicalPx) {
+    const int idle = std::max(2, idleLogicalPx);
+    const int shown = std::max(idle, shownLogicalPx);
+    if (idle == barIdleLogical_ && shown == barShownLogical_) return;
+    barIdleLogical_ = idle;
+    barShownLogical_ = shown;
+    v_.setThickness(idle, shown);
+    h_.setThickness(idle, shown);
+    onViewportResized();
+    update();
+}
+
+void ScrollView::setBarHitThickness(int logicalPx) {
+    const int v = std::max(1, logicalPx);
+    if (v == barHitLogical_) return;
+    barHitLogical_ = v;
+    v_.setHitThickness(v);
+    h_.setHitThickness(v);
+    layoutBars();
+    update();
+}
+
+bool ScrollView::barNeeded(bool vertical) const {
+    const BarPolicy p = vertical ? policyV_ : policyH_;
+    if (p == BarPolicy::AlwaysOff) return false;
+    if (p == BarPolicy::AlwaysOn) return true;
+    // 用"没扣条"的整幅判：内容比这个控件本身还大，就必须有条
+    const Size cs = contentSize();
+    const int top = contentTopInset();
+    const int bodyHeight = height() - top;
+    if (top > 0 && placement_ == BarPlacement::Reserved) {
+        // 固定表头压缩了内容区。预留竖条后才溢出的列也要能横向滚到。
+        const int reserve = barReserveThickness() + barMargin();
+        bool v = policyV_ == BarPolicy::AlwaysOn || (policyV_ == BarPolicy::AsNeeded && cs.h > bodyHeight);
+        const bool h = policyH_ == BarPolicy::AlwaysOn ||
+                       (policyH_ == BarPolicy::AsNeeded && cs.w > width() - (v ? reserve : 0));
+        v = v || (policyV_ == BarPolicy::AsNeeded && cs.h > bodyHeight - (h ? reserve : 0));
+        return vertical ? v : h;
+    }
+    const int extent = vertical ? bodyHeight : width();
+    const int content = vertical ? cs.h : cs.w;
+    return content > extent;
+}
+
+Rect ScrollView::viewport() const {
+    int w = width();
+    const int top = contentTopInset();
+    int h = height() - top;
+    //   Reserved：把条子那条边让出去，条子永远在控件内、压在内容外，窗口再小也挤不掉它
+    //   Overlay ：不预留，条子浮在最外一圈内容上
+    // 判"要不要让"要问 contentSize()，而 TableView/ScrollArea 的 contentSize() 又会问视口宽度：
+    // 这里用 vpDepth_ 挡一层，重入时按"没有条"作答，一次收敛，不会无限递归。
+    if (placement_ == BarPlacement::Reserved && vpDepth_ == 0) {
+        ++vpDepth_;
+        const bool nv = barNeeded(true);
+        const bool nh = barNeeded(false);
+        --vpDepth_;
+        if (nv) w -= barReserveThickness() + barMargin();
+        if (nh) h -= barReserveThickness() + barMargin();
+    }
+    return Rect(0, top, std::max(1, w), std::max(1, h));
+}
+
+int ScrollView::maximumScrollY() const { return std::max(0, contentSize().h - viewport().h); }
+
+int ScrollView::maximumScrollX() const { return std::max(0, contentSize().w - viewport().w); }
+
+void ScrollView::setVerticalScrollBarPolicy(BarPolicy p) {
+    if (policyV_ == p) return;
+    policyV_ = p;
+    v_.setPolicy(p);
+    onViewportResized();
+    setScrollOffset(scrollX_, scrollY_);
+    update();
+}
+
+void ScrollView::setHorizontalScrollBarPolicy(BarPolicy p) {
+    if (policyH_ == p) return;
+    policyH_ = p;
+    h_.setPolicy(p);
+    onViewportResized();
+    setScrollOffset(scrollX_, scrollY_);
+    update();
+}
+
+void ScrollView::setScrollBarPolicy(BarPolicy p) {
+    setVerticalScrollBarPolicy(p);
+    setHorizontalScrollBarPolicy(p);
+}
+
+void ScrollView::setVerticalScrollBar(bool on) {
+    setVerticalScrollBarPolicy(on ? BarPolicy::AlwaysOn : BarPolicy::AlwaysOff);
+}
+
+void ScrollView::setHorizontalScrollBar(bool on) {
+    setHorizontalScrollBarPolicy(on ? BarPolicy::AlwaysOn : BarPolicy::AlwaysOff);
+}
+
+void ScrollView::setBarPlacement(BarPlacement p) {
+    if (placement_ == p) return;
+    placement_ = p;
+    const bool overlay = p == BarPlacement::Overlay;
+    v_.setOverlay(overlay);   // 两种摆放的静止态都是"细/隐藏"，显形由悬停驱动
+    h_.setOverlay(overlay);
+    barHover_ = false;
+    onViewportResized();
+    setScrollOffset(scrollX_, scrollY_);
+    update();
+}
+
+void ScrollView::setScrollBarOverlay(bool on) {
+    setBarPlacement(on ? BarPlacement::Overlay : BarPlacement::Reserved);
+}
+
+void ScrollView::setScrollOffset(int x, int y) {
+    const int nx = clampI(x, 0, maximumScrollX());
+    const int ny = clampI(y, 0, maximumScrollY());
+    if (nx == scrollX_ && ny == scrollY_) return;
+    scrollX_ = nx;
+    scrollY_ = ny;
+    // 条子的 value 跟着走（同步内部滑块位置，不重发 valueChanged：值一样）
+    v_.setValue(scrollY_);
+    h_.setValue(scrollX_);
+    onScrollChanged();  // 虚拟列表在这里重绑可见行（必须在绘制前完成）
+    update();
+    // 光标没动，但内容挪了：hover / 气泡必须按新位置重算。
+    // 强制版：被重绑的行换了数据，同一个控件也要重新 enter 一次，否则高亮会粘住。
+    if (Window* w = window()) w->refreshHover(true);
+    scrolled.emit(scrollX_, scrollY_);
+}
+
+void ScrollView::scrollBy(int dx, int dy) { setScrollOffset(scrollX_ + dx, scrollY_ + dy); }
+
+void ScrollView::ensureVisible(const Rect& contentRect) {
+    if (contentRect.isEmpty()) return;
+    const Rect vp = viewport();
+    // 目标比视口还大：对齐上边，别为了"露出底边"把上边推出去
+    const int visibleH = std::min(contentRect.h, vp.h);
+    int y = scrollY_;
+    if (contentRect.y < y + dpOf(*this, 4)) {
+        y = contentRect.y - dpOf(*this, 4);
+    } else if (contentRect.y + visibleH > y + vp.h - dpOf(*this, 4)) {
+        y = contentRect.y + visibleH - vp.h + dpOf(*this, 4);
+    }
+    const int visibleW = std::min(contentRect.w, vp.w);
+    int x = scrollX_;
+    if (contentRect.x < x) {
+        x = contentRect.x;
+    } else if (contentRect.x + visibleW > x + vp.w) {
+        x = contentRect.x + visibleW - vp.w;
+    }
+    setScrollOffset(x, y);
+}
+
+// ------------------------------------------------------------------ 绘制
+
+void ScrollView::layoutBars() {
+    const Size cs = contentSize();
+    const Rect vp = viewport();
+    const int res = barReserveThickness();  // 预留格子（Reserved 占用、Overlay 也用它算轨道宽）
+    const int bw = barThickness();          // 实际画出来的粗细：静止细、悬停加宽
+    const int m = barMargin();
+    // 判定带：至少 barHitWidth()（整条边缘的通吃带），至少把画出来的条包住，
+    // 再往外留一点，让光标稍微过冲也能压住
+    const int zoneW = std::max({v_.hitThickness(), bw + dpOf(*this, 6), dpOf(*this, 12)});
+
+    // 竖条：是否出现完全由策略 + 内容高度决定，不看内容宽度 —— 内容再宽也挤不掉它
+    v_.setVisible(barNeeded(true));
+    v_.setRange(cs.h, vp.h);
+    v_.layout(Rect(width() - res - m, vp.y + m, res, std::max(1, height() - vp.y - m * 2)),
+              Rect(width() - zoneW, vp.y, zoneW, height() - vp.y));
+
+    // 横条右端要让开竖条：预留模式空出 res + margin，浮层只空出 bw
+    const int vReserve = v_.visible ? res + (placement_ == BarPlacement::Reserved ? m : dpOf(*this, 2)) : 0;
+    h_.setVisible(barNeeded(false));
+    h_.setRange(cs.w, vp.w);
+    h_.layout(Rect(m, height() - res - m, std::max(1, width() - m * 2 - vReserve), res),
+              Rect(0, height() - zoneW, width(), zoneW));
+
+    v_.setValue(scrollY_);
+    h_.setValue(scrollX_);
+}
+
+bool ScrollView::hitBarZone(const Point& p) const {
+    if (v_.hitZone(p)) return true;
+    if (h_.hitZone(p)) return true;
+    return false;
+}
+
+// 显形由"光标是否压在边缘带 / 是否正在拖条"驱动，两种摆放共用一个进度：
+//   浮层   0 = 完全隐藏（静止一条都不画）、1 = 显形
+//   预留   0 = 细（4dp）、1 = 悬停加宽（9dp）—— 轨道格子恒在，只是画得细
+// 两条必须一起动（点竖条时横条也加宽，和旧行为一致），所以由容器统一推 hover。
+void ScrollView::syncBarReveal() {
+    const bool want = barHover_ || v_.dragging() || h_.dragging();
+    v_.setHover(want);   // setHover 只在变化时推进动画；不可见时内部会收回静止态
+    h_.setHover(want);
+}
+
+void ScrollView::paint(Canvas& c) {
+    // 视口底色：内容通常自己铺满，这里只是兜底，避免滚动时露出窗口背景
+    c.fillRect(rect(), theme().surface);
+}
+
+void ScrollView::paintChildrenInView(Canvas& c, const Rect& view, int* paintedCount) {
+    int painted = 0;
+    for (Widget* child : children_) {
+        if (!child->isVisible()) continue;
+        const Rect g = child->geometry();
+        if (g.intersected(view).isEmpty()) continue;  // 视口外：一条指令都不录
+        ++painted;
+        // cull 是内容坐标系里的可见区，下传前换算到子控件坐标系
+        const Rect childCull = view.translated(-g.x, -g.y);
+        c.save();
+        c.translate(g.x, g.y);
+        c.clipRect(child->rect());
+        child->paintTreeCulled(c, childCull);
+        c.restore();
+    }
+    if (paintedCount) *paintedCount = painted;
+}
+
+void ScrollView::paintTree(Canvas& c) { paintTreeCulled(c, Rect()); }
+
+void ScrollView::paintTreeCulled(Canvas& c, const Rect& cull) {
+    if (!isVisible()) return;
+    if (!cull.isEmpty() && rect().intersected(cull).isEmpty()) return;
+
+    if (layoutDirty_) {
+        layoutDirty_ = false;
+        if (layout_) layout_->apply(rect());
+    }
+
+    paint(c);
+
+    Rect view = viewport();
+    if (!cull.isEmpty()) view = view.intersected(cull);
+    if (view.isEmpty()) return;
+
+    c.save();
+    c.clipRect(view);
+    const Point offset = childOffset();
+    c.translate(offset.x, offset.y);
+    paintContent(c, view.translated(-offset.x, -offset.y));
+    c.restore();
+
+    layoutBars();
+    syncBarReveal();   // 布局完才知道边缘带在哪，显形动画在这里推进
+    v_.paint(c, theme());
+    h_.paint(c, theme());
+}
+
+// ------------------------------------------------------------------ 事件
+
+bool ScrollView::wheelEvent(MouseEvent& e) {
+    const int notches = e.wheelDelta() / 120;
+    if (notches == 0) return false;
+    if ((e.modifiers() & ShiftModifier) && maximumScrollX() > 0) {
+        scrollBy(-notches * wheelStep() * 2, 0);
+    } else {
+        scrollBy(0, -notches * wheelStep());
+    }
+    e.accept();
+    return true;
+}
+
+bool ScrollView::mousePressEvent(MouseEvent& e) {
+    if (e.button() != MouseButton::Left) return false;
+    const Point p = e.pos();
+    layoutBars();   // 按当前粗细/策略把 track/thumb 摆好，事件命中不能靠上一帧的几何
+    const bool used = v_.press(p) || h_.press(p);
+    if (!used) return false;
+    syncBarReveal();
+    update();
+    e.accept();
+    return true;
+}
+
+bool ScrollView::mouseMoveEvent(MouseEvent& e) {
+    const Point p = e.pos();
+    if (!v_.dragging() && !h_.dragging()) {
+        // 浮层条平时是隐藏的：光标进边缘带才显形。判定带比细滑块宽，
+        // 4dp 的条子直接拿去命中基本点不中
+        layoutBars();
+        const bool over = hitBarZone(p);
+        if (over != barHover_) {
+            barHover_ = over;
+            syncBarReveal();
+        }
+        return false;
+    }
+    v_.move(p);
+    h_.move(p);
+    e.accept();
+    return true;
+}
+
+bool ScrollView::mouseReleaseEvent(MouseEvent& e) {
+    if (!v_.dragging() && !h_.dragging()) return false;
+    v_.release();
+    h_.release();
+    syncBarReveal();   // 松手后光标可能已经不在条带上 → 回到隐藏态
+    update();
+    e.accept();
+    return true;
+}
+
+bool ScrollView::keyPressEvent(KeyEvent& e) {
+    const int page = std::max(1, viewport().h - dpOf(*this, 40));
+    switch (e.key()) {
+    case Key_Up:
+        scrollBy(0, -lineStep());
+        break;
+    case Key_Down:
+        scrollBy(0, lineStep());
+        break;
+    case Key_PageUp:
+        scrollBy(0, -page);
+        break;
+    case Key_PageDown:
+        scrollBy(0, page);
+        break;
+    case Key_Home:
+        setScrollOffset(scrollX_, 0);
+        break;
+    case Key_End:
+        setScrollOffset(scrollX_, maximumScrollY());
+        break;
+    case Key_Left:
+        if (maximumScrollX() > 0) {
+            scrollBy(-lineStep() * 2, 0);
+            break;
+        }
+        return false;
+    case Key_Right:
+        if (maximumScrollX() > 0) {
+            scrollBy(lineStep() * 2, 0);
+            break;
+        }
+        return false;
+    default:
+        return false;
+    }
+    e.accept();
+    return true;
+}
+
+void ScrollView::resizeEvent(const Size& oldSize) {
+    Widget::resizeEvent(oldSize);
+    onViewportResized();
+    setScrollOffset(scrollX_, scrollY_);  // 变小后要夹回范围
+    update();
+}
+
+void ScrollView::enterEvent() { update(); }
+
+Widget* ScrollView::childAt(const Point& localPos) const {
+    // 条子显形后，它的边缘带就是一个真实命中区（压在内容之上，和 Qt 里
+    // 滚动条是独立子控件一样）：先给它，再给内容。静止隐藏时不抢，别让
+    // 靠近边缘的格内容点不动。
+    if (barZoneSteals(localPos)) return const_cast<ScrollView*>(this);
+    if (!viewport().contains(localPos)) return nullptr;  // 滚动条 / 视口外：不给内容
+    return hitTestContent(localPos - childOffset());
+}
+
+bool ScrollView::barZoneSteals(const Point& localPos) const {
+    ScrollView* self = const_cast<ScrollView*>(this);
+    self->layoutBars();  // 命中不能靠上一帧的几何
+    // 浮层静止隐藏时不抢点击；但光标已经压在带上（barHover_）就算接管 ——
+    // 不等 130ms 显形动画跑完，否则"移过去立刻按下"会被内容吃掉，非常难捕捉
+    if (placement_ == BarPlacement::Overlay && barReveal() <= 0.35f && !barHover_) return false;
+    return hitBarZone(localPos);
+}
+
+void ScrollView::observePointerMove(const Point& localPos) {
+    // 不依赖鼠标事件派发：格内容（按钮、勾选、徽标）会先把移动事件吃掉，
+    // 靠这条旁听通道才能保证"光标压到边缘带就显形"。
+    layoutBars();
+    const bool over = hitBarZone(localPos);
+    if (over == barHover_) return;
+    barHover_ = over;
+    syncBarReveal();
+    update();
+}
+
+void ScrollView::leaveEvent() {
+    const bool was = barHover_;
+    barHover_ = false;
+    if (was) syncBarReveal();
+    update();
+}
+
+} // namespace nui

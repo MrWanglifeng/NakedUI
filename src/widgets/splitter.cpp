@@ -1,6 +1,6 @@
 #include "nakedui/widgets/splitter.h"
 
-#include "nakedui/visual.h"
+#include "nakedui/core/visual.h"
 
 #include <algorithm>
 #include <numeric>

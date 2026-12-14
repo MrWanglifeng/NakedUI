@@ -1,7 +1,7 @@
 // NakedUI 内部：窗口后端接口
 #pragma once
 
-#include "nakedui/geometry.h"
+#include "nakedui/graphics/geometry.h"
 
 #include <string>
 #include <vector>

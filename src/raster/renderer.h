@@ -7,8 +7,8 @@
 //   真正的排版/建轮廓/查图集只在内容真的变了时才做。
 #pragma once
 
-#include "nakedui/display_list.h"
-#include "nakedui/surface.h"
+#include "nakedui/graphics/display_list.h"
+#include "nakedui/graphics/surface.h"
 #include "rasterizer.h"
 #include "text/glyph_atlas.h"
 
@@ -71,6 +71,47 @@ public:
     size_t lastMaskBytes() const { return lastMaskBytes_; }
     size_t maskCount() const { return masks_.size(); }
 
+    // 一帧的观测快照（M7）：把散落的 lastXxx_ 收成一个结构，便于打点/导出/回归比对。
+    // 刻意是"纯值、无分配"的 POD：UI 线程每帧取一次不会额外付钱。
+    struct Stats {
+        size_t prims = 0;        // 本帧指令数
+        size_t tiles = 0;        // 本次光栅化的 tile 数
+        size_t reused = 0;       // 跨帧复用的 prim
+        size_t rebuilt = 0;      // 重新准备的 prim
+        size_t layers = 0;       // 存活的图层数
+        size_t layerRebuilds = 0;
+        size_t layerBlits = 0;
+        size_t layerDeferredStale = 0;
+        size_t layerFallback = 0;
+        size_t layerBytes = 0;
+        size_t maskBytes = 0;
+        size_t maskCount = 0;
+        double prepareMs = 0.0;  // 录制后到可派发（单线程）
+        double rasterMs = 0.0;   // tile 光栅化
+        double layerMs = 0.0;    // 建层累计
+        bool parallel = false;   // 本次是否走了多线程 tile
+    };
+    Stats stats() const {
+        Stats s;
+        s.prims = prims_.size();
+        s.tiles = lastTiles_;
+        s.reused = lastReused_;
+        s.rebuilt = lastRebuilt_;
+        s.layers = layers_.size();
+        s.layerRebuilds = lastLayerRebuilds_;
+        s.layerBlits = lastLayerBlits_;
+        s.layerDeferredStale = lastLayerDeferredStale_;
+        s.layerFallback = lastLayerFallback_;
+        s.layerBytes = lastLayerBytes_;
+        s.maskBytes = lastMaskBytes_;
+        s.maskCount = masks_.size();
+        s.prepareMs = lastPrepareMs_;
+        s.rasterMs = lastRasterMs_;
+        s.layerMs = lastLayerMs_;
+        s.parallel = lastParallel_;
+        return s;
+    }
+
 private:
     struct Layer;
 
@@ -99,17 +140,23 @@ private:
         // 圆角裁剪：原始形状 + 解析好的遮罩指针（prepare 阶段一次性解析）
         RoundClip rounds[2];
         int roundCount = 0;
+        // 任意路径裁剪：几何 + 落点（解析成遮罩后进 cm 的第三层）
+        PathClip pathClip;
         ClipMask cm;
         // 组透明：PushOpacity 的配对位置（PopOpacity 的下标），以及 alpha
         size_t pair = 0;
         float opacity = 1.f;
         // 轮廓在准备阶段建一次，tile 光栅化时只读复用
         Contours contours;
-        // 位图（type == Image）：像素共享、源矩形、不透明度、采样方式
+        // 位图（type == Image）：像素共享、源矩形、不透明度、采样档位
         ImageRef image;
         Rect srcRect;
         float imageAlpha = 1.f;
-        bool smooth = true;
+        ImageQuality quality = ImageQuality::Bilinear;
+        // 带任意变换的位图（旋转/斜切）：localRect + xform 做逆向映射采样
+        Rect localRect;
+        Mat2x3 xform;
+        bool hasXform = false;
         // 文字：每条指令自带字形放置表，哈希命中时整段复用
         std::vector<GlyphPlacement> glyphs;
         // 文字里的彩色字形：位图（emoji 位图字体）与矢量图层（COLR）分开存
@@ -146,6 +193,7 @@ private:
     void emitText(const DrawCmd& cmd, Prim& p);
     void resolveMasks(Prim& p);
     const Mask* maskFor(const Rect& r, float radius);
+    const Mask* maskForPath(const PathClip& pc);
     void drawTile(Surface& target, const Rect& tile, bool gamma) const;
     void drawPrim(const Prim& p, Surface& target, bool gamma) const;
     // 一条指令在给定 tile 内的绘制（含图层降级的就地直绘）；组透明内部也复用它

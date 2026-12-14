@@ -1,12 +1,12 @@
 #include "nakedui/widgets/combobox.h"
-#include "nakedui/visual.h"
+#include "nakedui/core/visual.h"
 
-#include "nakedui/anim.h"
-#include "nakedui/color_util.h"
-#include "nakedui/font.h"
-#include "nakedui/icon.h"
-#include "nakedui/placement.h"
-#include "nakedui/window.h"
+#include "nakedui/anim/anim.h"
+#include "nakedui/core/color_util.h"
+#include "nakedui/graphics/font.h"
+#include "nakedui/graphics/icon.h"
+#include "nakedui/core/placement.h"
+#include "nakedui/core/window.h"
 
 #include <algorithm>
 #include <functional>

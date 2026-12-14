@@ -61,6 +61,12 @@ public:
 
     void ensureVisible(int index);
 
+    // 局部刷新：只重绑并重画 [first, last] 这一段（闭区间）。
+    // 缩略图栏"第 3 页渲染好了"就走这条：不要去动 itemCount，也不要整表 update ——
+    // 几百行的列表整表重绑一次就是几百次 binder 调用。
+    void refreshRows(int first, int last);
+    void refreshRow(int index) { refreshRows(index, index); }
+
     // 当前行：键盘上下、点击都会改它，paint 里可以用 currentIndex() 画选中态
     int currentIndex() const { return current_; }
     void setCurrentIndex(int index, bool ensureScroll = true);

@@ -16,14 +16,16 @@
 // 页面内容是普通 Widget，加进来后由 Sidebar 摆到内容区、跟着切页显示/隐藏。
 #pragma once
 
-#include "nakedui/icon.h"
-#include "nakedui/path.h"
-#include "nakedui/widget.h"
+#include "nakedui/graphics/icon.h"
+#include "nakedui/graphics/path.h"
+#include "nakedui/core/widget.h"
 
 #include <string>
 #include <vector>
 
 namespace nui {
+
+class CommandGroup;
 
 class Sidebar : public Widget {
 public:
@@ -64,6 +66,14 @@ public:
     int stripThickness() const;
     int iconSize() const { return iconSize_; }
     void setIconSize(int px);
+
+    // 窄条上的那一条命令组：切页按钮就是它的按钮（竖向、互斥、可滚动）。
+    // 宿主可以直接拿它加自定义按钮 / 改间距，但它维护的是"页面按钮"这一组，
+    // 改内容前先想清楚：Sidebar 每次增删页都会按 pages_ 重建它。
+    CommandGroup* strip() const { return strip_; }
+
+    // 第 index 枚页面按钮在 Sidebar 坐标系里的矩形（真几何来自窄条命令组）
+    Rect pageButtonRect(int index) const { return buttonRect(index); }
 
     Side side() const { return side_; }
     void setSide(Side side);
@@ -137,6 +147,9 @@ private:
     // ---- 内部 ----
     void applyContentState();
     void updateChildGeometry();
+    // 按 pages_ 重建窄条命令组（图标 / 选中态 / 尺寸都跟着刷新）
+    void syncStrip();
+    void onStripClicked(int index);
     void animateWidthTo(int targetTotal);
     void applyWidthNow(int totalWidth);
     void invalidatePaths();
@@ -163,6 +176,8 @@ private:
 
     int headerHeightOverride_ = 0;
 
+    CommandGroup* strip_ = nullptr;
+
     // 动画
     int animFrom_ = 0;
     int animTo_ = 0;
@@ -170,10 +185,8 @@ private:
     bool animating_ = false;
 
     // 交互
-    int hoverButton_ = -1;
     bool hoverClose_ = false;
     bool hoverGrip_ = false;
-    int pressedButton_ = -1;
     bool draggingGrip_ = false;
     int dragStartX_ = 0;
     int dragStartWidth_ = 0;

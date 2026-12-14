@@ -1,8 +1,8 @@
 // NakedUI - 自绘标题栏（配合无边框窗口）
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <string>
 #include <vector>

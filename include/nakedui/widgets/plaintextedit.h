@@ -10,9 +10,9 @@
 // 对外位置一律是「全文 UTF-8 字节偏移」，落在码点边界上；内部用 (行, 行内字节) 定位。
 #pragma once
 
-#include "nakedui/font.h"
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/graphics/font.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <algorithm>
 #include <string>

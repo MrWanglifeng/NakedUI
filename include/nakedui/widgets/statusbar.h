@@ -11,8 +11,8 @@
 //      中间剩下的全是消息区。用水平 Layout 的话，没有 stretch 的槽位在宽窗口里会被拉开。
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <string>
 #include <vector>

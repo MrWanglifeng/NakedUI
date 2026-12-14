@@ -2,7 +2,7 @@
 #include "nakedui/nakedui.h"
 #include "nakedui/widgets/spinbox.h"
 #include "nakedui/widgets/splitter.h"
-#include "nakedui/visual.h"
+#include "nakedui/core/visual.h"
 
 #include <windows.h>
 

@@ -9,9 +9,9 @@
 //     发 dismissed 并把焦点还给打开它的控件。
 #pragma once
 
-#include "nakedui/placement.h"
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/core/placement.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 namespace nui {
 

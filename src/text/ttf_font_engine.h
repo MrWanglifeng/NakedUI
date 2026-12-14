@@ -5,7 +5,7 @@
 // 因此这个文件不允许出现 windows.h —— 换平台只要换 resolver。
 #pragma once
 
-#include "nakedui/font.h"
+#include "nakedui/graphics/font.h"
 
 #include <cstdint>
 #include <functional>

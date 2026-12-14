@@ -1,8 +1,8 @@
 // NakedUI - 容器面板（背景 + 圆角 + 可选边框）
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 namespace nui {
 

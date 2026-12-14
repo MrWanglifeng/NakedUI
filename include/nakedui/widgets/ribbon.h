@@ -18,10 +18,10 @@
 // KeyTip、JSON 布局 / RibbonLayoutOverride、自定义模式（拖拽改布局）。
 #pragma once
 
-#include "nakedui/icon.h"
-#include "nakedui/style.h"
-#include "nakedui/timer.h"
-#include "nakedui/widget.h"
+#include "nakedui/graphics/icon.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/timer.h"
+#include "nakedui/core/widget.h"
 #include "nakedui/widgets/menu.h"
 
 #include <functional>
@@ -531,7 +531,6 @@ private:
     int pressedChip_ = -1;
     int activeCollapsedGroup_ = -1;   // C2：面板打开中的折叠组（只影响底色）
     mutable bool autoSmall_ = false;  // C5：当前页 Auto 项按 Small 排（ensureLayout 决定）
-    mutable bool measureAutoLarge_ = false;  // 量宽期间临时置位：这次按大档量
 
     // 缓存：宽高一变就重排（换密度/字号会改高度，所以两侧都要盯）
     mutable std::vector<Rect> rects_;

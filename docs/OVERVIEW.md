@@ -12,8 +12,8 @@
 |---|---|
 | 自有代码 | 约 5.21 万行 / 181 个文件（`src` + `include`） |
 | 字体子模块 `nkfont` | 约 1.53 万行 / 69 个文件（自研 TTF/TTC 解析，唯一真源） |
-| 控件 | 46 个（41 个公共头，含 6 个 Dock 部件） |
-| 测试 | 40 套单测 + 渲染基线 `bench` + 三个示例（`gallery`、`dock_demo`、`treeview_demo`） |
+| 控件 | 43 个控件 / 44 个公共头（含 Dock 六件；`docktypes.h` 只放类型） |
+| 测试 | 52 套单测 + 渲染基线 `bench` + 两个示例（`gallery`、`treeview_demo`） |
 | 依赖 | **零第三方**：JSON、SVG、PNG 解码、字体解析、排序算法全部自研 |
 | 产物 | 全静态 exe，`exe + assets\` 拷走即跑，无运行时 DLL |
 
@@ -51,7 +51,10 @@
 | 滚动 | `ScrollView`（视口裁剪 + 子控件剔除）、`ScrollArea`、`VirtualList`（池化 + 变高前缀和）；滚动条三态策略 × 两档位置、静止 4dp / 显形 9dp、宽判定带 |
 | 窗口 | 无边框窗口、自绘标题栏（五段布局 + 插槽）、窗口按钮、缩放边、跨 DPI、1px 描边 |
 | 资源 | SVG 路径解析（91 个字形 / 266 条路径，供 51 个 `IconId` 取用）、PNG 解码、位图、九宫格 |
-| 支撑设施 | `nui::Timer`（对象化定时器，一次性/周期、析构自停）、`json.h`、`sort.h`（8 种排序 + 比较器）、`anim.h`/`easing.h` |
+| 支撑设施 | `nui::Timer`（对象化定时器，一次性/周期/重启/`singleShot`、析构自停）、`json.h`、`sort.h`（8 种排序 + 比较器）、`anim.h`/`easing.h` |
+| 线程与生命周期 | `dispatch.h`（`post` / `postUnique` / `invokeSync` / `isUiThread` / `processEvents`，等价 `invokeMethod`）、`Signal` 四档连接类型（Direct/Queued/Blocking/Unique）、`guard.h`（`Guard` / `Trackable` / `Connection`，控件析构后连接与队列任务自动失效）、`Application::aboutToQuit` |
+| 文件与配置 | `file.h`（整文件读写/原子写/列目录/已知目录/时间戳）、`settings.h`（JSON 落地，`/` 分段 key）、`file_watcher.h`（轮询式改动监视） |
+| 拖放 | `DropEvent` + `Widget::dropEvent` + `Window::dropFiles`，平台侧 `WM_DROPFILES`（从资源管理器拖文件进窗口） |
 
 ### 3.2 控件（46 个）
 
@@ -217,7 +220,7 @@
 - 旧清单里 Dock 的 7 条（透明度、Esc、浮窗原位、整组浮动、拖拽 tooltip、键盘轮换、页签溢出）已在代码里实现，本次从尾项清单移除，改列在 §4.2 的"已解决"里。
 - `replaceAll` 的"列号越界"是显式守卫，从缺陷表移除。
 - gamma 校正早已实现（默认关闭），旧说法"未定档"不准确，已改写。
-- 唯一发现的文档层问题：`include/nakedui/canvas.h:109` 的注释还指向已删除的 `docs/DEVELOPMENT.md §3`，等授权后改成 `docs/OVERVIEW.md` 第二节。
+- 文档层小问题已清：`include/nakedui/graphics/canvas.h` 的注释原先指向已删除的 `docs/DEVELOPMENT.md §3`，现已改为 `docs/OVERVIEW.md` 第二节。
 
 ## 六、质量基线（每次改动都要跑）
 
@@ -225,11 +228,14 @@
 cd D:\QtProject\NakedUI
 & "D:\CppToolchain\Ninja_V1.13.2\ninja.exe" -C build      # 零告警：-Wall -Wextra
 .\build\nakedui_bench.exe --verify                        # 期望 0 / 8294400 px differ, max delta = 0
-.\build\ut\ribbon_test.exe                                # 40 套单测，除 treeview_uia_test 外全部 fails=0
+Get-ChildItem .\build\ut\*_test.exe | & { process { & $_ } }  # 52 套单测，全部 fails=0
 ```
 
-- 单测清单（40 套）：`layout` `json` `undo` `scroll` `table_model` `table_view` `tabwidget` `progressbar` `switch` `spinbox` `splitter` `toolbar` `ribbon` `treeview` `treeview_uia` `dock` `lineedit` `plaintext_edit` `colorpicker` `groupbox` `expander` `contentpanel` `segmented` `statusbar` `breadcrumb`，以及字体与文本 14 套（`font_*` `text_*` `bidi_text` `vertical_text` `variable_axis` `color_glyph` `subpixel`）。
-- `treeview_uia_test` 当前在本机红（`ElementFromHandle` 取不到根片段），**不计入验收**，UIA 整体挂到最后处理；其余 39 套必须全绿。
+- 单测 52 套，按目录分：`tests/core` 9 套（`dispatch` `event` `json` `layout` `screen_event` `table_model` `table_range` `task_queue` `treeview_uia`）；`tests/raster` 6 套（`canvas_xform` `clip_path` `image` `subpixel` `text_render_demo` `text_tuning`）；`tests/text` 14 套（`bidi_text` `color_glyph` `font_*` ×6 `gdi_nfont_compare` `text_*` ×5 `variable_axis` `vertical_text`）；`tests/widgets` 23 套（`breadcrumb` `colorpicker` `contentpanel` `dock` `dock_bench` `expander` `groupbox` `lineedit` `plaintext_edit` `progressbar` `ribbon` `scroll` `scrollbar` `scrollbar_hover` `segmented` `sidebar` `spinbox` `splitter` `switch` `table_view` `tabwidget` `toolbar` `treeview`）。`tests/data/sbix.ttf` 是字体测试素材。
+- `statusbar_test` 已按用户决定删除（唯一断言 sizeGrip 右槽按 `dp(14)` 算，与现行布局口径不符，且 StatusBar 不参与 PDFWidget）。现在断言型用例 **49 个全绿**。
+- `treeview_uia_test` 偶发非零（COM/UIA 敏感，连跑 3 次全绿），不作为每次验收的硬门槛。
+- 跑全量时会撞上三个"开窗的测试"（`gdi_nfont_compare` `text_render_demo` `dock_bench`），批跑时跳过它们。
+- **两侧工具链不同**：NakedUI 自己是 MinGW g++，OnePDF 通过 `add_subdirectory` 用 clang-cl 重编库源码。`-Wunused-private-field` 这类只有 clang 报，所以"零告警"必须两边都编。
 - `--verify` 里 `pixel diff vs flat : 9939 / 8294400 (max delta 2)` 是图层/平面两条路径的已知舍入差，**不是验收项**；只看 `单线程/多线程 0 px differ`。
 - 视觉类改动必须截图比对，且要声明 DPI 感知、等 ≥1s、放大 8–12 倍看细节、用 `GetPixel` 读具体 RGB——只看放大图会被抗锯齿骗过去。
 - 悬停类测试必须"移过去 → 移开 2–3px → 再移回"，光标原地不动不会产生 `WM_MOUSEMOVE`。
@@ -238,17 +244,23 @@ cd D:\QtProject\NakedUI
 
 | 路径 | 内容 |
 |---|---|
-| `include/nakedui/` | 公共头：几何、颜色、画布、信号、主题、`timer.h`（header-only 定时器）、控件 |
-| `include/nakedui/widgets/` | 41 个控件头 |
-| `src/core/` | 控件树、布局、样式、事件、浮层、`tree_model` / `tree_proxy_model`、json、sort |
-| `src/raster/` | 光栅器、Surface、tile 调度、图层缓存 |
-| `src/text/` | 排版、字形缓存、TTF 引擎适配、双向/竖排 |
-| `src/widgets/` | 控件实现（`ribbon.cpp` 8,979 行最大；`tableview.cpp` 2,093、`dockmanager.cpp` 1,962；TreeView 拆成 `treeview.cpp` + `treeview_paint/cells/interaction/state.cpp`） |
-| `src/platform/win32/` | 窗口过程、消息循环、DPI、DWM、上屏、`win32_uia.cpp`（UI Automation provider） |
+| `include/nakedui/nakedui.h` | 聚合头（按层分组的完整清单） |
+| `include/nakedui/core/` | 应用/窗口/控件树/事件/信号/布局/脏区/计时/绘制指令/颜色 |
+| `include/nakedui/anim|theme|data|model|concurrency/` | 补间、主题、数据、模型、任务队列 |
+| `include/nakedui/graphics/` | 几何、变换、路径、描边、画布、位图、字体、字形、图标、SVG |
+| `include/nakedui/widgets/` | 44 个控件头（单层） |
+| `src/core/` | 控件树、窗口、应用、事件分派、布局、浮层、引擎、脏区 |
+| `src/anim|theme|data|model|concurrency/` | 从 core 拆出的独立关注点 |
+| `src/graphics/` | 路径、形状、描边（纯几何，不碰像素） |
+| `src/raster/` | 光栅器、Surface、tile 调度、图层缓存、显示列表录制、字形图集 |
+| `src/text/` | 排版、字形缓存、TTF 引擎适配、双向/竖排、字体目录扫描 |
+| `src/image/` | PNG/BMP 解码、缩放、九宫格、SVG 路径解析 |
+| `src/widgets/` | 控件实现（`ribbon.cpp` 8,979 行最大；`tableview.cpp` 2,093、`dockmanager.cpp` 1,962；TreeView 拆成 `treeview.cpp` + `treeview_paint/cells/interaction/state.cpp`）；成组的进 `docking/ ribbon/ tree/ table/ scroll/ text/ color/` |
+| `src/platform/win32/` | 窗口过程、消息循环、DPI、DWM、上屏、字体轮廓、`win32_uia.cpp`（UI Automation provider） |
 | `nkfont/` | 自研 TTF/TTC 解析子模块 |
-| `tests/` | 40 套单测 |
+| `tests/` | 52 套单测（按 `core / raster / text / widgets` 分目录） |
 | `bench/` | 渲染演示与像素基线 |
-| `examples/` | `gallery`（全控件巡航）、`dock_demo`（Dock 专项） |
+| `examples/` | `gallery`（全控件巡航）、`treeview_demo`（统一工作台：标题栏 + 功能区 + 侧栏 + 停靠区 + 状态条） |
 | `assets/` | 图标、字体、图片资源 |
 
 ## 八、硬约定（破一条就会出连锁问题）
@@ -261,6 +273,13 @@ cd D:\QtProject\NakedUI
 6. 改完必须零告警。
 
 ## 九、历史文档
+
+> 新增模块（2026-12-14，一次补完 A–H，明细见 `INFRA-ADDITIONS-2026-12-14.md`）：
+> `nui::ScrollBar`（`widgets/scrollbar.h`）、`Mat2x3` + `Canvas` 变换栈（`transform.h`）、
+> `nui::Bitmap` 值语义位图 + BMP 解码（`image.h`、`image/`）、`StrokeStyle` dash/join/cap（`stroke.h`）、
+> `nui::TaskQueue` 每线程任务队列 + `Signal::connect(TaskQueue&, …)`（`task_queue.h`）、
+> `Event`/`EventFilter`（`event.h`）、换屏/DPI 通知（`DpiChangeEvent`、`Window::frameDpiChanged`）、
+> `TableModel` 区间通知 + `VirtualList::refreshRows`。`Canvas` 还缺什么见 `docs/CANVAS-GAP.md`。
 
 原来分散的 `DEVELOPMENT.md`（架构与实现知识库）、`RIBBON_GAP.md`（功能区差集与批次记录）、`TREEVIEW_PLAN.md`（树视图清单）、`DOCK_REVIEW.md`（Dock 六轮审查）、`FONT_ENGINE.md`（字体双路径设计）、`README-v1.42.md`（旧版 README 快照）已合并进本文与 `HANDOFF.md`。需要查原始细节时从 git 历史取，删除前的最后一版在提交 `7e48f88`：
 

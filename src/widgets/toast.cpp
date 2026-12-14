@@ -1,8 +1,8 @@
 #include "nakedui/widgets/toast.h"
 
-#include "nakedui/canvas.h"
-#include "nakedui/visual.h"
-#include "nakedui/window.h"
+#include "nakedui/graphics/canvas.h"
+#include "nakedui/core/visual.h"
+#include "nakedui/core/window.h"
 
 #include <algorithm>
 #include <string>

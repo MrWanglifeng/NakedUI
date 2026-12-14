@@ -9,7 +9,7 @@
 //     字段语义与 PipeUI 的 saveLayout/restoreLayout 完全一致。
 #pragma once
 
-#include "nakedui/geometry.h"
+#include "nakedui/graphics/geometry.h"
 
 #include <string>
 #include <vector>

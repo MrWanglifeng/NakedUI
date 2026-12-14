@@ -2,8 +2,8 @@
 #include <cmath>
 #include "nakedui/widgets/titlebar.h"
 
-#include "nakedui/icon.h"
-#include "nakedui/window.h"
+#include "nakedui/graphics/icon.h"
+#include "nakedui/core/window.h"
 
 #include <algorithm>
 

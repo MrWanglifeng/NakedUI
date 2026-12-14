@@ -1,8 +1,8 @@
-#include "nakedui/widget.h"
+#include "nakedui/core/widget.h"
 
-#include "nakedui/anim.h"
-#include "nakedui/layout.h"
-#include "nakedui/window.h"
+#include "nakedui/anim/anim.h"
+#include "nakedui/core/layout.h"
+#include "nakedui/core/window.h"
 
 #include <algorithm>
 #include <atomic>
@@ -355,6 +355,99 @@ void Widget::notifyStyleChanged() {
     // 视觉上就是"换主题后尺寸不跟着换"。这里同时让父布局失效，下一帧按新 sizeHint 重排。
     updateGeometry();
     update();
+}
+
+// ---------------------------------------------------------------- 事件入口
+//
+// 顺序与 Qt 一致：eventFilter（可多个，任意一个返回 true 就吃下）→ event() → 具体虚函数。
+// 过滤器是"在别人之前看一眼"的唯一手段：换屏/DPI 这类系统通知、以及"拖文件进窗口
+// 全场高亮"这种跨控件逻辑，都必须跑在所有控件自己的处理之前。
+
+bool Widget::sendEvent(Event& e) {
+    for (EventFilter* f : filters_) {
+        if (f && f->eventFilter(*this, e)) {
+            e.setFiltered();
+            return true;
+        }
+    }
+    const bool handled = event(e);
+    return handled || e.isAccepted();
+}
+
+bool Widget::filteredBy(Event& e) {
+    for (Widget* w = this; w; w = w->parent()) {
+        for (EventFilter* f : w->filters_) {
+            if (f && f->eventFilter(*w, e)) {
+                e.setFiltered();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool Widget::event(Event& e) {
+    switch (e.type()) {
+    case EventType::MousePress:
+        return mousePressEvent(static_cast<MouseEvent&>(e));
+    case EventType::MouseRelease:
+        return mouseReleaseEvent(static_cast<MouseEvent&>(e));
+    case EventType::MouseMove:
+        return mouseMoveEvent(static_cast<MouseEvent&>(e));
+    case EventType::MouseDoubleClick:
+        return mouseDoubleClickEvent(static_cast<MouseEvent&>(e));
+    case EventType::Wheel:
+        return wheelEvent(static_cast<MouseEvent&>(e));
+    case EventType::KeyPress:
+        return keyPressEvent(static_cast<KeyEvent&>(e));
+    case EventType::KeyRelease:
+        return keyReleaseEvent(static_cast<KeyEvent&>(e));
+    case EventType::CharInput:
+        return charInputEvent(static_cast<KeyEvent&>(e));
+    case EventType::Drop:
+        return dropEvent(static_cast<DropEvent&>(e));
+    case EventType::Resize: {
+        const auto& r = static_cast<ResizeEvent&>(e);
+        resizeEvent(r.oldSize());
+        return false;
+    }
+    case EventType::FocusIn:
+        focusInEvent();
+        return false;
+    case EventType::FocusOut:
+        focusOutEvent();
+        return false;
+    case EventType::ScreenChange:
+        screenChangeEvent(static_cast<ScreenChangeEvent&>(e));
+        return true;
+    case EventType::DpiChange:
+        dpiChangeEvent(static_cast<DpiChangeEvent&>(e));
+        return true;
+    case EventType::Show:
+    case EventType::Hide:
+    case EventType::Close:
+    case EventType::None:
+    case EventType::User:
+        break;
+    }
+    return false;
+}
+
+void Widget::installEventFilter(EventFilter* f) {
+    if (!f) return;
+    for (EventFilter* it : filters_) {
+        if (it == f) return;   // 重复装同一枚：Qt 允许，但真没必要，这里直接忽略
+    }
+    filters_.push_back(f);
+}
+
+void Widget::removeEventFilter(EventFilter* f) {
+    for (auto it = filters_.begin(); it != filters_.end(); ++it) {
+        if (*it == f) {
+            filters_.erase(it);
+            return;
+        }
+    }
 }
 
 void Widget::beginAnimating() {

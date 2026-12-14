@@ -1,11 +1,12 @@
-#include "backend/win32/screen_target.h"
-#include "backend/win32/win32_font.h"
-#include "backend/win32/win32_font_catalog.h"
-#include "nakedui/application.h"
-#include "nakedui/display_list.h"
-#include "nakedui/font.h"
-#include "nakedui/string.h"
-#include "nakedui/window.h"
+#include "platform/win32/screen_target.h"
+#include "platform/win32/win32_font.h"
+#include "platform/win32/win32_font_catalog.h"
+#include "nakedui/core/application.h"
+#include "nakedui/core/dispatch.h"
+#include "nakedui/graphics/display_list.h"
+#include "nakedui/graphics/font.h"
+#include "nakedui/data/string.h"
+#include "nakedui/core/window.h"
 #include "platform/platform.h"
 #include "platform/platform_window.h"
 #include "raster/display_list_canvas.h"
@@ -16,6 +17,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <imm.h>
+#include <shellapi.h>   // DragAcceptFiles / DragQueryFileW（WM_DROPFILES）
 
 #include <algorithm>
 #include <cstdlib>
@@ -28,6 +30,11 @@
 
 namespace nui {
 namespace detail {
+
+// 每屏 DPI（96 = 1.0）。GetDpiForMonitor 由 shcore 提供，而库不为它多链一个导入库
+// （不同 machine 的 SDK 不一定带 shcore.lib），所以运行时解析；解析不到就退化成
+// 调用方给的 fallback（一般是"窗口当前的缩放"）。声明在前，实现见文件后段。
+float dpiScaleForMonitor(HMONITOR mon, float fallback);
 
 namespace {
 
@@ -53,6 +60,9 @@ double g_primaryScale = 1.0;
 std::unique_ptr<FontEngine> g_fontEngine;
 std::function<bool(double)> g_animTick;
 bool g_animating = false;
+// UI 线程 id：跨线程 post 要往这条线程的队列里 PostMessage 踢一脚。
+// 平台初始化时记录（那一定是主线程），不靠"第一次用到时现取"——工作线程先跑时取到的就是错的。
+DWORD g_uiThreadId = 0;
 
 double qpcNowMs() {
     static const double period = [] {
@@ -248,11 +258,16 @@ private:
     Color frameThemeColor() const;
     // 焦点在"要输入法的控件"上就打开 IME，离开了就把上下文摘掉（否则打字会被输入法吞走）
     void syncIme();
+    // 换屏检测：比对 MonitorFromWindow。force=true 时无条件上报（启动时用）。
+    void notifyMonitorChanged(bool force);
 
     Window* owner_ = nullptr;
     HWND hwnd_ = nullptr;
     std::unique_ptr<Win32Automation> automation_;
     double scale_ = 1.0;
+    // 上一次"确定归属"的显示器：换屏判定只比这个句柄（拖动窗口时
+    // WM_WINDOWPOSCHANGED 每帧都来，不能每次都枚举显示器）
+    HMONITOR lastMonitor_ = nullptr;
     win32::ScreenTarget target_;
     Renderer renderer_;
     DisplayList list_;  // 跨帧复用，避免每帧重新分配指令数组
@@ -309,6 +324,8 @@ Win32WindowImpl::Win32WindowImpl(Window* owner) : owner_(owner) {
     hwnd_ = CreateWindowExW(0, kWindowClass, title.c_str(), kInitialStyle, CW_USEDEFAULT,
                             CW_USEDEFAULT, 900, 600, nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (hwnd_) {
+        // 接受"从资源管理器拖文件进来"：不设这个，WM_DROPFILES 根本不会来
+        DragAcceptFiles(hwnd_, TRUE);
         const GetDpiForWindowFn getDpi = resolveGetDpiForWindow();
         const UINT dpi = getDpi ? getDpi(hwnd_) : GetDeviceCaps(GetDC(hwnd_), LOGPIXELSX);
         scale_ = static_cast<double>(dpi) / 96.0;
@@ -612,6 +629,29 @@ void Win32WindowImpl::paintWith(HDC dc) {
     }
     owner_->endFrame();
     syncIme();
+}
+
+// 换屏检测。只比 HMONITOR 句柄：拖动窗口时 WM_WINDOWPOSCHANGED 每帧都来，
+// 所以这里必须"一次判定一条比较"，绝不能顺手枚举显示器或查询 DPI。
+// 真正的 DPI 变化由 WM_DPICHANGED 负责，本函数只管"窗口跑到另一块屏上了"。
+void Win32WindowImpl::notifyMonitorChanged(bool force) {
+    if (!hwnd_) return;
+    const HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    if (!mon) return;
+    if (!force && mon == lastMonitor_) return;
+    lastMonitor_ = mon;
+
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+
+    const RECT& r = mi.rcMonitor;
+    const float scale = dpiScaleForMonitor(mon, static_cast<float>(scale_));
+
+    const int index = platformScreenIndexAtPoint(r.left + (r.right - r.left) / 2,
+                                                 r.top + (r.bottom - r.top) / 2);
+    const Rect screenRect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    owner_->frameScreenChanged(index, screenRect, scale, owner_->frameGeometry());
 }
 
 void Win32WindowImpl::syncIme() {
@@ -1123,17 +1163,63 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
     case WM_DPICHANGED: {
         self->scale_ = static_cast<double>(HIWORD(wp)) / 96.0;
+        Rect suggested;
         auto* rc = reinterpret_cast<RECT*>(lp);
         if (rc) {
+            suggested = Rect(rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top);
             SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        self->owner_->frameDpiChanged(static_cast<float>(self->scale_));
+        // 换屏通常伴随 DPI 变化：先把"现在是哪块屏"记下来，免得后面那条
+        // WINDOWPOSCHANGED 又报一次换屏（同一件事通知两遍，宿主会重建两遍位图）
+        self->notifyMonitorChanged(false);
+        self->owner_->frameDpiChanged(static_cast<float>(self->scale_), suggested);
         return 0;
+    }
+
+    // 显示器热插拔 / 分辨率变化：不改变窗口尺寸，但要告诉控件"现在在哪块屏、多大"
+    case WM_DISPLAYCHANGE: {
+        self->notifyMonitorChanged(false);
+        break;   // 继续交给 DefWindowProc（系统要重排桌面）
+    }
+
+    // 拖动/跨屏移动：只做一次 HMONITOR 比较，别的什么都不干
+    case WM_WINDOWPOSCHANGED: {
+        self->notifyMonitorChanged(false);
+        break;
     }
 
     case WM_CLOSE: {
         self->owner_->frameClose();
+        return 0;
+    }
+
+    // 首次上屏：把"当前在哪块屏"记下来（lastMonitor_ 是空的，这一下必然上报一次），
+    // 之后才谈得上"换了屏"
+    case WM_SHOWWINDOW: {
+        if (wp) self->notifyMonitorChanged(false);
+        break;
+    }
+
+    // 「从资源管理器拖文件进来」。Shell 只在鼠标松开时才发这一条，
+    // 所以这里没有 dragEnter/dragOver 的悬停反馈（那要 IDropTarget，另一档）。
+    case WM_DROPFILES: {
+        const HDROP drop = reinterpret_cast<HDROP>(wp);
+        const UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+        std::vector<std::string> files;
+        files.reserve(count);
+        for (UINT i = 0; i < count; ++i) {
+            const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+            if (len == 0) continue;
+            std::wstring buf(len, L'\0');
+            const UINT got = DragQueryFileW(drop, i, buf.data(), len + 1);
+            buf.resize(got);
+            files.push_back(toUtf8(buf));
+        }
+        POINT pt{};
+        DragQueryPoint(drop, &pt);   // 客户区坐标
+        DragFinish(drop);
+        if (!files.empty()) self->owner_->dropFiles(files, Point(pt.x, pt.y));
         return 0;
     }
 
@@ -1151,6 +1237,25 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
 } // namespace
 
+// 每屏 DPI（96 = 1.0）。GetDpiForMonitor 由 shcore 提供，而库不为它多链一个导入库
+// （不同 machine 的 SDK 不一定带 shcore.lib），所以运行时解析；解析不到就退化成
+// 调用方给的 fallback（一般是"窗口当前的缩放"）。
+float dpiScaleForMonitor(HMONITOR mon, float fallback) {
+    using Fn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static Fn getDpi = []() -> Fn {
+        HMODULE mod = LoadLibraryW(L"shcore.dll");
+        if (!mod) return nullptr;
+        // FARPROC → 具体签名必须过 void*：直接重解释会触发 -Wcast-function-type（本库零告警）
+        return reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(mod, "GetDpiForMonitor")));
+    }();
+    if (getDpi) {
+        UINT dx = 96, dy = 96;
+        // 0 = MDT_EFFECTIVE_DPI：和窗口实际渲染用的那个一致
+        if (SUCCEEDED(getDpi(mon, 0, &dx, &dy)) && dx > 0) return static_cast<float>(dx) / 96.f;
+    }
+    return fallback;
+}
+
 // ------------------------------------------------------------ WindowImpl 工厂
 
 WindowImpl* createWindowImpl(Window* owner) { return new Win32WindowImpl(owner); }
@@ -1159,6 +1264,9 @@ WindowImpl* createWindowImpl(Window* owner) { return new Win32WindowImpl(owner);
 
 bool platformInit() {
     if (g_initialized) return true;
+
+    // 先记 UI 线程：后面所有跨线程唤醒都往这条线程 PostMessage
+    g_uiThreadId = GetCurrentThreadId();
 
     // 按监视器 DPI 感知（Win10 1703+），失败则退回系统 DPI 感知
     if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
@@ -1232,6 +1340,8 @@ int platformExec() {
         }
 
         fireDueTimers();
+        // 跨线程投递的任务：本轮消息泵处理完再跑，等价 Qt 的 posted event 批处理
+        dispatchDrain();
 
         // 每轮消息泵后推进一次动画：没有动画时这次树遍历极廉价，
         // 有动画时返回 true 让主循环切换到「帧驱动」模式。
@@ -1270,7 +1380,121 @@ void platformStopTimer(int id) {
     g_timers.erase(static_cast<UINT_PTR>(id));
 }
 
+// 跨线程唤醒：内核的队列里刚塞了任务，主线程可能正睡在 MsgWait 里等消息。
+// 一条 WM_NULL 就够——它不携带内容，只是把 MsgWaitForMultipleObjectsEx 提前叫醒。
+void platformWake() {
+    const DWORD tid = g_uiThreadId;
+    if (tid != 0) PostThreadMessageW(tid, WM_NULL, 0, 0);
+}
+
+void platformProcessEvents() {
+    static thread_local bool inside = false;
+    if (inside) return;   // 任务里再调：已经在泵里，不重入
+    inside = true;
+
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            g_quitting = true;
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    fireDueTimers();
+    dispatchDrain();      // 任务可能又 post 了新任务，这一轮一并跑掉
+
+    inside = false;
+}
+
 double platformScaleFactor() { return g_primaryScale; }
+
+// ---------------- 显示器枚举 ----------------
+//
+// 两个坑：
+//   1. 每屏 DPI 只有 shcore 的 GetDpiForMonitor 给得准，而库不额外链 shcore.lib
+//      （用户的工具链里不一定有 SDK 的 shcore.lib）。这里运行时 LoadLibrary 取它，
+//      取不到就退化成"窗口所在屏拿 GetDpiForWindow，其余屏按主屏的 scale"。
+//   2. EnumDisplayMonitors 的回调只给 HMONITOR；序号要在同一次枚举里按
+//      "主屏恒为 0，其余按虚拟桌面左上到右下"排序，否则两块屏的序号在两次调用间会漂。
+namespace {
+
+struct MonitorEnumCtx {
+    std::vector<std::pair<HMONITOR, RECT>>* out;
+};
+
+BOOL CALLBACK collectMonitor(HMONITOR mon, HDC, LPRECT, LPARAM data) {
+    auto* ctx = reinterpret_cast<MonitorEnumCtx*>(data);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+        ctx->out->emplace_back(mon, mi.rcMonitor);
+    }
+    return TRUE;
+}
+
+float monitorScale(HMONITOR mon) { return dpiScaleForMonitor(mon, static_cast<float>(g_primaryScale)); }
+
+// 主屏排 0，其余按 (top,left) 排序 —— 与 Windows 显示设置里的排列一致
+std::vector<std::pair<HMONITOR, RECT>> allMonitors() {
+    std::vector<std::pair<HMONITOR, RECT>> list;
+    MonitorEnumCtx ctx{&list};
+    EnumDisplayMonitors(nullptr, nullptr, collectMonitor, reinterpret_cast<LPARAM>(&ctx));
+    std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) {
+        const bool pa = (a.second.left == 0 && a.second.top == 0);
+        const bool pb = (b.second.left == 0 && b.second.top == 0);
+        if (pa != pb) return pa;   // 主屏优先
+        if (a.second.top != b.second.top) return a.second.top < b.second.top;
+        return a.second.left < b.second.left;
+    });
+    return list;
+}
+
+} // namespace
+
+int platformScreenCount() {
+    const auto list = allMonitors();
+    return list.empty() ? 1 : static_cast<int>(list.size());
+}
+
+Rect platformScreenRect(int index) {
+    const auto list = allMonitors();
+    if (index < 0 || index >= static_cast<int>(list.size())) return Rect();
+    const RECT& r = list[static_cast<size_t>(index)].second;
+    return Rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+}
+
+float platformScreenScale(int index) {
+    const auto list = allMonitors();
+    if (index < 0 || index >= static_cast<int>(list.size())) {
+        return static_cast<float>(g_primaryScale > 0 ? g_primaryScale : 1.0);
+    }
+    return monitorScale(list[static_cast<size_t>(index)].first);
+}
+
+int platformScreenIndexAtPoint(int x, int y) {
+    const auto list = allMonitors();
+    POINT pt{x, y};
+    for (size_t i = 0; i < list.size(); ++i) {
+        const RECT& r = list[i].second;
+        if (pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom) return static_cast<int>(i);
+    }
+    // 落在屏外（多屏拼接的空缺里）：按"离哪块最近"归到那块，绝不返回越界序号
+    int best = 0;
+    long long bestDist = -1;
+    for (size_t i = 0; i < list.size(); ++i) {
+        const RECT& r = list[i].second;
+        const long long dx = pt.x < r.left ? r.left - pt.x : (pt.x >= r.right ? pt.x - r.right + 1 : 0);
+        const long long dy = pt.y < r.top ? r.top - pt.y : (pt.y >= r.bottom ? pt.y - r.bottom + 1 : 0);
+        const long long d = dx * dx + dy * dy;
+        if (bestDist < 0 || d < bestDist) {
+            bestDist = d;
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
 
 // 跨窗口拖放：指针（物理像素）落在哪个本库窗口上。WindowFromPoint 只返回最深的
 // 那个 HWND，本库不用子 HWND，所以一般一步命中；再往上走一遍 GetParent 兜底。

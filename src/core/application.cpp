@@ -1,7 +1,8 @@
-#include "nakedui/application.h"
+#include "nakedui/core/application.h"
 
-#include "nakedui/anim.h"
-#include "nakedui/window.h"
+#include "nakedui/anim/anim.h"
+#include "nakedui/core/dispatch.h"
+#include "nakedui/core/window.h"
 #include "platform/platform.h"
 
 #include <algorithm>
@@ -23,6 +24,8 @@ Application& Application::instance() {
 
 bool Application::init() {
     if (initialized_) return true;
+    // UI 线程在这条语句上确定：Application::init() 必须在主线程调，之后不再变
+    markUiThread();
     initialized_ = detail::platformInit();
     if (initialized_) {
         // 平台只负责「什么时候该出下一帧」，具体哪些控件在动由内核决定。
@@ -65,12 +68,37 @@ void Application::setThemeDensity(Density d) {
 
 double Application::refreshRate() const { return detail::platformRefreshRate(); }
 
+int Application::screenCount() const { return detail::platformScreenCount(); }
+
+double Application::screenScale(int index) const {
+    if (index < 0 || index >= detail::platformScreenCount()) return scaleFactor();
+    return static_cast<double>(detail::platformScreenScale(index));
+}
+
+Rect Application::screenRect(int index) const { return detail::platformScreenRect(index); }
+
+int Application::screenAt(const Point& globalPos) const {
+    return detail::platformScreenIndexAtPoint(globalPos.x, globalPos.y);
+}
+
 int Application::exec() {
     if (!initialized_) init();
-    return detail::platformExec();
+    const int code = detail::platformExec();
+    // 队列里还可能躺着"退出前最后一次投递"；退出通知要排在它们后面，
+    // 否则宿主在 aboutToQuit 里刚存好的状态会被后面的任务改回去。
+    detail::dispatchDrain();
+    aboutToQuit.emit();
+    return code;
 }
 
 void Application::quit() { detail::platformQuit(); }
+
+void Application::processEvents() {
+    if (!initialized_) return;
+    detail::platformProcessEvents();
+}
+
+void Application::setAppName(const std::string& name) { appName_ = name; }
 
 int Application::startTimer(int intervalMs, std::function<void()> fn) {
     return detail::platformStartTimer(intervalMs, std::move(fn));

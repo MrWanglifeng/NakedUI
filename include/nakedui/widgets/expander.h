@@ -9,7 +9,7 @@
 // 段的高度各自按 sizeHint 摆，剩余空间留白 —— 不做"段被拉高"的均分。
 #pragma once
 
-#include "nakedui/icon.h"
+#include "nakedui/graphics/icon.h"
 #include "nakedui/widgets/groupbox.h"
 
 #include <string>
@@ -36,6 +36,10 @@ public:
     // 图标边长（逻辑像素），默认 14；传 0 等于不显示图标。
     int headerIconSize() const { return headerIconSize_; }
     void setHeaderIconSize(int dpSize);
+
+    // 行反馈（hover / 按下那条提亮）的圆角（逻辑像素）；负值 = 跟卡片圆角走。
+    int headerHighlightRadius() const { return headerRadius_; }
+    void setHeaderHighlightRadius(int dpRadius);
 
     // 标题带（可点区域）的高度（设备像素），供宿主对齐。
     int headerHeightPx() const;
@@ -65,6 +69,7 @@ protected:
     int titleLeadingRoomPx() const override;
     float headerHighlight01() const override;
     int headerHighlightHeightPx() const override;
+    int headerHighlightRadiusDp() const override;
 
 private:
     bool hitHeader(const Point& p) const;
@@ -79,10 +84,15 @@ private:
     bool hovered_ = false;
     IconId headerIcon_ = IconId::None;
     int headerIconSize_ = 14;
+    int headerRadius_ = -1;
 };
 
 class AccordionMenu : public Widget {
 public:
+    // 三档密度（对齐 PipeUI：行高 / 内容留白 / 段间距 / 图标联动）。
+    // Normal 就是逐个字段的默认值，所以切回 Normal 等于恢复原观感。
+    enum class Density { Compact, Normal, Comfortable };
+
     explicit AccordionMenu(Widget* parent = nullptr);
 
     // 追加一段，返回索引。第一段默认展开，其余默认收起。
@@ -116,18 +126,51 @@ public:
     int sectionSpacing() const { return sectionSpacing_; }
     void setSectionSpacing(int dp);
 
+    // ---- 密度 / 行底色 / 分割线（对齐 PipeUI AccordionMenu）----
+    Density density() const { return density_; }
+    // 一次性改标题带高度、内容留白、段间距、图标尺寸；之后单独设过的值会被覆盖。
+    void setDensity(Density d);
+
+    // 段标题带的行底色圆角（逻辑像素），默认 6；负值 = 跟卡片圆角走。
+    int itemCornerRadius() const { return itemCornerRadius_; }
+    void setItemCornerRadius(int dpRadius);
+
+    // 顶级段之间的通长 1px 分割线（画在段间距的中线上），默认显示。
+    bool isSectionSeparatorsVisible() const { return sectionSeparators_; }
+    void setSectionSeparatorsVisible(bool on);
+
+    // ---- 窄轨折叠（PipeUI 的 collapsed rail）----
+    // 收起后整列缩成图标轨：段标题退化成图标钮、内容全部隐藏，
+    // 点图标会展开整列并切到该段。宽度不会自己改（布局会覆盖），宿主要按
+    // railWidth() 同步宽度；collapsedChanged 用来通知宿主。
+    bool isCollapsed() const { return collapsed_; }
+    void setCollapsed(bool on);
+    // 收窄轨的宽度（逻辑像素）：图标 + 左右留白。
+    int railWidth() const;
+
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
 
     void resizeEvent(const Size& oldSize) override;
+    void paint(Canvas& c) override;
+    bool mousePressEvent(MouseEvent& e) override;
+    bool mouseReleaseEvent(MouseEvent& e) override;
+    bool mouseMoveEvent(MouseEvent& e) override;
+    void leaveEvent() override;
 
     // 展开段变化时发一次；-1 表示全收
     Signal<int> expandedSectionChanged;
+    // 窄轨状态变化
+    Signal<bool> collapsedChanged;
 
 private:
     int indexOf(const Expander* who) const;
     void onSectionToggled(Expander* who, bool on);
     void reflow();
+    void applySectionStyle();
+    void applyRailState();
+    Rect railRowRect(int index) const;
+    int railRowAt(const Point& p) const;
 
     std::vector<Expander*> sections_;
     int expandedSection_ = -1;
@@ -135,7 +178,15 @@ private:
     bool syncing_ = false;
     int sectionSpacing_ = 8;
     int sectionIconSize_ = 14;
+    int itemCornerRadius_ = 6;
+    bool sectionSeparators_ = true;
+    Density density_ = Density::Normal;
+    bool collapsed_ = false;
+    bool railPressed_ = false;
+    int railHover_ = -1;
+    int railPressedIndex_ = -1;
     GroupBoxLook sectionLook_ = GroupBoxLook::Card;
 };
 
 } // namespace nui
+

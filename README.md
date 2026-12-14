@@ -28,7 +28,13 @@
 
 ### 控件与布局
 
-- 32 个控件：`Label` `Button` `CheckBox` `RadioButton` `ComboBox` `LineEdit` `Slider` `SpinBox` `Switch` `ProgressBar` `TabWidget` `Splitter` `Toolbar` `ScrollView` `ScrollArea` `VirtualList` `Image` `Icon` `Menu` `TitleBar` `Dialog` `Toast` `TableView` `TreeView` `RibbonBar` `Dock` …
+- 43 个控件（44 个公共头，`docktypes.h` 只放类型）：`Label` `Button` `CheckBox` `ComboBox`
+  `ColorPicker` `LineEdit` `PlainTextEdit` `Slider` `SpinBox` `Switch` `ProgressBar` `Segmented`
+  `Breadcrumb` `GroupBox` `Expander` `Panel` `ContentPanel` `Sidebar` `Splitter` `TabWidget`
+  `StatusBar` `Toolbar` `CommandGroup` `RibbonBar` `RibbonForm` `ScrollView` `ScrollArea`
+  `ScrollBar` `VirtualList` `Image` `Menu` `Popover` `TitleBar` `Dialog` `Toast` `TableView`
+  `TreeView` `FilterPanel` 与 Dock 六件（`DockManager`/`DockContainer`/`DockArea`/
+  `DockWidget`/`DockAutoHideBar`/`DockFlyout`）
 - 盒式布局（伸缩因子 / 最小尺寸回退 / 外边距 / 间距）与 `GridLayout`（跨行跨列、弹性轨道）
 - 信号槽 `Signal<Args...>` 基于 `std::function`，连接返回 ID 可断开，槽内可安全断开自身
 - 样式与控件解耦：`paintButtonVisual` 这类自由函数只认"矩形 + token + 状态"，同一套外观能在表格单元格、自绘容器里复用，零控件对象
@@ -48,7 +54,7 @@ Ribbon 的密度三档、组折叠与「»」溢出；图标几何来自作者�
 
 ![Dock 停靠系统](docs/images/readme-dock.png)
 
-`dock_demo` 提供图层、浏览器、工作区、属性和输出面板。可拖页签或整组浮动、停回，也可将组收进四边窄条。工具栏右侧的 `»` 展开自动隐藏设置和命名透视。布局保存在 `%LOCALAPPDATA%\NakedUI\DockDemo`，支持读取旧版 v2 布局，新保存使用 v3。
+`treeview_demo` 的工作台提供图层、浏览器、工作区、属性和输出面板。可拖页签或整组浮动、停回，也可将组收进四边窄条。工具栏右侧的 `»` 展开自动隐藏设置和命名透视。布局保存在 `%LOCALAPPDATA%\NakedUI\DockDemo`，支持读取旧版 v2 布局，新保存使用 v3。
 
 ### 主题与动效
 
@@ -73,7 +79,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 
 .\build\gallery.exe        # 控件画廊
-.\build\dock_demo.exe      # Dock 停靠系统演示
+.\build\treeview_demo.exe  # 统一工作台（标题栏 + 功能区 + 侧栏 + 停靠区 + 状态条）
 .\build\nakedui_bench.exe  # 内核基准（--verify 跑像素基线）
 ```
 
@@ -129,29 +135,33 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
 
 ## 目录结构
 
+公共头按层分组，与 `src/` 同构：`include/nakedui/<group>/xxx.h`。根下只有聚合头 `nakedui.h`。
+
 ```
-include/nakedui/     公共头文件（不含 windows.h）
-  widget.h           控件基类、事件、焦点、浮层策略
-  window.h           窗口、浮层链、帧协议
-  style.h            控件样式结构体与可视化状态
-  theme.h            主题 token
-  canvas.h           绘制接口（坐标即设备像素）
-  surface.h          像素表面
-  table_model.h      表格数据接口与视图模型
-  ...
-src/core/            控件树 / 布局 / 窗口 / 应用 / 线程池 / 脏区 / 浮层 / JSON / 排序
-src/raster/          光栅化、裁剪、图层、字形图集
-src/text/            文本引擎适配、排版、竖排、行宽缓存
-src/image/           PNG 解码、缩放、九宫格
-src/svg/             path 解析、扁平化、描边转填充
-src/widgets/         全部控件（ribbon / dock / tableview / toolbar ...）
-src/platform/win32/  Win32 平台层：窗口、上屏、字体轮廓、输入法
-src/backend/         字体目录扫描等后端
+include/nakedui/
+  nakedui.h           聚合头：一键全引
+  core/               应用与窗口、控件树、事件与过滤器、信号、布局、脏区、计时、绘制指令、颜色
+  anim/               时间曲线与补间
+  theme/              Theme token 与样式解析
+  data/               JSON / 设置 / 文件 / 字符串 / 排序 / 文件监视
+  model/              表格与树模型
+  concurrency/        任务队列
+  graphics/           几何、变换、路径、描边、画布、位图、字体、字形、图标、SVG
+  widgets/            全部控件（单层，44 个头）
+src/
+  core/               控件树 / 窗口 / 应用 / 事件 / 布局 / 浮层 / 引擎 / 脏区
+  anim/ theme/ data/ model/ concurrency/     从 core 里拆出来的独立关注点
+  graphics/           路径、形状、描边（纯几何，不碰像素）
+  raster/             光栅化、裁剪、图层、字形图集、显示列表录制
+  text/               字体引擎适配、排版、字体目录扫描
+  image/              PNG / BMP 解码、缩放、九宫格、SVG 路径解析
+  platform/win32/     Win32 平台层：窗口、上屏、字体轮廓、UIA、输入法
+  widgets/            控件；成组的进子目录（docking / ribbon / tree / table / scroll / text / color）
 nkfont/   自研 TTF 字体子模块（只依赖标准库）
-examples/            gallery（控件画廊）、dock_demo（停靠系统）、treeview_demo（树高级档）
-tests/               32 套单测
-bench/               内核基准
-docs/                两份文档：项目总览 + 交接
+examples/  gallery（控件画廊）、treeview_demo（统一工作台）
+tests/     54 个单测，按 core / raster / text / widgets 分目录
+bench/     内核基准（`nakedui_bench --verify` 比对渲染基线）
+docs/      OVERVIEW / HANDOFF / CANVAS-GAP / DIRECTORY-PLAN 等
 ```
 
 ## 文档
@@ -161,11 +171,11 @@ docs/                两份文档：项目总览 + 交接
 
 ## 状态与路线
 
-内核、控件树、样式体系、无边框窗口、Ribbon、Dock、TreeView、字体引擎都已打通，32 个控件可用。`TreeView` 已补到高级档（惰性加载、过滤/排序代理、多选、列头、行内编辑、内嵌控件、拖拽换序、可变行高、状态持久化），下一步主线是 `PlainTextEdit` 与取色系；UIA 已写好 provider，回归测试暂时挂起。欠账与优先级见 `docs/OVERVIEW.md`。
+内核、控件树、样式体系、无边框窗口、Ribbon、Dock、TreeView、字体引擎都已打通，43 个控件可用。`TreeView` 已补到高级档（惰性加载、过滤/排序代理、多选、列头、行内编辑、内嵌控件、拖拽换序、可变行高、状态持久化），下一步主线是 `PlainTextEdit` 与取色系；UIA 已写好 provider，回归测试暂时挂起。欠账与优先级见 `docs/OVERVIEW.md`。
 
 ## 平台
 
-目前只有 Windows 10/11 的平台层实现（Win32 + DWM）。内核、光栅器、字体引擎、控件全部与平台无关，移植只需要按 `include/nakedui/window.h` 的帧协议补一份平台层。
+目前只有 Windows 10/11 的平台层实现（Win32 + DWM）。内核、光栅器、字体引擎、控件全部与平台无关，移植只需要按 `include/nakedui/core/window.h` 的帧协议补一份平台层。
 
 ## 许可证
 

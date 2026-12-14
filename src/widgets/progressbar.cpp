@@ -1,5 +1,5 @@
 #include "nakedui/widgets/progressbar.h"
-#include "nakedui/visual.h"
+#include "nakedui/core/visual.h"
 
 #include <algorithm>
 #include <cmath>

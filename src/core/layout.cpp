@@ -1,6 +1,6 @@
-#include "nakedui/layout.h"
+#include "nakedui/core/layout.h"
 
-#include "nakedui/widget.h"
+#include "nakedui/core/widget.h"
 
 #include <algorithm>
 #include <cmath>

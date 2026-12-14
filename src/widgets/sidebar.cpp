@@ -1,9 +1,10 @@
 #include "nakedui/widgets/sidebar.h"
 
-#include "nakedui/color_util.h"
-#include "nakedui/easing.h"
-#include "nakedui/path.h"
-#include "nakedui/theme.h"
+#include "nakedui/core/color_util.h"
+#include "nakedui/anim/easing.h"
+#include "nakedui/graphics/path.h"
+#include "nakedui/theme/theme.h"
+#include "nakedui/widgets/commandgroup.h"
 
 #include <algorithm>
 #include <cmath>
@@ -75,6 +76,14 @@ Sidebar::Sidebar(Widget* parent) : Sidebar(Side::Left, parent) {}
 
 Sidebar::Sidebar(Side side, Widget* parent) : Widget(parent), side_(side) {
     setCursor(CursorShape::Arrow);
+    // 窄条上的切页按钮就是一条竖向命令组：互斥、可滚动、点已选项要能"再点一次收起"
+    strip_ = new CommandGroup(CommandGroup::Orientation::Vertical, this);
+    strip_->setSpacing(kButtonGap);
+    strip_->setIconSize(iconSize_);
+    strip_->setItemCornerRadius(6);
+    strip_->setItemMinExtent(24);
+    strip_->setScrollable(true);
+    strip_->buttonClicked.connect([this](int index) { onStripClicked(index); });
     // 外框那一圈线要压在页面内容之上，所以走装饰层（在所有子控件之后画）
     setDecorPaint(VisualPaint(
         [](void* user, Canvas& c, const Rect& r, const VisualState& st) {
@@ -83,6 +92,31 @@ Sidebar::Sidebar(Side side, Widget* parent) : Widget(parent), side_(side) {
             static_cast<Sidebar*>(user)->paintFrameBorder(c);
         },
         this));
+}
+
+void Sidebar::syncStrip() {
+    if (!strip_) return;
+    strip_->setIconSize(iconSize_);
+    strip_->clearItems();
+    for (const Page& page : pages_) strip_->addButton(std::string(), page.icon);
+    strip_->setCurrentIndex(collapsed_ ? -1 : currentIndex_);
+    strip_->setVisible(!pages_.empty());
+}
+
+void Sidebar::onStripClicked(int index) {
+    if (index < 0 || index >= pageCount()) return;
+    pageButtonClicked.emit(index);
+    // 收起态点任意一枚 = 展开并切过去；展开态点当前那一枚 = 收起；点别的 = 切页
+    if (collapsed_) {
+        setCollapsed(false);
+        setCurrentIndex(index);
+        return;
+    }
+    if (index == currentIndex_) {
+        setCollapsed(true);
+        return;
+    }
+    setCurrentIndex(index);
 }
 
 // ------------------------------------------------------------------ 页面
@@ -106,6 +140,7 @@ int Sidebar::insertPage(int index, IconId icon, std::string title, Widget* conte
     if (currentIndex_ >= index) ++currentIndex_;
     if (currentIndex_ < 0) currentIndex_ = index;
     invalidatePaths();
+    syncStrip();
     applyContentState();
     updateChildGeometry();
     update();
@@ -123,6 +158,7 @@ Widget* Sidebar::takePage(int index) {
         currentIndex_ = pages_.empty() ? -1 : std::min(index, pageCount() - 1);
     }
     invalidatePaths();
+    syncStrip();
     applyContentState();
     updateChildGeometry();
     update();
@@ -143,6 +179,7 @@ void Sidebar::removePage(int index) {
         currentIndex_ = pages_.empty() ? -1 : std::min(index, pageCount() - 1);
     }
     invalidatePaths();
+    syncStrip();
     applyContentState();
     updateChildGeometry();
     update();
@@ -166,6 +203,7 @@ void Sidebar::setCurrentIndex(int index) {
     if (index == currentIndex_) return;
     currentIndex_ = index;
     invalidatePaths();
+    if (strip_) strip_->setCurrentIndex(collapsed_ ? -1 : index);
     applyContentState();
     updateChildGeometry();
     update();
@@ -218,6 +256,7 @@ void Sidebar::setCollapsed(bool on) {
         applyWidthNow(to);
     }
     applyContentState();
+    if (strip_) strip_->setCurrentIndex(collapsed_ ? -1 : currentIndex_);
     updateChildGeometry();
     update();
     collapsedChanged.emit(collapsed_);
@@ -260,6 +299,7 @@ void Sidebar::setIconSize(int px) {
     const int v = std::clamp(px, 8, 48);
     if (v == iconSize_) return;
     iconSize_ = v;
+    if (strip_) strip_->setIconSize(v);
     invalidatePaths();
     updateGeometry();
     updateChildGeometry();
@@ -440,6 +480,11 @@ Rect Sidebar::pageAreaRect() const {
 }
 
 Rect Sidebar::buttonRect(int index) const {
+    // 真几何以窄条命令组为准（它自己排版、自己滚动），这里只把坐标从子控件换到 Sidebar
+    if (strip_ && index >= 0 && index < pageCount()) {
+        const Rect b = strip_->buttonRect(index);
+        if (!b.isEmpty()) return Rect(strip_->x() + b.x, strip_->y() + b.y, b.w, b.h);
+    }
     const Rect s = stripRect();
     const int extent = std::max(dp(24), s.w - dp(kStripSidePad) * 2);
     const int y = s.y + dp(kStripPad) + index * (extent + dp(kButtonGap));
@@ -482,6 +527,14 @@ void Sidebar::applyContentState() {
 }
 
 void Sidebar::updateChildGeometry() {
+    // 窄条上的命令组：整块窄条扣掉上下左右留白就是它的画布
+    if (strip_) {
+        const Rect s = stripRect();
+        const Rect area(s.x + dp(kStripSidePad), s.y + dp(kStripPad),
+                        std::max(0, s.w - dp(kStripSidePad) * 2), std::max(0, s.h - dp(kStripPad) * 2));
+        const Rect g = strip_->geometry();
+        if (g.x != area.x || g.y != area.y || g.w != area.w || g.h != area.h) strip_->setGeometry(area);
+    }
     const Rect area = pageAreaRect();
     for (int i = 0; i < pageCount(); ++i) {
         Widget* w = pages_[size_t(i)].content;
@@ -631,23 +684,7 @@ void Sidebar::paint(Canvas& c) {
         if (!div.isEmpty()) c.fillRect(div, line);
     }
 
-    // ---- 3. 页面按钮（互斥，选中态一套底色 + 主色图标）----
-    const int iconPx = std::max(1, std::min(dp(iconSize_), s.w - dp(6)));
-    for (int i = 0; i < pageCount(); ++i) {
-        const Rect b = buttonRect(i);
-        if (b.isEmpty() || b.bottom() > s.bottom() - dp(kStripPad)) continue;
-        const bool selected = !collapsed_ && i == currentIndex_;
-        const bool hot = (i == hoverButton_) || (i == pressedButton_);
-        if (selected || hot) {
-            const Color bg = selected ? mixColor(t.surface, t.accent, hot ? 0.30f : 0.22f) : t.controlHover;
-            c.fillRoundRect(b, std::max(1, dp(6)), bg);
-        }
-        const PathRef g = iconGeometry(pages_[size_t(i)].icon, iconPx, 1.6f);
-        if (!g) continue;
-        const Color col = selected ? t.accent : (hot ? t.textPrimary : t.textSecondary);
-        c.fillPath(g, Point(b.x + (b.w - iconPx) / 2, b.y + (b.h - iconPx) / 2),
-                   isEnabled() ? col : t.textDisabled);
-    }
+    // ---- 3. 页面按钮交给窄条命令组自己画（它是本控件的子控件，压在窄条底上）----
 
     // ---- 4. 标题带 ----
     const Rect h = headerRect();
@@ -723,13 +760,6 @@ bool Sidebar::mousePressEvent(MouseEvent& e) {
         return true;
     }
 
-    const int idx = buttonAt(e.pos());
-    if (idx >= 0) {
-        pressedButton_ = idx;
-        update();
-        e.accept();
-        return true;
-    }
     return false;
 }
 
@@ -741,27 +771,7 @@ bool Sidebar::mouseReleaseEvent(MouseEvent& e) {
         e.accept();
         return true;
     }
-    if (pressedButton_ < 0) return false;
-    const int idx = pressedButton_;
-    pressedButton_ = -1;
-    update();
-    if (buttonAt(e.pos()) != idx) return false;
-    e.accept();
-    pageButtonClicked.emit(idx);
-    // 收起态点任意一枚 = 展开并切过去；展开态点当前那一枚 = 收起；点别的 = 切页
-    if (buttonAt(e.pos()) == idx) {
-        if (collapsed_) {
-            setCollapsed(false);
-            setCurrentIndex(idx);
-            return true;
-        }
-        if (idx == currentIndex_) {
-            setCollapsed(true);
-            return true;
-        }
-        setCurrentIndex(idx);
-    }
-    return true;
+    return false;
 }
 
 bool Sidebar::mouseMoveEvent(MouseEvent& e) {
@@ -781,30 +791,27 @@ bool Sidebar::mouseMoveEvent(MouseEvent& e) {
         return true;
     }
 
-    const int idx = buttonAt(e.pos());
     const Rect closeR = closeButtonRect();
     const Rect g = gripRect();
     const bool onClose = !closeR.isEmpty() && closeR.contains(e.pos());
     const bool onGrip = !g.isEmpty() && g.contains(e.pos());
-    if (idx != hoverButton_ || onClose != hoverClose_ || onGrip != hoverGrip_) {
-        hoverButton_ = idx;
+    if (onClose != hoverClose_ || onGrip != hoverGrip_) {
         hoverClose_ = onClose;
         hoverGrip_ = onGrip;
-        setCursor(onGrip ? CursorShape::SizeWE : (onClose || idx >= 0 ? CursorShape::Hand : CursorShape::Arrow));
+        setCursor(onGrip ? CursorShape::SizeWE : (onClose ? CursorShape::Hand : CursorShape::Arrow));
         update();
     }
     return false;
 }
 
 void Sidebar::leaveEvent() {
-    if (hoverButton_ >= 0 || hoverClose_ || hoverGrip_) {
-        hoverButton_ = -1;
+    if (hoverClose_ || hoverGrip_) {
         hoverClose_ = false;
         hoverGrip_ = false;
         setCursor(CursorShape::Arrow);
         update();
     }
-    pressedButton_ = -1;
 }
 
 } // namespace nui
+

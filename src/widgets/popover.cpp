@@ -1,7 +1,7 @@
 #include "nakedui/widgets/popover.h"
 
-#include "nakedui/visual.h"
-#include "nakedui/window.h"
+#include "nakedui/core/visual.h"
+#include "nakedui/core/window.h"
 
 #include <algorithm>
 

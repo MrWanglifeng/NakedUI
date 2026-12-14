@@ -32,6 +32,9 @@ compile_commands.json
 /caret
 /debug
 /gdi
+/w0.png
 /render_font_demo.png
 dock_layout.json
 *.log
+# 历史上混在仓库根、现已归到这里的调试产物（勿提交）
+/docs/artifacts/

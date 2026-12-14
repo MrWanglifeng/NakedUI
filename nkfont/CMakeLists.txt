@@ -56,6 +56,8 @@ target_include_directories(nkfont
 )
 
 if(MSVC)
+    # 见主工程同名说明：源码用 getenv / fopen / _wfopen（跨平台写法），MSVC 侧压掉弃用告警
+    target_compile_definitions(nkfont PRIVATE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(nkfont PRIVATE /W4 /utf-8)
 else()
     target_compile_options(nkfont PRIVATE -Wall -Wextra -Wpedantic)

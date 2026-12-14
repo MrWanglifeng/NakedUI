@@ -3,9 +3,9 @@
 // 平台层只做两件事：把按键和字符送进来，把系统输入法的组合串翻译成 compositionEvent。
 #pragma once
 
-#include "nakedui/font.h"
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/graphics/font.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <string>
 #include <vector>

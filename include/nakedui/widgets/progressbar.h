@@ -11,8 +11,8 @@
 // 取值与 Qt 一致：value() 落在 [minimum, maximum]，range 为 0..0 时按 0 处理，不除零。
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <string>
 

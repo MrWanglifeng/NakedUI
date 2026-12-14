@@ -1,17 +1,15 @@
 #include "nakedui/widgets/menu.h"
-#include "nakedui/color_util.h"
-#include "nakedui/visual.h"
+#include "nakedui/core/color_util.h"
+#include "nakedui/core/visual.h"
 
-#include "nakedui/icon.h"
-#include "nakedui/window.h"
+#include "nakedui/graphics/icon.h"
+#include "nakedui/core/window.h"
 
 #include <algorithm>
 
 namespace nui {
 
 namespace {
-constexpr int kPadX = 14;       // 文字左边距
-constexpr int kArrowRoom = 26;  // 右侧留给 "›" 的宽度
 constexpr int kMinWidth = 150;
 } // namespace
 

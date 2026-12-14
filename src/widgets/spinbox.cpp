@@ -1,8 +1,8 @@
 #include "nakedui/widgets/spinbox.h"
 
-#include "nakedui/application.h"
-#include "nakedui/font.h"
-#include "nakedui/visual.h"
+#include "nakedui/core/application.h"
+#include "nakedui/graphics/font.h"
+#include "nakedui/core/visual.h"
 #include "nakedui/widgets/lineedit.h"
 
 #include <algorithm>

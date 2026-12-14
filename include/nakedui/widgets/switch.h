@@ -10,8 +10,8 @@
 //   - toggle() / 点击 / Space 是用户操作：播动画、发 toggled
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <string>
 

@@ -1,0 +1,948 @@
+#include "nakedui/widgets/lineedit.h"
+#include "nakedui/core/visual.h"
+
+#include "nakedui/graphics/font.h"
+#include "nakedui/core/color_util.h"
+#include "nakedui/core/window.h"
+#include "platform/platform.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace nui {
+
+namespace {
+
+// 取一个 UTF-8 码点的字节长度（非法字节按 1 处理，保证永远前进）
+int utf8Len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+uint32_t decodeOne(const std::string& s, size_t i, int len) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data() + i);
+    switch (len) {
+    case 1:
+        return p[0];
+    case 2:
+        return static_cast<uint32_t>((p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+    case 3:
+        return static_cast<uint32_t>((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+    default:
+        return static_cast<uint32_t>((p[0] & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) |
+               (p[3] & 0x3F);
+    }
+}
+
+size_t prevBoundary(const std::string& s, size_t i) {
+    if (i == 0) return 0;
+    --i;
+    while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) --i;
+    return i;
+}
+
+size_t nextBoundary(const std::string& s, size_t i) {
+    if (i >= s.size()) return s.size();
+    return std::min(s.size(), i + static_cast<size_t>(utf8Len(static_cast<unsigned char>(s[i]))));
+}
+
+bool isWordChar(uint32_t cp) {
+    if (cp < 0x80) {
+        return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp == '_';
+    }
+    return true;  // 非 ASCII 一律当词内字符：中文没有空格分词
+}
+
+} // namespace
+
+LineEdit::LineEdit(Widget* parent) : Widget(parent) { setCursor(CursorShape::IBeam); }
+
+LineEdit::~LineEdit() { stopBlink(); }
+
+// ---------------------------------------------------------------- 文本与度量
+
+void LineEdit::setText(const std::string& text) {
+    if (text_ == text) return;
+    pushUndoSnapshot(false);   // 程序化 setText 也算一个可撤销的编辑点
+    text_ = text;
+    caret_ = std::min(caret_, text_.size());
+    anchorByte_ = caret_;
+    selBegin_ = selEnd_ = caret_;
+    composition_.clear();
+    compositionCursor_ = 0;
+    metricsDirty_ = true;
+    scrollX_ = 0;
+    scrollY_ = 0;
+    ensureCaretVisible();
+    update();
+    textChanged.emit(text_);
+}
+
+void LineEdit::setCaret(size_t byteIndex) {
+    caret_ = std::min(byteIndex, text_.size());
+    anchorByte_ = caret_;
+    selBegin_ = selEnd_ = caret_;
+    ensureCaretVisible();
+    resetBlink();
+    update();
+}
+
+void LineEdit::selectAll() {
+    selBegin_ = 0;
+    selEnd_ = text_.size();
+    caret_ = selEnd_;
+    ensureCaretVisible();
+    update();
+}
+
+void LineEdit::clearSelection() {
+    selBegin_ = selEnd_ = caret_;
+    anchorByte_ = caret_;
+}
+
+void LineEdit::selectRange(size_t from, size_t to) {
+    selBegin_ = std::min(std::min(from, to), text_.size());
+    selEnd_ = std::min(std::max(from, to), text_.size());
+    caret_ = selEnd_;
+    anchorByte_ = selBegin_;
+    ensureCaretVisible();
+    update();
+}
+
+std::string LineEdit::selectedText() const {
+    if (selBegin_ == selEnd_) return std::string();
+    return text_.substr(selBegin_, selEnd_ - selBegin_);
+}
+
+void LineEdit::measure(const std::string& s, Metrics& m) const {
+    m.cpByte.clear();
+    m.cpByte.push_back(0);
+    size_t i = 0;
+    while (i < s.size()) {
+        const int len = utf8Len(static_cast<unsigned char>(s[i]));
+        i = std::min(s.size(), i + static_cast<size_t>(len));
+        m.cpByte.push_back(i);
+    }
+
+    FontSpec spec = editFontSpec();
+    const Font font(spec, scaleFactor());
+    if (!font.valid()) {
+        m.layout = TextLayout();
+        m.valid = false;
+        return;
+    }
+    // 排版/换行/整形全交给内核：和渲染端 c.drawText 走的是同一个 layoutText，
+    // 量的位置和画的位置不会再各算一套（以前按未整形推进量宽，连字/字距下光标会偏）。
+    m.layout = layoutText(s, font, layoutMaxWidth(), wrap_);
+    m.valid = true;
+}
+
+void LineEdit::refreshMetrics() const {
+    if (!metricsDirty_) return;
+    measure(displayText(), metrics_);
+    metricsDirty_ = false;
+}
+
+FontSpec LineEdit::editFontSpec() const {
+    FontSpec spec;
+    spec.family = theme().fontFamily;
+    spec.pointSize = fontSize_ > 0 ? fontSize_ : style().fontPt;
+    return spec;
+}
+
+int LineEdit::layoutMaxWidth() const {
+    if (!wrap_) return -1;
+    return std::max(1, textArea().w);
+}
+
+size_t LineEdit::cpOfByte(size_t byte) const {
+    refreshMetrics();
+    const std::vector<size_t>& t = metrics_.cpByte;
+    if (t.size() <= 1) return 0;
+    const auto it = std::upper_bound(t.begin(), t.end(), byte);
+    if (it == t.begin()) return 0;
+    return static_cast<size_t>(it - t.begin() - 1);
+}
+
+size_t LineEdit::byteOfCp(size_t cp) const {
+    refreshMetrics();
+    const std::vector<size_t>& t = metrics_.cpByte;
+    if (t.empty()) return 0;
+    return t[std::min(cp, t.size() - 1)];
+}
+
+size_t LineEdit::displayCaretCp() const { return cpOfByte(displayCaret()); }
+
+std::string LineEdit::displayText() const {
+    if (composition_.empty()) return text_;
+    return text_.substr(0, caret_) + composition_ + text_.substr(caret_);
+}
+
+// 组合期插入符落在 preedit 内部（IMM32 的 GCS_CURSORPOS 可以指到串中间）
+size_t LineEdit::displayCaret() const {
+    return caret_ + nui::utf16ToUtf8Byte(composition_, compositionCursor_);
+}
+
+size_t LineEdit::caretUtf16() const {
+    // 显示位置 = 插入符之前的正文 + preedit 内光标
+    return nui::utf8ByteToUtf16(text_, caret_) + compositionCursor_;
+}
+
+void LineEdit::setCaretUtf16(size_t offset) {
+    const size_t base = nui::utf8ByteToUtf16(text_, caret_);
+    if (offset <= base) {
+        // 落在正文里：正文插入符跟着走
+        setCaret(nui::utf16ToUtf8Byte(text_, offset));
+        return;
+    }
+    // 落在 preedit 里：只移动组合串内光标，正文插入符不动
+    setCompositionCursor(offset - base);
+}
+
+void LineEdit::setCompositionCursor(size_t utf16Offset) {
+    const size_t end = nui::utf16Length(composition_);
+    const size_t pos = utf16Offset > end ? end : utf16Offset;
+    if (pos == compositionCursor_) return;
+    compositionCursor_ = pos;
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    update();
+}
+
+int LineEdit::xAtByte(size_t byte) const {
+    refreshMetrics();
+    return static_cast<int>(std::lround(nui::caretX(metrics_.layout, static_cast<int>(cpOfByte(byte)))));
+}
+
+int LineEdit::lineOf(size_t byte) const {
+    refreshMetrics();
+    const TextLayout& l = metrics_.layout;
+    if (l.lines.empty()) return 0;
+    const size_t cp = cpOfByte(byte);
+    size_t idx = 0;
+    for (size_t k = 0; k < l.lines.size(); ++k) {
+        if (static_cast<size_t>(std::max(0, l.lines[k].start)) <= cp) idx = k;
+    }
+    return static_cast<int>(idx);
+}
+
+int LineEdit::lineCount() const {
+    refreshMetrics();
+    return std::max<int>(1, static_cast<int>(metrics_.layout.lines.size()));
+}
+
+size_t LineEdit::lineStartByte(int line) const {
+    refreshMetrics();
+    const TextLayout& l = metrics_.layout;
+    if (line <= 0 || l.lines.empty()) return 0;
+    const size_t idx = std::min(static_cast<size_t>(line), l.lines.size() - 1);
+    return byteOfCp(static_cast<size_t>(std::max(0, l.lines[idx].start)));
+}
+
+size_t LineEdit::lineEndByte(int line) const {
+    refreshMetrics();
+    const TextLayout& l = metrics_.layout;
+    if (l.lines.empty()) return 0;
+    const int n = lineCount();
+    if (line + 1 >= n) return displayText().size();
+    return lineStartByte(line + 1);
+}
+
+int LineEdit::lineWidth(int line) const {
+    refreshMetrics();
+    const TextLayout& l = metrics_.layout;
+    if (l.lines.empty()) return 0;
+    const size_t idx = std::min(static_cast<size_t>(std::max(0, line)), l.lines.size() - 1);
+    return l.lines[idx].width;
+}
+
+int LineEdit::textTop(const Rect& area) const {
+    const int total = lineHeight() * lineCount();
+    if (total >= area.h) return area.y;
+    return area.y + (area.h - total) / 2;
+}
+
+// 鼠标的 y 是控件坐标，命中测试要的是"相对排版原点"的 y：先减首行顶部，再加纵向滚动
+int LineEdit::contentY(int widgetY, const Rect& area) const {
+    return widgetY - textTop(area) + (wrap_ ? scrollY_ : 0);
+}
+
+int LineEdit::lineIndexAtY(int contentY) const {
+    const int lh = std::max(1, lineHeight());
+    const int line = static_cast<int>(std::floor(static_cast<float>(contentY) / static_cast<float>(lh)));
+    return std::clamp(line, 0, lineCount() - 1);
+}
+
+size_t LineEdit::byteAtPoint(int x, int y) const {
+    refreshMetrics();
+    if (!composition_.empty()) return caret_;   // 组合期间不允许鼠标改光标
+    const TextLayout& l = metrics_.layout;
+    if (!metrics_.valid || l.lines.empty()) return 0;
+    const int cp = hitTestText(l, static_cast<float>(std::max(0, x)), static_cast<float>(std::max(0, y)));
+    return std::min(byteOfCp(static_cast<size_t>(cp)), text_.size());
+}
+
+int LineEdit::caretX() const {
+    refreshMetrics();
+    return static_cast<int>(std::lround(nui::caretX(metrics_.layout, static_cast<int>(displayCaretCp()))));
+}
+
+int LineEdit::measureWidth(const std::string& s) const {
+    FontSpec spec = editFontSpec();
+    const Font font(spec, scaleFactor());
+    if (!font.valid() || s.empty()) return 0;
+    const TextLayout l = layoutText(s, font, -1, false);
+    return l.width;
+}
+
+int LineEdit::lineHeight() const {
+    refreshMetrics();
+    if (metrics_.layout.lineHeight > 0) return metrics_.layout.lineHeight;
+    const Font f(editFontSpec(), scaleFactor());
+    return f.valid() ? f.lineHeight() : dp(16);
+}
+
+size_t LineEdit::byteAtX(int px) const {
+    refreshMetrics();
+    if (!metrics_.valid || metrics_.layout.lines.empty()) return 0;
+    if (!composition_.empty()) return caret_;
+    const int cp = hitTestText(metrics_.layout, static_cast<float>(std::max(0, px)), 0.f);
+    return std::min(byteOfCp(static_cast<size_t>(cp)), text_.size());
+}
+
+int LineEdit::innerPadding() const {
+    // 换行/窄控件时别让内边距把文字区吃成 0：至少留 dp(4) 的书写宽度
+    const int pad = std::min(dp(innerPadLogical_), std::max(0, (rect().w - dp(4)) / 2));
+    return pad;
+}
+
+Rect LineEdit::textArea() const {
+    const int pad = innerPadding();
+    // adjusted() 的右/下是"从右/下边往里收"，不是相对量：以前写成 -pad，
+    // 等于"x 右移 pad、宽度不变"，换行按 rect.w 算 → 文字右端溢出、被自己裁掉。
+    return rect().adjusted(pad, 0, pad, 0);
+}
+
+void LineEdit::setWrap(bool on) {
+    if (wrap_ == on) return;
+    wrap_ = on;
+    scrollY_ = 0;
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    update();
+}
+
+void LineEdit::setInnerPadding(int logicalPx) {
+    logicalPx = std::max(0, logicalPx);
+    if (logicalPx == innerPadLogical_) return;
+    innerPadLogical_ = logicalPx;
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    update();
+}
+
+void LineEdit::setCornerRadius(int logicalPx) {
+    if (logicalPx == radiusOverride_) return;
+    radiusOverride_ = logicalPx;
+    update();
+}
+
+void LineEdit::resizeEvent(const Size& oldSize) {
+    Widget::resizeEvent(oldSize);
+    // 宽度变了，换行的断点全变了：度量作废重排
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    update();
+}
+
+void LineEdit::ensureCaretVisible() {
+    const Rect area = textArea();
+    if (area.w <= 0) return;
+
+    refreshMetrics();
+    const Rect cr = caretRect(metrics_.layout, static_cast<int>(displayCaretCp()));
+
+    if (wrap_) {
+        const int lh = std::max(1, lineHeight());
+        const int total = lh * lineCount();
+        if (total <= area.h) {
+            scrollY_ = 0;   // 装得下就不滚，别留下上次的偏移
+        } else {
+            const int caretTop = cr.y;
+            const int caretBottom = cr.y + std::max(1, cr.h);
+            if (caretBottom - scrollY_ > area.h) scrollY_ = caretBottom - area.h;
+            if (caretTop - scrollY_ < 0) scrollY_ = caretTop;
+            if (scrollY_ < 0) scrollY_ = 0;
+        }
+    }
+
+    const int cx = cr.x;
+    if (cx - scrollX_ > area.w - dp(2)) {
+        scrollX_ = cx - area.w + dp(2);
+    } else if (cx - scrollX_ < 0) {
+        scrollX_ = cx;
+    }
+    if (scrollX_ < 0) scrollX_ = 0;
+}
+
+// ---------------------------------------------------------------- 光标闪烁
+
+void LineEdit::startBlink() {
+    stopBlink();
+    blink_ = true;
+    resetBlink();
+}
+
+void LineEdit::stopBlink() {
+    if (blinkTimer_ != 0) {
+        Application::instance().stopTimer(blinkTimer_);
+        blinkTimer_ = 0;
+    }
+}
+
+void LineEdit::resetBlink() {
+    blink_ = true;
+    if (blinkTimer_ != 0) {
+        Application::instance().stopTimer(blinkTimer_);
+        blinkTimer_ = 0;
+    }
+    if (!hasFocus()) return;
+    blinkTimer_ = Application::instance().startTimer(530, [this]() { onBlinkTimer(); });
+}
+
+void LineEdit::onBlinkTimer() {
+    blinkTimer_ = 0;
+    blink_ = !blink_;
+    update();
+    if (hasFocus()) blinkTimer_ = Application::instance().startTimer(530, [this]() { onBlinkTimer(); });
+}
+
+// ---------------------------------------------------------------- 编辑
+
+// 上下键：换到相邻视觉行的同一横向位置（单行模式下没有意义，直接不动）
+void LineEdit::moveLine(int delta, bool extend) {
+    if (!wrap_ || !composition_.empty()) return;
+    refreshMetrics();
+    const TextLayout& lay = metrics_.layout;
+    if (lay.lines.empty()) return;
+
+    const size_t caret = caret_;
+    const int l = lineOf(caret);
+    const int target = l + delta;
+    if (target < 0) {
+        moveCaret(0, extend);
+        return;
+    }
+    if (target >= lineCount()) {
+        moveCaret(text_.size(), extend);
+        return;
+    }
+    // 目标行纵向取行中线，横向沿用当前行位置；落在哪个插入点由内核判定
+    const int lh = std::max(1, lineHeight());
+    const int x = xAtByte(caret);
+    const int cp = hitTestText(lay, static_cast<float>(x), static_cast<float>((target + 0.5f) * lh));
+    const size_t best = std::min(byteOfCp(static_cast<size_t>(cp)), text_.size());
+    moveCaret(best, extend);
+}
+
+void LineEdit::replaceSelection(const std::string& s, bool mergeTyping) {
+    if (s.empty() && !hasSelection()) return;   // 空插入又没选区：不产生编辑，也不占一帧撤销
+    pushUndoSnapshot(mergeTyping);
+    if (hasSelection()) {
+        text_.erase(selBegin_, selEnd_ - selBegin_);
+        caret_ = selBegin_;
+        selBegin_ = selEnd_ = caret_;
+    }
+    text_.insert(caret_, s);
+    caret_ += s.size();
+    anchorByte_ = caret_;
+    selBegin_ = selEnd_ = caret_;
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    resetBlink();
+    update();
+    textChanged.emit(text_);
+}
+
+void LineEdit::insertText(const std::string& s, bool mergeTyping) {
+    if (readOnly_ || s.empty()) return;
+    replaceSelection(s, mergeTyping);
+}
+
+// ---------------------------------------------------------------- 撤销 / 恢复
+
+void LineEdit::pushUndoSnapshot(bool mergeTyping) {
+    // 连续打字归一段：这一段第一次进来时压一帧，后面同段的输入不再压。
+    if (mergeTyping && typingMerge_ && !undoStack_.empty()) return;
+    undoStack_.push_back(EditSnapshot{text_, caret_, selBegin_, selEnd_});
+    if (undoStack_.size() > kUndoLimit) undoStack_.erase(undoStack_.begin());
+    redoStack_.clear();          // 产生新编辑，原来的重做链就失效了
+    typingMerge_ = mergeTyping;
+}
+
+void LineEdit::restoreSnapshot(const EditSnapshot& s) {
+    text_ = s.text;
+    const size_t n = text_.size();
+    caret_ = std::min(s.caret, n);
+    selBegin_ = std::min(s.selBegin, n);
+    selEnd_ = std::min(s.selEnd, n);
+    if (selBegin_ > selEnd_) std::swap(selBegin_, selEnd_);
+    anchorByte_ = caret_;
+    composition_.clear();
+    compositionCursor_ = 0;
+    typingMerge_ = false;        // 撤销/重做之后必须断开"连续输入"段，否则下一次打字会被合并进去
+    afterTextEdit();
+}
+
+void LineEdit::afterTextEdit() {
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    resetBlink();
+    update();
+    textChanged.emit(text_);
+}
+
+void LineEdit::undo() {
+    if (undoStack_.empty()) return;
+    redoStack_.push_back(EditSnapshot{text_, caret_, selBegin_, selEnd_});
+    if (redoStack_.size() > kUndoLimit) redoStack_.erase(redoStack_.begin());
+    const EditSnapshot s = std::move(undoStack_.back());
+    undoStack_.pop_back();
+    restoreSnapshot(s);
+}
+
+void LineEdit::redo() {
+    if (redoStack_.empty()) return;
+    undoStack_.push_back(EditSnapshot{text_, caret_, selBegin_, selEnd_});
+    if (undoStack_.size() > kUndoLimit) undoStack_.erase(undoStack_.begin());
+    const EditSnapshot s = std::move(redoStack_.back());
+    redoStack_.pop_back();
+    restoreSnapshot(s);
+}
+
+void LineEdit::clearUndoHistory() {
+    undoStack_.clear();
+    redoStack_.clear();
+    typingMerge_ = false;
+}
+
+void LineEdit::deleteSelection() {
+    if (!hasSelection()) return;
+    pushUndoSnapshot(false);
+    text_.erase(selBegin_, selEnd_ - selBegin_);
+    caret_ = selBegin_;
+    anchorByte_ = caret_;
+    selBegin_ = selEnd_ = caret_;
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    update();
+    textChanged.emit(text_);
+}
+
+void LineEdit::backspace() {
+    if (readOnly_) return;
+    if (hasSelection()) {
+        deleteSelection();
+        return;
+    }
+    if (caret_ == 0) return;
+    pushUndoSnapshot(false);
+    const size_t from = prevBoundary(text_, caret_);
+    text_.erase(from, caret_ - from);
+    caret_ = from;
+    anchorByte_ = caret_;
+    selBegin_ = selEnd_ = caret_;
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    resetBlink();
+    update();
+    textChanged.emit(text_);
+}
+
+void LineEdit::deleteForward() {
+    if (readOnly_) return;
+    if (hasSelection()) {
+        deleteSelection();
+        return;
+    }
+    if (caret_ >= text_.size()) return;
+    pushUndoSnapshot(false);
+    const size_t to = nextBoundary(text_, caret_);
+    text_.erase(caret_, to - caret_);
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    resetBlink();
+    update();
+    textChanged.emit(text_);
+}
+
+void LineEdit::moveCaret(size_t byteIndex, bool extend) {
+    if (extend && selBegin_ == selEnd_) anchorByte_ = caret_;
+    caret_ = std::min(byteIndex, text_.size());
+    if (extend) {
+        selBegin_ = std::min(anchorByte_, caret_);
+        selEnd_ = std::max(anchorByte_, caret_);
+    } else {
+        anchorByte_ = caret_;
+        selBegin_ = selEnd_ = caret_;
+    }
+    ensureCaretVisible();
+    resetBlink();
+    update();
+}
+
+void LineEdit::moveBy(int dir, bool extend, bool byWord) {
+    size_t target = caret_;
+    if (byWord && dir < 0) {
+        size_t i = caret_;
+        while (i > 0) {  // 先跳过左侧的非词字符
+            const size_t p = prevBoundary(text_, i);
+            if (isWordChar(decodeOne(text_, p, utf8Len(static_cast<unsigned char>(text_[p]))))) break;
+            i = p;
+        }
+        while (i > 0) {  // 再吃掉一整段词
+            const size_t p = prevBoundary(text_, i);
+            if (!isWordChar(decodeOne(text_, p, utf8Len(static_cast<unsigned char>(text_[p]))))) break;
+            i = p;
+        }
+        target = i;
+    } else if (byWord) {
+        size_t i = caret_;
+        while (i < text_.size()) {
+            if (isWordChar(decodeOne(text_, i, utf8Len(static_cast<unsigned char>(text_[i]))))) break;
+            i = nextBoundary(text_, i);
+        }
+        while (i < text_.size()) {
+            if (!isWordChar(decodeOne(text_, i, utf8Len(static_cast<unsigned char>(text_[i]))))) break;
+            i = nextBoundary(text_, i);
+        }
+        target = i;
+    } else {
+        target = dir < 0 ? prevBoundary(text_, caret_) : nextBoundary(text_, caret_);
+    }
+    moveCaret(target, extend);
+}
+
+// ---------------------------------------------------------------- 绘制
+
+Size LineEdit::sizeHint() const { return Size(dp(160), dp(theme().controlHeight)); }
+
+Size LineEdit::minimumSizeHint() const { return Size(dp(60), dp(theme().controlHeight)); }
+
+void LineEdit::notifyStyleChanged() {
+    styleDirty_ = true;
+    Widget::notifyStyleChanged();
+}
+
+const LineEditStyle& LineEdit::style() const {
+    if (styleDirty_) {
+        styleDirty_ = false;
+        if (!hasStyle_) style_ = resolveLineEdit(theme());
+    }
+    return style_;
+}
+
+void LineEdit::paint(Canvas& c) {
+    const LineEditStyle& s = style();
+    const Rect r = rect();
+    const int radius = c.dp(radiusOverride_ >= 0 ? radiusOverride_ : s.radius);
+    const bool focused = hasFocus();
+
+    c.fillRoundRect(r, radius, s.bg);
+    c.strokeRoundRect(Rect::fromLTRB(r.left(), r.top(), r.right() - 1, r.bottom() - 1), radius,
+                      focused ? s.borderFocus : s.border, visualStroke(c, s.borderWidth));
+
+    c.setFont(editFontSpec());
+
+    const Rect area = textArea();
+    if (area.w <= 0) return;
+
+    refreshMetrics();
+    const TextLayout& lay = metrics_.layout;
+    const int lh = std::max(1, lineHeight());
+    const int top = textTop(area);
+    const bool composing = !composition_.empty();
+
+    c.save();
+    c.clipRect(area);
+    c.translate(-scrollX_, wrap_ ? -scrollY_ : 0);
+
+    if (text_.empty() && !composing) {
+        c.drawText(Rect(area.x, r.y, area.w, r.h), placeholder_, s.placeholder, AlignLeft | AlignVCenter);
+    } else {
+        // 选区：直接用排版的逐行矩形，跨行/Wrap 都成立（不再自己按字节表拼）
+        if (hasSelection() && !composing) {
+            const int cpB = static_cast<int>(cpOfByte(selBegin_));
+            const int cpE = static_cast<int>(cpOfByte(selEnd_));
+            for (const Rect& sr : selectionRects(lay, cpB, cpE)) {
+                // 选区高度只认一个口径：行盒高度（= caretRect 返回的高度，也是 sr.h）。
+                // 不按控件高度铺，也不做上下内缩——单行、Wrap 多行、单元格内联编辑
+                // 因此与插入光标严格等高，多行之间也没有缝隙。
+                c.fillRect(Rect(area.x + sr.x, top + sr.y, std::max(1, sr.w), std::max(1, sr.h)), s.selection);
+            }
+        }
+
+        // 文本：一次交给渲染端排（同一个 layoutText，和上面的度量表口径完全一致）
+        if (!lay.lines.empty()) {
+            int flags = AlignLeft | AlignTop;
+            if (wrap_) flags |= TextWordWrap;
+            const int drawH = std::max(lay.height, lh);
+            c.drawText(Rect(area.x, top, area.w, drawH), displayText(), s.text, flags);
+        }
+
+        // 输入法组合串：下划线只画在它自己那一行
+        if (composing) {
+            const int l = lineOf(caret_);
+            const int x0 = xAtByte(caret_);
+            const int x1 = xAtByte(caret_ + composition_.size());
+            c.fillRect(Rect(area.x + x0, top + l * lh + lh - dp(3), std::max(1, x1 - x0), dp(1)),
+                       s.borderFocus);
+        }
+    }
+
+    // 插入光标：位置来自 caretRect（横排是竖线，高度 = 行高）。
+    // 组合期间也画：光标可能被输入法放在候选串中间，用户要能看见它在哪。
+    // 注意不能放在 text_ 非空的分支里：空文本走占位符分支，双击编辑空单元格时就看不到光标了。
+    if (focused && (blink_ || composing)) {
+        const Rect cr = caretRect(lay, static_cast<int>(displayCaretCp()));
+        const int caretH = std::max(dp(10), cr.h > 0 ? cr.h : lh);
+        c.fillRect(Rect(area.x + cr.x, top + cr.y, std::max(1, cr.w), caretH), s.caret);
+    }
+    c.restore();
+}
+
+// ---------------------------------------------------------------- 输入法
+
+Rect LineEdit::inputMethodRect() const {
+    if (!hasFocus()) return Rect();
+    const Rect wr = windowRect();
+    const Rect area = textArea();
+    refreshMetrics();
+    const Rect cr = caretRect(metrics_.layout, static_cast<int>(displayCaretCp()));
+    const int top = textTop(area);
+    const int cx = area.x + cr.x - scrollX_;
+    const int h = std::max(dp(10), cr.h > 0 ? cr.h : lineHeight());
+    const int cy = top + cr.y - (wrap_ ? scrollY_ : 0);
+    return Rect(wr.x + cx, wr.y + cy, std::max(1, cr.w > 0 ? cr.w : dp(1)), h);
+}
+
+void LineEdit::compositionEvent(const std::string& preedit, bool commit) {
+    if (readOnly_) return;
+    if (commit && !preedit.empty()) {
+        composition_.clear();
+        compositionCursor_ = 0;
+        metricsDirty_ = true;
+        replaceSelection(preedit, true);
+        return;
+    }
+    if (composition_ == preedit) return;
+    composition_ = preedit;
+    // 新组合串默认光标在串尾；随后如果平台给了 GCS_CURSORPOS，会再纠正到串内位置
+    compositionCursor_ = nui::utf16Length(composition_);
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    resetBlink();
+    update();
+}
+
+void LineEdit::compositionCursorEvent(int utf16Offset) {
+    if (readOnly_ || composition_.empty() || utf16Offset < 0) return;
+    setCompositionCursor(static_cast<size_t>(utf16Offset));
+}
+
+// ---------------------------------------------------------------- 事件
+
+bool LineEdit::mousePressEvent(MouseEvent& e) {
+    if (e.button() != MouseButton::Left) return false;
+    if (!rect().contains(e.pos())) return false;
+    setFocus();
+    const Rect area = textArea();
+    caret_ = byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area));
+    if ((e.modifiers() & ShiftModifier) != 0) {
+        selBegin_ = std::min(anchorByte_, caret_);
+        selEnd_ = std::max(anchorByte_, caret_);
+    } else {
+        anchorByte_ = caret_;
+        selBegin_ = selEnd_ = caret_;
+    }
+    dragging_ = true;
+    if (window()) window()->setMouseGrab(this);
+    ensureCaretVisible();
+    resetBlink();
+    update();
+    e.accept();
+    return true;
+}
+
+bool LineEdit::mouseReleaseEvent(MouseEvent& e) {
+    if (!dragging_) return false;
+    dragging_ = false;
+    if (window() && window()->mouseGrab() == this) window()->setMouseGrab(nullptr);
+    e.accept();
+    return true;
+}
+
+bool LineEdit::mouseMoveEvent(MouseEvent& e) {
+    if (!dragging_) return false;
+    const Rect area = textArea();
+    const size_t at = byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area));
+    if (at != caret_) {
+        caret_ = at;
+        selBegin_ = std::min(anchorByte_, caret_);
+        selEnd_ = std::max(anchorByte_, caret_);
+        ensureCaretVisible();
+        resetBlink();
+        update();
+    }
+    e.accept();
+    return true;
+}
+
+bool LineEdit::mouseDoubleClickEvent(MouseEvent& e) {
+    if (e.button() != MouseButton::Left) return false;
+    const Rect area = textArea();
+    const size_t at = byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area));
+    size_t a = at;
+    size_t b = at;
+    while (a > 0) {
+        const size_t p = prevBoundary(text_, a);
+        if (!isWordChar(decodeOne(text_, p, utf8Len(static_cast<unsigned char>(text_[p]))))) break;
+        a = p;
+    }
+    while (b < text_.size()) {
+        if (!isWordChar(decodeOne(text_, b, utf8Len(static_cast<unsigned char>(text_[b]))))) break;
+        b = nextBoundary(text_, b);
+    }
+    selBegin_ = a;
+    selEnd_ = b;
+    caret_ = b;
+    anchorByte_ = a;
+    update();
+    e.accept();
+    return true;
+}
+
+bool LineEdit::charInputEvent(KeyEvent& e) {
+    if (readOnly_ || e.text().empty()) return false;
+    for (char ch : e.text()) {  // 控制字符不当文本插入
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (u < 0x20 || u == 0x7F) return false;
+    }
+    insertText(e.text());
+    e.accept();
+    return true;
+}
+
+bool LineEdit::keyPressEvent(KeyEvent& e) {
+    const bool shift = (e.modifiers() & ShiftModifier) != 0;
+    const bool ctrl = (e.modifiers() & ControlModifier) != 0;
+
+    switch (e.key()) {
+    case Key_Left:
+        moveBy(-1, shift, ctrl);
+        e.accept();
+        return true;
+    case Key_Right:
+        moveBy(1, shift, ctrl);
+        e.accept();
+        return true;
+    case Key_Up:
+        if (!wrap_) break;
+        moveLine(-1, shift);
+        e.accept();
+        return true;
+    case Key_Down:
+        if (!wrap_) break;
+        moveLine(1, shift);
+        e.accept();
+        return true;
+    case Key_Home: {
+        if (wrap_ && composition_.empty()) {
+            moveCaret(lineStartByte(lineOf(caret_)), shift);   // 行首，不是全文首
+        } else {
+            moveCaret(0, shift);
+        }
+        e.accept();
+        return true;
+    }
+    case Key_End: {
+        if (wrap_ && composition_.empty()) {
+            moveCaret(lineEndByte(lineOf(caret_)), shift);     // 行尾
+        } else {
+            moveCaret(text_.size(), shift);
+        }
+        e.accept();
+        return true;
+    }
+    case Key_Backspace:
+        backspace();
+        e.accept();
+        return true;
+    case Key_Delete:
+        deleteForward();
+        e.accept();
+        return true;
+    case Key_Return:
+        returnPressed.emit();
+        e.accept();
+        return true;
+    default:
+        break;
+    }
+
+    if (ctrl) {
+        switch (e.key()) {
+        case 'A':
+            selectAll();
+            e.accept();
+            return true;
+        case 'C':
+            if (hasSelection()) detail::platformClipboardSetText(selectedText());
+            e.accept();
+            return true;
+        case 'X':
+            if (hasSelection() && !readOnly_) {
+                detail::platformClipboardSetText(selectedText());
+                deleteSelection();
+            }
+            e.accept();
+            return true;
+        case 'V':
+            if (!readOnly_) insertText(detail::platformClipboardText(), false);  // 粘贴独立成一条，不并进打字段
+            e.accept();
+            return true;
+        case 'Z':
+            if (shift) redo(); else undo();
+            e.accept();
+            return true;
+        case 'Y':
+            redo();
+            e.accept();
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+void LineEdit::focusInEvent() {
+    metricsDirty_ = true;
+    startBlink();
+    update();
+}
+
+void LineEdit::focusOutEvent() {
+    stopBlink();
+    blink_ = false;
+    composition_.clear();
+    compositionCursor_ = 0;
+    metricsDirty_ = true;
+    update();
+}
+
+} // namespace nui

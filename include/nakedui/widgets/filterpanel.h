@@ -13,8 +13,8 @@
 // 取消 / Esc / 点外部一律丢弃本次勾选（模型从头到尾没被动过，不需要回滚）。
 #pragma once
 
-#include "nakedui/table_model.h"
-#include "nakedui/widget.h"
+#include "nakedui/model/table_model.h"
+#include "nakedui/core/widget.h"
 
 #include <functional>
 #include <string>

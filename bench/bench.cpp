@@ -1,24 +1,24 @@
 // NakedUI 内核基准：只测 DisplayList -> 像素，不含上屏与消息循环
-#include "nakedui/anim.h"
-#include "nakedui/visual.h"
-#include "nakedui/color_util.h"
-#include "nakedui/display_list.h"
-#include "nakedui/engine.h"
-#include "nakedui/layout.h"
-#include "nakedui/style.h"
-#include "nakedui/surface.h"
-#include "nakedui/font.h"
-#include "nakedui/icon.h"
-#include "nakedui/image.h"
-#include "nakedui/svg.h"
-#include "nakedui/widget.h"
+#include "nakedui/anim/anim.h"
+#include "nakedui/core/visual.h"
+#include "nakedui/core/color_util.h"
+#include "nakedui/graphics/display_list.h"
+#include "nakedui/core/engine.h"
+#include "nakedui/core/layout.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/graphics/surface.h"
+#include "nakedui/graphics/font.h"
+#include "nakedui/graphics/icon.h"
+#include "nakedui/graphics/image.h"
+#include "nakedui/graphics/svg.h"
+#include "nakedui/core/widget.h"
 #include "nakedui/widgets/checkbox.h"
 #include "nakedui/widgets/combobox.h"
 #include "nakedui/widgets/scrollarea.h"
 #include "nakedui/widgets/tableview.h"
 #include "nakedui/widgets/virtuallist.h"
-#include "nakedui/filter_table_model.h"
-#include "nakedui/vector_table_model.h"
+#include "nakedui/model/filter_table_model.h"
+#include "nakedui/model/vector_table_model.h"
 #include "platform/platform.h"
 #include "raster/display_list_canvas.h"
 #include "raster/renderer.h"
@@ -380,12 +380,51 @@ void runVisualVerify(int w, int h) {
             c.fillRect(Rect(0, 0, bw, bh), solid);
             c.endOpacity();
         });
+        // 半透明纯色：UI 里的高亮底、蒙层、禁用态、圆角半透明卡片全靠这条
+        const Color scrim = Color(76, 141, 255, 128);
+        const double tScrim = bench("scrim", [&](Canvas& c) { c.fillRect(Rect(0, 0, bw, bh), scrim); });
+        const double tScrimMask = bench("scrimMask", [&](Canvas& c) {
+            c.clipRoundRect(Rect(0, 0, bw, bh), 40);
+            c.fillRect(Rect(0, 0, bw, bh), scrim);
+        });
+        const double tScrimRound = bench("scrimRound", [&](Canvas& c) {
+            c.fillRoundRect(Rect(0, 0, bw, bh), 40, scrim);
+        });
 
+        // 小卡片场景：真实 UI 里的组透明几乎都是"一张小卡片/一段文字"，不是铺满整屏。
+        // 铺 200 个 120x40 半透明卡片，直接反映"按组内容包围盒裁剪"的效果。
+        auto cards = [&](Canvas& c, bool group) {
+            for (int gy = 0; gy < 10; ++gy)
+                for (int gx = 0; gx < 20; ++gx) {
+                    const Rect r(gx * 94 + 4, gy * 104 + 4, 120, 40);
+                    if (group) c.beginOpacity(0.5f);
+                    c.fillRect(r, solid);
+                    if (group) c.endOpacity();
+                }
+        };
+        const double tCardDirect = bench("cardsDirect", [&](Canvas& c) { cards(c, false); });
+        const double tCardGroup = bench("cardsGroup", [&](Canvas& c) { cards(c, true); });
+
+        // TEMP: 纯每-组固定开销探针（2x2 卡片，2000 组）
+        const double tTiny = bench("tinyGroup", [&](Canvas& c) {
+            for (int gy = 0; gy < 40; ++gy)
+                for (int gx = 0; gx < 50; ++gx) {
+                    c.beginOpacity(0.5f);
+                    c.fillRect(Rect(gx * 38 + 2, gy * 26 + 2, 2, 2), solid);
+                    c.endOpacity();
+                }
+        });
         const double px = static_cast<double>(bw) * bh;
         std::printf("  单色铺满 1920x1080     : %6.3f ms  (%.0f MPix/s)\n", tSolid, px / 1e6 / (tSolid / 1000.0));
         std::printf("  渐变铺满              : %6.3f ms  (%.2fx 单色)\n", tGrad, tGrad / tSolid);
         std::printf("  圆角遮罩 + 单色        : %6.3f ms  (%.2fx 单色)\n", tMask, tMask / tSolid);
         std::printf("  组透明 0.5 + 单色      : %6.3f ms  (%.2fx 单色)\n", tGroup, tGroup / tSolid);
+        std::printf("  半透明单色 50%%         : %6.3f ms  (%.2fx 单色)\n", tScrim, tScrim / tSolid);
+        std::printf("  圆角遮罩 + 半透明      : %6.3f ms  (%.2fx 单色)\n", tScrimMask, tScrimMask / tSolid);
+        std::printf("  圆角半透明填充         : %6.3f ms  (%.2fx 单色)\n", tScrimRound, tScrimRound / tSolid);
+        std::printf("  200 小卡片 直绘        : %6.3f ms\n", tCardDirect);
+        std::printf("  200 小卡片 组透明 0.5  : %6.3f ms  (%.2fx 直绘)\n", tCardGroup, tCardGroup / tCardDirect);
+        std::printf("  2000 个 2x2 组透明(固定开销): %6.3f ms  (%.3f us/组)\n", tTiny, tTiny * 1000.0 / 2000.0);
     }
 
     EngineConfig restore;

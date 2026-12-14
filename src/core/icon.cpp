@@ -1,14 +1,85 @@
-#include "nakedui/icon.h"
+#include "nakedui/graphics/icon.h"
 
-#include "nakedui/glyphs.h"
-#include "nakedui/svg.h"
+#include "nakedui/graphics/glyphs.h"
+#include "nakedui/graphics/svg.h"
 
 #include <cmath>
 #include <unordered_map>
+#include <vector>
 
 namespace nui {
 
 namespace {
+
+// ---------------------------------------------------------------- 外部注册图标
+//
+// 业务图标（PIPE Works / PipeDraw 那批）是 64 网格上的填充字形：一块实心形状，
+// 镂空靠子路径反向绕出来。内置图标是 24 网格描边，两套画法分开走，但共用同一张
+// 几何缓存与同一个 IconId 通道，上层控件不需要区分。
+struct RegIcon {
+    std::vector<std::string> paths;
+    float viewBox = 24.f;
+    bool filled = false;
+};
+
+std::vector<RegIcon>& registry() {
+    static std::vector<RegIcon> r;
+    return r;
+}
+
+constexpr int kRegBase = 4096;
+
+bool regIndex(IconId id, size_t* out) {
+    const int v = static_cast<int>(id);
+    if (v < kRegBase) return false;
+    const size_t i = static_cast<size_t>(v - kRegBase);
+    if (i >= registry().size()) return false;
+    if (out) *out = i;
+    return true;
+}
+
+// 展平注册项的全部 path 并归一到 sizePx 方框。
+// fit 对应 Qt 那边的 fitGlyphPaths：越界或贴满网格时整体收 90%，再按包围盒中心对中。
+// 64 网格的字形普遍顶到边（见 FolderOpen 的 0..64），不收会在 16px 下糊成一团。
+void flattenRegIcon(const RegIcon& ri, int sizePx, std::vector<std::vector<PointF>>& out) {
+    const float s = static_cast<float>(sizePx) / (ri.viewBox > 1.f ? ri.viewBox : 24.f);
+    for (const std::string& d : ri.paths) {
+        if (d.empty()) continue;
+        auto polys = svg::flatten(svg::parse(d));
+        for (auto& pl : polys) {
+            if (pl.size() < 3) continue;
+            for (PointF& pt : pl) {
+                pt.x *= s;
+                pt.y *= s;
+            }
+            out.push_back(std::move(pl));
+        }
+    }
+    if (out.empty()) return;
+
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (const auto& pl : out) {
+        for (const PointF& pt : pl) {
+            x0 = std::min(x0, pt.x);
+            y0 = std::min(y0, pt.y);
+            x1 = std::max(x1, pt.x);
+            y1 = std::max(y1, pt.y);
+        }
+    }
+    const float side = static_cast<float>(sizePx);
+    const float full = (x1 - x0 >= side * 0.985f || y1 - y0 >= side * 0.985f) ? 1.f : 0.f;
+    const bool outside = x0 < -0.01f || y0 < -0.01f || x1 > side + 0.01f || y1 > side + 0.01f;
+    const float k = (full > 0.f || outside) ? 0.9f : 1.f;
+    const float tx = side * 0.5f - (x0 + x1) * 0.5f * k;
+    const float ty = side * 0.5f - (y0 + y1) * 0.5f * k;
+    if (k == 1.f && std::fabs(tx) < 0.01f && std::fabs(ty) < 0.01f) return;
+    for (auto& pl : out) {
+        for (PointF& pt : pl) {
+            pt.x = pt.x * k + tx;
+            pt.y = pt.y * k + ty;
+        }
+    }
+}
 
 struct Entry {
     IconId id;
@@ -181,6 +252,24 @@ const char* iconName(IconId id) {
 
 PathRef iconGeometry(IconId id, int sizePx, float strokePx) {
     if (id == IconId::None || sizePx <= 0) return PathRef();
+    size_t regIdx = 0;
+    if (regIndex(id, &regIdx)) {
+        // 注册项 filled=false 时才走这里：按描边展开成轮廓
+        if (strokePx <= 0.f) strokePx = static_cast<float>(sizePx) / 10.f;
+        const int strokeQ = static_cast<int>(std::lround(strokePx * 16.f));
+        const uint64_t key = cacheKey(id, sizePx, strokeQ);
+        auto& c = cache();
+        auto it = c.find(key);
+        if (it != c.end()) return it->second;
+        std::vector<std::vector<PointF>> polys;
+        flattenRegIcon(registry()[regIdx], sizePx, polys);
+        auto out = std::make_shared<PathData>();
+        if (!polys.empty()) svg::strokeToFill(polys, static_cast<float>(strokeQ) / 16.f, *out);
+        out->computeBounds(0);
+        out->bounds = Rect(0, 0, sizePx, sizePx);
+        c.emplace(key, out);
+        return out;
+    }
     if (strokePx <= 0.f) strokePx = static_cast<float>(sizePx) / 10.f;   // 默认线宽按 24 网格 2.4 走，和 PipeDraw 的笔画粗一档
     const int strokeQ = static_cast<int>(std::lround(strokePx * 16.f));
     const uint64_t key = cacheKey(id, sizePx, strokeQ);
@@ -238,6 +327,26 @@ PathRef iconGeometry(IconId id, int sizePx, float strokePx) {
 
 PathRef iconFilledGeometry(IconId id, int sizePx) {
     if (id == IconId::None || sizePx <= 0) return PathRef();
+    size_t regIdx = 0;
+    if (regIndex(id, &regIdx)) {
+        // 业务图标的实心几何：多段轮廓一次填，镂空靠绕向（光栅器按非零环绕收边）
+        const uint64_t key = cacheKey(id, sizePx, 0xFFFF);
+        auto& c = cache();
+        auto it = c.find(key);
+        if (it != c.end()) return it->second;
+        std::vector<std::vector<PointF>> polys;
+        flattenRegIcon(registry()[regIdx], sizePx, polys);
+        auto out = std::make_shared<PathData>();
+        for (const auto& poly : polys) {
+            out->beginContour();
+            for (const PointF& pt : poly) out->addPoint(pt.x, pt.y);
+        }
+        if (out->empty()) return PathRef();
+        out->computeBounds(0);
+        out->bounds = Rect(0, 0, sizePx, sizePx);
+        c.emplace(key, out);
+        return out;
+    }
     glyphs::Glyph g;
     // PipeDraw 搬来的形状本来就是描边几何，没有"实心版本"，直接返回描边结果
     if (glyphOf(id, &g)) return iconGeometry(id, sizePx);
@@ -275,7 +384,49 @@ PathRef iconFilledGeometry(IconId id, int sizePx) {
     return out;
 }
 
-int iconCacheSize() { return static_cast<int>(cache().size()); }void clearIconCache() { cache().clear(); }
+int iconCacheSize() { return static_cast<int>(cache().size()); }
+void clearIconCache() { cache().clear(); }
+
+// ---------------------------------------------------------------- 外部图标集
+
+IconId registerIcon(const char* const* paths, int count, float viewBox, bool filled) {
+    if (!paths || count <= 0) return IconId::None;
+    RegIcon ri;
+    ri.viewBox = viewBox > 1.f ? viewBox : 24.f;
+    ri.filled = filled;
+    for (int i = 0; i < count; ++i) {
+        if (paths[i] && paths[i][0]) ri.paths.emplace_back(paths[i]);
+    }
+    if (ri.paths.empty()) return IconId::None;
+    registry().push_back(std::move(ri));
+    return static_cast<IconId>(kRegBase + static_cast<int>(registry().size()) - 1);
+}
+
+IconId registerIcon(const char* path, float viewBox, bool filled) {
+    return registerIcon(&path, 1, viewBox, filled);
+}
+
+bool iconIsFilled(IconId id) {
+    size_t i = 0;
+    return regIndex(id, &i) && registry()[i].filled;
+}
+
+int registeredIconCount() { return static_cast<int>(registry().size()); }
+
+void clearRegisteredIcons() {
+    registry().clear();
+    clearIconCache();
+}
+
+void paintIcon(Canvas& c, IconId id, const Point& origin, int sizePx, const Color& color,
+               float strokePx) {
+    if (id == IconId::None || sizePx <= 0) return;
+    // 两条路最后都是 fillPath：描边图标取几何时已经外扩成轮廓了
+    const PathRef g = iconIsFilled(id) ? iconFilledGeometry(id, sizePx)
+                                       : iconGeometry(id, sizePx, strokePx);
+    if (!g || g->empty()) return;
+    c.fillPath(g, origin, color);
+}
 
 // ---------------------------------------------------------------- Icon 控件
 

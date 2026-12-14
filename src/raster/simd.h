@@ -1,0 +1,54 @@
+// NakedUI - SIMD 分发（编译期一份源码 + 运行期三级回退）
+//
+// 设计约束（见 docs/CANVAS-GAP.md §10 总纲②）：
+//   * 不做全工程 -march=native：内核按 TU 用 target 属性单独编译，只有被调用的那几个函数
+//     会生成宽指令，其余代码仍是基线指令集。
+//   * AVX-512 的启用必须**同时**满足 CPUID 与 XCR0 的 bit5/6/7，否则 zmm 上跑就是非法指令。
+//   * 每一档都必须与标量参考**逐位一致**。近似只允许挂在 EngineConfig::fastApprox 后面。
+//
+// 运行期可用环境变量 NAKEDUI_SIMD=scalar|sse2|avx2|avx512 强制降档（压测/复现用）。
+#pragma once
+
+#include <cstdint>
+
+// 有 SIMD 内核可用的架构（内核按 TU 单独编译，不污染全局编译选项）
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+#define NUI_X86_SIMD 1
+#endif
+
+namespace nui {
+namespace simd {
+
+enum class Level : int {
+    Scalar = 0,  // 纯标量参考实现，任何平台都能跑，也是"逐位一致"的定义
+    Sse2 = 1,    // x86-64 保底
+    Avx2 = 2,    // 主力档
+    Avx512 = 3,  // 顶档（AVX-512BW）
+};
+
+// 本机 CPU + OS 实际支持的档位（已考虑 XCR0）
+Level cpuLevel();
+// 当前生效档位（cpuLevel() 与 NAKEDUI_SIMD / setLevelOverride 的交集）
+Level level();
+void setLevelOverride(Level lv);
+const char* levelName(Level lv);
+
+// 一行"组透明合成"：dst = over(dst, scalePremul(src, a))，全部预乘像素。
+// 与 renderer.cpp 里 scalePremul + overPremultiplied 的标量实现逐位一致（gamma=false 分支）。
+void compositePremulRow(uint32_t* dst, const uint32_t* src, int n, uint32_t a);
+
+// 双线性缩放一行（无遮罩 / gamma off / 整体 alpha 满档）。
+// 逐位等价于 rasterizer.cpp::blitImage 里的"中心采样 + 4 点插值 + over"标量循环：
+//   sx16(k) = sx16Base + k * stepX；ix = sx16>>16；fx = (sx16>>8)&0xFF；
+//   ix<srcX0 时夹到 srcX0 且 fx=0；ix>xMaxSrc 时夹到 xMaxSrc；ix1 = min(ix+1, xMaxSrc)。
+// 调用方负责保证整行的 sx16 不溢出 int32。
+void bilinearRowPremul(uint32_t* dst, const uint32_t* row0, const uint32_t* row1, int32_t sx16Base, int32_t stepX,
+                       int srcX0, int xMaxSrc, uint32_t fy, int n);
+
+// 一行"常量预乘色覆盖"：dst = overPremultiplied(dst, srgb)。
+// 半透明纯色填充（高亮底、蒙层、禁用态、圆角卡片）全靠它，逐位等价于
+// surface.h::overPremultiplied，含 sa==0 / sa==255 两个边界。
+void fillRowPremul(uint32_t* dst, int n, uint32_t srgb);
+
+} // namespace simd
+} // namespace nui

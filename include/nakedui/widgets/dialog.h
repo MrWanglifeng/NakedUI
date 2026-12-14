@@ -19,8 +19,8 @@
 // 按钮回调返回后对话框自动关闭；想在回调里读结果就用 result()。
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <functional>
 #include <string>

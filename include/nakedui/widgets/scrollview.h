@@ -1,7 +1,8 @@
 // NakedUI - 滚动视口基类
 #pragma once
 
-#include "../widget.h"
+#include "nakedui/core/widget.h"
+#include "scrollbar.h"
 
 namespace nui {
 
@@ -10,6 +11,9 @@ namespace nui {
 //
 // 关键约定："滚动不改几何"。内容的位置由 childOffset() 表达，
 // 子控件的 geometry 一条都不动，所以滚动一帧只是改两个整数，不触发任何重排。
+//
+// 滚动条本体在 ScrollBar（可复用、对外暴露 range/value/拖动信号）；
+// 本类只负责"两条各摆在哪、视口让多少位、两条一起显形"——那是只有容器自己知道的事。
 class ScrollView : public Widget {
 public:
     explicit ScrollView(Widget* parent = nullptr);
@@ -37,7 +41,7 @@ public:
     //   AlwaysOn    一直在：内容装得下也占着那条边。窗口缩小/内容变宽时条子仍在控件内，
     //               不会被内容宽度挤到可视区外面去（这是"始终显示"的唯一正确含义）
     //   AlwaysOff   永不出现，只能滚轮/键盘滚
-    enum class BarPolicy : std::uint8_t { AsNeeded, AlwaysOn, AlwaysOff };
+    using BarPolicy = nui::BarPolicy;
     // ---- 摆放（决定"谁给谁让位"）----
     //   Reserved（默认）常驻预留：条子占一条边、视口扣掉它，永远压在内容外、绝不重叠
     //   Overlay        浮层：不占视口、压在内容上；平时收窄并隐藏，光标进边缘带才淡入加宽
@@ -70,8 +74,8 @@ public:
     // 不影响绘制，也不改视口 —— 4dp 的潜水条直接拿去命中基本点不中
     void setBarHitThickness(int logicalPx);
     int barHitThickness() const { return barHitLogical_; }
-    float barReveal() const { return reveal_; }               // 0..1 显形进度（0 = 完全隐藏）
-    bool barHovered() const { return barHover_; }              // 光标是否压在滚动条边缘带上
+    float barReveal() const;                                  // 0..1 显形进度（0 = 完全隐藏）
+    bool barHovered() const { return barHover_; }             // 光标是否压在滚动条边缘带上
     // 按当前策略"这条该不该出现"（纯判定，不含绘制/动画；测试与派生类用）
     bool verticalBarShown() const { return barNeeded(true); }
     bool horizontalBarShown() const { return barNeeded(false); }
@@ -123,26 +127,22 @@ protected:
     // 视口下的子控件按内容坐标录制（滚动视图与虚拟列表共用），顺带回填绘制个数
     void paintChildrenInView(Canvas& c, const Rect& view, int* paintedCount);
 
-    struct Bar {
-        bool visible = false;
-        bool scrollable = false;   // 有可滚范围
-        Rect track;
-        Rect thumb;
-        Rect zone;                 // 悬停判定带：边缘一条更宽的带子，细滑块才好点中
-    };
+    // 两条条子本体：派生类要接拖动/联动（例如"缩略图条跟着滚"）时用这两个；
+    // 只想知道"条子在哪、滑块多长"用 verticalBar()/horizontalBar()
+    ScrollBar& verticalBarObject() { return v_; }
+    ScrollBar& horizontalBarObject() { return h_; }
+    const ScrollBar& verticalBarObject() const { return v_; }
+    const ScrollBar& horizontalBarObject() const { return h_; }
+    using Bar = ScrollBar;
     const Bar& verticalBar() const { return v_; }
     const Bar& horizontalBar() const { return h_; }
 
 private:
-    int barIdleWidth() const;
-    int barWidth() const;
-    int barHitWidth() const;
     int barMargin() const;
-    int minThumbLength() const;
     bool barNeeded(bool vertical) const;   // 按策略 + 内容是否越界判"这条要不要"
     bool barZoneSteals(const Point& localPos) const;  // 显形后边缘带是否接管命中
     void layoutBars();
-    void syncBarReveal();                  // 悬停/拖动变了：推进浮层显形动画
+    void syncBarReveal();                  // 悬停/拖动变了：两条一起推进显形动画
     bool hitBarZone(const Point& p) const;
 
     int scrollX_ = 0;
@@ -154,18 +154,11 @@ private:
     int barIdleLogical_ = 4;
     int barShownLogical_ = 9;
     int barHitLogical_ = 20;      // 捕捉带（只影响命中，不影响绘制与视口）
-    float reveal_ = 0.f;          // 浮层显形 0..1（Reserved 恒 1，不看这个）
-    bool revealWanted_ = false;
+    bool barHover_ = false;       // 光标压在滚动条带子上（浮层条只在这是才变实）
     mutable int vpDepth_ = 0;     // viewport() 重入闸：contentSize() 反过来问视口时不再递归
 
-    Bar v_;
-    Bar h_;
-
-    bool draggingV_ = false;
-    bool draggingH_ = false;
-    int dragGrab_ = 0;
-    bool hovered_ = false;
-    bool barHover_ = false;   // 光标压在滚动条带子上（浮层条只在这是才变实）
+    ScrollBar v_{BarOrientation::Vertical};
+    ScrollBar h_{BarOrientation::Horizontal};
 };
 
 } // namespace nui

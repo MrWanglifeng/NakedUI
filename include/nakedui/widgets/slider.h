@@ -1,8 +1,8 @@
 // NakedUI - 水平滑块
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 namespace nui {
 

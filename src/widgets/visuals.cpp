@@ -9,10 +9,10 @@
 //   2. 内容   —— 文字 / 图标，永远由库里画（这样换形状不会丢掉文字排布）
 //   3. decor  —— 最后追加一次，画阴影、角标、发光、进度条
 
-#include "nakedui/visual.h"
+#include "nakedui/core/visual.h"
 
-#include "nakedui/color_util.h"
-#include "nakedui/icon.h"
+#include "nakedui/core/color_util.h"
+#include "nakedui/graphics/icon.h"
 
 #include <algorithm>
 #include <cmath>
@@ -233,7 +233,7 @@ void paintPanelVisual(Canvas& c, const Rect& r, const Theme& t, const PanelStyle
 void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBoxStyle& s,
                          const VisualState& st, const std::string& title, GroupBoxLook look,
                          int bandHeight, const Rect& titleRect, bool accentVisible,
-                         int highlightHeight, float highlight01) {
+                         int highlightHeight, float highlight01, int highlightRadius) {
     if (r.isEmpty()) return;
     const int radius = visualDp(c, s.radius);
     const bool card = (look == GroupBoxLook::Card);
@@ -266,9 +266,20 @@ void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBo
         if (card && highlightHeight > 0 && highlight01 > 0.001f) {
             const Color tint = mixColor(st.enabled ? s.bandBackground : t.surfaceAlt,
                                         t.controlHover, std::min(1.f, highlight01));
+            const int h = std::min(highlightHeight, r.h);
             c.save();
             c.clipRoundRect(r, radius);
-            c.fillRect(Rect(r.x, r.y, r.w, std::min(highlightHeight, r.h)), tint);
+            if (highlightRadius >= 0) {
+                // 行底色圆角比卡片小（手风琴的 itemCornerRadius）：卡片照旧裁外轮廓，
+                // 淡底自己再裁一层并往里让开，看起来才是"带内一格底"，而不是"整张卡变色"。
+                const int hr = std::max(0, visualDp(c, highlightRadius));
+                const int inset = std::max(0, radius - hr);
+                const Rect row(r.x + inset, r.y + inset, std::max(0, r.w - inset * 2),
+                               std::max(0, h - inset));
+                if (!row.isEmpty()) c.fillRoundRect(row, hr, tint);
+            } else {
+                c.fillRect(Rect(r.x, r.y, r.w, h), tint);
+            }
             c.restore();
         }
     }

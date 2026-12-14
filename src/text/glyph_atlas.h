@@ -8,7 +8,7 @@
 //   4) 暴露淘汰/重打包计数，便于调试面板观察图集压力。
 #pragma once
 
-#include "nakedui/font.h"
+#include "nakedui/graphics/font.h"
 
 #include <cstdint>
 #include <list>

@@ -7,8 +7,8 @@
 // 要分成多组，就各自包一个 Panel 当容器（比维护 group id 更直观，也省掉解绑清理）。
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <string>
 

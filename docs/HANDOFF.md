@@ -78,7 +78,7 @@
 
 原需求：`Popover` 能装任意控件、点外/Esc 关闭、贴边翻转；取色四件 `ColorButton` / `ColorEditor` / `ColorPickerPanel` / `ColorPickerPopup`；HSV↔RGB 往返 ≤ 1、拖动只脏色板、出口是一个 `Color`。全部实现。
 
-**代码分布**：`widgets/popover.h` + `popover.cpp`（约 200 行）；`widgets/colorpicker.h`（四个类的公共头）；`colorpicker_panel.cpp`（板/条/预设与拖动）、`colorpicker_editor.cpp`（数值与 Hex）、`colorpicker.cpp`（组合浮层 + 按钮）；HSV 换算与 Hex 解析在 `include/nakedui/color_hsv.h`（纯头，不依赖窗口）。
+**代码分布**：`widgets/popover.h` + `popover.cpp`（约 200 行）；`widgets/colorpicker.h`（四个类的公共头）；`colorpicker_panel.cpp`（板/条/预设与拖动）、`colorpicker_editor.cpp`（数值与 Hex）、`colorpicker.cpp`（组合浮层 + 按钮）；HSV 换算与 Hex 解析在 `include/nakedui/core/color_hsv.h`（纯头，不依赖窗口）。
 
 **几条实现口径，改之前先看**：
 
@@ -153,7 +153,7 @@
 - `BreadcrumbBar` 的 `crumbCount()` **含根条目**：`C:/Users/Administrator/Documents` 是 5 段（根 + `C:` + `Users` + `Administrator` + `Documents`），写断言时最容易数错。
 - `Menu::popupAt` 在没有窗口时返回 `nullptr`（已有守卫），面包屑在离屏测试里点「…」不会崩。
 
-**回归口径**：`contentpanel_test`（40 条）覆盖默认/覆盖边距与圆角、子控件摆放、`sizeHint`、显式样式不被主题冲掉、`shape` 接管底板；`segmented_test`（59 条）覆盖增删改段、选中信号只发一次、边界均分与余数、点击/拖出/键盘/禁用、绘制指令数；`statusbar_test`（41 条）覆盖左右槽位坐标、消息显隐、`removeWidget` 只摘不删、`sizeHint`、绘制；`breadcrumb_test`（56 条）覆盖拆段与累计路径（Windows / POSIX / 反斜杠归一）、根条目开关、宽窗全显、窄窗折叠与「…」命中、点段激活、双击/点空白 `editRequested`、显式样式。
+**回归口径**：`contentpanel_test`（40 条）覆盖默认/覆盖边距与圆角、子控件摆放、`sizeHint`、显式样式不被主题冲掉、`shape` 接管底板；`segmented_test`（59 条）覆盖增删改段、选中信号只发一次、边界均分与余数、点击/拖出/键盘/禁用、绘制指令数；`statusbar_test`（41 条，2026-12-14 已按用户要求删除，`StatusBar` 的布局口径之后靠截图守）曾覆盖左右槽位坐标、消息显隐、`removeWidget` 只摘不删、`sizeHint`、绘制；`breadcrumb_test`（56 条）覆盖拆段与累计路径（Windows / POSIX / 反斜杠归一）、根条目开关、宽窗全显、窄窗折叠与「…」命中、点段激活、双击/点空白 `editRequested`、显式样式。
 
 **还没接的**：`SegmentedControl` 每段图标 / 独立禁用 / Badge；`StatusBar::addSeparator()`；`BreadcrumbBar` 不支持键盘与可编辑输入框（只发 `editRequested`，控件的落地由宿主做）；`ContentPanel` 不提供内建滚动（要滚动套 `ScrollArea`）。
 
@@ -253,6 +253,64 @@ PipeUI `AccordionMenu::setSectionIcon()` 的对应物，加在 `Expander` 上、
 
 **回归口径**：`expander_test` 里段图标存在时标题左边界 = `titlePadX + accentWidth + accentGap + 图标边长 + 8dp`，`sizeHint().w` 随图标变宽；`AccordionMenu` 批量设尺寸后每段 `headerIcon()` 一致。
 
+### 4.16 命令组 CommandGroup 与实心分段控制器（已完成，留作回归口径）
+
+PipeUI `CommandGroup` 的对应物，新的独立部件 `include/nakedui/widgets/commandgroup.h` + `src/widgets/commandgroup.cpp`：
+
+- 组本身只是容器：不画底板 / 边框 / 阴影，边距为零；唯一的常驻自绘是"选中滑块"（`mixColor(surface, accent, 0.22f)` 的淡底），切换时直接换位置（本阶段不做滑动动画）。
+- 按钮不建子控件，和 `SegmentedControl` / `Toolbar` 同一取舍：`addButton(text, IconId)`、`addSeparator()`、`setButtonText/Icon`、`currentIndex/setCurrentIndex`、`Signal<int> currentIndexChanged` / `buttonClicked`。
+- `exclusive`（默认 `true`）点已选项不改选择；置 `false` 后点已选项 = 取消选择。
+- `scrollable`（默认 `true`）：放不下时整条平移、两头露箭头、滚轮按 `wheelDelta` 整块翻；关掉后最小尺寸 = 内容总长。
+- 横竖两向、`spacing`（默认 6）、`iconSize`（默认 16）、`itemCornerRadius`（默认 6）、`itemMinExtent`（默认 30）。
+
+`SegmentedControl` 同步改成"实心填充、无边框"：`src/theme/style.cpp::resolveSegmented` 把 `trackBorder` / `thumbBorder` 置成全透明，thumb 用 `mixColor(surfaceAlt, accent, 0.28f)`。理由：深色底上"圆角矩形边框"看着像两个套起来的框。
+
+`Sidebar` 的窄条改由内部竖向 `CommandGroup` 承担（自绘按钮与按钮命中逻辑已删除）：`Sidebar::strip()` 暴露给它，`pageButtonRect(i)` 对外报按钮位置；`syncStrip()` 在增删页后按 `pages_` 重建按钮。
+
+**回归口径**：`sidebar_test` 64 项（按钮被点、收起态点任意按钮先展开再切页、点当前页收起）；`segmented_test` 59 项仍绿（边框去掉只改默认样式解析，不动几何）。
+
+### 4.17 手风琴的密度 / 行底色 / 分割线 / 窄轨（已完成，留作回归口径）
+
+对齐 PipeUI `AccordionMenu` 剩下的形态，全部是 `AccordionMenu` 上的开关：
+
+- `Density{Compact, Normal, Comfortable}`：一次性改标题带固定高度、内容留白、段间距、图标尺寸（28/8/4/14、Auto/10/8/14、42/14/12/18）。`Normal` 的标题带走"自动"（标题行 + 上下留白），所以切回 `Normal` 等于恢复原观感。
+- 标题带固定高度靠 `GroupBox::setBandHeight(dp)`（0 = 自动）；`bandHeightPx()` 优先读它，`collapsedHeightPx()` 跟着变，所以密度也决定了折叠卡的高度。
+- `itemCornerRadius`（默认 6，负值 = 跟卡片圆角）：段标题带行底色的圆角。落点是 `paintGroupBoxVisual()` 新增的 `highlightRadius` 参数——卡片照旧按外轮廓裁，淡底自己再按小圆角裁并往里让开，才是"带内一格底"而不是"整张卡变色"。
+- `isSectionSeparatorsVisible()`（默认 `true`）：顶级段之间一条通长 1px 线，画在段间距的中线上。
+- 窄轨（`setCollapsed(true)` / `isCollapsed()` / `railWidth()` / `Signal<bool> collapsedChanged`）：收起后段全部隐藏，整列由 `AccordionMenu` 自己画成一列图标钮（hover / 按下淡底，无图标的段退化成一个小点），点图标 = 展开整列并切到该段。宽度不自己改（布局会覆盖），宿主要按 `railWidth()` 同步。
+
+**回归口径**：`expander_test` 的 `testDensityAndRail()`（39 项）——三档的标题带 / 留白 / 间距 / 图标尺寸、切密度不动展开段、行底色圆角同步到已有段和新加的段、窄轨下段全隐藏且 `sizeHint().w == railWidth()`、点窄轨第 2 行展开并选中第 2 段、点空白不改状态。
+
+### 4.18 统一工作台 demo（已完成，留作回归口径）
+
+`examples/treeview_demo` 从"TreeView 单件演示"升级成整个工作台，`examples/dock_demo` 已删除（功能并进来），CMake 里只剩 `gallery`（组件总览）和 `treeview_demo`（工作台）两个 `WIN32` 示例。
+
+窗口自下而上：`TitleBar` → `RibbonBar`（开始 / 插入 / 视图，页面级 `clicked(id)` 分派）→ body（`Sidebar` 248dp + `DockManager`）→ `StatusBar`。侧栏三页分别是 TreeView（带过滤）、属性表单、`AccordionMenu`（Comfortable 密度 + 另带 Compact/Normal 切换与窄轨开关）。停靠区：中央画布（文档页签）→ 输出（底）→ 浏览器（右，TableView 60 行构件表）→ 属性 / 历史（与浏览器同组）。原 dock 示例的验收开关（`--demo-float` / `--demo-autohide` / `--demo-tabs` / `--demo-json` / `--demo-save` / `--demo-clean` / `--demo-native-frame`）、F5/F9 存取布局、透视保存与删除都保留。
+
+### 4.19 目录收口 + 双仓全量复检（2026-12-14，已完成，留作回归口径）
+
+**目录收口（原计划的阶段 4）**：`src/ tests/ bench/ examples/` 与 OnePDF 的 `src/ tools/` 全部 include 改到分组路径（363 处 / 154 文件），根层 49 个转发壳一次性删除，`include/nakedui/` 根下只剩 `nakedui.h`。删壳后第一轮 24 个目标失败，原因是 `include/nakedui/widgets/*.h` 里还有 `#include "../widget.h"` 这类指向根壳的相对引用（4 个文件），改成 `nakedui/<group>/...` 后全绿。教训：搬头文件时，相对引用的检查不能只看"文件是否存在"，因为旧的相对路径在壳还没删时是有效的。
+
+**CMake 单测段函数化**：53 个四行模板压成一个 `nui_unit_test(name src)` + 五段清单，729 行 → 252 行。模板差异（链 `nkfont`、`-I src`、WIN32-only、产物进 `ut/`）都收进函数体，以后加一套单测是一行。（`statusbar_test` 之后被删除，清单现为 52 项。）
+
+**复检发现并清掉的死代码**（"别人改过代码"的残留，`clang-cl` 报 `-Wunused-const-variable` / `-Wunused-private-field` / `-Wunused-function` / `-Wunused-lambda-capture`，`g++` 不报所以之前没暴露）：`menu.cpp` 的 `kPadX`/`kArrowRoom`、`tableview.cpp` 的 `kMinColumn`/`kAutoFitRows`（已被 `minColumnLogical_` / `resizePrecision_` 取代）、`ribbon.cpp` 的 `kSepW`/`kSmallPad`/`kGalleryMore`、`toolbar.h` 的 `arrowPressed_`、`ribbon.h` 的 `measureAutoLarge_`、`ttf_font_engine.cpp` 的 `py()`、`dockmanager.cpp` 浮窗里空捕获的 `[this]`。
+
+**MSVC 侧的弃用告警**（`-Wdeprecated-declarations`：`getenv`/`fopen`/`_wfopen`/`wcsncpy`）：源码是跨平台写法，不改成 `*_s`。`NakedUI/CMakeLists.txt` 与 `nkfont/CMakeLists.txt` 的 `if(MSVC)` 分支加 `_CRT_SECURE_NO_WARNINGS`；`win32_font.cpp` 里的 `wcsncpy` 换成"手工截断 + `memcpy` + 补 0"（MinGW 没有 `wcsncpy_s`，`_s` 版本两边不通用）。
+
+**注意两侧工具链不同**：NakedUI 自己的 `build/` 是 MinGW g++（`-Wall -Wextra` 也看不到 clang 专属告警）；OnePDF 通过 `add_subdirectory(NAKEDUI_DIR ... EXCLUDE_FROM_ALL)` 把库源码用 **clang-cl 22.1.8** 重编一遍。所以判断"零告警"必须两边都编，只编 NakedUI 会漏。
+
+**回归数据**：NakedUI `-t clean` 全清重编 240 目标 0 错 0 警；52 套单测（49 个断言型 + 3 个开窗的对照/基准）**全部通过**；`nakedui_bench --verify` = `0 / 8294400 px differ (max delta 0)`，`threads=20`；OnePDF 79 目标 0 错 0 警。
+
+**statusbar_test 已删除**（用户决定）：它唯一的失败断言是"sizeGrip 右槽按 `dp(14)` 算"，与现行 `StatusBar` 的布局口径不符；`StatusBar` 也不参与 PDFWidget，留着只会让"全绿"这个验收口径长期带一个例外。删后 49 个断言型用例全绿，这是本库第一次做到"零红"。
+
+**顺手清掉的幽灵产物**：`build/ut/undo_test.exe` 是 12/11 的旧 exe，`undo` 模块与 `tests/*/undo_test.cpp` 现在都不存在，CMake 也不生成它 —— 删掉后 `ut/` 里的 exe 与测试源码一一对应。
+
+**仓库卫生**：删掉根上的 `render_font_demo.png` 与 `build-nfont/`（旧 nkfont 独立构建目录）；OnePDF 的 44 张验收截图从 `docs/` 挪到 `docs/shots/`（文档里的 10 处引用同步改路径），`build-last.log` 删除；NakedUI 的两张示例冒烟图进 `docs/images/`。
+
+**示例冒烟**（截图在 `docs/images/smoke-gallery.png`、`smoke-treeview-demo.png`）：`gallery` 起窗正常（标题 "NakedUI v1.44 · 零依赖 UI 框架"，控件树/信号槽/50,000 行虚拟列表/视觉原料/TabWidget/进度条都在）；`treeview_demo` 工作台正常（标题栏 + 三页功能区 + 左侧图层树 + 文档页签 + 右侧浏览器/属性 + 底部输出 + 状态条）。OnePDF 的 `OnePdfDemo.exe docs/sample.pdf` 正常出图（第 1/122 页）。
+
+> 截图取窗用 `PrintWindow(hwnd, hdc, 2)`，别用 `CopyFromScreen`：窗口在屏幕边缘或未激活时，`GetWindowRect` 会给负坐标，截出来是错位的另一块屏幕。
+
 ### 4.5 Ribbon UIA + i18n
 
 UIA：provider 已经写完（`src/platform/win32/win32_uia.cpp`，TreeView 节点与 Ribbon 页签/组/命令都在里面，模式覆盖 `Invoke` / `Toggle` / `ExpandCollapse` / `Selection`）。缺的是回归：`treeview_uia_test` 本机卡在 `ElementFromHandle`，**按用户决定挂起**。收口时先查同进程 MTA 客户端查刚显示窗口这条路径，别急着改 provider 逻辑。
@@ -286,10 +344,9 @@ cd D:\QtProject\NakedUI
 .\build\ut\expander_test.exe
 .\build\ut\contentpanel_test.exe
 .\build\ut\segmented_test.exe
-.\build\ut\statusbar_test.exe
 .\build\ut\breadcrumb_test.exe
 
-# 4. 看一眼示例（gallery 全量巡航；treeview_demo 是树的高级档专项）
+# 4. 看一眼示例（gallery 控件总览；treeview_demo 全工作台）
 .\build\gallery.exe
 .\build\treeview_demo.exe
 ```

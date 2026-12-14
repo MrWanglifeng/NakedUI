@@ -1,8 +1,8 @@
 #include "nakedui/widgets/filterpanel.h"
 
-#include "nakedui/color_util.h"
-#include "nakedui/style.h"
-#include "nakedui/visual.h"
+#include "nakedui/core/color_util.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/visual.h"
 #include "nakedui/widgets/lineedit.h"
 
 #include <algorithm>

@@ -4,9 +4,9 @@
 // 单元格默认自绘，编辑器和可见区内的真控件共用坐标、裁剪和命中宿主。
 #pragma once
 
-#include "../json.h"
-#include "../tree_proxy_model.h"
-#include "../vector_tree_model.h"
+#include "nakedui/data/json.h"
+#include "nakedui/model/tree_proxy_model.h"
+#include "nakedui/model/vector_tree_model.h"
 #include "scrollview.h"
 
 #include <chrono>

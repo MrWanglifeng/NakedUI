@@ -1,8 +1,8 @@
 #include "nakedui/widgets/breadcrumb.h"
 
-#include "nakedui/canvas.h"
-#include "nakedui/font.h"
-#include "nakedui/icon.h"
+#include "nakedui/graphics/canvas.h"
+#include "nakedui/graphics/font.h"
+#include "nakedui/graphics/icon.h"
 #include "nakedui/widgets/menu.h"
 
 #include <algorithm>

@@ -1,11 +1,11 @@
 #include "nakedui/widgets/dialog.h"
 
-#include "nakedui/anim.h"
-#include "nakedui/canvas.h"
-#include "nakedui/visual.h"
+#include "nakedui/anim/anim.h"
+#include "nakedui/graphics/canvas.h"
+#include "nakedui/core/visual.h"
 #include "nakedui/widgets/button.h"
 #include "nakedui/widgets/scrollarea.h"
-#include "nakedui/window.h"
+#include "nakedui/core/window.h"
 
 #include <algorithm>
 #include <utility>

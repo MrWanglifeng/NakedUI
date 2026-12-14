@@ -1,6 +1,6 @@
-#include "nakedui/engine.h"
+#include "nakedui/core/engine.h"
 
-#include "thread_pool.h"
+#include "concurrency/thread_pool.h"
 
 #include <memory>
 #include <thread>

@@ -3,7 +3,7 @@
 
 #include "nakedui/widgets/ribbon.h"
 #include "nakedui/widgets/treeview.h"
-#include "nakedui/window.h"
+#include "nakedui/core/window.h"
 
 #include <oleauto.h>
 #include <uiautomation.h>

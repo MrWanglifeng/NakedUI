@@ -1,8 +1,8 @@
 #include "nakedui/widgets/expander.h"
 
-#include "nakedui/icon.h"
-#include "nakedui/layout.h"
-#include "nakedui/visual.h"
+#include "nakedui/graphics/icon.h"
+#include "nakedui/core/layout.h"
+#include "nakedui/core/visual.h"
 
 #include <algorithm>
 #include <utility>
@@ -62,6 +62,17 @@ void Expander::setHeaderIconSize(int dpSize) {
     headerIconSize_ = v;
     updateGeometry();
     update();
+}
+
+void Expander::setHeaderHighlightRadius(int dpRadius) {
+    const int v = std::max(-1, dpRadius);
+    if (v == headerRadius_) return;
+    headerRadius_ = v;
+    update();
+}
+
+int Expander::headerHighlightRadiusDp() const {
+    return headerRadius_ >= 0 ? dp(headerRadius_) : -1;
 }
 
 int Expander::iconGlyphPx() const {
@@ -269,6 +280,7 @@ int AccordionMenu::addSection(std::string title) {
     auto* ex = new Expander(std::move(title), this);
     ex->setLook(sectionLook_);
     ex->setHeaderIconSize(sectionIconSize_);
+    ex->setHeaderHighlightRadius(itemCornerRadius_);
     const int idx = static_cast<int>(sections_.size());
     sections_.push_back(ex);
 
@@ -280,6 +292,8 @@ int AccordionMenu::addSection(std::string title) {
     }
 
     ex->expandedChanged.connect([this, ex](bool on) { onSectionToggled(ex, on); });
+    applySectionStyle();
+    applyRailState();
     reflow();
     updateGeometry();
     return idx;
@@ -288,6 +302,9 @@ int AccordionMenu::addSection(std::string title) {
 void AccordionMenu::clearSections() {
     sections_.clear();
     expandedSection_ = -1;
+    railHover_ = -1;
+    railPressed_ = false;
+    railPressedIndex_ = -1;
     reflow();
     updateGeometry();
 }
@@ -398,10 +415,222 @@ void AccordionMenu::setSectionSpacing(int dp) {
     updateGeometry();
 }
 
+// ---- 密度 / 行底色 / 分割线 ------------------------------------------------
+
+namespace {
+struct DensityMetrics {
+    int bandHeight;   // 标题带固定高度（dp）；0 = 自动（标题行 + 上下留白）
+    int contentPad;   // 内容区留白（dp）
+    int spacing;      // 段间距（dp）
+    int iconSize;     // 段图标边长（dp）
+};
+
+DensityMetrics metricsOf(int densityValue) {
+    // 对齐 PipeUI 的三档：Compact 30/26、Normal 36/30、Comfortable 42/34。
+    // 我们的标题带是"标题行 + 上下留白"，Auto 在 100% 下约 29，所以 Normal 直接走 Auto，
+    // 保持原观感；Compact / Comfortable 给出明确高度，方便和工具条、表格行对齐。
+    switch (static_cast<AccordionMenu::Density>(densityValue)) {
+        case AccordionMenu::Density::Compact:     return {28, 8, 4, 14};
+        case AccordionMenu::Density::Comfortable: return {42, 14, 12, 18};
+        case AccordionMenu::Density::Normal:
+        default:                                  return {0, 10, 8, 14};
+    }
+}
+}  // namespace
+
+void AccordionMenu::applySectionStyle() {
+    // 只改段的外观参数，不动标题 / 图标本身
+    for (Expander* ex : sections_) {
+        const DensityMetrics m = metricsOf(static_cast<int>(density_));
+        ex->setBandHeight(m.bandHeight);
+        ex->setContentPadding(m.contentPad);
+        ex->setHeaderIconSize(sectionIconSize_);
+        ex->setHeaderHighlightRadius(itemCornerRadius_);
+    }
+}
+
+void AccordionMenu::setDensity(Density d) {
+    if (d == density_) return;
+    density_ = d;
+    sectionSpacing_ = metricsOf(static_cast<int>(d)).spacing;
+    sectionIconSize_ = metricsOf(static_cast<int>(d)).iconSize;
+    applySectionStyle();
+    reflow();
+    updateGeometry();
+    update();
+}
+
+void AccordionMenu::setItemCornerRadius(int dpRadius) {
+    const int v = std::max(-1, dpRadius);
+    if (v == itemCornerRadius_) return;
+    itemCornerRadius_ = v;
+    for (Expander* ex : sections_) ex->setHeaderHighlightRadius(v);
+    update();
+}
+
+void AccordionMenu::setSectionSeparatorsVisible(bool on) {
+    if (on == sectionSeparators_) return;
+    sectionSeparators_ = on;
+    update();
+}
+
+// ---- 窄轨折叠 --------------------------------------------------------------
+
+int AccordionMenu::railWidth() const {
+    const int icon = sectionIconSize_ > 0 ? dp(sectionIconSize_) : dp(14);
+    return std::max(dp(26), icon + dp(12));
+}
+
+Rect AccordionMenu::railRowRect(int index) const {
+    if (index < 0 || index >= static_cast<int>(sections_.size())) return Rect();
+    int y = 0;
+    const int gap = dp(sectionSpacing_);
+    for (int i = 0; i < static_cast<int>(sections_.size()); ++i) {
+        const int h = sections_[static_cast<size_t>(i)]->headerHeightPx();
+        if (i == index) return Rect(0, y, width(), h);
+        y += h + gap;
+    }
+    return Rect();
+}
+
+int AccordionMenu::railRowAt(const Point& p) const {
+    for (int i = 0; i < static_cast<int>(sections_.size()); ++i) {
+        const Rect r = railRowRect(i);
+        if (p.x >= 0 && p.x < r.w && p.y >= r.y && p.y < r.bottom()) return i;
+    }
+    return -1;
+}
+
+void AccordionMenu::applyRailState() {
+    // 窄轨里段全部藏起来，整列由 AccordionMenu 自己画成一列图标钮：
+    // 让 Expander 自己缩到"只有图标、没有文字"的宽度不现实，交给这里统一画更稳。
+    for (Expander* ex : sections_) ex->setVisible(!collapsed_);
+}
+
+void AccordionMenu::setCollapsed(bool on) {
+    if (on == collapsed_) return;
+    collapsed_ = on;
+    railHover_ = -1;
+    railPressed_ = false;
+    railPressedIndex_ = -1;
+    applyRailState();
+    setCursor(CursorShape::Arrow);
+    reflow();
+    updateGeometry();
+    update();
+    collapsedChanged.emit(collapsed_);
+}
+
+void AccordionMenu::paint(Canvas& c) {
+    const Theme& t = theme();
+    if (collapsed_) {
+        // 窄轨：一行一个图标钮，hover / 按下用淡底，和 CommandGroup 的按钮同调。
+        const int radius = dp(6);
+        for (int i = 0; i < static_cast<int>(sections_.size()); ++i) {
+            const Rect row = railRowRect(i);
+            if (row.isEmpty()) continue;
+            const Expander* ex = sections_[static_cast<size_t>(i)];
+            const bool enabled = ex->isEnabled();
+            if (enabled && i == railHover_ && i == railPressedIndex_ && railPressed_) {
+                c.fillRoundRect(row, radius, t.controlPressed);
+            } else if (enabled && i == railHover_) {
+                c.fillRoundRect(row, radius, t.controlHover);
+            }
+            const int g = sectionIconSize_ > 0 ? dp(sectionIconSize_) : dp(14);
+            const Point center(row.x + row.w / 2, row.y + row.h / 2);
+            const Color fg = enabled ? (i == railHover_ ? t.textPrimary : t.textSecondary)
+                                     : t.textDisabled;
+            if (const IconId ic = ex->headerIcon(); ic != IconId::None) {
+                if (const PathRef gl = iconGeometry(ic, g, 1.6f)) {
+                    c.fillPath(gl, Point(center.x - g / 2, center.y - g / 2), fg);
+                }
+            } else {
+                // 没给图标的段在窄轨里退化成一个小点，至少还能看出"这里有一段"
+                const int dot = std::max(2, dp(3));
+                c.fillRoundRect(Rect(center.x - dot / 2, center.y - dot / 2, dot, dot),
+                                dot / 2, fg);
+            }
+        }
+        return;
+    }
+
+    // 段间通长分割线：画在间距中线上。一列卡片本来就是分开的，这条线是"同一张菜单"的提示。
+    if (sectionSeparators_ && sectionSpacing_ > 0 && sections_.size() > 1) {
+        const int lineW = std::max(1, dp(1));
+        const int gap = dp(sectionSpacing_);
+        int y = 0;
+        for (size_t i = 0; i + 1 < sections_.size(); ++i) {
+            y += sections_[i]->sizeHint().h;
+            const int ly = y + gap / 2 - lineW / 2;
+            const Rect line(0, ly, width(), lineW);
+            if (!line.isEmpty()) c.fillRect(line, t.border);
+            y += gap;
+        }
+    }
+}
+
+bool AccordionMenu::mousePressEvent(MouseEvent& e) {
+    if (!collapsed_) return false;
+    if (e.button() != MouseButton::Left) return false;
+    const int idx = railRowAt(e.pos());
+    if (idx < 0) return false;
+    railPressed_ = true;
+    railPressedIndex_ = idx;
+    setFocus();
+    setFocusVisible(false);
+    update();
+    e.accept();
+    return true;
+}
+
+bool AccordionMenu::mouseReleaseEvent(MouseEvent& e) {
+    if (!collapsed_ || !railPressed_) return false;
+    railPressed_ = false;
+    const int idx = railRowAt(e.pos());
+    const bool hit = (idx >= 0 && idx == railPressedIndex_);
+    railPressedIndex_ = -1;
+    update();
+    if (!hit) return false;
+    // 点图标 = 展开整列并切到这一段（PipeUI 的窄轨也是这个语义）
+    setCollapsed(false);
+    setExpandedSection(idx);
+    e.accept();
+    return true;
+}
+
+bool AccordionMenu::mouseMoveEvent(MouseEvent& e) {
+    if (!collapsed_) return false;
+    const int idx = railRowAt(e.pos());
+    if (idx != railHover_) {
+        railHover_ = idx;
+        update();
+    }
+    setCursor(idx >= 0 ? CursorShape::Hand : CursorShape::Arrow);
+    return false;
+}
+
+void AccordionMenu::leaveEvent() {
+    if (railHover_ != -1 || railPressed_) {
+        railHover_ = -1;
+        railPressed_ = false;
+        railPressedIndex_ = -1;
+        update();
+    }
+    setCursor(CursorShape::Arrow);
+}
+
 Size AccordionMenu::sizeHint() const {
+    const int gap = dp(sectionSpacing_);
+    if (collapsed_) {
+        int h = 0;
+        for (size_t i = 0; i < sections_.size(); ++i) {
+            h += sections_[i]->headerHeightPx();
+            if (i + 1 < sections_.size()) h += gap;
+        }
+        return Size(railWidth(), h);
+    }
     int w = 0;
     int h = 0;
-    const int gap = dp(sectionSpacing_);
     for (size_t i = 0; i < sections_.size(); ++i) {
         const Size s = sections_[i]->sizeHint();
         w = std::max(w, s.w);
@@ -412,9 +641,10 @@ Size AccordionMenu::sizeHint() const {
 }
 
 Size AccordionMenu::minimumSizeHint() const {
+    const int gap = dp(sectionSpacing_);
+    if (collapsed_) return sizeHint();
     int w = 0;
     int h = 0;
-    const int gap = dp(sectionSpacing_);
     for (size_t i = 0; i < sections_.size(); ++i) {
         const Size s = sections_[i]->minimumSizeHint();
         w = std::max(w, s.w);
@@ -431,6 +661,11 @@ void AccordionMenu::resizeEvent(const Size& oldSize) {
 
 void AccordionMenu::reflow() {
     // 段各自按 sizeHint 摆，剩余空间留白：段不该被拉高（内容区忽大忽小比留白更糟）。
+    // 窄轨里段全都隐藏，位置由 railRowRect() 现算，不需要排版。
+    if (collapsed_) {
+        update();
+        return;
+    }
     int y = 0;
     const int w = width();
     const int gap = dp(sectionSpacing_);
@@ -444,4 +679,5 @@ void AccordionMenu::reflow() {
 }
 
 } // namespace nui
+
 

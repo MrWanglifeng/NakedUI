@@ -1,7 +1,7 @@
 #include "nakedui/widgets/segmented.h"
 
-#include "nakedui/canvas.h"
-#include "nakedui/font.h"
+#include "nakedui/graphics/canvas.h"
+#include "nakedui/graphics/font.h"
 
 #include <algorithm>
 #include <utility>

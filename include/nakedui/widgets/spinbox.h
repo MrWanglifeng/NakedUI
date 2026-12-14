@@ -13,8 +13,8 @@
 // 焦点也留给内部编辑框 —— Tab 进去就能直接打字，这是和 Qt 一致的手感。
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <string>
 

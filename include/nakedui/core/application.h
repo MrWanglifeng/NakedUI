@@ -1,0 +1,82 @@
+// NakedUI - 应用程序对象
+#pragma once
+
+#include "nakedui/graphics/geometry.h"
+#include "signal.h"
+#include "nakedui/theme/theme.h"
+
+#include <functional>
+#include <string>
+
+namespace nui {
+
+class Window;
+
+class Application {
+public:
+    static Application& instance();
+
+    // 初始化进程级环境（DPI 感知、消息窗口等）。同时把当前线程登记为 UI 线程
+    // （nui::isUiThread / post / invokeSync 的判定基准）。
+    bool init();
+    // 进入消息循环，直到 quit() 或最后一个窗口关闭。返回进程退出码；
+    // 退出前发 aboutToQuit（存布局、flush 配置都挂这里）。
+    int exec();
+    void quit();
+    // 主动泵一轮消息 + 队列任务（模态等待、打印进度这类场合）
+    void processEvents();
+
+    // 应用名：配置默认路径（Settings）与窗口默认标题用。不设时用 exe 文件名。
+    void setAppName(const std::string& name);
+    const std::string& appName() const { return appName_; }
+
+    // exec() 返回前触发一次
+    Signal<> aboutToQuit;
+
+    // 定时器（毫秒）。**一次性**：回调触发后条目即被摘除；
+    // 需要周期触发就在回调里再次 startTimer（不要忘记旧 id 已失效）。
+    int startTimer(int intervalMs, std::function<void()> fn);
+    void stopTimer(int id);
+
+    Theme& theme() { return theme_; }
+    const Theme& theme() const { return theme_; }
+    // 换主题：所有窗口的整棵控件树收到 notifyStyleChanged()，
+    // 各自把缓存的 Style 标脏、下一帧按新 token 重新解析（每帧成本不变）。
+    void setTheme(const Theme& t);
+    // setTheme 的累加版：改密度 / 主色而不重建整张 token 表
+    void setThemeDensity(Density d);
+
+    // 主显示器缩放（96 DPI = 1.0）
+    double scaleFactor() const;
+
+    // ---------------- 显示器 ----------------
+    // 多屏环境下的最小查询面（对应 QGuiApplication::screens()）。
+    // 序号 0 = 主屏；其余按虚拟桌面左上→右下排序，与系统显示设置一致。
+    int screenCount() const;
+    double screenScale(int index) const;    // 越界返回主屏缩放
+    Rect screenRect(int index) const;       // 物理像素；越界返回空矩形
+    int screenAt(const Point& globalPos) const;   // 全局坐标落在哪块屏
+
+    // 显示器刷新率（Hz），用于帧节奏参考
+    double refreshRate() const;
+
+    // 窗口登记（框架内部使用）
+    void registerWindow(Window* w);
+    void unregisterWindow(Window* w);
+    bool hasVisibleWindow() const;
+
+    Application(const Application&) = delete;
+    Application& operator=(const Application&) = delete;
+
+private:
+    Application() = default;
+    ~Application() = default;
+
+    Theme theme_;
+    bool initialized_ = false;
+    std::string appName_;
+};
+
+inline const Theme& theme() { return Application::instance().theme(); }
+
+} // namespace nui

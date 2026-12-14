@@ -4,7 +4,7 @@
 // 但小字号下仍然要让笔画落在像素边界上、让半覆盖像素的灰度符合视觉预期。
 #pragma once
 
-#include "nakedui/geometry.h"
+#include "nakedui/graphics/geometry.h"
 
 #include <cstdint>
 #include <vector>

@@ -1,6 +1,6 @@
 #include "ttf_font_engine.h"
 
-#include "nakedui/image.h"
+#include "nakedui/graphics/image.h"
 
 #include "nfont/cache.h"
 #include "nfont/color.h"
@@ -87,9 +87,8 @@ struct Aff {
     float a = 1.f, b = 0.f, c = 0.f, d = 1.f, e = 0.f, f = 0.f;
 };
 
-// 单轴换算（用基础缩放时走这两个，等价于 A 只含 s 与 -s）
+// 单轴换算（用基础缩放时走 px，等价于 A 只含 s；y 轴取负在 affMul 的 B 里做）
 inline float px(float v, float scale) { return v * scale; }
-inline float py(float v, float scale) { return -v * scale; }
 
 Aff affMul(const Aff& A, const Aff& B) {  // A∘B：先 B 后 A
     Aff r;

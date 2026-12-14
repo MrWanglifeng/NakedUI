@@ -5,7 +5,7 @@
 // 真遇到就返回失败并留错误原因，界面按"图片缺失"降级，而不是画错像素。
 //
 // 输出是预乘 BGRA：解码时顺手做完预乘，渲染阶段就只做混合，不再逐像素换算。
-#include "nakedui/image.h"
+#include "nakedui/graphics/image.h"
 
 #include "image/inflate.h"
 

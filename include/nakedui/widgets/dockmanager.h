@@ -15,9 +15,9 @@
 // 所以面板状态（滚动位置、选中项）在浮出/停回之间不会丢 —— 和 PipeUI 一致。
 #pragma once
 
-#include "nakedui/timer.h"
+#include "nakedui/core/timer.h"
 #include "nakedui/widgets/docktypes.h"
-#include "nakedui/widget.h"
+#include "nakedui/core/widget.h"
 
 #include <map>
 #include <functional>

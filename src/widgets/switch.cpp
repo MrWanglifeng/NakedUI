@@ -1,7 +1,7 @@
 #include "nakedui/widgets/switch.h"
-#include "nakedui/visual.h"
+#include "nakedui/core/visual.h"
 
-#include "nakedui/anim.h"
+#include "nakedui/anim/anim.h"
 
 #include <algorithm>
 

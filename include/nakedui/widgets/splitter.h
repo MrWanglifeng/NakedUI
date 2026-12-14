@@ -13,8 +13,8 @@
 //   - 拉不开就停在边上，不把相邻格挤成负数。
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <vector>
 

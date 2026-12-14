@@ -1,4 +1,4 @@
-#include "nakedui/dirty.h"
+#include "nakedui/core/dirty.h"
 
 #include <algorithm>
 

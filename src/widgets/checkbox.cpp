@@ -1,9 +1,9 @@
 #include "nakedui/widgets/checkbox.h"
-#include "nakedui/visual.h"
+#include "nakedui/core/visual.h"
 
-#include "nakedui/anim.h"
-#include "nakedui/color_util.h"
-#include "nakedui/icon.h"
+#include "nakedui/anim/anim.h"
+#include "nakedui/core/color_util.h"
+#include "nakedui/graphics/icon.h"
 
 #include <algorithm>
 

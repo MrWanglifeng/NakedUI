@@ -10,8 +10,8 @@
 // 标题带高度由字体行高实测得出，内容区的上边距会自动跳过它 —— 内容不会压在标题上。
 #pragma once
 
-#include "nakedui/style.h"
-#include "nakedui/widget.h"
+#include "nakedui/theme/style.h"
+#include "nakedui/core/widget.h"
 
 #include <string>
 
@@ -53,6 +53,11 @@ public:
     const GroupBoxStyle& style() const;
     void notifyStyleChanged() override;
 
+    // 标题带固定高度（逻辑像素），0 = 自动（标题行 + 上下留白）。
+    // 手风琴的三档密度用它，宿主要精确对齐标题带时也能用。
+    void setBandHeight(int dpHeight);
+    int bandHeightDp() const { return bandHeightDp_; }
+
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
 
@@ -74,6 +79,8 @@ protected:
     // 标题带的 hover/按下高亮 0..1（Card 外观）。Expander 用来做行反馈。
     virtual float headerHighlight01() const { return 0.f; }
     virtual int headerHighlightHeightPx() const { return 0; }
+    // 行反馈的圆角（设备像素）；-1 = 跟卡片圆角走。手风琴用它做 itemCornerRadius。
+    virtual int headerHighlightRadiusDp() const { return -1; }
 
 private:
     bool updateContentMargins();   // 返回边距是否变了
@@ -82,6 +89,7 @@ private:
     GroupBoxLook look_ = GroupBoxLook::Frame;
     bool accentVisible_ = true;
     int contentPadding_ = -1;
+    int bandHeightDp_ = 0;   // 0 = 自动
 
     mutable GroupBoxStyle style_;
     mutable bool styleDirty_ = true;
@@ -100,3 +108,4 @@ public:
 };
 
 } // namespace nui
+
