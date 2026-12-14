@@ -600,8 +600,6 @@ void Rasterizer::fillRectFast(Surface& s, const Rect& r, const RasterBrush& brus
         // 内层按"255 连续段"批量覆写 —— 圆角矩形遮罩内部几乎全是 255，
         // 逐像素调 blendPremultiplied 是纯浪费（实测这一档占了遮罩填充的大头）。
         const uint8_t* p0;
-        const uint8_t* p1 = nullptr;
-        const uint8_t* p2 = nullptr;
         if (cm->count == 1) {
             p0 = cm->rowBase(y, 0) + d.left();
         } else {

@@ -1,28 +1,27 @@
-perf(simd): 补上真 SSE2 内核，三级分发不再有假档
+bench(golden): 加 --dpi 倍率基线，并抓到"2 倍下文本随 tile 变"的真 bug
 
-SSE2 档以前是"分发链里有、实现是标量"的占位。当时的判断（32 位乘法要拆 16 位、
-拆解开销吃光收益）是错的：16 位车道本来就更划算 —— 8 位通道 × 8 位系数 ≤ 65025
-天生落在 16 位里，vpmulhuw 直接给高位，比 32 位车道的 vpmulld 快。
+--dpi N：把倍率烘进录制（Canvas::scale），表面同步放大 N 倍，另存一份基线。
+新增 bench/golden/scene@2x.hash（2560x1440，60 个 tile 指纹，进 git）。
+自检：--dpi 1 复现出与既有 scene.bin **逐字节相同**的图（SHA-256 一致），
+说明加倍率这条路没有动默认路径的任何一个像素。
 
-- compositeSse2：一次 4 像素，floor(x/255) 复用 (x*0x8081)>>23 恒等式；
-  pa 的 alpha 用 shufflehi(shufflelo(...)) 复制满四条 lane；pa==0 保留 dst 用
-  cmpeq+andnot/and 混合（不依赖 SSE4.1 的 blendv）；整向量全透明用 movemask 跳过
-- fillSse2：常量色覆盖行，与 AVX2 版同一个 16 位车道算法，车道数一半
-- 自检与分发表接入 Sse2；simd.h 新增 activeLevel()，把"真正在跑的档"暴露出来
+顺带抓到的新缺陷（docs/CANVAS-GAP.md §10.20，未修，需要授权）：
 
-内核隔离实测（1080p，7 次最好值，bench/simd_bench.cpp）：
-  composite scalar 7.376 -> sse2 1.718 -> avx2 1.455 ms
-  fill      scalar 3.413 -> sse2 0.561 -> avx2 0.277 ms
+  2 倍下同一份场景，--tile 256 与 128/64/512 的输出不同：
+    256 -> 0 px differ
+    128 -> 9864 px differ (0.2676%)，max delta 212
+    64  -> 30136 px differ
+    512 -> 1544 px differ
+  差异全落在文本行；与线程数无关（mt=0 与 mt=1 完全一致，不是竞态）；
+  在 dx=-2..2 上错位比对，dx=0 差异最小（字形位置没动，动的是边缘覆盖值）。
 
-两个坑（都是"测试绿了但其实没跑"）：
-1. 第一版内核写错，自检判它不等后静默降档到标量，穷举测试与 bench 数字都跟标量
-   一模一样。靠内核隔离测速发现，并加 activeLevel() + simd_blend_test [6] 档位阶梯
-   钉死"请求哪档就必须是哪档"。
-2. NUI_SCALE16 宏把组 alpha 焊死，over 那一半要乘 (255-pa)，用它就多乘了一次 a。
-   宏拆成 NUI_DIV255 / NUI_SCALE16(v, mul)，系数显式传入。
+  即"tile 尺寸不影响输出"这个仓库一直依赖的前提，在倍率 != 1 时不成立。
+  1 倍下 tile 64/128/256 仍然逐字节相同，所以库的既有验收没暴露过。
 
-新增 bench/simd_bench.cpp（nakedui_simd_bench）：只测 blend 内核本身，
-以后判断某一档值不值不用再临时搭脚手架。
+  PDF 路线要把 tile 位图做 L1 缓存、且要换倍率不掉视觉，这一条必须先修，
+  否则同一个字在两个 tile 划分下会长得不一样。修法需要读 renderer.cpp 的
+  字形缓存键与 emitText 的相位来源，按约定先要授权再动。
 
-验收：simd_blend_test 穷举 3.5 亿像素三档逐位相等 + 档位阶梯全过，
-bench --verify 0 / 8294400 px differ，组透明无二次衰减与圆角裁剪断言仍 OK。
+验证：--dpi 2 基线 check 0 px differ（mt=0/1 均一致）、指纹退化路径可用、
+误用 1 倍基线去 check 2 倍会明确报"读不到基线"；自检 23/23 块通过。
+场景 2 倍整帧 8.117 ms（mt=1）。

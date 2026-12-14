@@ -15,7 +15,9 @@
 
 // 诊断开关（平时不用）：
 //   NUI_DUMP=1         不一致时打印前 8 个差异像素的坐标与两侧像素值
-//   NUI_DUMP_DIR=<dir> 把每张渲染结果按 c<用例>_dpi<倍率>_t<tile>.bin 落盘（BGRA8 原始）#include "nakedui/core/engine.h"
+//   NUI_DUMP_DIR=<dir> 把每张渲染结果按 c<用例>_dpi<倍率>_t<tile>.bin 落盘（BGRA8 原始）
+
+#include "nakedui/core/engine.h"
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/graphics/display_list.h"
 #include "nakedui/graphics/surface.h"

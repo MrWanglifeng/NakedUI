@@ -82,6 +82,70 @@ Contours makeRoundRectContour(const Rect& r, float radius) {
     return cs;
 }
 
+Contours makeRoundRectContour(const Rect& r, const Corners& corners) {
+    // 四角相同就直接走老路径：老路径的弧段数/取整/夹取规则一个字节都不动
+    if (corners.uniform()) return makeRoundRectContour(r, corners.tl);
+
+    const float w = static_cast<float>(r.w);
+    const float h = static_cast<float>(r.h);
+    const float limit = std::min(w, h) * 0.5f;
+    const float rad[4] = {
+        std::min(std::max(0.f, corners.tl), limit),  // TL
+        std::min(std::max(0.f, corners.tr), limit),  // TR
+        std::min(std::max(0.f, corners.br), limit),  // BR
+        std::min(std::max(0.f, corners.bl), limit),  // BL
+    };
+    if (rad[0] <= 0.01f && rad[1] <= 0.01f && rad[2] <= 0.01f && rad[3] <= 0.01f) return makeRectContour(r);
+
+    const float x = static_cast<float>(r.x);
+    const float y = static_cast<float>(r.y);
+    const float x1 = x + w;
+    const float y1 = y + h;
+
+    // 每角自己的弧段数（与单半径路径同一公式），半径为 0 的角只出一个点
+    auto segFor = [](float radius) {
+        if (radius <= 0.01f) return 1;
+        int seg = static_cast<int>(std::ceil(radius * 0.5f));
+        if (seg < 4) seg = 4;
+        if (seg > 16) seg = 16;
+        return seg;
+    };
+
+    std::vector<PointF> c;
+    c.reserve(80);
+
+    // 遍历方向与单半径路径一致：TL -> (左) BL -> (下) BR -> (右) TR
+    const int segTL = segFor(rad[0]);
+    for (int i = 0; i <= segTL; ++i) {
+        const float a = static_cast<float>(i) / segTL * kPi * 0.5f;
+        c.push_back(PointF(x + rad[0] - rad[0] * std::sin(a), y + rad[0] - rad[0] * std::cos(a)));
+    }
+    c.push_back(PointF(x, y1 - rad[3]));
+
+    const int segBL = segFor(rad[3]);
+    for (int i = 0; i <= segBL; ++i) {
+        const float a = static_cast<float>(i) / segBL * kPi * 0.5f;
+        c.push_back(PointF(x + rad[3] - rad[3] * std::cos(a), y1 - rad[3] + rad[3] * std::sin(a)));
+    }
+    c.push_back(PointF(x1 - rad[2], y1));
+
+    const int segBR = segFor(rad[2]);
+    for (int i = 0; i <= segBR; ++i) {
+        const float a = static_cast<float>(i) / segBR * kPi * 0.5f;
+        c.push_back(PointF(x1 - rad[2] + rad[2] * std::sin(a), y1 - rad[2] + rad[2] * std::cos(a)));
+    }
+    c.push_back(PointF(x1, y + rad[1]));
+
+    const int segTR = segFor(rad[1]);
+    for (int i = 0; i <= segTR; ++i) {
+        const float a = static_cast<float>(i) / segTR * kPi * 0.5f;
+        c.push_back(PointF(x1 - rad[1] + rad[1] * std::cos(a), y + rad[1] - rad[1] * std::sin(a)));
+    }
+
+    Contours cs;
+    cs.push_back(std::move(c));
+    return cs;
+}
 Contours makeEllipseContour(const Rect& r, int segments) {
     Contours cs;
     if (segments < 8) segments = 8;

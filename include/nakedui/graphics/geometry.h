@@ -131,6 +131,33 @@ struct Margins {
     int horizontal() const { return left + right; }
     int vertical() const { return top + bottom; }
 };
+// 四个角的圆角半径（设备像素，各自独立）。0 = 直角。
+//
+// 为什么要分四个：卡片常有"贴住工具栏的一侧是直角、另一侧圆角"这种形态；
+// 气泡/标签页/分段按钮的第二段也是"只有外侧两角是圆的"。以前一个 radius 表达不了，
+// 上层只能拿路径拼，拼出来的圆角和 fillRoundRect 的弧段数/取整口径都对不上，接缝会露。
+//
+// 用 float 是为了和描边内缩（radius - width/2）对齐：整数半径在 1.5 倍屏上取整两次会跳。
+struct Corners {
+    float tl = 0.f;  // top-left
+    float tr = 0.f;  // top-right
+    float br = 0.f;  // bottom-right
+    float bl = 0.f;  // bottom-left
+
+    Corners() = default;
+    explicit Corners(float all) : tl(all), tr(all), br(all), bl(all) {}
+    Corners(float tl_, float tr_, float br_, float bl_) : tl(tl_), tr(tr_), br(br_), bl(bl_) {}
+
+    bool uniform() const { return tl == tr && tr == br && br == bl; }
+    float maxRadius() const { return std::max(std::max(tl, tr), std::max(br, bl)); }
+    bool empty() const { return tl <= 0.f && tr <= 0.f && br <= 0.f && bl <= 0.f; }
+
+    // 整体向内缩 d（描边内缩用）：每个角减 d，不小于 0
+    Corners shrunk(float d) const {
+        return Corners(std::max(0.f, tl - d), std::max(0.f, tr - d), std::max(0.f, br - d),
+                       std::max(0.f, bl - d));
+    }
+};
 
 // ---- 双精度几何 ----
 // PointF/RectF 的 float 精度是给光栅化与字形轮廓用的（那里本来就是亚像素近似）。
