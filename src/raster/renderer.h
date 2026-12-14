@@ -157,6 +157,8 @@ private:
         Rect localRect;
         Mat2x3 xform;
         bool hasXform = false;
+        // 九宫格（type == NinePatch）：四边固定宽度，设备像素
+        Margins insets;
         // 文字：每条指令自带字形放置表，哈希命中时整段复用
         std::vector<GlyphPlacement> glyphs;
         // 文字里的彩色字形：位图（emoji 位图字体）与矢量图层（COLR）分开存

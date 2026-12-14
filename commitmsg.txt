@@ -1,0 +1,24 @@
+feat(canvas): 九宫格单指令化（CmdType::NinePatch）
+
+九宫格原来由 Image 控件自己算切片、拼 9 条 drawImage：
+每次绘制 9 条指令、9 次 prepare 哈希、9 个 Prim，切缝规则还被复制一份。
+现在收成一条指令，几何只算一遍。
+
+- 新增 include/nakedui/graphics/ninepatch.h：NinePatchSlices + splitNinePatch，
+  唯一一份切片几何（源侧边宽钳到源图、目标侧宽钳到一半，避免中间块负宽）
+- Canvas::drawNinePatch 默认实现 = splitNinePatch + 9 次 drawImage，
+  既是兜底也是测试参照实现
+- DisplayListCanvas 轴对齐时录单条 NinePatch（insets 走设备像素），
+  旋转/斜切退回基类 9 条（斜切下九宫格没有定义）
+- Renderer: prepare 只搬字段，drawPrim 现算切片再分发 blitImage/resampleImage；
+  hashCmd 扩到 Image || NinePatch 并混入 insets 四项（否则改边宽会命中旧 prim）
+- Image::paintNinePatch 改调新指令，只剩"图像像素 → 设备像素"折算
+
+坐标口径修正：几何到 DisplayListCanvas 这层已是设备像素，scale_ 只进字号与 dp()，
+insets 只跟变换缩放走，不能乘 scale_（第一版多乘了一次，150% 下边框会变粗）。
+顺带发现 fillRoundRect 的 radius 有同样的多乘 scale_ 问题，属独立改动，记在
+docs/CANVAS-GAP.md §10.10 待定。
+
+验收：新增 tests/raster/ninepatch_test.cpp（六段，含单指令 vs 手写九块
+在五种质量档下逐位相等、insets 参与 hash、坐标口径），58 个单测退出码全 0，
+bench --verify 0 / 8294400 px differ，gamma off/on 4.9970% 未变。

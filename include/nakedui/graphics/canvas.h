@@ -201,6 +201,14 @@ public:
         drawImage(img, src, dst, alpha, smooth ? ImageQuality::Bilinear : ImageQuality::Nearest);
     }
 
+    // 九宫格（聊天气泡、按钮皮肤、面板底纹的标准做法）：
+    //   insets 是四边**固定宽度**，与 dst 同一坐标系（跟 dst 一样按当前变换缩放成设备像素）；
+    //   角块按 insets 的原尺寸画，边块单轴拉伸，中心双轴拉伸 —— 边框粗细不随控件尺寸变化。
+    // 默认实现退化成 9 次 drawImage（子类不重写也能正确出图）；
+    // DisplayListCanvas 重写成单条指令，接缝与切片只算一遍。
+    virtual void drawNinePatch(const ImageRef& img, const Rect& src, const Margins& insets, const Rect& dst,
+                              float alpha = 1.f, ImageQuality quality = ImageQuality::Bilinear);
+
     // 文本
     virtual void setFont(const FontSpec& f) = 0;
     virtual FontSpec font() const = 0;

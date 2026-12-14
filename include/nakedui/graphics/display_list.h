@@ -37,6 +37,10 @@ enum class CmdType : uint8_t {
     // 组透明：两条成对的标记，中间的内容先在离屏缓冲合成，再整体乘 opacity 叠加
     PushOpacity,
     PopOpacity,
+    // 九宫格：srcRect 里按 insets（设备像素）切九块，角块原尺寸、边块单轴拉伸、中心双轴拉伸。
+    // 录成一条指令而不是九条 Image：接缝取整只算一次，且在 tile 边界处不会被拆成
+    // 两条各自裁剪的指令（那样接缝上会出现半像素缝）。
+    NinePatch,
 };
 
 // 一层圆角裁剪（设备坐标）。一条指令最多带两层，够了：
@@ -98,6 +102,8 @@ struct DrawCmd {
     Rect localRect;
     Mat2x3 xform;
     bool hasXform = false;
+    // 九宫格（type == NinePatch）：四边固定宽度，设备像素
+    Margins insets;
     // 圆角裁剪（随指令携带，坐标为设备坐标）
     RoundClip rounds[2];
     int roundCount = 0;

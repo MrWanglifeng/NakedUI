@@ -1777,10 +1777,28 @@ int main(int argc, char** argv) {
     const double ms = timeRender(renderer, s, full, 40);
     std::printf("full frame  : %.3f ms  (%zu cmd, %.1f MPix/s)\n", ms, full.size(),
                 (static_cast<double>(w) * h / 1e6) / (ms / 1000.0));
+    {
+        // 线程扩展性：同一份 4K 帧，单线程 vs 全核。这一对数比"全帧多线程"更能看出并行效率
+        EngineConfig cfg = engineConfig();
+        cfg.multithreaded = false;
+        setEngineConfig(cfg);
+        Renderer r1;
+        r1.render(s, full);
+        const double t1 = timeRender(r1, s, full, 20);
+        cfg.multithreaded = hardwareThreadCount() > 1;
+        cfg.threadCount = hardwareThreadCount();
+        setEngineConfig(cfg);
+        Renderer rn;
+        rn.render(s, full);
+        const double tn = timeRender(rn, s, full, 20);
+        std::printf("full frame 1T / %dT: %.3f / %.3f ms  (%.2fx 扩展)\n", hardwareThreadCount(), t1, tn,
+                    tn > 0 ? t1 / tn : 0.0);
+        EngineConfig restore;
+        setEngineConfig(restore);
+    }
 
     runScale(full, w, h);
-    runDirty(full, w, h);
-    if (verify) runVerify(full, w, h);
+    runDirty(full, w, h);    if (verify) runVerify(full, w, h);
     runVisualVerify(w, h);
     std::printf("\nP1 样式与动画\n");
     runStyleAnim();

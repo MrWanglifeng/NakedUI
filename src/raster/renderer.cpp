@@ -3,6 +3,7 @@
 #include "nakedui/core/clock.h"
 #include "nakedui/core/engine.h"
 #include "nakedui/graphics/font.h"
+#include "nakedui/graphics/ninepatch.h"
 #include "graphics/shapes.h"
 #include "resample.h"
 #include "simd.h"
@@ -107,12 +108,17 @@ uint64_t hashCmd(const DrawCmd& c) {
     // 位图：指针代表"哪张图"，源矩形/alpha/采样方式决定像素，三者都要参与。
     // 任意变换的六个分量也必须是哈希的一部分：方形图转 90°/180° 时 AABB 不变，
     // 只比 rect 会把"转了"和"没转"判成同一条指令，命中旧 prim 后画面停在上一帧方向。
-    if (c.type == CmdType::Image) {
+    if (c.type == CmdType::Image || c.type == CmdType::NinePatch) {
         h.mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.image.get())));
         h.mixRect(c.srcRect);
         h.mixU32(static_cast<uint32_t>(c.imageAlpha * 4096.f + 0.5f));
         h.mix(static_cast<uint64_t>(c.quality));
         h.mix(c.hasXform ? 1u : 0u);
+        // 九宫格的四边宽度决定九块怎么切，少一项就会在改 insets 之后继续用旧切片
+        h.mix(static_cast<uint64_t>(static_cast<uint32_t>(c.insets.left)));
+        h.mix(static_cast<uint64_t>(static_cast<uint32_t>(c.insets.top)));
+        h.mix(static_cast<uint64_t>(static_cast<uint32_t>(c.insets.right)));
+        h.mix(static_cast<uint64_t>(static_cast<uint32_t>(c.insets.bottom)));
         if (c.hasXform) {
             h.mixRect(c.localRect);
             h.mixF32(c.xform.a);
@@ -443,6 +449,15 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
         p.localRect = cmd.localRect;
         p.xform = cmd.xform;
         p.hasXform = cmd.hasXform;
+        p.bounds = cmd.rect;
+        break;
+
+    case CmdType::NinePatch:
+        p.image = cmd.image;
+        p.srcRect = cmd.srcRect;
+        p.imageAlpha = cmd.imageAlpha;
+        p.quality = cmd.quality;
+        p.insets = cmd.insets;
         p.bounds = cmd.rect;
         break;
 
@@ -1338,6 +1353,34 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
         } else {
             blitImage(s, *p.image, p.srcRect, p.rect, p.imageAlpha, cm,
                       p.quality != ImageQuality::Nearest, gamma);
+        }
+        break;
+    }
+
+    case CmdType::NinePatch: {
+        if (!p.image || p.image->empty()) break;
+        // 九块与"目标矩形"的切分在 drawPrim 里做一次：prepare 阶段要把它烘进 Prim 的话
+        // 每条指令得多背 18 个 int，而这里的整数运算比一次 blit 便宜得多。
+        const Rect src = p.srcRect.isEmpty() ? Rect(0, 0, p.image->width, p.image->height) : p.srcRect;
+        const NinePatchSlices sl = splitNinePatch(src, p.insets, p.rect);
+        for (int i = 0; i < 3; ++i) {
+            const int sw = sl.sx[i + 1] - sl.sx[i];
+            const int dw = sl.dx[i + 1] - sl.dx[i];
+            if (sw <= 0 || dw <= 0) continue;
+            for (int j = 0; j < 3; ++j) {
+                const int sh = sl.sy[j + 1] - sl.sy[j];
+                const int dh = sl.dy[j + 1] - sl.dy[j];
+                if (sh <= 0 || dh <= 0) continue;
+                const Rect ssrc(sl.sx[i], sl.sy[j], sw, sh);
+                const Rect sdst(sl.dx[i], sl.dy[j], dw, dh);
+                if (p.quality == ImageQuality::Box || p.quality == ImageQuality::CatmullRom ||
+                    p.quality == ImageQuality::Lanczos3) {
+                    resampleImage(s, *p.image, ssrc, sdst, p.imageAlpha, cm, p.quality, gamma);
+                } else {
+                    blitImage(s, *p.image, ssrc, sdst, p.imageAlpha, cm, p.quality != ImageQuality::Nearest,
+                              gamma);
+                }
+            }
         }
         break;
     }

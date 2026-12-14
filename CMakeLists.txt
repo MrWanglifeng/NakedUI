@@ -30,6 +30,7 @@ add_library(nakedui STATIC
     src/data/json.cpp
     src/core/layout.cpp
     src/graphics/path.cpp
+    src/graphics/canvas.cpp
     src/core/placement.cpp
     src/concurrency/task_queue.cpp
     src/data/string.cpp
@@ -211,6 +212,7 @@ nui_unit_test(icon_dpi_test         tests/raster/icon_dpi_test.cpp)
 nui_unit_test(simd_blend_test       tests/raster/simd_blend_test.cpp)
 nui_unit_test(bilinear_simd_test    tests/raster/bilinear_simd_test.cpp)
 nui_unit_test(group_fold_test       tests/raster/group_fold_test.cpp)
+nui_unit_test(ninepatch_test        tests/raster/ninepatch_test.cpp)
 nui_unit_test(subpixel_test         tests/raster/subpixel_test.cpp)
 nui_unit_test(text_tuning_test      tests/raster/text_tuning_test.cpp)
 

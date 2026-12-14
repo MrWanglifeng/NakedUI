@@ -58,6 +58,8 @@ public:
     void fillPath(const PathRef& path, const Point& at, const Color& c) override;
     void drawImage(const ImageRef& img, const Rect& src, const Rect& dst, float alpha,
                    ImageQuality quality) override;
+    void drawNinePatch(const ImageRef& img, const Rect& src, const Margins& insets, const Rect& dst, float alpha,
+                       ImageQuality quality) override;
 
     void setFont(const FontSpec& f) override { fontSpec_ = f; }
     FontSpec font() const override { return fontSpec_; }

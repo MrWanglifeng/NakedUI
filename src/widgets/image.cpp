@@ -86,40 +86,26 @@ void Image::paintNinePatch(Canvas& c, const Rect& r) {
     const int iw = img_->width;
     const int ih = img_->height;
 
-    // 边宽在源图里是图像像素，落到目标上要按 DPI 折算，否则 150% 下边框看着变细
-    const float k = pixelRatio_ > 0.f ? scaleFactor() / pixelRatio_ : 1.f;
-    const auto toDev = [k](int v) { return std::max(0, static_cast<int>(std::lround(v * k))); };
+    // 边宽在源图里是图像像素，要折成**设备像素**（drawNinePatch 的 insets 与 dst 同口径）。
+    //   · 默认物理 1:1（pixelRatio_ 未设）：1 图像像素 = 1 设备像素，直接照抄；
+    //   · 给了 pixelRatio（2x 资源）：patch 乘 scaleFactor/pixelRatio，跟旧实现同一个折算。
+    const float sf = scaleFactor();
+    const float k = pixelRatio_ > 0.f ? sf / pixelRatio_ : 1.f;
+    const auto toLogical = [k](int v) { return std::max(0, static_cast<int>(std::lround(v * k))); };
 
     const int l = std::min(patch_[0], iw);
     const int t = std::min(patch_[1], ih);
     const int rr = std::min(patch_[2], iw - l);
     const int bb = std::min(patch_[3], ih - t);
 
-    // 目标侧的边宽不能超过目标尺寸的一半，否则中间那块会变成负数
-    const int dl = std::min(toDev(l), r.w / 2);
-    const int dr = std::min(toDev(rr), r.w - dl);
-    const int dt = std::min(toDev(t), r.h / 2);
-    const int db = std::min(toDev(bb), r.h - dt);
-
-    const int srcX[4] = {0, l, iw - rr, iw};
-    const int dstX[4] = {r.x, r.x + dl, r.right() - dr, r.right()};
-    const int srcY[4] = {0, t, ih - bb, ih};
-    const int dstY[4] = {r.y, r.y + dt, r.bottom() - db, r.bottom()};
-
-    for (int i = 0; i < 3; ++i) {
-        const int sw = srcX[i + 1] - srcX[i];
-        const int dw = dstX[i + 1] - dstX[i];
-        if (sw <= 0 || dw <= 0) continue;
-        for (int j = 0; j < 3; ++j) {
-            const int sh = srcY[j + 1] - srcY[j];
-            const int dh = dstY[j + 1] - dstY[j];
-            if (sh <= 0 || dh <= 0) continue;
-            // 角块 1:1 → 走精确路径；边/中心按目标尺寸选档（1px 边被放大时
-            // CatmullRom 的抽头会被 clamp 到同一像素，结果等价于轴向复制）
-            c.drawImage(img_, Rect(srcX[i], srcY[j], sw, sh), Rect(dstX[i], dstY[j], dw, dh), 1.f,
-                        effectiveQuality(sw, sh, dw, dh));
-        }
-    }
+    // 质量档按**设备像素**判（drawNinePatch 内部按设备像素切块），否则 150% 下
+    // 逻辑尺寸偏小会误判成"放大"。角块 1:1 走精确路径；边/中心被拉伸时，
+    // 1px 边用 CatmullRom 抽头会被 clamp 到同一像素，等价于轴向复制。
+    const int devW = static_cast<int>(std::lround(r.w * sf));
+    const int devH = static_cast<int>(std::lround(r.h * sf));
+    c.drawNinePatch(img_, Rect(0, 0, iw, ih),
+                    Margins(toLogical(l), toLogical(t), toLogical(rr), toLogical(bb)), r, 1.f,
+                    effectiveQuality(iw, ih, devW, devH));
 }
 
 void Image::paint(Canvas& c) {

@@ -288,8 +288,8 @@ AVX-512 启用条件必须**同时**满足 CPUID 与 XCR0 的 bit5/6/7（否则 
 3. ~~组透明的离屏缓冲按"组内容包围盒"裁剪~~ → 已完成，见 §10.9。
 4. 覆盖率扫描线改定点（0 差前提下的浮点重排问题，见总纲③）。
 5. 真 SSE2 内核（32 位乘法要拆 16 位，收益被拆解开销吃掉，暂缓）。
-6. `CmdType::NinePatch` 单指令化（九宫格目前仍是 9 条 `drawImage`，属命令数/清晰度问题，
-   不是像素吞吐问题）。
+6. ~~`CmdType::NinePatch` 单指令化（九宫格目前仍是 9 条 `drawImage`，属命令数/清晰度问题，
+   不是像素吞吐问题）~~ → 已完成，见 §10.10。
 7. `fillGradient` 的半透明 + 渐变行（渐变铺满已只有 1.33x 单色，优先级低）。
 
 ### 10.7 图片路径实测结论（2026-12-14，含一次被回退的改动）
@@ -372,3 +372,44 @@ AVX-512BW 版 16 像素一组；两档都要过 16 像素自检，否则降档�
 **踩到的坑**：`sa == 0` 的非法预乘（通道非 0）在 `overPremultiplied` 里是"原样返回 dst"的
 提前返回语义，SIMD 的 `dst + 0 = dst` 推导在这个输入下会把通道加进目标 —— 由 [5] 的
 "sa=0 但通道非 0"用例当场抓住，修法是入口处 `(srgb >> 24) == 0` 直接返回。
+
+### 10.10 九宫格单指令化（`CmdType::NinePatch`）
+
+**原来是 9 条 `drawImage`**：`Image::paintNinePatch` 自己算切片、逐个调 `drawImage`。毛病不在
+像素吞吐（9 块加起来还是一样的像素），而在：① 每次九宫格绘制都要 9 条指令、9 次 `prepare`
+哈希、9 个 `Prim`；② 切缝由控件层算，别的调用方（Ribbon 按钮皮肤、聊天气泡）想用就得再抄
+一遍取整规则，抄错就是一条颜色不对的接缝；③ 边宽折算（图像像素 → 设备像素）散落在控件里。
+
+**现在的分层**：
+
+- `include/nakedui/graphics/ninepatch.h`：`NinePatchSlices` + `splitNinePatch(src, insets, dst)`，
+  唯一一份切片几何。两条钳制必须有：源侧边宽 ≤ 源图（否则源矩形反向），目标侧边宽 ≤ 目标一半
+  （否则中间块负宽，画出反向拉伸的脏边）。
+- `Canvas::drawNinePatch` 默认实现：`splitNinePatch` + 9 次 `drawImage` —— 任何 Canvas 实现
+  不改也不会缺能力，同时它就是测试的参照实现。
+- `DisplayListCanvas::drawNinePatch`：轴对齐时录**单条** `CmdType::NinePatch`（带 `Margins insets`，
+  设备像素）；非轴对齐（旋转/斜切）退回基类 9 条 —— 斜切下"九宫格"没有定义，角块会被拉成
+  平行四边形，宁可走 9 条各自逆映射，至少方向是对的。
+- `Renderer::prepare` 只搬字段、`bounds = cmd.rect`；`drawPrim` 里现算 `splitNinePatch` 再对 9 块
+  分发到 `blitImage` / `resampleImage`。**切片不进 `Prim`**：每条指令多背 18 个 int 只为了省
+  18 次整数运算，不划算。
+- `hashCmd` 把 type 扩成 `Image || NinePatch` 并混入 insets 四项 —— 不混的话，改了边宽会命中旧
+  prim，画面停在上一版（这个坑由 `[4] insets 参与 hash` 钉住）。
+- `Image::paintNinePatch` 改成一条 `drawNinePatch`，自身只剩"图像像素 → 设备像素"的折算：
+  默认物理 1:1 直接照抄，给了 `pixelRatio` 才乘 `scaleFactor/pixelRatio`。
+
+**坐标口径（重要，容易错）**：几何到 `DisplayListCanvas` 这一层**已经是设备像素**，`scale_`
+只进字号与 `dp()`（`Canvas::dp` = logical × scaleFactor）。所以 insets 的换算只跟**变换**的
+缩放走（`m_.scaleAvg()`），不能再乘 `scale_` —— 多乘一个就是 150% 下边框变粗，
+这个错误我在第一版里写出来，被 `[6]` 当场抓住。
+
+**验收**：`tests/raster/ninepatch_test.cpp`（六段）——切片几何（含超界钳制、目标不足两倍边宽）、
+**单指令 vs 手写九块逐位相等**（Nearest/Bilinear/Box/CatmullRom/Lanczos3 五档 + 源矩形偏移，
+全部 0 px differ）、insets 参与 hash、非轴对齐退回 9 条、坐标口径。全部 58 个单测退出码 0，
+`--verify` 0 / 8294400 px differ，`gamma off/on` 4.9970% 未动。
+
+**顺带发现（未改，待定）**：`DisplayListCanvas::fillRoundRect` 的 `cmd.radius` 写的是
+`dp(radius) * m_.scaleAvg()`，而 `strokeRect` 的 `cmd.thickness` 是 `width * m_.scaleAvg()`
+（没有 `dp`）。控件侧 `visualDp()` 已经把半径换成设备像素再传进来，所以半径在 DPI≠100% 时
+被**多乘了一次 `scale_`**（150% 下圆角比设计值大 1.5 倍），线宽则是对的。这属于"改了会动像素"
+的独立问题，不在九宫格范围内，先记在这里。

@@ -474,8 +474,33 @@ void DisplayListCanvas::drawImage(const ImageRef& img, const Rect& src, const Re
     }
 }
 
-void DisplayListCanvas::drawText(const Rect& r, const std::string& utf8, const Color& c, int flags) {
-    if (utf8.empty()) return;
+void DisplayListCanvas::drawNinePatch(const ImageRef& img, const Rect& src, const Margins& insets, const Rect& dst,
+                                      float alpha, ImageQuality quality) {
+    if (!img || img->empty()) return;
+    // 旋转/斜切下九宫格没有定义（角块会被拉成平行四边形），退回基类的 9 次 drawImage：
+    // 那样每块各自走 xform 逆映射，至少方向是对的。
+    if (!m_.isAxisAligned()) {
+        Canvas::drawNinePatch(img, src, insets, dst, alpha, quality);
+        return;
+    }
+    const Rect d = toDevice(dst);
+    if (!visible(d)) return;
+    // insets 与 dst 同一个口径：几何到这一层已经是设备像素（scale_ 只进字号和 dp 换算），
+    // 所以这里只跟变换的缩放走，跟 scale_ 无关。多乘一个 scale_ 会让 150% 下边框变粗。
+    const float k = m_.scaleAvg();
+    DrawCmd& cmd = push(CmdType::NinePatch);
+    cmd.image = img;
+    cmd.srcRect = src.isEmpty() ? Rect(0, 0, img->width, img->height) : src;
+    cmd.rect = d;
+    cmd.imageAlpha = alpha;
+    cmd.quality = quality;
+    cmd.insets = Margins(static_cast<int>(std::lround(static_cast<float>(insets.left) * k)),
+                         static_cast<int>(std::lround(static_cast<float>(insets.top) * k)),
+                         static_cast<int>(std::lround(static_cast<float>(insets.right) * k)),
+                         static_cast<int>(std::lround(static_cast<float>(insets.bottom) * k)));
+}
+
+void DisplayListCanvas::drawText(const Rect& r, const std::string& utf8, const Color& c, int flags) {    if (utf8.empty()) return;
     const Rect d = toDevice(r);
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::Text);
