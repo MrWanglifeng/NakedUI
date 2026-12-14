@@ -63,7 +63,7 @@
 **验收**：一行三个颜色 + 两种字号的文本，与"分开三次 drawText 手工定位"的像素差 ≤ 1；
 `measureText` 版本与绘制版本宽度一致。
 
-### S5 遮罩层 `beginMask` —— 2 天
+### S5 遮罩层 `beginMask` —— 2 天 —— **已完成**（2026-12-15，见 §10.24）
 
 **现状**：只有 `clipRect` / `clipRoundRect` / `clipPath`，全是**硬裁剪**（`ClipMask` 三层都是几何）。
 **后果**：渐变淡出（长列表上下边缘）、抗锯齿圆形头像、镂空图标、噪声边缘，全都做不出来。
@@ -1137,7 +1137,7 @@ S5/C2/I1/G3/C6 还没做，**一个都不许提前翻 true**。
 using Canvas::strokeRoundRect;`。自己写后端的人也得照抄这四行，否则
 `cv.strokeRoundRect(r, 8, c, 2, StrokeAlign::Inner)` 直接编不过。
 
-**验收**（`tests/raster/canvas_caps_test.cpp`，14 段全 PASS，已入 CMake）：
+**验收**（`tests/raster/canvas_caps_test.cpp`，15 段全 PASS，已入 CMake）：
 
 ```
 [1] 最小后端（只实现纯虚）caps 全 false、maxGradientStops == 4
@@ -1145,9 +1145,80 @@ using Canvas::strokeRoundRect;`。自己写后端的人也得照抄这四行，�
     clipRoundRect(Corners) 不退化成轮廓路径 / 四角填充与落位描边退化成 fillPath
 [3] true 项用录制结果验：shadow -> Shadow 1 条；corners -> 单条 FillRoundRect 且 corners 非 uniform；
     clipRoundCorners -> RoundClip.corners 非 uniform；strokeAlign(Outer) -> 轮廓 FillPath 1 条
-[4] 未实现的 mask/blendModes/mipmap/subpixel/gradientStroke 仍为 false
+    mask -> beginMask 之间的 fillRect 带上 mask，caps().mask 为 true
+[4] 未实现的 blendModes/mipmap/subpixel/gradientStroke 仍为 false
 ```
 
 回归：golden 三份基线 0 px differ、`--selfcheck` 23/23、`--verify` 0/8294400、
 gamma 417956 px (5.0390%)、组透明 FF4B6BA7；`ut` 只剩 `ribbon_test` / `sidebar_test`
 （同事正在改控件，与渲染无关）。
+### 10.24 S5：软遮罩 `beginMask` / `endMask`（已落地）
+
+**为什么需要它**：圆角裁剪只能"全留或全切"，做不了淡出蒙版（图片渐隐、滚动边缘羽化、
+PDF 软掩码 `/SMask`、局部高亮压暗）。硬做的话调用方只能把整块内容拆成几十条半透明绘制，
+既慢又对不上原图。
+
+**API**（`include/nakedui/graphics/canvas.h`，三个全是非纯虚默认空转，老后端不实现也不炸）
+
+```cpp
+virtual void beginMask(const Rect& dst, const Brush& gradient);                          // 渐变 alpha
+virtual void beginMask(const ImageRef& alpha, const Rect& src, const Rect& dst);         // 图像 alpha
+virtual void endMask();
+```
+
+语义照抄 CSS/SVG `mask` 的 alpha 版：**覆盖率 = 遮罩的 alpha 通道**，`1` 全留、`0` 全透，
+逐像素可变。渐变取插值后颜色的 alpha，图像取预乘 BGRA 的 alpha、`src → dst` 双线性取样。
+遮罩与已有裁剪是**相乘**关系（先按矩形/圆角/路径裁，再乘遮罩）。
+
+**改了哪些文件**
+
+| 文件 | 改动 |
+| --- | --- |
+| `include/nakedui/graphics/mask.h`（新） | `MaskSpec { rect, brush, image, src, isImage }` + `valid()` / `sameAs()`，是"遮罩描述"而非位图，可安全进 DisplayList |
+| `include/nakedui/graphics/canvas.h` | `beginMask` × 2 + `endMask` |
+| `include/nakedui/graphics/display_list.h` | `DrawCmd::mask`；`display_list.h` 引 `mask.h` |
+| `src/raster/display_list_canvas.{h,cpp}` | `State::mask` + 成员 `mask_`（只一层），`save/restore` 带上；`push()` 里 `if (mask_.valid()) c.mask = mask_`；两个 `beginMask` 做 `toDevice` + `brush.toDevice`；`caps().mask = true` |
+| `src/raster/rasterizer.h` | `ClipMask` 层数 `3 → 4`（层 3 = 软遮罩，`radius = -2` 作标记） |
+| `src/raster/renderer.{h,cpp}` | `Prim::mask`；`hashCmd` 把遮罩全部参数并入哈希（含图片指针）；`maskForSpec()` 按 spec 生成覆盖率位图并缓存（`specMasks_`）；`resolveMasks()` 把遮罩挂成第 4 层；`pruneMasks()` 对 `specMasks_` 单独记账（16 MB 预算，跳过本帧在用的） |
+
+**性能口径**：遮罩位图**按 spec 缓存**，同一渐变/同一图片在同一档 DPI 下只生成一次覆盖率，
+后续帧零成本；`drawTile` 的热路径不变——`ClipMask::at()` 只是多乘一层，且
+`count == 1`（无任何裁剪/遮罩）的快路仍是最常见情形。全白遮罩（`alpha=255` 通篇）不会
+被特殊短路，属可选优化，本轮不做（保持"一条路径一个行为"，免得出现两种像素口径）。
+
+**验收**
+
+`tests/raster/mask_test.cpp`，16 段全 PASS（已入 CMake）：
+
+```
+[1] 竖直淡出：顶部 255 / 底部 0 / 中点 127（解析解 128）/ 覆盖率自上而下单调不增
+[2] 遮罩前的绘制 255、遮罩后的绘制 255（只作用于 beginMask..endMask 之间）
+[3] 图像遮罩 2x1（左 alpha=0、右 255）铺满 800 宽：左 0、右 255、中间 128 过渡
+[4] 圆角裁剪 + 遮罩 = 乘积：圆角外 0、圆角内 128、矩形外 0
+[5] caps().mask == true；遮罩跟着指令录下来；endMask 之后指令不再带遮罩
+```
+
+`tests/raster/canvas_caps_test.cpp`：15 段全 PASS（`mask` 从 false 项移到 true 项）。
+
+回归（同一套口径）：
+
+```
+nakedui_golden --check bench\golden\scene.bin                  -> 0 px
+             --check bench\golden\scene-gamma.bin --gamma 1    -> 0 px
+             --check bench\golden\scene@2x.bin --dpi 2         -> 0 px
+             --selfcheck                                       -> 23/23
+nakedui_bench --verify --gamma   -> verify 0 / 8294400 px (0.0000%)、gamma 417956 px (5.0390%) max 56、组透明 FF4B6BA7
+ut\*.exe -> 只剩 ribbon_test / sidebar_test 失败（同事并行改控件，与渲染无关）
+```
+
+**刻意不做（写清楚，别以后当 bug 报）**
+
+1. **只支持一层遮罩**：`mask_` 是单值，嵌套 `beginMask` 内层直接覆盖外层，不是叠乘。
+   CSS 允许嵌套，但实际用途极少，叠乘要引入 mask 栈 + `MaskSpec` 数组，收益不抵复杂度。
+2. **`ClipMask` 四层满时放弃遮罩**：`count == kMaxLayers` 时不再挂层（宁可少一层遮罩，
+   也不扩结构体——`ClipMask` 在每 tile 的 `DrawCtx` 里，加宽会拖全部 tile）。
+3. **`maskForSpec` 逐像素生成，不做 SIMD 特化**：只在 spec 首次出现时跑一次、结果缓存，
+   属于"一次性成本"，SIMD 化收益进不了稳态帧；渐变版本已经复用 `sampleGradient` 的 SIMD 内核。
+4. **图像遮罩只做双线性**：不做 mipmap / 高质量重采样。遮罩是 alpha 通道，且通常与内容同尺寸
+   1:1 使用，`ImageQuality` 那五档留给 `drawImage`。
+5. **`alpha` 全 1 不短路**：见上面"性能口径"。
