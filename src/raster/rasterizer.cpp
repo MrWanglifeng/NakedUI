@@ -196,8 +196,14 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
             for (int idx : active) {
                 const Edge& e = edges[static_cast<size_t>(idx)];
                 if ((e.y0 <= sy && sy < e.y1) || (e.y1 <= sy && sy < e.y0)) {
-                    const float t = (sy - e.y0) / (e.y1 - e.y0);
-                    xs.push_back(e.x0 + t * (e.x1 - e.x0));
+                    // 竖边（x0==x1）在 UI 轮廓里占绝大多数：矩形/圆角矩形的四条直边、
+                    // 表格线、分隔线都是。此时 t*(x1-x0) 必然等于 +0，直接取 x0 ——
+                    // 与通用式逐位相同（除法结果乘 0 得 0，x0+0 还是 x0），但省掉一次除法。
+                    // 分块光栅下每行只有 1KB 级 memset 能掩盖延迟，这笔除法是实打实露在外面的。
+                    const float x = (e.x0 == e.x1)
+                                        ? e.x0
+                                        : e.x0 + ((sy - e.y0) / (e.y1 - e.y0)) * (e.x1 - e.x0);
+                    xs.push_back(x);
                     dirs.push_back(e.y1 > e.y0 ? 1 : -1);
                 }
             }

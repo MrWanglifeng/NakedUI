@@ -21,7 +21,9 @@
 #include "nakedui/model/vector_table_model.h"
 #include "platform/platform.h"
 #include "raster/display_list_canvas.h"
+#include "raster/rasterizer.h"
 #include "raster/renderer.h"
+#include "graphics/shapes.h"
 
 #include <chrono>
 #include <unordered_map>
@@ -395,6 +397,95 @@ void runVisualVerify(int w, int h) {
             c.clipRoundRect(Rect(0, 0, bw, bh), 40);
             c.fillRect(Rect(0, 0, bw, bh), solid);
         });
+        // 轮廓路径（每条边逐行求交 + 垂直 4 子采样累加覆盖率）—— 不带遮罩，
+        // 纯看扫描线本身的成本：跟"圆角遮罩"那条对比，就知道钱花在扫描线还是遮罩查表上。
+        const double tContourRound = bench("contourRound", [&](Canvas& c) {
+            c.fillRoundRect(Rect(0, 0, bw, bh), 40, solid);
+        });
+        const double tContourEllipse = bench("contourEllipse", [&](Canvas& c) {
+            c.fillEllipse(Rect(0, 0, bw, bh), solid);
+        });
+        // 只跑扫描线（覆盖率生成到字节缓冲），不含任何合成 —— 上面两个减去它，
+        // 剩下的就是"覆盖率→像素"这段的钱。这条不进 bench()，因为它跟 DisplayList 无关。
+        // 注意 coverage() 用的是字形口径（16 子采样 + 不跳内部整段），比填充口径重得多，
+        // 只用来看"扫描线随子采样数的变化趋势"。
+        // 扫描线净成本：同一块表面、同一支笔，一次 fillRectFast、一次轮廓 fill。
+        // 两者只差"边求交 + 子采样累加覆盖率"，差多少就是扫描线本身的账。
+        // 再按 256×256 切片调一遍，模拟渲染器的分块光栅 —— 分块后这笔账会翻好几倍，
+        // 因为同一行会被每一列 tile 各扫一次（这才是圆角填充真正贵的地方）。
+        {
+            std::vector<uint32_t> pixels(static_cast<size_t>(bw) * bh, 0xFF000000u);
+            Surface fs = Surface::fromBuffer(pixels.data(), bw, bh, bw, PixelFormat::BGRA8);
+            const RasterBrush rb = makeBrush(solid, PixelFormat::BGRA8, false);
+            Rasterizer rz;
+            const Contours rectC = makeRectContour(Rect(0, 0, bw, bh));
+            const Contours roundC = makeRoundRectContour(Rect(0, 0, bw, bh), 40);
+            const Rect hint(0, 0, bw, bh);
+            auto timeIt = [&](auto&& fn) {
+                fn();
+                const int n = 30;
+                const double t0 = ms();
+                for (int i = 0; i < n; ++i) fn();
+                return (ms() - t0) / n;
+            };
+            const double tFast = timeIt([&] { rz.fillRectFast(fs, Rect(0, 0, bw, bh), rb, nullptr); });
+            const double tRectC = timeIt([&] { rz.fill(fs, rectC, hint, rb, nullptr); });
+            const double tRoundC = timeIt([&] { rz.fill(fs, roundC, hint, rb, nullptr); });
+            auto tilesOnce = [&](int tw, int th) {
+                for (int ty = 0; ty < bh; ty += th) {
+                    for (int tx = 0; tx < bw; tx += tw) {
+                        Surface tile = fs;
+                        tile.ox = tx;
+                        tile.oy = ty;
+                        tile.width = std::min(tw, bw - tx);
+                        tile.height = std::min(th, bh - ty);
+                        tile.pixels = fs.pixels + static_cast<size_t>(ty) * bw + tx;
+                        tile.stride = bw;
+                        tile.clip = Rect(tx, ty, tile.width, tile.height);
+                        rz.fill(tile, roundC, hint, rb, nullptr);
+                    }
+                }
+            };
+            const double tT1 = timeIt([&] { tilesOnce(bw, bh); });
+            const double tT4 = timeIt([&] { tilesOnce(960, 540); });
+            const double tT40 = timeIt([&] { tilesOnce(256, 256); });
+            std::printf("  扫描线净成本           : 快路 %6.3f / 矩形轮廓 %6.3f / 圆角轮廓 %6.3f ms\n", tFast, tRectC,
+                        tRoundC);
+            std::printf("  圆角轮廓 分块 1/4/40    : %6.3f / %6.3f / %6.3f ms  (同样的像素，越切越慢)\n", tT1, tT4,
+                        tT40);
+        }
+
+        // 渲染器口径：同样的整屏矩形，一条走 FillRect 快路、一条走 FillRoundRect 轮廓，
+        // 单线程 vs 多线程分开看 —— 用来区分"每 tile 的轮廓重建"和"任务分发"两笔账。
+        {
+            auto timeList = [&](CmdType type, bool mt) {
+                EngineConfig cfg;
+                cfg.multithreaded = mt;
+                setEngineConfig(cfg);
+                DisplayList l;
+                DisplayListCanvas cv(l, Rect(0, 0, bw, bh), 1.f);
+                if (type == CmdType::FillRect) {
+                    cv.fillRect(Rect(0, 0, bw, bh), solid);
+                } else {
+                    cv.fillRoundRect(Rect(0, 0, bw, bh), 40, solid);
+                }
+                r.render(s, l);
+                const int n = 30;
+                const double t0 = ms();
+                for (int i = 0; i < n; ++i) r.render(s, l);
+                const double t = (ms() - t0) / n;
+                return t;
+            };
+            const double a = timeList(CmdType::FillRect, false);
+            const double b = timeList(CmdType::FillRoundRect, false);
+            const double c = timeList(CmdType::FillRect, true);
+            const double d = timeList(CmdType::FillRoundRect, true);
+            std::printf("  渲染器口径             : 矩形 单线程 %6.3f / 多线程 %6.3f；圆角 单线程 %6.3f / 多线程 %6.3f ms\n",
+                        a, c, b, d);
+            EngineConfig back;
+            setEngineConfig(back);
+        }
+
         const double tGroup = bench("group", [&](Canvas& c) {
             c.beginOpacity(0.5f);
             c.fillRect(Rect(0, 0, bw, bh), solid);
@@ -451,6 +542,8 @@ void runVisualVerify(int w, int h) {
         std::printf("  径向渐变铺满          : %6.3f ms  (%.2fx 单色)\n", tGradRadial, tGradRadial / tSolid);
         std::printf("  圆角 + 斜向渐变        : %6.3f ms  (%.2fx 单色)\n", tGradRound, tGradRound / tSolid);
         std::printf("  圆角遮罩 + 单色        : %6.3f ms  (%.2fx 单色)\n", tMask, tMask / tSolid);
+        std::printf("  圆角轮廓 + 单色        : %6.3f ms  (%.2fx 单色)\n", tContourRound, tContourRound / tSolid);
+        std::printf("  椭圆轮廓 + 单色        : %6.3f ms  (%.2fx 单色)\n", tContourEllipse, tContourEllipse / tSolid);
         std::printf("  组透明 0.5 + 单色      : %6.3f ms  (%.2fx 单色)\n", tGroup, tGroup / tSolid);
         std::printf("  半透明单色 50%%         : %6.3f ms  (%.2fx 单色)\n", tScrim, tScrim / tSolid);
         std::printf("  圆角遮罩 + 半透明      : %6.3f ms  (%.2fx 单色)\n", tScrimMask, tScrimMask / tSolid);

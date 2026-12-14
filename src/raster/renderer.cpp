@@ -1245,6 +1245,24 @@ void Renderer::drawGroup(Surface& target, const Rect& tileClip, size_t begin, si
     }
 }
 
+// tile 是否整块落在圆角矩形的"直边内侧"——也就是碰不到四个圆角。
+// 这种 tile 里轮廓扫描线给出的覆盖率恒为 255（内部整段直接常量覆写），
+// 与 fillRectFast 的输出逐位相同，可以直接走矩形快路。
+// 判据取"水平中带"或"垂直中带"，两侧再留 1 像素余量：圆弧末端那一个像素
+// 的浮点端点可能落在 rx±eps，不能赌它恰好是 255。
+static bool roundRectBodyContains(const Rect& r, float radius, const Rect& tile) {
+    if (tile.w <= 0 || tile.h <= 0 || radius <= 0.f) return false;
+    if (tile.x < r.x || tile.right() > r.right() || tile.y < r.y || tile.bottom() > r.bottom()) return false;
+    const float m = radius + 1.f;
+    const float fy0 = static_cast<float>(tile.y);
+    const float fy1 = static_cast<float>(tile.bottom());
+    const float fx0 = static_cast<float>(tile.x);
+    const float fx1 = static_cast<float>(tile.right());
+    const bool bandH = fy0 >= static_cast<float>(r.y) + m && fy1 <= static_cast<float>(r.bottom()) - m;
+    const bool bandV = fx0 >= static_cast<float>(r.x) + m && fx1 <= static_cast<float>(r.right()) - m;
+    return bandH || bandV;
+}
+
 void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
     static thread_local Rasterizer raster;
 
@@ -1261,7 +1279,28 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
         }
         break;
 
-    case CmdType::FillRoundRect:
+    case CmdType::FillRoundRect: {
+        // 分块光栅下轮廓路径的账不在扫描线本身，而在"每 tile 每行都要重扫一遍轮廓"：
+        // 整屏圆角矩形 1 tile 是 0.23ms、40 tile 是 0.59ms，同样的像素量差 2.5 倍。
+        // 但一块 tile 只要整块落在直边带里（碰不到任何圆角），覆盖率就恒为 255，
+        // 与 fillRectFast 逐位相同 —— 这类 tile 占绝大多数，直接走矩形快路。
+        if (roundRectBodyContains(p.rect, p.radius, s.safeClip())) {
+            if (grad) {
+                // 覆盖率恒 255 = 行内核的"整段 255"分支，与轮廓版逐位相同
+                raster.fillRectGradient(s, p.rect, p.brush, s.format, gamma, cm);
+            } else {
+                raster.fillRectFast(s, p.rect, brush, cm);
+            }
+            break;
+        }
+        if (grad) {
+            raster.fillGradient(s, p.contours, p.bounds, p.brush, s.format, gamma, cm);
+        } else {
+            raster.fill(s, p.contours, p.bounds, brush, cm);
+        }
+        break;
+    }
+
     case CmdType::FillEllipse:
     case CmdType::FillPath:
     case CmdType::StrokeRoundRect:

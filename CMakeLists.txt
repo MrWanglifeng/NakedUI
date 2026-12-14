@@ -223,6 +223,7 @@ nui_unit_test(bilinear_simd_test    tests/raster/bilinear_simd_test.cpp)
 nui_unit_test(gradient_simd_test    tests/raster/gradient_simd_test.cpp)
 nui_unit_test(group_fold_test       tests/raster/group_fold_test.cpp)
 nui_unit_test(ninepatch_test        tests/raster/ninepatch_test.cpp)
+nui_unit_test(roundrect_tile_test   tests/raster/roundrect_tile_test.cpp)
 nui_unit_test(subpixel_test         tests/raster/subpixel_test.cpp)
 nui_unit_test(text_tuning_test      tests/raster/text_tuning_test.cpp)
 
