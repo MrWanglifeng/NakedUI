@@ -105,6 +105,14 @@ uint64_t hashCmd(const DrawCmd& c) {
     for (int i = 0; i < c.roundCount && i < 2; ++i) {
         h.mixRect(c.rounds[i].rect);
         h.mixF32(c.rounds[i].radius);
+        // 四角独立圆角：半径已由 radius 参与哈希，非 uniform 时逐角补进
+        if (!c.rounds[i].corners.uniform()) {
+            const Corners& k = c.rounds[i].corners;
+            h.mixF32(k.tl);
+            h.mixF32(k.tr);
+            h.mixF32(k.br);
+            h.mixF32(k.bl);
+        }
     }
     if (c.type == CmdType::PushOpacity) h.mixF32(c.opacity);
     // 任意路径：形状本体参与哈希（同一份 PathData 换个落点也能正确区分）
@@ -517,7 +525,7 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
         const int sw = cmd.rect.w + 2 * sp;
         const int sh = cmd.rect.h + 2 * sp;
         if (sw <= 0 || sh <= 0) break;
-        const float rad = std::max(0.f, cmd.radius + static_cast<float>(sp));
+        const float rad = std::max(0.f, (cmd.corners.uniform() ? cmd.radius : cmd.corners.maxRadius()) + static_cast<float>(sp));
         const int dx = static_cast<int>(std::lround(cmd.shDx));
         const int dy = static_cast<int>(std::lround(cmd.shDy));
         p.shadow = shadowMaskFor(sw, sh, rad, cmd.shBlur, dx, dy, cmd.shInset);
@@ -534,7 +542,7 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
 
     case CmdType::FillRoundRect:
         p.bounds = cmd.rect;
-        p.contours = makeRoundRectContour(cmd.rect, cmd.radius);
+        p.contours = makeRoundRectContour(cmd.rect, cmd.effectiveCorners());
         break;
 
     case CmdType::FillEllipse:
@@ -563,8 +571,9 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
     case CmdType::StrokeRoundRect: {
         p.bounds = cmd.rect;
         const int t = thicknessOf(cmd.thickness);
-        Contours outer = makeRoundRectContour(cmd.rect, cmd.radius);
-        Contours inner = makeRoundRectContour(cmd.rect.adjusted(t, t, t, t), cmd.radius - static_cast<float>(t));
+        const Corners oc = cmd.effectiveCorners();
+        Contours outer = makeRoundRectContour(cmd.rect, oc);
+        Contours inner = makeRoundRectContour(cmd.rect.adjusted(t, t, t, t), oc.shrunk(static_cast<float>(t)));
         p.contours = makeRing(std::move(outer), std::move(inner));
         break;
     }
@@ -608,12 +617,35 @@ const Renderer::Mask* Renderer::maskFor(const Rect& r, float radius) {
     return &res.first->second;
 }
 
+const Renderer::Mask* Renderer::maskFor(const Rect& r, const Corners& corners) {
+    if (corners.uniform()) return maskFor(r, corners.tl);
+    if (r.isEmpty() || corners.empty()) return nullptr;
+    // 键：尺寸 | 四角各量化到 0.25 设备像素（与单半径同一量化，uniform 不至于撞键）
+    auto q = [](float v) { return static_cast<uint64_t>(static_cast<uint32_t>(v * 4.f + 0.5f)) & 0xFFFFu; };
+    const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(r.w)) |
+                         (static_cast<uint64_t>(static_cast<uint32_t>(r.h)) << 20) |
+                         (q(corners.tl) << 40) | (q(corners.tr) << 48) | (q(corners.br) << 56) |
+                         (q(corners.bl) << 4) | (uint64_t{1} << 63);
+    auto it = masks_.find(key);
+    if (it != masks_.end()) {
+        it->second.frame = frameNo_;
+        return &it->second;
+    }
+    Mask m;
+    m.w = r.w;
+    m.h = r.h;
+    m.frame = frameNo_;
+    makeRoundRectMask(r.w, r.h, corners, m.bits);
+    auto res = masks_.emplace(key, std::move(m));
+    return &res.first->second;
+}
+
 void Renderer::resolveMasks(Prim& p) {
     p.cm = ClipMask{};
     for (int i = 0; i < p.roundCount && i < 2; ++i) {
         const RoundClip& rc = p.rounds[i];
         if (rc.isEmpty()) continue;
-        const Mask* m = maskFor(rc.rect, rc.radius);
+        const Mask* m = maskFor(rc.rect, rc.effectiveCorners());
         if (!m) continue;
         const int at = p.cm.count;
         p.cm.bits[at] = m->bits.data();
@@ -1441,8 +1473,13 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
     // 遮罩层的账全在"逐像素查一次覆盖率表"：整块 tile 落在圆角直边带里时覆盖率恒 255，
     // 查表完全白花钱。这种 tile 占绝大多数（一整张卡片的内部），直接摘掉遮罩走无遮罩快路，
     // 输出与带遮罩逐位相同（255 乘什么都没变）。只摘单层圆角、且没有路径裁剪的情况。
+    float bodyRad = p.rounds[0].radius;
+    if (!p.rounds[0].corners.uniform()) {
+        const Corners& k = p.rounds[0].corners;
+        bodyRad = std::min(std::min(k.tl, k.tr), std::min(k.br, k.bl));
+    }
     if (cm && p.cm.count == 1 && p.roundCount >= 1 && !p.pathClip.valid() &&
-        roundRectBodyContains(p.rounds[0].rect, p.rounds[0].radius, s.safeClip())) {
+        roundRectBodyContains(p.rounds[0].rect, bodyRad, s.safeClip())) {
         cm = nullptr;
     }
     const bool grad = p.brush.isGradient();

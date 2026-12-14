@@ -50,9 +50,12 @@ enum class CmdType : uint8_t {
 // 卡片(radius 8) > 内部小圆角(4) 这种嵌套再深就退化成矩形裁剪，视觉上几乎看不出。
 struct RoundClip {
     Rect rect;
-    float radius = 0.f;
+    float radius = 0.f;      // 四角相同时的等价写法（= corners.tl），旧代码与阴影照旧读它
+    Corners corners;         // 四角独立圆角；只在非 uniform 时才和 radius 不同
 
-    bool isEmpty() const { return rect.isEmpty() || radius <= 0.f; }
+    bool isEmpty() const { return rect.isEmpty() || (radius <= 0.f && corners.empty()); }
+    // 取"实际生效的四角"：录四角时以 corners 为准，只给 radius 的老数据自动补齐
+    Corners effectiveCorners() const { return corners.empty() ? Corners(radius) : corners; }
 };
 
 // 一层任意路径裁剪（设备坐标）。几何本体与 PathRef 共享，只多记一个落点。
@@ -75,6 +78,11 @@ struct DrawCmd {
     // 90 的整数倍走图集/贴图路径，其他角度逐字形轮廓填充。
     float angle = 0.f;
     float radius = 0.f;
+    // 四角独立圆角（FillRoundRect / StrokeRoundRect / clipRoundRect）。
+    // 录单半径 API 时这里被写成 Corners(radius)，两者始终一致；读的时候优先用 corners。
+    Corners corners;
+    // 取"实际生效的四角"：corners 有值就以它为准，只有 radius 的老数据自动补齐
+    Corners effectiveCorners() const { return corners.empty() ? Corners(radius) : corners; }
     float thickness = 1.f;
     Point p0;
     Point p1;

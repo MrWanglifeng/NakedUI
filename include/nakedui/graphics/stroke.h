@@ -34,6 +34,26 @@ enum class StrokeJoin : std::uint8_t {
 //   {4,4}      虚线
 //   {6,3,2,3}  点划线（长划、空、点、空）
 // 奇数个元素时按 SVG/Canvas 约定自动重复一遍变成偶数（{5} == {5,5}）。
+// 描边相对路径的落位（对齐 CSS/SVG 的 stroke-alignment、Qt 无此概念）：
+//   Center 中心线压在边界上（本库历史行为，也是 Qt/Skia 默认）
+//   Inner  描边整体落在边界内侧，外沿正好贴住边界（控件边框最常用的"不吃尺寸"写法）
+//   Outer  描边整体落在边界外侧，内沿正好贴住边界
+// 只影响"方形/圆角矩形"这类带明确边界的描边；任意路径描边仍以中心线为准。
+enum class StrokeAlign : std::uint8_t {
+    Center = 0,
+    Inner = 1,
+    Outer = 2,
+};
+
+// 中心线相对矩形边缘的内缩量（负值 = 往外挪）。stroke 内部与调用方共用同一口径。
+inline float strokeCenterInset(float width, StrokeAlign align) {
+    switch (align) {
+    case StrokeAlign::Inner: return width;
+    case StrokeAlign::Outer: return -0.5f * width;
+    default: return 0.5f * width;
+    }
+}
+
 struct StrokeStyle {
     StrokeCap cap = StrokeCap::Butt;
     StrokeJoin join = StrokeJoin::Miter;
@@ -58,9 +78,12 @@ void roundRectOutline(const Rect& r, const Corners& corners, std::vector<PointF>
 void ellipseOutline(const Rect& r, std::vector<PointF>& out, int steps = 48);
 
 // 便捷入口：直接把描边结果写进 out（内部先求中心线再 strokeOutline）
-void strokeRectOutline(const Rect& r, float width, const StrokeStyle& style, PathData& out);
-void strokeRoundRectPath(const Rect& r, float radius, float width, const StrokeStyle& style, PathData& out);
-void strokeRoundRectPath(const Rect& r, const Corners& corners, float width, const StrokeStyle& style, PathData& out);
+void strokeRectOutline(const Rect& r, float width, const StrokeStyle& style, PathData& out,
+                        StrokeAlign align = StrokeAlign::Center);
+void strokeRoundRectPath(const Rect& r, float radius, float width, const StrokeStyle& style, PathData& out,
+                            StrokeAlign align = StrokeAlign::Center);
+void strokeRoundRectPath(const Rect& r, const Corners& corners, float width, const StrokeStyle& style, PathData& out,
+                            StrokeAlign align = StrokeAlign::Center);
 void strokeEllipsePath(const Rect& r, float width, const StrokeStyle& style, PathData& out);
 
 // 填充用的形状轮廓（旋转后矩形/圆角矩形/椭圆不能再用轴对齐快路，走这条）

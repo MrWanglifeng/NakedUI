@@ -302,32 +302,45 @@ void ellipseOutline(const Rect& r, std::vector<PointF>& out, int steps) {
     }
 }
 
-void strokeRectOutline(const Rect& r, float width, const StrokeStyle& style, PathData& out) {
-    const float x0 = static_cast<float>(r.x) + 0.5f * width;
-    const float y0 = static_cast<float>(r.y) + 0.5f * width;
-    const float x1 = static_cast<float>(r.x + r.w) - 0.5f * width;
-    const float y1 = static_cast<float>(r.y + r.h) - 0.5f * width;
+void strokeRectOutline(const Rect& r, float width, const StrokeStyle& style, PathData& out, StrokeAlign align) {
+    const float in = strokeCenterInset(width, align);
+    const float x0 = static_cast<float>(r.x) + in;
+    const float y0 = static_cast<float>(r.y) + in;
+    const float x1 = static_cast<float>(r.x + r.w) - in;
+    const float y1 = static_cast<float>(r.y + r.h) - in;
     const PointF pts[4] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
     strokeOutline(pts, 4, width, style, true, out);
 }
 
-void strokeRoundRectPath(const Rect& r, float radius, float width, const StrokeStyle& style, PathData& out) {
-    // 中心线按半个线宽内缩，让描边整体落在矩形内（与 Qt 的 drawRoundedRect 一致）
-    const float inset = 0.5f * width;
-    const Rect inner(r.x + static_cast<int>(std::lround(inset)), r.y + static_cast<int>(std::lround(inset)),
-                     std::max(1, r.w - static_cast<int>(std::lround(inset * 2.f))),
-                     std::max(1, r.h - static_cast<int>(std::lround(inset * 2.f))));
+void strokeRoundRectPath(const Rect& r, float radius, float width, const StrokeStyle& style, PathData& out,
+                         StrokeAlign align) {
+    if (align == StrokeAlign::Center) {
+        // 中心线按半个线宽内缩，让描边整体落在矩形内（与 Qt 的 drawRoundedRect 一致）
+        const float inset = 0.5f * width;
+        const Rect inner(r.x + static_cast<int>(std::lround(inset)), r.y + static_cast<int>(std::lround(inset)),
+                         std::max(1, r.w - static_cast<int>(std::lround(inset * 2.f))),
+                         std::max(1, r.h - static_cast<int>(std::lround(inset * 2.f))));
+        std::vector<PointF> pts;
+        roundRectOutline(inner, std::max(0.f, radius - inset), pts, 6);
+        strokeOutline(pts.data(), static_cast<int>(pts.size()), width, style, true, out);
+        return;
+    }
+    // Inner / Outer：中心线内缩（外移到）整数像素口径，半径同步伸缩，避免两个方向的取整不一致
+    const float inset = strokeCenterInset(width, align);
+    const int di = static_cast<int>(std::lround(inset));
+    const Rect inner(r.x + di, r.y + di, std::max(1, r.w - 2 * di), std::max(1, r.h - 2 * di));
     std::vector<PointF> pts;
     roundRectOutline(inner, std::max(0.f, radius - inset), pts, 6);
     strokeOutline(pts.data(), static_cast<int>(pts.size()), width, style, true, out);
 }
 
-void strokeRoundRectPath(const Rect& r, const Corners& corners, float width, const StrokeStyle& style, PathData& out) {
+void strokeRoundRectPath(const Rect& r, const Corners& corners, float width, const StrokeStyle& style, PathData& out,
+                         StrokeAlign align) {
     if (corners.uniform()) {
-        strokeRoundRectPath(r, corners.tl, width, style, out);
+        strokeRoundRectPath(r, corners.tl, width, style, out, align);
         return;
     }
-    const float inset = 0.5f * width;
+    const float inset = strokeCenterInset(width, align);
     const int di = static_cast<int>(std::lround(inset));
     const Rect inner(r.x + di, r.y + di, std::max(1, r.w - 2 * di), std::max(1, r.h - 2 * di));
     std::vector<PointF> pts;

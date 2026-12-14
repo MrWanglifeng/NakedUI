@@ -152,6 +152,18 @@ public:
     // 光栅器不会逐像素现算圆角，而是把这张圆角遮罩按尺寸缓存成 8 位覆盖图，
     // 之后每个像素只多一次乘法（详见 docs/OVERVIEW.md 第二节「架构」的预乘 alpha 约定）。
     virtual void clipRoundRect(const Rect& r, int radius) = 0;
+    // 四角独立圆角裁剪。默认实现退化成"按轮廓路径裁剪"（clipPath），
+    // 不支持的后端宁可少切（外接轮廓与圆角矩形差在角上），也不会多露出内容。
+    virtual void clipRoundRect(const Rect& r, const Corners& corners) {
+        if (corners.uniform()) {
+            clipRoundRect(r, static_cast<int>(std::lround(corners.tl)));
+            return;
+        }
+        PathData path;
+        fillRoundRectPath(r, corners, path);
+        path.computeBounds(1);
+        clipPath(PathRef(new PathData(path)), Point(0, 0));
+    }
     // 任意路径裁剪：几何是本地坐标，at 是它在本地的落点。与当前裁剪区求交。
     // 旋转/斜切下才是真裁剪（矩形裁剪只剩外接框）。默认实现退化成包围盒矩形裁剪：
     // 不支持的后端宁可少切，不可多切。
@@ -188,12 +200,82 @@ public:
     virtual void fillRoundRect(const Rect& r, int radius, const Brush& b) = 0;
     virtual void strokeRect(const Rect& r, const Color& c, int width = 1) = 0;
     virtual void strokeRoundRect(const Rect& r, int radius, const Color& c, int width = 1) = 0;
+    // 四角独立圆角（填充/描边）。默认实现走路径：轮廓一致，只是多一条指令。
+    virtual void fillRoundRect(const Rect& r, const Corners& corners, const Color& c) {
+        if (corners.uniform()) {
+            fillRoundRect(r, static_cast<int>(std::lround(corners.tl)), c);
+            return;
+        }
+        PathData path;
+        fillRoundRectPath(r, corners, path);
+        path.computeBounds(1);
+        fillPath(PathRef(new PathData(path)), Point(0, 0), c);
+    }
+    virtual void fillRoundRect(const Rect& r, const Corners& corners, const Brush& b) {
+        if (corners.uniform()) {
+            fillRoundRect(r, static_cast<int>(std::lround(corners.tl)), b);
+            return;
+        }
+        // 退化路径：本层没有"渐变填任意路径"的入口，只能取画刷的代表色。
+        // DisplayListCanvas 重写了这个重载（录成一条 FillRoundRect + brush），不受影响。
+        PathData path;
+        fillRoundRectPath(r, corners, path);
+        path.computeBounds(1);
+        fillPath(PathRef(new PathData(path)), Point(0, 0), b.color);
+    }
+    virtual void strokeRoundRect(const Rect& r, const Corners& corners, const Color& c, int width = 1) {
+        if (corners.uniform()) {
+            strokeRoundRect(r, static_cast<int>(std::lround(corners.tl)), c, width);
+            return;
+        }
+        PathData path;
+        strokeRoundRectPath(r, corners, static_cast<float>(std::max(1, width)) * scaleFactor(), strokeStyle(), path);
+        path.computeBounds(1);
+        fillPath(PathRef(new PathData(path)), Point(0, 0), c);
+    }
     virtual void drawLine(const Point& a, const Point& b, const Color& c, int width = 1) = 0;
     virtual void fillEllipse(const Rect& r, const Color& c) = 0;
     virtual void fillEllipse(const Rect& r, const Brush& b) = 0;
     virtual void strokeEllipse(const Rect& r, const Color& c, int width = 1) = 0;
     virtual void drawPolyline(const Point* pts, int count, const Color& c, int width = 1) = 0;
 
+    // 带落位的描边（S2）：Center 且四角 uniform 时直接转调上面的老接口（快路，逐位不变）；
+    // 其它组合走轮廓路径 —— 像素正确，代价是每条指令多构造一次 PathData。
+    // 之所以不把 align 塞进快路：StrokeRect 的快速实现是"四条内带"，只有 Inner 语义，
+    // 硬塞 align 就得改渲染内核的取整口径，收益抵不上风险（默认路径也会被动到）。
+    virtual void strokeRect(const Rect& r, const Color& c, int width, StrokeAlign align) {
+        if (align == StrokeAlign::Inner) {
+            strokeRect(r, c, width);
+            return;
+        }
+        PathData outline;
+        strokeRectOutline(r, static_cast<float>(std::max(1, width)) * scaleFactor(), strokeStyle(), outline, align);
+        outline.computeBounds(1);
+        fillPath(PathRef(new PathData(outline)), Point(0, 0), c);
+    }
+    virtual void strokeRoundRect(const Rect& r, int radius, const Color& c, int width, StrokeAlign align) {
+        if (align == StrokeAlign::Center) {
+            strokeRoundRect(r, radius, c, width);
+            return;
+        }
+        PathData outline;
+        strokeRoundRectPath(r, static_cast<float>(dp(radius)), static_cast<float>(std::max(1, width)) * scaleFactor(),
+                            strokeStyle(), outline, align);
+        outline.computeBounds(1);
+        fillPath(PathRef(new PathData(outline)), Point(0, 0), c);
+    }
+    virtual void strokeRoundRect(const Rect& r, const Corners& corners, const Color& c, int width,
+                                 StrokeAlign align) {
+        if (align == StrokeAlign::Center) {
+            strokeRoundRect(r, corners, c, width);
+            return;
+        }
+        PathData outline;
+        strokeRoundRectPath(r, corners, static_cast<float>(std::max(1, width)) * scaleFactor(), strokeStyle(), outline,
+                            align);
+        outline.computeBounds(1);
+        fillPath(PathRef(new PathData(outline)), Point(0, 0), c);
+    }
     // 阴影：把 rect（圆角 radius）投一层模糊阴影。rect 是"卡片本身"的矩形，
     // 不是阴影的矩形 —— 外扩量由 blur/spread/偏移算出来，绘制范围自动包含它，
     // 调用方不用管"我要往外画多少"（Widget::shadowExtent() 报的就是这个外扩量）。

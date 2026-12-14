@@ -207,6 +207,8 @@ private:
     void emitText(const DrawCmd& cmd, Prim& p);
     void resolveMasks(Prim& p);
     const Mask* maskFor(const Rect& r, float radius);
+    // 四角独立圆角遮罩：uniform 时走上面那个（缓存键与像素都逐位相同）
+    const Mask* maskFor(const Rect& r, const Corners& corners);
     const Mask* maskForPath(const PathClip& pc);
     // 阴影遮罩（按 尺寸/圆角/模糊/内阴影/偏移 缓存，跨帧复用；frame 用于剪枝）
     const ShadowMask* shadowMaskFor(int w, int h, float radius, float blur, int dx, int dy, bool inset);

@@ -88,10 +88,109 @@ void DisplayListCanvas::clipRoundRect(const Rect& r, int radius) {
     if (roundCount_ < 2) {
         rounds_[roundCount_].rect = d;
         rounds_[roundCount_].radius = rad;
+        rounds_[roundCount_].corners = Corners(rad);
         ++roundCount_;
     }
 }
 
+Corners DisplayListCanvas::cornersToDevice(const Corners& c) const {
+    // 口径与 int 版一致：先经 dp() 取整到设备像素，再乘一次变换平均缩放。
+    // 四角都用同一个式子，避免"某一个角跟别的角取整方式不同"。
+    auto f = [this](float r) {
+        if (r <= 0.f) return 0.f;
+        return static_cast<float>(dp(static_cast<int>(std::lround(r)))) * m_.scaleAvg();
+    };
+    return Corners(f(c.tl), f(c.tr), f(c.br), f(c.bl));
+}
+
+void DisplayListCanvas::clipRoundRect(const Rect& r, const Corners& corners) {
+    if (corners.uniform()) {
+        clipRoundRect(r, static_cast<int>(std::lround(corners.tl)));
+        return;
+    }
+    const Rect d = toDevice(r);
+    if (d.isEmpty()) return;
+    clip_ = clip_.intersected(d);
+    if (m_.hasRotation()) return;
+    const Corners dc = cornersToDevice(corners);
+    if (dc.empty()) return;
+    if (roundCount_ < 2) {
+        rounds_[roundCount_].rect = d;
+        rounds_[roundCount_].radius = dc.tl;
+        rounds_[roundCount_].corners = dc;
+        ++roundCount_;
+    }
+}
+
+void DisplayListCanvas::fillRoundRect(const Rect& r, const Corners& corners, const Color& c) {
+    if (corners.uniform()) {
+        fillRoundRect(r, static_cast<int>(std::lround(corners.tl)), c);
+        return;
+    }
+    const Corners dc = cornersToDevice(corners);
+    if (m_.hasRotation()) {
+        PathData rr;
+        fillRoundRectPath(r, dc, rr);
+        emitPath(rr, c, false, Point(0, 0));
+        return;
+    }
+    const Rect d = toDevice(r);
+    if (!visible(d)) return;
+    DrawCmd& cmd = push(CmdType::FillRoundRect);
+    cmd.rect = d;
+    cmd.radius = dc.tl;
+    cmd.corners = dc;
+    cmd.color = c;
+}
+
+void DisplayListCanvas::fillRoundRect(const Rect& r, const Corners& corners, const Brush& b) {
+    if (!b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        fillRoundRect(r, corners, b.color);
+        return;
+    }
+    if (corners.uniform()) {
+        fillRoundRect(r, static_cast<int>(std::lround(corners.tl)), b);
+        return;
+    }
+    const Corners dc = cornersToDevice(corners);
+    if (m_.hasRotation()) {
+        PathData rr;
+        fillRoundRectPath(r, dc, rr);
+        emitPath(rr, b.color, false, Point(0, 0));
+        return;
+    }
+    const Rect d = toDevice(r);
+    if (!visible(d)) return;
+    DrawCmd& cmd = push(CmdType::FillRoundRect);
+    cmd.rect = d;
+    cmd.radius = dc.tl;
+    cmd.corners = dc;
+    cmd.brush = b.toDevice(m_);
+}
+
+void DisplayListCanvas::strokeRoundRect(const Rect& r, const Corners& corners, const Color& c, int width) {
+    if (corners.uniform()) {
+        strokeRoundRect(r, static_cast<int>(std::lround(corners.tl)), c, width);
+        return;
+    }
+    const float scaledW = static_cast<float>(std::max(1, width)) * m_.scaleAvg();
+    const Corners dc = cornersToDevice(corners);
+    if (m_.hasRotation() || stroke_.dashed()) {
+        PathData outline;
+        strokeRoundRectPath(r, dc, scaledW, stroke_, outline);
+        emitPath(outline, c, false, Point(0, 0));
+        return;
+    }
+    const Rect d = toDevice(r);
+    if (!visible(d)) return;
+    DrawCmd& cmd = push(CmdType::StrokeRoundRect);
+    cmd.rect = d;
+    cmd.radius = dc.tl;
+    cmd.corners = dc;
+    cmd.thickness = scaledW;
+    cmd.color = c;
+}
 void DisplayListCanvas::beginOpacity(float alpha) {
     // alpha >= 1 不产生离屏（渲染器那边 op 也不回落）；但要记一笔，
     // 保证 begin/end 的配对永远对得上，不会把 Pop 补到别人头上。
@@ -289,6 +388,7 @@ void DisplayListCanvas::fillRoundRect(const Rect& r, int radius, const Brush& b)
     DrawCmd& cmd = push(CmdType::FillRoundRect);
     cmd.rect = d;
     cmd.radius = static_cast<float>(dp(radius)) * m_.scaleAvg();
+    cmd.corners = Corners(cmd.radius);
     cmd.brush = b.toDevice(m_);
 }
 
@@ -331,6 +431,7 @@ void DisplayListCanvas::fillRoundRect(const Rect& r, int radius, const Color& c)
     DrawCmd& cmd = push(CmdType::FillRoundRect);
     cmd.rect = d;
     cmd.radius = static_cast<float>(dp(radius)) * m_.scaleAvg();
+    cmd.corners = Corners(cmd.radius);
     cmd.color = c;
 }
 
@@ -364,6 +465,7 @@ void DisplayListCanvas::strokeRoundRect(const Rect& r, int radius, const Color& 
     DrawCmd& cmd = push(CmdType::StrokeRoundRect);
     cmd.rect = d;
     cmd.radius = static_cast<float>(dp(radius)) * m_.scaleAvg();
+    cmd.corners = Corners(cmd.radius);
     cmd.thickness = scaledW;
     cmd.color = c;
 }

@@ -1,7 +1,7 @@
 #include "rasterizer.h"
 
 #include "nakedui/core/engine.h"
-#include "raster/shapes.h"
+#include "graphics/shapes.h"
 #include "simd.h"
 #include "text_tuning.h"
 

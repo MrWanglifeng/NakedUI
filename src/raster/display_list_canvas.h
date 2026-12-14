@@ -34,7 +34,9 @@ public:
     void strokePath(const PathRef& path, const Point& at, const Color& c, int width) override;
 
     void clipRect(const Rect& r) override;
+    Corners cornersToDevice(const Corners& c) const;
     void clipRoundRect(const Rect& r, int radius) override;
+    void clipRoundRect(const Rect& r, const Corners& corners) override;
     void clipPath(const PathRef& path, const Point& at) override;
     Rect clip() const override { return clip_; }
     void beginOpacity(float alpha) override;
@@ -50,6 +52,10 @@ public:
     void fillRoundRect(const Rect& r, int radius, const Brush& b) override;
     void strokeRect(const Rect& r, const Color& c, int width) override;
     void strokeRoundRect(const Rect& r, int radius, const Color& c, int width) override;
+    // 四角独立圆角（S2）：uniform 直接转调上面四个 int 重载，保证默认路径逐位不变
+    void fillRoundRect(const Rect& r, const Corners& corners, const Color& c) override;
+    void fillRoundRect(const Rect& r, const Corners& corners, const Brush& b) override;
+    void strokeRoundRect(const Rect& r, const Corners& corners, const Color& c, int width) override;
     void drawLine(const Point& a, const Point& b, const Color& c, int width) override;
     void fillEllipse(const Rect& r, const Color& c) override;
     void fillEllipse(const Rect& r, const Brush& b) override;
