@@ -184,6 +184,7 @@ private:
 
     // 拖拽的三个动作，与 PipeUI 一一对应
     void refreshDragTarget(const Point& globalPos);   // 算落点 + 画指示（refreshDropTarget）
+    void raiseDragGhost();                            // 把跟手窗提到指示层之上（TOPMOST 同级按 z 序叠）
     void detachDragWindow(const Point& globalPos);    // 脱成真浮窗（detachToFloatingWindow）
     bool isOverSourceTitleBar(const Point& globalPos) const;
     void startDragPolling();

@@ -30,6 +30,12 @@ struct Surface {
 
     bool isEmpty() const { return width <= 0 || height <= 0 || pixels == nullptr; }
 
+    // 像素缓冲覆盖的设备坐标区间
+    Rect bounds() const { return Rect(ox, oy, width > 0 ? width : 0, height > 0 ? height : 0); }
+    // 真正可以写的区间：clip 再和缓冲范围求交。
+    // clip 万一被算歪（区域几何为负/被回收后残留），这里兜住，绝不越界读写缓冲。
+    Rect safeClip() const { return clip.intersected(bounds()); }
+
     // 注意：row() 已经扣掉了 ox，所以 row(y)[x] 就是设备坐标 (x,y) 的像素
     uint32_t* row(int y) { return pixels + static_cast<size_t>(y - oy) * stride - ox; }
     const uint32_t* row(int y) const { return pixels + static_cast<size_t>(y - oy) * stride - ox; }

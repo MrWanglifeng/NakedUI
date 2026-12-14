@@ -398,7 +398,7 @@ inline int lutIndex(float t) {
 
 void Rasterizer::fillRectFast(Surface& s, const Rect& r, const RasterBrush& brush, const ClipMask* cm) const {
     if (s.isEmpty()) return;
-    const Rect d = r.intersected(s.clip);
+    const Rect d = r.intersected(s.safeClip());
     if (d.isEmpty()) return;
     const uint32_t a = (brush.srgb >> 24) & 0xFFu;
     for (int y = d.top(); y < d.bottom(); ++y) {
@@ -432,7 +432,7 @@ void Rasterizer::fill(Surface& s, const Contours& cs, const RasterBrush& brush, 
 void Rasterizer::fill(Surface& s, const Contours& cs, const Rect& boundsHint, const RasterBrush& brush,
                       const ClipMask* cm) const {
     if (s.isEmpty() || cs.empty()) return;
-    const Rect area = boundsHint.intersected(s.clip);
+    const Rect area = boundsHint.intersected(s.safeClip());
     if (area.isEmpty()) return;
 
     static thread_local std::vector<float> cov;
@@ -476,7 +476,7 @@ void Rasterizer::fill(Surface& s, const Contours& cs, const Rect& boundsHint, co
 void Rasterizer::fillGradient(Surface& s, const Contours& cs, const Rect& boundsHint, const Brush& g, PixelFormat fmt,
                               bool gamma, const ClipMask* cm) const {
     if (s.isEmpty() || cs.empty() || !g.valid()) return;
-    const Rect area = boundsHint.intersected(s.clip);
+    const Rect area = boundsHint.intersected(s.safeClip());
     if (area.isEmpty()) return;
 
     GradLut lut;
@@ -529,15 +529,16 @@ void Rasterizer::fillGradient(Surface& s, const Contours& cs, const Rect& bounds
 void Rasterizer::blitCoverage(Surface& s, int x, int y, const uint8_t* cov, int cw, int ch, int covStride,
                              const RasterBrush& brush, const ClipMask* cm) const {
     if (!cov || cw <= 0 || ch <= 0) return;
+    const Rect clip = s.safeClip();  // 每块只算一次，循环里不能重复求交
     for (int j = 0; j < ch; ++j) {
         const int dy = y + j;
-        if (dy < s.clip.top() || dy >= s.clip.bottom()) continue;
+        if (dy < clip.top() || dy >= clip.bottom()) continue;
         const uint8_t* src = cov + static_cast<size_t>(j) * covStride;
         uint32_t* row = s.row(dy);
         int x0 = 0;
         int x1 = cw;
-        if (x < s.clip.left()) x0 = s.clip.left() - x;
-        if (x + cw > s.clip.right()) x1 = s.clip.right() - x;
+        if (x < clip.left()) x0 = clip.left() - x;
+        if (x + cw > clip.right()) x1 = clip.right() - x;
         for (int i = x0; i < x1; ++i) {
             uint32_t a = src[i];
             if (a == 0) continue;
@@ -559,15 +560,16 @@ void Rasterizer::blitCoverageRot90(Surface& s, int x, int y, const uint8_t* cov,
     if (!cov || cw <= 0 || ch <= 0) return;
     const int dw = ch;
     const int dh = cw;
+    const Rect clip = s.safeClip();
     for (int dy = 0; dy < dh; ++dy) {
         const int py = y + dy;
-        if (py < s.clip.top() || py >= s.clip.bottom()) continue;
+        if (py < clip.top() || py >= clip.bottom()) continue;
         uint32_t* row = s.row(py);
         const uint8_t* col = cov + static_cast<size_t>(cw - 1 - dy);
         int x0 = 0;
         int x1 = dw;
-        if (x < s.clip.left()) x0 = s.clip.left() - x;
-        if (x + dw > s.clip.right()) x1 = s.clip.right() - x;
+        if (x < clip.left()) x0 = clip.left() - x;
+        if (x + dw > clip.right()) x1 = clip.right() - x;
         for (int i = x0; i < x1; ++i) {
             uint32_t a = col[static_cast<size_t>(i) * covStride];
             if (a == 0) continue;
@@ -634,7 +636,7 @@ uint32_t blendPremulLinear(uint32_t dst, uint32_t src, uint32_t cov) {
 void Rasterizer::fillRectGradient(Surface& s, const Rect& r, const Brush& g, PixelFormat fmt, bool gamma,
                                   const ClipMask* cm) const {
     if (s.isEmpty() || !g.valid()) return;
-    const Rect d = r.intersected(s.clip);
+    const Rect d = r.intersected(s.safeClip());
     if (d.isEmpty()) return;
 
     GradLut lut;
@@ -728,7 +730,7 @@ void makeRoundRectMask(int w, int h, float radius, std::vector<uint8_t>& out) {
 void blitPremulMasked(Surface& dst, const uint32_t* src, int sw, int sh, const Point& at, bool gamma,
                       const ClipMask& cm) {
     if (!src || sw <= 0 || sh <= 0 || dst.isEmpty() || cm.empty()) return;
-    const Rect area = Rect(at.x, at.y, sw, sh).intersected(dst.clip);
+    const Rect area = Rect(at.x, at.y, sw, sh).intersected(dst.safeClip());
     if (area.isEmpty()) return;
     for (int y = area.top(); y < area.bottom(); ++y) {
         const uint32_t* srow = src + static_cast<size_t>(y - at.y) * static_cast<size_t>(sw);
@@ -745,7 +747,7 @@ void blitPremulMasked(Surface& dst, const uint32_t* src, int sw, int sh, const P
 
 void blitPremul(Surface& dst, const uint32_t* src, int sw, int sh, const Point& at, bool gamma) {
     if (!src || sw <= 0 || sh <= 0 || dst.isEmpty()) return;
-    const Rect area = Rect(at.x, at.y, sw, sh).intersected(dst.clip);
+    const Rect area = Rect(at.x, at.y, sw, sh).intersected(dst.safeClip());
     if (area.isEmpty()) return;
 
     // 预乘源 over 到目标 = blendPremultiplied(dst, src, 255)
@@ -763,7 +765,7 @@ void blitPremul(Surface& dst, const uint32_t* src, int sw, int sh, const Point& 
 
 void blitOpaque(Surface& dst, const uint32_t* src, int sw, int sh, const Point& at) {
     if (!src || sw <= 0 || sh <= 0 || dst.isEmpty()) return;
-    const Rect area = Rect(at.x, at.y, sw, sh).intersected(dst.clip);
+    const Rect area = Rect(at.x, at.y, sw, sh).intersected(dst.safeClip());
     if (area.isEmpty()) return;
     const size_t bytes = static_cast<size_t>(area.w) * sizeof(uint32_t);
     for (int y = area.top(); y < area.bottom(); ++y) {
@@ -794,7 +796,7 @@ inline uint32_t bilerp(uint32_t p00, uint32_t p10, uint32_t p01, uint32_t p11, u
 void blitImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect& dstIn, float alpha,
                const ClipMask* cm, bool smooth, bool gamma) {
     if (img.empty() || srcIn.isEmpty() || dstIn.isEmpty() || dst.isEmpty()) return;
-    const Rect area = dstIn.intersected(dst.clip);
+    const Rect area = dstIn.intersected(dst.safeClip());
     if (area.isEmpty()) return;
 
     const Rect src = srcIn.intersected(Rect(0, 0, img.width, img.height));

@@ -363,6 +363,16 @@ public:
     ~DockFloatWindow() override {
         if (area_ && titleConnection_) area_->currentChanged.disconnect(titleConnection_);
         if (area_ && tabsConnection_) area_->tabsChanged.disconnect(tabsConnection_);
+        // 浮窗销毁时，容器里还挂着的区域绝不能跟着一起死：它们是管理器的资产
+        // （areas_ / docks_ / floatOrigin_ 都还按指针引着），被顺手 delete 掉就会留下
+        // 野指针，下一次重绘就是整片乱码（表现为拖分割条时炸在软件光栅化里）。
+        if (content_) {
+            for (DockArea* a : content_->areas()) {
+                if (!a) continue;
+                a->setParent(nullptr);
+                a->setContainer(manager_ ? manager_->container() : nullptr);
+            }
+        }
     }
 
     DockContainer* container() const { return content_; }
@@ -1145,7 +1155,14 @@ bool DockManager::animate(double dtMs) {
     if (!pendingDelete_.empty()) {
         std::vector<Widget*> doomed;
         doomed.swap(pendingDelete_);
-        for (Widget* w : doomed) delete w;
+        for (Widget* w : doomed) {
+            if (!w) continue;
+            // 删之前先从父级布局里摘干净：父级（分割条）还留着这块已释放的指针，
+            // 下一帧重绘就会按野指针的几何去画，直接越界读像素缓冲。
+            if (auto* parent = dynamic_cast<Splitter*>(w->parent())) parent->removeWidget(w);
+            else if (w->parent()) w->setParent(nullptr);
+            delete w;
+        }
         busy = true;
     }
 
@@ -1205,6 +1222,14 @@ bool DockManager::beginFloatingWindowMove(DockWidget* dock, const Point& globalP
     const Rect before = dragWindow_->frameGeometry();
     if (dragWindowMaximized_) dragWindow_->toggleMaximize();
     const Rect frame = dragWindow_->frameGeometry();
+#ifdef _WIN32
+    // 几扇浮窗都是 TOPMOST：同级窗口之间按 z 序叠放，正在拖的这扇必须提到最前面，
+    // 否则会被另一扇（更晚创建/刚被激活的）压住，"拖着的窗反倒在下面"。
+    if (void* handle = dragWindow_->nativeHandle()) {
+        SetWindowPos(static_cast<HWND>(handle), HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+#endif
     dragAnchor_ = Point(std::clamp(globalPos.x - before.x, 0, frame.w), std::max(0, globalPos.y - before.y));
     preview_ = std::make_unique<DockDropPreview>();
     startDragPolling();
@@ -1396,28 +1421,23 @@ void DockManager::refreshDragTarget(const Point& globalPos) {
             if (!fc->rect().contains(local)) continue;
             DockArea* hover = nullptr;
             DockDropTarget t;
-            // 拖自己的页签经过自己这块区域时，只让页签带（①插页签）参与，
-            // 区域四边/中央都不给落点：那等于"原地放回"，语义上是拖出去另开窗口。
+            // 只有"整组拖动"才排除源区域（把一组切到自己旁边没意义）；
+            // 拖单页签和主窗一样正常参与十字判定：中央=并回这组，四边=在窗内切一刀
             DockArea* exclude = dragWholeArea_ ? dragSourceArea_ : nullptr;
-            if (!exclude && dragSourceArea_ && dragSourceArea_->container() == fc) exclude = dragSourceArea_;
-            // 从这扇浮窗里拖出来的那枚页签：压回原来那格正文时保持"拖出去另开窗"，
-            // 只留页签带（并回这组）和容器四边（切到这扇窗边上）两种落点
-            if (!exclude && dragWindow_ && dragOriginArea_ && dragOriginArea_->container() == fc) {
-                exclude = dragOriginArea_;
-            }
             // 浮窗里也是一棵真的停靠树：四边（窗内切一刀）、页签带（插页签）、中央（并组）
             // 全都由容器自己算，和主窗走同一套判定，这才是"浮窗里也要有箭头"。
             fc->dropTargetAt(local, &t, &hover, exclude, allowed);
-            // 整组拖动压在原窗口正文上：保持"拆成独立窗口"的老语义，不给并组/切分提示
-            if (dragWholeArea_ && t.valid() && t.area && t.area == dragSourceArea_ && t.side != DockSide::Center) {
+            // 整组拖动压在自己这扇窗上：保持"拆成独立窗口"的老语义，不给落点
+            if (dragWholeArea_ && dragArea_ && dragArea_->container() == fc && t.side != DockSide::Center) {
                 preview_->hide();
                 return;
             }
             dropContainer_ = fc;
             target_ = t;
             hoverArea_ = hover;
-            if (t.valid()) preview_->show(*fc, t, hover, dragWholeArea_, allowed);
-            else preview_->hide();
+            // 和主窗一样：只要指针在窗里就把四边箭头画出来，不必等命中某一格
+            preview_->show(*fc, t, hover, dragWholeArea_, allowed);
+            raiseDragGhost();
             return;
         }
     }
@@ -1443,6 +1463,19 @@ void DockManager::refreshDragTarget(const Point& globalPos) {
     } else {
         preview_->hide();
     }
+    raiseDragGhost();
+}
+
+// 指示层本身是 TOPMOST 的层叠窗，每次刷新都会把自己提到最前；跟手窗（正在拖的那扇）
+// 必须再提一次，否则会被指示层压在下面，看起来"拖着的窗被浮窗盖住了"。
+void DockManager::raiseDragGhost() {
+#ifdef _WIN32
+    if (!dragWindow_) return;
+    if (void* handle = dragWindow_->nativeHandle()) {
+        SetWindowPos(static_cast<HWND>(handle), HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+#endif
 }
 
 void DockManager::endDockDrag(const Point& globalPos) {

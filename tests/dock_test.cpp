@@ -598,6 +598,8 @@ void testFloatingTabDrag() {
     const Point from(browserTab.x + browserTab.w / 2, browserTab.y + browserTab.h / 2);
     // 离开页签带、落在浮窗正文中部：既不贴容器四边（那是"在浮窗里切一刀"），也不压页签带
     const Point outside(from.x + floating->dp(140), from.y + floating->dp(120));
+    // 任何停靠容器之外的落点：只有落在这里才等于"拖出去另开窗"
+    const Point empty(from.x + floating->dp(420), from.y + floating->dp(700));
     group->setCurrentIndex(1);
     press(from);
     move(outside);
@@ -617,9 +619,31 @@ void testFloatingTabDrag() {
           "取消拆分恢复页序、活动页和内容对象", "");
     if (!split || browser->area() != group) return;
 
+    // 新语义：拖自己的页签压回本窗正文中央 = 中央并组（并回去），不再另开窗，
+    // 这条同时保证浮窗里内部落点的中央格是能命中的。
+    const Point bodyCenter(floating->width() / 2, floating->height() / 2);
+    group->setCurrentIndex(1);
     press(from);
+    move(bodyCenter);
+    release(bodyCenter);
+    check(browser->window() == floating && browser->area() == group && group->count() == 2 &&
+          browser->content() == browserContent && !manager->isDragging(),
+          "页签压回浮窗正文中央＝并回这组，不另开窗",
+          std::string("win=") + (browser->window() == floating ? "same" : "diff") +
+              " count=" + std::to_string(group->count()));
+    if (browser->area() != group || browser->window() != floating) return;
+
+    // 并回去之后页序会变（并组追加到末尾），重取浏览器页签的位置再拖
+    const int browserIndex = group->indexOf(browser);
+    const Rect browserTab2 = tabs->tabRect(browserIndex).translated(barOrigin);
+    const Point from2(browserTab2.x + browserTab2.w / 2, browserTab2.y + browserTab2.h / 2);
+    group->setCurrentIndex(group->indexOf(layers));
+    press(from2);
     move(outside);
-    release(outside);
+    // 真正松手要落在任何停靠容器之外才算"拖出去另开窗"：
+    // 压在浮窗正文中部现在是中央并组（和主窗一致），不再拆窗。
+    move(empty);
+    release(empty);
     check(manager->isFloating(browser) && browser->window() != floating && layers->window() == floating &&
           !manager->isDragging() && browser->content() == browserContent,
           "松手后两页各在独立窗口且内容仍是同一对象", "");
