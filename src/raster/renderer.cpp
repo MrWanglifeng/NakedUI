@@ -1268,6 +1268,13 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
 
     const RasterBrush brush = makeBrush(p.color, s.format, gamma);
     const ClipMask* cm = p.cm.empty() ? nullptr : &p.cm;
+    // 遮罩层的账全在"逐像素查一次覆盖率表"：整块 tile 落在圆角直边带里时覆盖率恒 255，
+    // 查表完全白花钱。这种 tile 占绝大多数（一整张卡片的内部），直接摘掉遮罩走无遮罩快路，
+    // 输出与带遮罩逐位相同（255 乘什么都没变）。只摘单层圆角、且没有路径裁剪的情况。
+    if (cm && p.cm.count == 1 && p.roundCount >= 1 && !p.pathClip.valid() &&
+        roundRectBodyContains(p.rounds[0].rect, p.rounds[0].radius, s.safeClip())) {
+        cm = nullptr;
+    }
     const bool grad = p.brush.isGradient();
 
     switch (p.type) {

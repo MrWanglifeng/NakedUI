@@ -393,6 +393,20 @@ void runVisualVerify(int w, int h) {
         const double tGradRound = bench("gradRound", [&](Canvas& c) {
             c.fillRoundRect(Rect(0, 0, bw, bh), 40, gradDiag);
         });
+        // 逐帧看遮罩路径：如果前几十帧慢、后面自己变快，就是"暖机"而不是"路径慢"。
+        {
+            DisplayList l;
+            DisplayListCanvas cv(l, Rect(0, 0, bw, bh), 1.f);
+            cv.clipRoundRect(Rect(0, 0, bw, bh), 40);
+            cv.fillRect(Rect(0, 0, bw, bh), solid);
+            std::printf("  遮罩逐帧(位置7)        :");
+            for (int i = 0; i < 60; ++i) {
+                const double t0 = ms();
+                r.render(s, l);
+                if (i % 10 == 0) std::printf(" %6.3f", ms() - t0);
+            }
+            std::printf("\n");
+        }
         const double tMask = bench("mask", [&](Canvas& c) {
             c.clipRoundRect(Rect(0, 0, bw, bh), 40);
             c.fillRect(Rect(0, 0, bw, bh), solid);
@@ -458,6 +472,7 @@ void runVisualVerify(int w, int h) {
         // 渲染器口径：同样的整屏矩形，一条走 FillRect 快路、一条走 FillRoundRect 轮廓，
         // 单线程 vs 多线程分开看 —— 用来区分"每 tile 的轮廓重建"和"任务分发"两笔账。
         {
+            const EngineConfig before = engineConfig();
             auto timeList = [&](CmdType type, bool mt) {
                 EngineConfig cfg;
                 cfg.multithreaded = mt;
@@ -482,7 +497,7 @@ void runVisualVerify(int w, int h) {
             const double d = timeList(CmdType::FillRoundRect, true);
             std::printf("  渲染器口径             : 矩形 单线程 %6.3f / 多线程 %6.3f；圆角 单线程 %6.3f / 多线程 %6.3f ms\n",
                         a, c, b, d);
-            EngineConfig back;
+            EngineConfig back = before;  // 必须还原"本块开头"的配置（单线程），不能回默认值
             setEngineConfig(back);
         }
 
@@ -501,6 +516,42 @@ void runVisualVerify(int w, int h) {
         const double tScrimRound = bench("scrimRound", [&](Canvas& c) {
             c.fillRoundRect(Rect(0, 0, bw, bh), 40, scrim);
         });
+        // 遮罩路径的账：曾经"圆角裁剪 + 不透明填充"是 0.69ms（单色只要 0.21ms），
+        // 3.3x 全花在逐像素查覆盖率表上。直边带 tile 摘遮罩之后这条账应该基本抹平。
+        // 这里同时打单线程与多线程：UI 实际跑的是多线程，单线程只用来算加速比。
+        {
+            const EngineConfig before = engineConfig();
+            auto split = [&](const char* label, bool opaqueFill, bool clipped, bool mt) {
+                EngineConfig c = engineConfig();
+                c.multithreaded = mt;
+                setEngineConfig(c);
+                DisplayList l;
+                DisplayListCanvas cv(l, Rect(0, 0, bw, bh), 1.f);
+                if (clipped) cv.clipRoundRect(Rect(0, 0, bw, bh), 40);
+                cv.fillRect(Rect(0, 0, bw, bh), opaqueFill ? solid : scrim);
+                r.render(s, l);
+                const int n = 30;
+                const double t0 = ms();
+                for (int i = 0; i < n; ++i) r.render(s, l);
+                const double t = (ms() - t0) / n;
+                std::printf("  遮罩拆分 %-14s  : %6.3f ms  (prepare %6.3f / raster %6.3f / tiles %zu)\n", label, t,
+                            r.lastPrepareMs(), r.lastRasterMs(), r.lastTileCount());
+                EngineConfig back = before;
+                setEngineConfig(back);
+            };
+            split("不透明", true, false, false);
+            split("不透明+遮罩", true, true, false);
+            split("半透明", false, false, false);
+            split("半透明+遮罩", false, true, false);
+            split("不透明+遮罩 多线程", true, true, true);
+            split("半透明+遮罩 多线程", false, true, true);
+            // 同一张图，用 bench() 的口气再测一次：用来区分"是测量方式有别"还是"前后顺序有关"
+            const double tMaskLate = bench("maskLate", [&](Canvas& c) {
+                c.clipRoundRect(Rect(0, 0, bw, bh), 40);
+                c.fillRect(Rect(0, 0, bw, bh), solid);
+            });
+            std::printf("  遮罩拆分 %-14s  : %6.3f ms  (bench() 口径，同一个图)\n", "benchLate", tMaskLate);
+        }
 
         // 小卡片场景：真实 UI 里的组透明几乎都是"一张小卡片/一段文字"，不是铺满整屏。
         // 铺 200 个 120x40 半透明卡片，直接反映"按组内容包围盒裁剪"的效果。
