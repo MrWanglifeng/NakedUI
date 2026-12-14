@@ -69,6 +69,11 @@ protected:
     virtual int paintBandHeightPx() const { return bandHeightPx(); }
     // 标题右侧要给别的元素留出的宽度（设备像素）。Expander 的折叠箭头占这里。
     virtual int titleTrailingRoomPx() const { return 0; }
+    // 标题左侧要多让出的宽度（设备像素）。Expander 的段图标占这里。
+    virtual int titleLeadingRoomPx() const { return 0; }
+    // 标题带的 hover/按下高亮 0..1（Card 外观）。Expander 用来做行反馈。
+    virtual float headerHighlight01() const { return 0.f; }
+    virtual int headerHighlightHeightPx() const { return 0; }
 
 private:
     bool updateContentMargins();   // 返回边距是否变了

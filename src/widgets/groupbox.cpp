@@ -157,6 +157,7 @@ Size GroupBox::sizeHint() const {
         f.pointSize = st.fontPt;
         f.bold = st.titleBold;
         int tw = measureTextStandalone(title_, f, scaleFactor()).w + dp(st.titlePadX) * 2;
+        tw += titleLeadingRoomPx() + titleTrailingRoomPx();
         if (look_ == GroupBoxLook::Card && accentVisible_) {
             tw += dp(st.accentWidth) + dp(st.accentGap);
         }
@@ -194,21 +195,23 @@ void GroupBox::paint(Canvas& c) {
 
     const int bandH = paintBandHeightPx();
     const int titleH = titleRowHeight();
+    const int lead = titleLeadingRoomPx();
     Rect titleRect;
     if (card) {
-        int left = r.x + dp(s.titlePadX);
+        int left = r.x + dp(s.titlePadX) + lead;
         if (accentVisible_) left += dp(s.accentWidth) + dp(s.accentGap);
         const int right = r.right() - dp(s.titlePadX) - titleTrailingRoomPx();
         titleRect = Rect(left, r.y, std::max(0, right - left), bandH);
     } else {
+        const int left = r.x + dp(s.titlePadX) + lead;
         const int right = r.right() - dp(s.titlePadX) - titleTrailingRoomPx();
-        titleRect = Rect(r.x + dp(s.titlePadX), r.y + dp(s.contentPad),
-                         std::max(0, right - (r.x + dp(s.titlePadX))), titleH);
+        titleRect = Rect(left, r.y + dp(s.contentPad), std::max(0, right - left), titleH);
     }
 
     VisualState st;
     st.enabled = isEnabled();
-    paintGroupBoxVisual(c, r, t, s, st, title_, look_, bandH, titleRect, accentVisible_);
+    paintGroupBoxVisual(c, r, t, s, st, title_, look_, bandH, titleRect, accentVisible_,
+                        std::min(headerHighlightHeightPx(), r.h), headerHighlight01());
 }
 
 // ------------------------------------------------------------------ CardGroupBox

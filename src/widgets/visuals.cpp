@@ -232,7 +232,8 @@ void paintPanelVisual(Canvas& c, const Rect& r, const Theme& t, const PanelStyle
 
 void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBoxStyle& s,
                          const VisualState& st, const std::string& title, GroupBoxLook look,
-                         int bandHeight, const Rect& titleRect, bool accentVisible) {
+                         int bandHeight, const Rect& titleRect, bool accentVisible,
+                         int highlightHeight, float highlight01) {
     if (r.isEmpty()) return;
     const int radius = visualDp(c, s.radius);
     const bool card = (look == GroupBoxLook::Card);
@@ -261,6 +262,15 @@ void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBo
                        st.enabled ? s.bandBackground : t.surfaceAlt);
             c.restore();
         }
+        // 行反馈：hover / 按下时把标题带（或收起态整张卡）提亮一档，同样跟着轮廓裁。
+        if (card && highlightHeight > 0 && highlight01 > 0.001f) {
+            const Color tint = mixColor(st.enabled ? s.bandBackground : t.surfaceAlt,
+                                        t.controlHover, std::min(1.f, highlight01));
+            c.save();
+            c.clipRoundRect(r, radius);
+            c.fillRect(Rect(r.x, r.y, r.w, std::min(highlightHeight, r.h)), tint);
+            c.restore();
+        }
     }
 
     const int lineW = visualStroke(c, 1);
@@ -272,11 +282,18 @@ void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBo
         if (!sep.isEmpty() && border.a > 0) c.fillRect(sep, border);
 
         // ---- 3. 左侧强调条 ----
+        // 条子只在标题带范围内，且必须跟着卡片圆角裁：贴着左上圆角时，
+        // 一个 2dp 圆角的小条会从卡片轮廓外面探出去两个直角。
         if (accentVisible && accent.a > 0) {
             const int aw = std::max(1, visualDp(c, s.accentWidth));
             const int inset = visualDp(c, 1);
             const Rect bar(r.x + inset, r.y + inset, aw, std::max(0, bandHeight - inset * 2));
-            if (!bar.isEmpty()) c.fillRoundRect(bar, std::max(1, visualDp(c, 2)), accent);
+            if (!bar.isEmpty()) {
+                c.save();
+                c.clipRoundRect(r, radius);
+                c.fillRoundRect(bar, std::max(1, visualDp(c, 2)), accent);
+                c.restore();
+            }
         }
     }
 

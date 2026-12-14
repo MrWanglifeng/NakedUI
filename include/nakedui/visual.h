@@ -84,9 +84,12 @@ void paintPanelVisual(Canvas& c, const Rect& r, const Theme& t, const PanelStyle
 // 分组框：底板 + 标题带（Card）/ 描边（Frame）+ 标题文字。
 // bandHeight 与 titleRect 由控件按实测行高算好传进来 —— 样式函数不做布局；
 // 标题文字在这里画（换 shape 也不该丢掉标题）。
+// highlightHeight / highlight01：标题带上的行反馈（hover / 按下），
+// 只作用在带内一条、跟着卡片圆角裁；0 = 不画。
 void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBoxStyle& s,
                          const VisualState& st, const std::string& title, GroupBoxLook look,
-                         int bandHeight, const Rect& titleRect, bool accentVisible);
+                         int bandHeight, const Rect& titleRect, bool accentVisible,
+                         int highlightHeight = 0, float highlight01 = 0.f);
 
 // 勾选框 / 单选框。box 是盒子的矩形（控件里靠左、垂直居中；单元格里由布局给）；
 // check01 是勾选过渡 0..1（半选时也用它淡入）；label 为空时只画盒子。

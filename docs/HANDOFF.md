@@ -218,6 +218,41 @@ workspace->addDockWidget(DockSide::Center, new DockWidget("doc2", "弯头 R=1.5D
 
 **回归口径**：`nakedui_bench --verify` 仍是 `0 / 8294400 px differ`；观感用离线渲染（`build/shot_statusbar.cpp`，临时工具不进仓库）量 `grip=(686,12 14x14)`、`message=(10,0 520x26)`，左侧留白 10px、顶边框 1px、柄落在右下 14×14 内。
 
+### 4.13 侧边栏 Sidebar（已完成，留作回归口径）
+
+PipeUI `Sidebar` 的对应物，`include/nakedui/widgets/sidebar.h` + `src/widgets/sidebar.cpp`。口径按"VS Code activity bar"那一套对齐：
+
+- **结构**：外侧窄条（宽度 `max(30dp, 字高+12, 图标+16)`，互斥图标按钮）+ 内侧内容区（顶部标题带 + 页面栈）。内容区的圆角只圆**贴工作区那两侧的两个角**，贴窗口那一侧永远直角；标题带只圆它的内上角。外框 1px 线走装饰层（`setDecorPaint`），压在页面内容之上，否则线里侧那一半会被子控件的直角吃掉。
+- **形状**：`cornerRadius()` 负值跟随主题 `radius`。非对称圆角（只有内侧两个角是圆的）没有现成 API，`sidebar.cpp` 里用 `PathData` 自己拼轮廓：外框环 = 外轮廓顺时针 + 内轮廓逆时针（nonzero 填充正好挖空中间），路径按"失效版本号"缓存，静态重绘不重建几何。
+- **交互**：点未选中按钮 = 切页；点当前按钮 = 收起；收起态点任意按钮 = 展开并切过去。关闭键 = 收起 + `pageCloseRequested(index)`（页本身留着，想真删就在槽里 `removePage`）。
+- **宽度自己管**：收起 = 本控件宽度动画到 `frameMargin*2 + 窄条`（`motionSlowMs`、`inOutCubic`），展开回到 `expandedWidth`。所以它适合直接 `setGeometry` 摆放；塞进 `Layout` 时只能吃到静态 `sizeHint`（布局会覆盖每帧宽度，动画看不见）。
+- **抓手**：内侧 4dp，悬停/拖动时画三颗点、光标 `SizeWE`，拖动改 `expandedWidth` 并夹在 `setWidthLimits` 里。页面内容区主动让开这 4dp，所以抓手不会被页面吃掉鼠标。
+- 状态：`saveState()` / `restoreState()` 只保 `index / collapsed / width` 三项（`key=value;` 串，不引 JSON 依赖）。
+
+**回归口径**：`sidebar_test`（7 组 62 项）——默认值、增删页与可见性、贴左/贴右的内容区摆位（含标题带高度覆盖、关标题带、关抓手）、收起/展开的宽度与页面可见性、点按钮与关闭键的交互、状态往返、绘制冒烟（收起态指令数 < 展开态）。本机唯一没覆盖的是"真机 60fps 收起动画的观感"，靠 `build/shot_sidebar.cpp`（临时工具）离线对照。
+
+### 4.14 卡片强调条越界与折叠卡高度（已完成，留作回归口径）
+
+两个观感 bug 同一个根：**收起后的折叠卡被父布局拉高了**。
+
+- `Expander::paintBandHeightPx()` 收起时返回 `max(bandHeightPx(), rect().h)`，卡片被拉多高，强调条就跟着画多高，于是"竖条太高"；条子自己圆角 2dp、卡片圆角 8dp，贴着左上角时还会从卡片轮廓外探出两个直角。
+- 修法两条：
+  1. `Expander::setGeometry()` 收起时把高度钳到 `collapsedHeightPx()`（= 标题带高），不再接受父布局的额外高度；
+  2. `paintGroupBoxVisual()` 把强调条包在 `clipRoundRect(卡片轮廓)` 里画 —— 圆角处跟着卡片弧线走，取任何圆角半径都不会越界。
+- 顺带把标题带的行反馈补上：`GroupBox` 新增两个 protected 虚函数 `headerHighlight01()` / `headerHighlightHeightPx()`，`paintGroupBoxVisual` 多两个带默认值的参数（`highlightHeight = 0, highlight01 = 0`），`Expander` 用它画 hover/按下的提亮（同样跟卡片圆角裁）。
+
+**回归口径**：离线渲染里让 `Expander` 在收起态被要求 90px 高，实际几何必须回落到 `h == headerHeightPx()`；卡片圆角外 1px 范围内不应出现强调色像素（`build/shot_accordion.cpp` 里的越界计数必须是 0）。
+
+### 4.15 手风琴段图标（已完成，留作回归口径）
+
+PipeUI `AccordionMenu::setSectionIcon()` 的对应物，加在 `Expander` 上、`AccordionMenu` 转发：
+
+- `Expander::setHeaderIcon(IconId)` / `headerIcon()` / `setHeaderIconSize(dp)`（默认 14dp，0 = 不显示）；图标颜色跟标题走（禁用态 `textDisabled`），位置贴标题文字左侧、垂直居中于标题带。
+- 标题可用宽度靠 `GroupBox` 新增的 `titleLeadingRoomPx()` 让出来（和原有的 `titleTrailingRoomPx()` 对称：一个给图标、一个给折叠箭头），`sizeHint()` 的最小宽度也把这两段算进去。
+- `AccordionMenu::sectionIcon(i)` / `setSectionIcon(i, icon)` / `sectionIconSize()` / `setSectionIconSize()`；新增的段自动吃当前的图标尺寸。
+
+**回归口径**：`expander_test` 里段图标存在时标题左边界 = `titlePadX + accentWidth + accentGap + 图标边长 + 8dp`，`sizeHint().w` 随图标变宽；`AccordionMenu` 批量设尺寸后每段 `headerIcon()` 一致。
+
 ### 4.5 Ribbon UIA + i18n
 
 UIA：provider 已经写完（`src/platform/win32/win32_uia.cpp`，TreeView 节点与 Ribbon 页签/组/命令都在里面，模式覆盖 `Invoke` / `Toggle` / `ExpandCollapse` / `Selection`）。缺的是回归：`treeview_uia_test` 本机卡在 `ElementFromHandle`，**按用户决定挂起**。收口时先查同进程 MTA 客户端查刚显示窗口这条路径，别急着改 provider 逻辑。

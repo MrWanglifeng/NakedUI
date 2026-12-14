@@ -9,6 +9,7 @@
 // 段的高度各自按 sizeHint 摆，剩余空间留白 —— 不做"段被拉高"的均分。
 #pragma once
 
+#include "nakedui/icon.h"
 #include "nakedui/widgets/groupbox.h"
 
 #include <string>
@@ -29,12 +30,20 @@ public:
     bool isChevronVisible() const { return chevronVisible_; }
     void setChevronVisible(bool on);
 
+    // 标题左侧的段图标（PipeUI AccordionMenu 的 setSectionIcon）。None = 只显示文字。
+    IconId headerIcon() const { return headerIcon_; }
+    void setHeaderIcon(IconId icon);
+    // 图标边长（逻辑像素），默认 14；传 0 等于不显示图标。
+    int headerIconSize() const { return headerIconSize_; }
+    void setHeaderIconSize(int dpSize);
+
     // 标题带（可点区域）的高度（设备像素），供宿主对齐。
     int headerHeightPx() const;
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
 
+    void setGeometry(const Rect& r) override;
     void paint(Canvas& c) override;
 
     bool mousePressEvent(MouseEvent& e) override;
@@ -53,15 +62,23 @@ protected:
     // 收起时整张卡都是标题带
     int paintBandHeightPx() const override;
     int titleTrailingRoomPx() const override;
+    int titleLeadingRoomPx() const override;
+    float headerHighlight01() const override;
+    int headerHighlightHeightPx() const override;
 
 private:
     bool hitHeader(const Point& p) const;
     void applyContentVisibility();
     int collapsedHeightPx() const;
+    int iconGlyphPx() const;
+    Rect iconRect() const;
 
     bool expanded_ = true;
     bool chevronVisible_ = true;
     bool pressed_ = false;
+    bool hovered_ = false;
+    IconId headerIcon_ = IconId::None;
+    int headerIconSize_ = 14;
 };
 
 class AccordionMenu : public Widget {
@@ -76,6 +93,13 @@ public:
     Expander* section(int index) const;
     std::string sectionTitle(int index) const;
     void setSectionTitle(int index, std::string title);
+
+    // 段标题左侧图标（PipeUI AccordionMenu::setSectionIcon）。None 表示只显示文字。
+    IconId sectionIcon(int index) const;
+    void setSectionIcon(int index, IconId icon);
+    // 段图标边长（逻辑像素）；0 = 隐藏全部段图标。默认 14。
+    int sectionIconSize() const { return sectionIconSize_; }
+    void setSectionIconSize(int dpSize);
 
     // 段外观：默认 Card（一列卡片）；塞进表单里时常用 Frame。
     GroupBoxLook sectionLook() const { return sectionLook_; }
@@ -110,6 +134,7 @@ private:
     bool autoCollapse_ = true;
     bool syncing_ = false;
     int sectionSpacing_ = 8;
+    int sectionIconSize_ = 14;
     GroupBoxLook sectionLook_ = GroupBoxLook::Card;
 };
 

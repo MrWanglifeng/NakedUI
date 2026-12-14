@@ -348,6 +348,47 @@ void testContent() {
     check(ex.contentRect().h <= 0 || ex.contentRect().y >= ex.height(), "收起后没有可用内容区");
 }
 
+// ---------------------------------------------------------------- 8. 段图标与折叠钳高
+
+void testIconAndClamp() {
+    std::printf("\n[8] 段图标与「收起后不被拉高」\n");
+
+    // 收起后被父布局要求更高：必须自己钳回标题带高度（强调条才不会一路贯穿）
+    Expander card("图层");
+    card.setGeometry(Rect(0, 0, 300, 200));
+    card.setExpanded(false);
+    checkInt("收起时当场收到标题带高度", card.height(), card.headerHeightPx());
+    card.setGeometry(Rect(0, 0, 300, 200));
+    checkInt("收起态被要求 200 高 → 钳回标题带", card.height(), card.headerHeightPx());
+    card.setGeometry(Rect(0, 0, 300, card.headerHeightPx()));
+    checkInt("按标题带设高不受影响", card.height(), card.headerHeightPx());
+
+    // 图标：默认没有；设了以后最小宽度变宽（图标 + 8dp 与文字之间的间隔）
+    // 标题要够长，否则最小宽度被 GroupBox 的 dp(200) 底限吃掉，看不出差别。
+    Expander plain("常规设置与显示选项以及高级功能的开关");
+    const int plainW = plain.sizeHint().w;
+    check(plain.headerIcon() == IconId::None, "默认无段图标");
+    plain.setHeaderIcon(IconId::Settings);
+    check(plain.headerIcon() == IconId::Settings, "setHeaderIcon 生效");
+    check(plain.sizeHint().w > plainW, "有图标时最小宽度变大");
+    const int bigW = plain.sizeHint().w;
+    plain.setHeaderIconSize(0);
+    check(plain.sizeHint().w < bigW, "图标尺寸 0 = 不显示图标，宽度回落");
+    plain.setHeaderIconSize(14);
+    check(plain.sizeHint().w == bigW, "图标尺寸调回 14 宽度复原");
+
+    // AccordionMenu 批量设：新增段也吃当前尺寸
+    AccordionMenu acc;
+    acc.addSection("一");
+    acc.setSectionIconSize(18);
+    acc.addSection("二");
+    acc.setSectionIcon(0, IconId::Layers);
+    check(acc.sectionIcon(0) == IconId::Layers, "sectionIcon 读回");
+    check(acc.section(1)->headerIconSize() == 18, "后加的段吃当前图标尺寸");
+    check(acc.section(0)->headerIconSize() == 18, "先加的段同步到新尺寸");
+    check(acc.sectionIcon(99) == IconId::None, "越界读图标返回 None");
+}
+
 } // namespace
 
 int main() {
@@ -362,10 +403,12 @@ int main() {
     testAccordion();
     testLayout();
     testContent();
+    testIconAndClamp();
 
     std::printf("\npass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
+
 
 
 

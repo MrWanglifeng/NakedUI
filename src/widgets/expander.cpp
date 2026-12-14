@@ -28,6 +28,11 @@ void Expander::setExpanded(bool on) {
     applyContentVisibility();
     if (!on) {
         // 收起：高度要立刻降下来，父布局按新的 sizeHint 重排。
+        // 没有父布局（或父容器不重排）时，自己也得当场收到标题带的高度，
+        // 否则卡片折叠了还是一整块厚板子。
+        if (height() > collapsedHeightPx()) {
+            setGeometry(Rect(x(), y(), width(), collapsedHeightPx()));
+        }
         updateGeometry();
     } else {
         // 展开：先按新边距把内容摆回去，再让父布局按新高度分配。
@@ -43,6 +48,50 @@ void Expander::setChevronVisible(bool on) {
     chevronVisible_ = on;
     update();
 }
+
+void Expander::setHeaderIcon(IconId icon) {
+    if (icon == headerIcon_) return;
+    headerIcon_ = icon;
+    updateGeometry();
+    update();
+}
+
+void Expander::setHeaderIconSize(int dpSize) {
+    const int v = std::max(0, dpSize);
+    if (v == headerIconSize_) return;
+    headerIconSize_ = v;
+    updateGeometry();
+    update();
+}
+
+int Expander::iconGlyphPx() const {
+    if (headerIcon_ == IconId::None || headerIconSize_ <= 0) return 0;
+    return std::max(1, dp(headerIconSize_));
+}
+
+Rect Expander::iconRect() const {
+    const int g = iconGlyphPx();
+    if (g <= 0) return Rect();
+    const GroupBoxStyle& s = style();
+    const Rect r = rect();
+    const int bandH = std::min(paintBandHeightPx(), r.h);
+    int x = r.x + dp(s.titlePadX);
+    if (isAccentVisible()) x += dp(s.accentWidth) + dp(s.accentGap);
+    return Rect(x, r.y + (bandH - g) / 2, g, g);
+}
+
+int Expander::titleLeadingRoomPx() const {
+    const int g = iconGlyphPx();
+    return g > 0 ? g + dp(8) : 0;
+}
+
+float Expander::headerHighlight01() const {
+    if (!isEnabled()) return 0.f;
+    if (pressed_) return 1.f;
+    return hovered_ ? 0.55f : 0.f;
+}
+
+int Expander::headerHighlightHeightPx() const { return headerHeightPx(); }
 
 int Expander::headerHeightPx() const {
     if (look() == GroupBoxLook::Card) return bandHeightPx();
@@ -62,6 +111,21 @@ int Expander::titleTrailingRoomPx() const {
 int Expander::collapsedHeightPx() const {
     if (look() == GroupBoxLook::Card) return bandHeightPx();
     return dp(style().contentPad) * 2 + titleRowHeight();
+}
+
+void Expander::setGeometry(const Rect& r) {
+    // 收起后这张卡就是一条标题带：不允许被父布局拉高——否则底板跟着变高，
+    // 强调条也会一路贯穿下去（看起来就是"竖条太高、卡片折叠了还是很厚"）。
+    if (!expanded_) {
+        const int h = collapsedHeightPx();
+        if (r.h > h) {
+            Rect clamped = r;
+            clamped.h = h;
+            GroupBox::setGeometry(clamped);
+            return;
+        }
+    }
+    GroupBox::setGeometry(r);
 }
 
 Size Expander::sizeHint() const {
@@ -86,6 +150,7 @@ bool Expander::mousePressEvent(MouseEvent& e) {
     if (e.button() != MouseButton::Left) return false;
     if (!hitHeader(e.pos())) return false;
     pressed_ = true;
+    hovered_ = true;
     setFocus();
     // 鼠标点出来的焦点不画环（focus-visible 语义）
     setFocusVisible(false);
@@ -100,6 +165,7 @@ bool Expander::mouseReleaseEvent(MouseEvent& e) {
     if (hitHeader(e.pos())) {
         toggleExpanded();
         e.accept();
+        update();
         return true;
     }
     update();
@@ -108,12 +174,21 @@ bool Expander::mouseReleaseEvent(MouseEvent& e) {
 
 bool Expander::mouseMoveEvent(MouseEvent& e) {
     if (!isEnabled()) return false;
-    setCursor(hitHeader(e.pos()) ? CursorShape::Hand : CursorShape::Arrow);
+    const bool inHeader = hitHeader(e.pos());
+    if (inHeader != hovered_) {
+        hovered_ = inHeader;
+        update();
+    }
+    setCursor(inHeader ? CursorShape::Hand : CursorShape::Arrow);
     return false;  // 只换光标，不吞事件（拖动选择要还能往外冒）
 }
 
 void Expander::leaveEvent() {
     pressed_ = false;
+    if (hovered_) {
+        hovered_ = false;
+        update();
+    }
     setCursor(CursorShape::Arrow);
 }
 
@@ -158,6 +233,15 @@ void Expander::paint(Canvas& c) {
     const Rect r = rect();
     const int bandH = std::min(paintBandHeightPx(), r.h);
 
+    // 段图标：贴在标题文字左侧，颜色跟标题一致（PipeUI 的段图标也是跟着行文字走）
+    if (const int g = iconGlyphPx()) {
+        const Rect ir = iconRect();
+        if (!ir.isEmpty() && bandH > 0) {
+            const PathRef glyph = iconGeometry(headerIcon_, g, 1.6f);
+            if (glyph) c.fillPath(glyph, Point(ir.x, ir.y), isEnabled() ? s.title : t.textDisabled);
+        }
+    }
+
     // 折叠箭头：贴标题带右侧，展开朝上、收起朝下
     if (chevronVisible_ && bandH > 0) {
         const int px = dp(12);
@@ -184,6 +268,7 @@ AccordionMenu::AccordionMenu(Widget* parent) : Widget(parent) { setCursor(Cursor
 int AccordionMenu::addSection(std::string title) {
     auto* ex = new Expander(std::move(title), this);
     ex->setLook(sectionLook_);
+    ex->setHeaderIconSize(sectionIconSize_);
     const int idx = static_cast<int>(sections_.size());
     sections_.push_back(ex);
 
@@ -219,6 +304,24 @@ std::string AccordionMenu::sectionTitle(int index) const {
 
 void AccordionMenu::setSectionTitle(int index, std::string title) {
     if (Expander* ex = section(index)) ex->setTitle(std::move(title));
+}
+
+IconId AccordionMenu::sectionIcon(int index) const {
+    const Expander* ex = section(index);
+    return ex ? ex->headerIcon() : IconId::None;
+}
+
+void AccordionMenu::setSectionIcon(int index, IconId icon) {
+    if (Expander* ex = section(index)) ex->setHeaderIcon(icon);
+}
+
+void AccordionMenu::setSectionIconSize(int dpSize) {
+    const int v = std::max(0, dpSize);
+    if (v == sectionIconSize_) return;
+    sectionIconSize_ = v;
+    for (Expander* ex : sections_) ex->setHeaderIconSize(v);
+    reflow();
+    updateGeometry();
 }
 
 void AccordionMenu::setSectionLook(GroupBoxLook look) {
