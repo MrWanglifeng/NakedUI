@@ -59,6 +59,7 @@ add_library(nakedui STATIC
     src/graphics/stroke.cpp
     src/raster/text_tuning.cpp
     src/raster/renderer.cpp
+    src/raster/shadow.cpp
     src/graphics/shapes.cpp
     src/image/svg.cpp
     src/text/font.cpp
@@ -221,6 +222,7 @@ nui_unit_test(icon_dpi_test         tests/raster/icon_dpi_test.cpp)
 # 测试要能直接调 simd 分发，所以链接内部实现（simd.cpp 已在静态库里）
 nui_unit_test(simd_blend_test       tests/raster/simd_blend_test.cpp)
 nui_unit_test(bilinear_simd_test    tests/raster/bilinear_simd_test.cpp)
+nui_unit_test(blend_mask_test       tests/raster/blend_mask_test.cpp)
 nui_unit_test(gradient_simd_test    tests/raster/gradient_simd_test.cpp)
 nui_unit_test(group_fold_test       tests/raster/group_fold_test.cpp)
 nui_unit_test(group_tile_skip_test  tests/raster/group_tile_skip_test.cpp)
@@ -229,6 +231,7 @@ nui_unit_test(roundrect_tile_test   tests/raster/roundrect_tile_test.cpp)
 nui_unit_test(roundclip_mask_test   tests/raster/roundclip_mask_test.cpp)
 nui_unit_test(ellipse_tile_test     tests/raster/ellipse_tile_test.cpp)
 nui_unit_test(grad_hrow_test        tests/raster/grad_hrow_test.cpp)
+nui_unit_test(shadow_test           tests/raster/shadow_test.cpp)
 nui_unit_test(subpixel_test         tests/raster/subpixel_test.cpp)
 nui_unit_test(text_tuning_test      tests/raster/text_tuning_test.cpp)
 

@@ -41,6 +41,9 @@ enum class CmdType : uint8_t {
     // 录成一条指令而不是九条 Image：接缝取整只算一次，且在 tile 边界处不会被拆成
     // 两条各自裁剪的指令（那样接缝上会出现半像素缝）。
     NinePatch,
+    // 阴影：rect 是卡片本身的矩形，radius 是它的圆角，下面 shDx..shInset 描述投影。
+    // 渲染端按"尺寸 + 圆角 + 模糊"缓存 8 位 alpha 遮罩，一张卡片一帧只算一次。
+    Shadow,
 };
 
 // 一层圆角裁剪（设备坐标）。一条指令最多带两层，够了：
@@ -111,6 +114,12 @@ struct DrawCmd {
     PathClip pathClip;
     // 组透明（type == PushOpacity）
     float opacity = 1.f;
+    // 阴影（type == Shadow）：投影方向 / 模糊 / 外扩 / 内阴影。全部是设备像素
+    float shDx = 0.f;
+    float shDy = 0.f;
+    float shBlur = 0.f;
+    float shSpread = 0.f;
+    bool shInset = false;
 };
 
 class DisplayList {

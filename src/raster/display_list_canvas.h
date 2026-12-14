@@ -55,6 +55,7 @@ public:
     void fillEllipse(const Rect& r, const Brush& b) override;
     void strokeEllipse(const Rect& r, const Color& c, int width) override;
     void drawPolyline(const Point* pts, int count, const Color& c, int width) override;
+    void drawShadow(const Rect& rect, int radius, const ShadowSpec& spec) override;
     void fillPath(const PathRef& path, const Point& at, const Color& c) override;
     void drawImage(const ImageRef& img, const Rect& src, const Rect& dst, float alpha,
                    ImageQuality quality) override;

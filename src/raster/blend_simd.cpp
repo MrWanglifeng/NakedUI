@@ -9,6 +9,8 @@
 //   * 通道拼装顺序、钳位位置都与标量代码一模一样，不做任何"顺手优化"。
 #include "simd.h"
 
+#include "nakedui/graphics/surface.h"
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -492,6 +494,173 @@ __attribute__((target("avx512f,avx512bw"))) void fillAvx512(uint32_t* dst, int n
 
 #endif // NUI_USE_X86_SIMD
 
+// ---------------------------------------------------------------- 覆盖率遮罩行
+//
+// 这条公式就是 surface.h::blendPremultiplied 逐字照抄，只是把"逐像素 8 次 /255"
+// 摊到 8/16 个 lane 上同时算。两个分支必须分开写，因为取整位置不同：
+//   sa == 255：先加后除   r = (sr*cov + dr*(255-cov)) / 255
+//   sa <  255：先除后加   a = sa*cov/255；r = sr*cov/255 + dr*(255-a)/255
+// 混用会差 ±1，而这一层是阴影/字形/圆角填充的公共底座，差 1 就是全屏差异。
+// 有效性前提：所有被 /255 的乘积 ≤ 255*255 = 65025，magic 0x8081 的误差
+// （k ≤ 255 时 ≤ 0.00386 < 1/255）正好在安全区内，与标量逐位相同。
+
+void blendMaskScalar(uint32_t* dst, const uint8_t* cov, int n, uint32_t srgb) {
+    for (int i = 0; i < n; ++i) dst[i] = blendPremultiplied(dst[i], srgb, cov[i]);
+}
+
+#if defined(NUI_USE_X86_SIMD)
+
+__attribute__((target("avx2"))) void blendMaskAvx2(uint32_t* dst, const uint8_t* cov, int n, uint32_t srgb) {
+    const __m256i v255 = _mm256_set1_epi32(255);
+    const __m256i magic = _mm256_set1_epi32(0x8081);
+    const uint32_t sa = (srgb >> 24) & 0xFFu;
+    const uint32_t sr = (srgb >> 16) & 0xFFu;
+    const uint32_t sg = (srgb >> 8) & 0xFFu;
+    const uint32_t sb = srgb & 0xFFu;
+    int i = 0;
+
+    if (sa == 255) {
+        const __m256i vsr = _mm256_set1_epi32(static_cast<int>(sr));
+        const __m256i vsg = _mm256_set1_epi32(static_cast<int>(sg));
+        const __m256i vsb = _mm256_set1_epi32(static_cast<int>(sb));
+        for (; i + 8 <= n; i += 8) {
+            const __m256i c = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(cov + i)));
+            const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+            const __m256i ia = _mm256_sub_epi32(v255, c);
+#define NUI_BMIX8(srcc, sh, resvar)                                                      \
+    const __m256i resvar = _mm256_srli_epi32(                                            \
+        _mm256_mullo_epi32(                                                             \
+            _mm256_add_epi32(_mm256_mullo_epi32(srcc, c),                                \
+                             _mm256_mullo_epi32(                                        \
+                                 _mm256_and_si256(_mm256_srli_epi32(d, sh), v255), ia)), \
+            magic),                                                                     \
+        23)
+            NUI_BMIX8(vsr, 16, r);
+            NUI_BMIX8(vsg, 8, g);
+            NUI_BMIX8(vsb, 0, b);
+            NUI_BMIX8(v255, 24, a);
+#undef NUI_BMIX8
+            const __m256i res = _mm256_or_si256(
+                _mm256_or_si256(_mm256_slli_epi32(a, 24), _mm256_slli_epi32(r, 16)),
+                _mm256_or_si256(_mm256_slli_epi32(g, 8), b));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), res);
+        }
+    } else {
+        const __m256i vsa = _mm256_set1_epi32(static_cast<int>(sa));
+        const __m256i vsr = _mm256_set1_epi32(static_cast<int>(sr));
+        const __m256i vsg = _mm256_set1_epi32(static_cast<int>(sg));
+        const __m256i vsb = _mm256_set1_epi32(static_cast<int>(sb));
+        for (; i + 8 <= n; i += 8) {
+            const __m256i c = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(cov + i)));
+            const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+#define NUI_BDIV255(v) _mm256_srli_epi32(_mm256_mullo_epi32((v), magic), 23)
+            // 有效 alpha：a = sa*cov/255（a==0 时下面整段自动退化成"什么都不写"）
+            const __m256i a = NUI_BDIV255(_mm256_mullo_epi32(vsa, c));
+            const __m256i ia = _mm256_sub_epi32(v255, a);
+            const __m256i pr = NUI_BDIV255(_mm256_mullo_epi32(vsr, c));
+            const __m256i pg = NUI_BDIV255(_mm256_mullo_epi32(vsg, c));
+            const __m256i pb = NUI_BDIV255(_mm256_mullo_epi32(vsb, c));
+            const __m256i r = _mm256_min_epu32(
+                _mm256_add_epi32(pr, NUI_BDIV255(_mm256_mullo_epi32(
+                                        _mm256_and_si256(_mm256_srli_epi32(d, 16), v255), ia))),
+                v255);
+            const __m256i g = _mm256_min_epu32(
+                _mm256_add_epi32(pg, NUI_BDIV255(_mm256_mullo_epi32(
+                                        _mm256_and_si256(_mm256_srli_epi32(d, 8), v255), ia))),
+                v255);
+            const __m256i b = _mm256_min_epu32(
+                _mm256_add_epi32(pb, NUI_BDIV255(_mm256_mullo_epi32(_mm256_and_si256(d, v255), ia))), v255);
+            const __m256i da = _mm256_min_epu32(
+                _mm256_add_epi32(a, NUI_BDIV255(_mm256_mullo_epi32(_mm256_srli_epi32(d, 24), ia))), v255);
+#undef NUI_BDIV255
+            const __m256i res = _mm256_or_si256(
+                _mm256_or_si256(_mm256_slli_epi32(da, 24), _mm256_slli_epi32(r, 16)),
+                _mm256_or_si256(_mm256_slli_epi32(g, 8), b));
+            // a == 0 时标量直接 return dst；非法预乘色（通道 > alpha）下上面算出来的
+            // 通道值不为 0，必须显式选回 dst 才逐位一致。
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                                _mm256_blendv_epi8(res, d, _mm256_cmpeq_epi32(a, _mm256_setzero_si256())));
+        }
+    }
+    for (; i < n; ++i) dst[i] = blendPremultiplied(dst[i], srgb, cov[i]);
+}
+
+__attribute__((target("avx512f,avx512bw"))) void blendMaskAvx512(uint32_t* dst, const uint8_t* cov, int n,
+                                                                 uint32_t srgb) {
+    const __m512i v255 = _mm512_set1_epi32(255);
+    const __m512i magic = _mm512_set1_epi32(0x8081);
+    const uint32_t sa = (srgb >> 24) & 0xFFu;
+    const uint32_t sr = (srgb >> 16) & 0xFFu;
+    const uint32_t sg = (srgb >> 8) & 0xFFu;
+    const uint32_t sb = srgb & 0xFFu;
+    int i = 0;
+
+    if (sa == 255) {
+        const __m512i vsr = _mm512_set1_epi32(static_cast<int>(sr));
+        const __m512i vsg = _mm512_set1_epi32(static_cast<int>(sg));
+        const __m512i vsb = _mm512_set1_epi32(static_cast<int>(sb));
+        for (; i + 16 <= n; i += 16) {
+            const __m512i c = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(cov + i)));
+            const __m512i d = _mm512_loadu_si512(reinterpret_cast<const void*>(dst + i));
+            const __m512i ia = _mm512_sub_epi32(v255, c);
+#define NUI_BMIX16(srcc, sh, resvar)                                                                     \
+    const __m512i resvar =                                                                                \
+        _mm512_srli_epi32(_mm512_mullo_epi32(                                                             \
+                              _mm512_add_epi32(_mm512_mullo_epi32(srcc, c),                               \
+                                               _mm512_mullo_epi32(                                        \
+                                                   _mm512_and_si512(_mm512_srli_epi32(d, sh), v255), ia)), \
+                              magic),                                                                     \
+                          23)
+            NUI_BMIX16(vsr, 16, r);
+            NUI_BMIX16(vsg, 8, g);
+            NUI_BMIX16(vsb, 0, b);
+            NUI_BMIX16(v255, 24, a);
+#undef NUI_BMIX16
+            const __m512i res = _mm512_or_si512(
+                _mm512_or_si512(_mm512_slli_epi32(a, 24), _mm512_slli_epi32(r, 16)),
+                _mm512_or_si512(_mm512_slli_epi32(g, 8), b));
+            _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), res);
+        }
+    } else {
+        const __m512i vsa = _mm512_set1_epi32(static_cast<int>(sa));
+        const __m512i vsr = _mm512_set1_epi32(static_cast<int>(sr));
+        const __m512i vsg = _mm512_set1_epi32(static_cast<int>(sg));
+        const __m512i vsb = _mm512_set1_epi32(static_cast<int>(sb));
+        for (; i + 16 <= n; i += 16) {
+            const __m512i c = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(cov + i)));
+            const __m512i d = _mm512_loadu_si512(reinterpret_cast<const void*>(dst + i));
+#define NUI_BDIV512(v) _mm512_srli_epi32(_mm512_mullo_epi32((v), magic), 23)
+            const __m512i a = NUI_BDIV512(_mm512_mullo_epi32(vsa, c));
+            const __m512i ia = _mm512_sub_epi32(v255, a);
+            const __m512i pr = NUI_BDIV512(_mm512_mullo_epi32(vsr, c));
+            const __m512i pg = NUI_BDIV512(_mm512_mullo_epi32(vsg, c));
+            const __m512i pb = NUI_BDIV512(_mm512_mullo_epi32(vsb, c));
+            const __m512i r = _mm512_min_epu32(
+                _mm512_add_epi32(pr, NUI_BDIV512(_mm512_mullo_epi32(
+                                        _mm512_and_si512(_mm512_srli_epi32(d, 16), v255), ia))),
+                v255);
+            const __m512i g = _mm512_min_epu32(
+                _mm512_add_epi32(pg, NUI_BDIV512(_mm512_mullo_epi32(
+                                        _mm512_and_si512(_mm512_srli_epi32(d, 8), v255), ia))),
+                v255);
+            const __m512i b = _mm512_min_epu32(
+                _mm512_add_epi32(pb, NUI_BDIV512(_mm512_mullo_epi32(_mm512_and_si512(d, v255), ia))), v255);
+            const __m512i da = _mm512_min_epu32(
+                _mm512_add_epi32(a, NUI_BDIV512(_mm512_mullo_epi32(_mm512_srli_epi32(d, 24), ia))), v255);
+#undef NUI_BDIV512
+            const __m512i res = _mm512_or_si512(
+                _mm512_or_si512(_mm512_slli_epi32(da, 24), _mm512_slli_epi32(r, 16)),
+                _mm512_or_si512(_mm512_slli_epi32(g, 8), b));
+            // 同 AVX2：a == 0 必须原样保留 dst（非法预乘色下通道值不为 0）
+            const __mmask16 keep = _mm512_cmpeq_epi32_mask(a, _mm512_setzero_si512());
+            _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), _mm512_mask_blend_epi32(keep, res, d));
+        }
+    }
+    for (; i < n; ++i) dst[i] = blendPremultiplied(dst[i], srgb, cov[i]);
+}
+
+#endif // NUI_USE_X86_SIMD
+
 } // namespace
 
 namespace {
@@ -542,6 +711,41 @@ bool verifyLevel(Level lv) {
         }
         for (int i = 0; i < 16; ++i) {
             if (dst[i] != overRef(kSelfDst[i], pr)) return false;
+        }
+    }
+
+    // 覆盖率遮罩行：两个分支都得验（sa==255 是"先加后除"，sa<255 是"先除后加"，
+    // 取整位置不同，互相不能替代）。覆盖率用 0/1/37/128/254/255 把边界压满。
+    // 只有 AVX2 / AVX-512 有内核，别的档位不比（比就是拿没动过的缓冲当结果）。
+    if (lv == Level::Avx2 || lv == Level::Avx512) {
+        const uint32_t colors[4] = {0x5A000000u, 0xFFFFFFFFu, 0x00123456u, 0xC0336699u};
+        uint8_t covs[64];
+        for (int i = 0; i < 64; ++i) {
+            const int k = i % 12;
+            covs[i] = static_cast<uint8_t>(k == 0 ? 0 : k == 1 ? 1 : k == 2 ? 37 : k == 3 ? 128 : k == 4 ? 254
+                                                 : k == 5 ? 255
+                                                          : (i * 37) & 0xFF);
+        }
+        // 单独开 64 项的缓冲：上面那组自检向量只有 16 项，写满 64 项会越界
+        uint32_t mbuf[64];
+        uint32_t mwant[64];
+        for (uint32_t pr : colors) {
+            for (int i = 0; i < 64; ++i) mbuf[i] = kSelfDst[i % 16];
+            std::memcpy(mwant, mbuf, sizeof mbuf);
+            blendMaskScalar(mwant, covs, 64, pr);
+            switch (lv) {
+            case Level::Avx512: blendMaskAvx512(mbuf, covs, 64, pr); break;
+            case Level::Avx2: blendMaskAvx2(mbuf, covs, 64, pr); break;
+            default: break;  // SSE2 档没有遮罩行内核，标量即参考
+            }
+            for (int i = 0; i < 64; ++i) {
+                if (mbuf[i] != mwant[i]) {
+                    std::fprintf(stderr,
+                                 "[verifyLevel] %s blendMask col=%08X cov=%d 第 %d 像素不等: got=%08X want=%08X\n",
+                                 levelName(lv), pr, static_cast<int>(covs[i]), i, mbuf[i], mwant[i]);
+                    return false;
+                }
+            }
         }
     }
 
@@ -648,6 +852,18 @@ void fillRowPremul(uint32_t* dst, int n, uint32_t srgb) {
     default: break;
     }
     fillScalar(dst, n, srgb);
+}
+
+void blendMaskRow(uint32_t* dst, const uint8_t* cov, int n, uint32_t srgb) {
+    if (n <= 0 || !cov) return;
+    switch (checkedLevel()) {
+    case Level::Avx512: blendMaskAvx512(dst, cov, n, srgb); return;
+    case Level::Avx2: blendMaskAvx2(dst, cov, n, srgb); return;
+    // SSE2 档没有内核：缺 pmulld（32 位 lane 乘法），用 16 位 lane 又过不了
+    // "一个 u16 里塞两个通道" 的进位问题，硬做反而更慢，留在标量。
+    default: break;
+    }
+    blendMaskScalar(dst, cov, n, srgb);
 }
 
 void gradRow(uint32_t* dst, int x0, int n, const GradRow& p, const uint32_t* lut, bool over) {

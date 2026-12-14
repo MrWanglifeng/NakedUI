@@ -1,6 +1,7 @@
 #include "display_list_canvas.h"
 
 #include "nakedui/graphics/font.h"
+#include "shadow.h"
 
 #include <algorithm>
 #include <cmath>
@@ -388,6 +389,37 @@ void DisplayListCanvas::drawLine(const Point& a, const Point& b, const Color& c,
     cmd.p1 = p1;
     cmd.thickness = scaledW;
     cmd.color = c;
+}
+
+void DisplayListCanvas::drawShadow(const Rect& rect, int radius, const ShadowSpec& spec) {
+    // 旋转/斜切下阴影的外扩方向不是轴对齐的，模糊遮罩也没法定向：退化成"硬阴影"
+    // （把形状本体的路径按偏移落一遍）。宁可失去模糊，也不要画一块方向错误的软影。
+    if (m_.hasRotation()) {
+        PathData rr;
+        fillRoundRectPath(Rect(rect.x + static_cast<int>(spec.dx), rect.y + static_cast<int>(spec.dy), rect.w, rect.h),
+                          static_cast<float>(dp(radius)), rr);
+        emitPath(rr, spec.color, false, Point(0, 0));
+        return;
+    }
+    const Rect d = toDevice(rect);
+    const float s = m_.scaleAvg();
+    // 阴影范围 = 形状(含 spread) + 模糊支撑 + 偏移。判"可不可见"必须用这个盒子，
+    // 不能用卡片本身：卡片在视口上沿之外、dy 往下时，阴影照样会落进视口。
+    const int pad = shadowPadFor(spec.blur * s);
+    const int sp = static_cast<int>(std::ceil(spec.spread * s));
+    const Rect ext(d.x - sp - pad + static_cast<int>(std::lround(spec.dx * s)),
+                   d.y - sp - pad + static_cast<int>(std::lround(spec.dy * s)),
+                   spec.inset ? d.w : d.w + 2 * (sp + pad), spec.inset ? d.h : d.h + 2 * (sp + pad));
+    if (!visible(ext)) return;
+    DrawCmd& cmd = push(CmdType::Shadow);
+    cmd.rect = d;
+    cmd.radius = static_cast<float>(dp(radius)) * s;
+    cmd.color = spec.color;
+    cmd.shDx = spec.dx * s;
+    cmd.shDy = spec.dy * s;
+    cmd.shBlur = spec.blur * s;
+    cmd.shSpread = spec.spread * s;
+    cmd.shInset = spec.inset;
 }
 
 void DisplayListCanvas::fillEllipse(const Rect& r, const Color& c) {

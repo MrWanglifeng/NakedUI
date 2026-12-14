@@ -10,6 +10,7 @@
 #include "nakedui/graphics/display_list.h"
 #include "nakedui/graphics/surface.h"
 #include "rasterizer.h"
+#include "shadow.h"
 #include "text/glyph_atlas.h"
 
 #include <cstdint>
@@ -70,6 +71,9 @@ public:
     size_t lastLayerBytes() const { return lastLayerBytes_; }
     size_t lastMaskBytes() const { return lastMaskBytes_; }
     size_t maskCount() const { return masks_.size(); }
+    // 阴影遮罩的缓存命中率（回归测试要看"同尺寸二次调用不再重算"）
+    size_t shadowMaskCount() const { return shadowMasks_.size(); }
+    size_t lastShadowBytes() const { return lastShadowBytes_; }
 
     // 一帧的观测快照（M7）：把散落的 lastXxx_ 收成一个结构，便于打点/导出/回归比对。
     // 刻意是"纯值、无分配"的 POD：UI 线程每帧取一次不会额外付钱。
@@ -86,6 +90,8 @@ public:
         size_t layerBytes = 0;
         size_t maskBytes = 0;
         size_t maskCount = 0;
+        size_t shadowMasks = 0;   // 阴影遮罩缓存条目
+        size_t shadowBytes = 0;
         double prepareMs = 0.0;  // 录制后到可派发（单线程）
         double rasterMs = 0.0;   // tile 光栅化
         double layerMs = 0.0;    // 建层累计
@@ -105,6 +111,8 @@ public:
         s.layerBytes = lastLayerBytes_;
         s.maskBytes = lastMaskBytes_;
         s.maskCount = masks_.size();
+        s.shadowMasks = shadowMasks_.size();
+        s.shadowBytes = lastShadowBytes_;
         s.prepareMs = lastPrepareMs_;
         s.rasterMs = lastRasterMs_;
         s.layerMs = lastLayerMs_;
@@ -172,6 +180,10 @@ private:
         // （这些 Prim 是层内子指令，坐标是"层内局部坐标"）
         size_t fbBegin = 0;
         size_t fbCount = 0;
+        // 阴影（type == Shadow）：解析好的 8 位 alpha 遮罩 + 落点。
+        // 落点已经包含了 spread/blur 的外扩和偏移，直接按遮罩尺寸 blit。
+        const ShadowMask* shadow = nullptr;
+        Point shadowAt;
     };
 
     // 一层离屏位图 + 它自己的 Prim 序列（与子列表同索引）
@@ -196,6 +208,8 @@ private:
     void resolveMasks(Prim& p);
     const Mask* maskFor(const Rect& r, float radius);
     const Mask* maskForPath(const PathClip& pc);
+    // 阴影遮罩（按 尺寸/圆角/模糊/内阴影/偏移 缓存，跨帧复用；frame 用于剪枝）
+    const ShadowMask* shadowMaskFor(int w, int h, float radius, float blur, int dx, int dy, bool inset);
     void drawTile(Surface& target, const Rect& tile, bool gamma) const;
     void drawPrim(const Prim& p, Surface& target, bool gamma) const;
     // 一条指令在给定 tile 内的绘制（含图层降级的就地直绘）；组透明内部也复用它
@@ -222,7 +236,15 @@ private:
     std::vector<Rect> tiles_;
     std::unordered_map<int, Layer> layers_;
     std::unordered_map<uint64_t, Mask> masks_;
+    // 阴影遮罩：值里带 std::vector，unordered_map 的节点地址稳定，
+    // 所以 Prim 里存裸指针是安全的（rehash 只重链，不搬元素）
+    struct ShadowEntry {
+        ShadowMask mask;
+        uint64_t frame = 0;
+    };
+    std::unordered_map<uint64_t, ShadowEntry> shadowMasks_;
     size_t lastMaskBytes_ = 0;
+    size_t lastShadowBytes_ = 0;
     uint64_t frameNo_ = 0;
     size_t lastLayerRebuilds_ = 0;
     size_t lastLayerBlits_ = 0;

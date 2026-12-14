@@ -23,6 +23,7 @@
 #include "raster/display_list_canvas.h"
 #include "raster/rasterizer.h"
 #include "raster/renderer.h"
+#include "raster/shadow.h"
 #include "graphics/shapes.h"
 
 #include <chrono>
@@ -622,6 +623,51 @@ void runVisualVerify(int w, int h) {
                     c.endOpacity();
                 }
         });
+        // 阴影：96 张 140x90 卡片。三档对照 —— 无阴影 / 硬阴影（blur=0）/ 软阴影（blur=8），
+        // 差值就是"软影那圈半透明面积"的钱。遮罩按尺寸缓存，预热帧之后每帧只剩 blit。
+        auto cardShadow = [&](Canvas& c, int mode) {
+            for (int gy = 0; gy < 8; ++gy)
+                for (int gx = 0; gx < 12; ++gx) {
+                    const Rect r(gx * 158 + 12, gy * 132 + 12, 140, 90);
+                    if (mode) {
+                        Canvas::ShadowSpec sp;
+                        sp.dx = 0.f;
+                        sp.dy = 3.f;
+                        sp.blur = mode == 1 ? 8.f : 0.f;
+                        sp.color = Color(0, 0, 0, 90);
+                        c.drawShadow(r, 10, sp);
+                    }
+                    c.fillRoundRect(r, 10, solid);
+                }
+        };
+        const double tShadowNone = bench("shadowNone", [&](Canvas& c) { cardShadow(c, 0); });
+        const double tShadowHard = bench("shadowHard", [&](Canvas& c) { cardShadow(c, 2); });
+        const double tShadowSoft = bench("shadowSoft", [&](Canvas& c) { cardShadow(c, 1); });
+        // 冷启动成本：96 张不同尺寸的软影遮罩从零算起（拖拽缩放时就是这个口径）
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            size_t bytes = 0;
+            for (int i = 0; i < 96; ++i) {
+                std::vector<uint8_t> shape;
+                makeRoundRectMask(140 + i % 5, 90 + i % 7, 10.f + static_cast<float>(i % 3), shape);
+                bytes += shape.size();
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double msShape = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const auto t2 = std::chrono::steady_clock::now();
+            size_t bytes2 = 0;
+            for (int i = 0; i < 96; ++i) {
+                const ShadowMask m =
+                    makeOuterShadowMask(140 + i % 5, 90 + i % 7, 10.f + static_cast<float>(i % 3), 8.f);
+                bytes2 += m.alpha.size();
+            }
+            const auto t3 = std::chrono::steady_clock::now();
+            const double msFull = std::chrono::duration<double, std::milli>(t3 - t2).count();
+            std::printf("  阴影遮罩 96 张冷启动    : %6.3f ms  (%.1f KB; 其中形状 %6.3f ms, 模糊 %6.3f ms)\n",
+                        msFull, static_cast<double>(bytes2) / 1024.0, msShape, msFull - msShape);
+            (void)bytes;
+        }
+
         const double px = static_cast<double>(bw) * bh;
         std::printf("  单色铺满 1920x1080     : %6.3f ms  (%.0f MPix/s)\n", tSolid, px / 1e6 / (tSolid / 1000.0));
         std::printf("  渐变铺满              : %6.3f ms  (%.2fx 单色)\n", tGrad, tGrad / tSolid);
@@ -643,6 +689,11 @@ void runVisualVerify(int w, int h) {
         std::printf("   └ 只铺 2x2 不套组        : %6.3f ms  (%.3f us/图元)\n", tTinyDirect,
                     tTinyDirect * 1000.0 / 2000.0);
         std::printf("   └ 套 alpha=1 组(不离屏)  : %6.3f ms  (%.3f us/组)\n", tTinyG1, tTinyG1 * 1000.0 / 2000.0);
+        std::printf("  96 卡片 r=10 无阴影      : %6.3f ms\n", tShadowNone);
+        std::printf("  96 卡片 + 硬阴影         : %6.3f ms  (+%.3f ms / %.2fx)\n", tShadowHard,
+                    tShadowHard - tShadowNone, tShadowHard / tShadowNone);
+        std::printf("  96 卡片 + 软阴影 blur=8  : %6.3f ms  (+%.3f ms / %.2fx)\n", tShadowSoft,
+                    tShadowSoft - tShadowNone, tShadowSoft / tShadowNone);
     }
 
     EngineConfig restore;

@@ -752,6 +752,15 @@ void Rasterizer::blitCoverage(Surface& s, int x, int y, const uint8_t* cov, int 
         int x1 = cw;
         if (x < clip.left()) x0 = clip.left() - x;
         if (x + cw > clip.right()) x1 = clip.right() - x;
+        const int span = x1 - x0;
+        if (span <= 0) continue;
+        // 无裁剪、无 gamma 时整段交给 SIMD：这条公式（7 次 /255）是字形贴图、
+        // 圆角遮罩填充、阴影软边的公共热点，8/16 lane 并行比逐像素省一个数量级。
+        // gamma 分支要走线性空间查表，SIMD 版没做，保持标量以免差位。
+        if (!cm && !brush.gamma) {
+            simd::blendMaskRow(row + x + x0, src + x0, span, brush.srgb);
+            continue;
+        }
         for (int i = x0; i < x1; ++i) {
             uint32_t a = src[i];
             if (a == 0) continue;

@@ -76,6 +76,13 @@ uint64_t hashCmd(const DrawCmd& c) {
         h.mixF32(c.angle);
     } else if (c.type == CmdType::Layer) {
         h.mixI32(c.layerId);
+    } else if (c.type == CmdType::Shadow) {
+        // 阴影：投影参数必须全进哈希，否则"位置没变、只把模糊调大"会复用旧的软影像素
+        h.mixF32(c.shDx);
+        h.mixF32(c.shDy);
+        h.mixF32(c.shBlur);
+        h.mixF32(c.shSpread);
+        h.mix(c.shInset ? 1u : 0u);
     } else {
         // 渐变：形状/色标/方向全部参与哈希，否则"改了渐变色但指令数没变"会复用旧像素
         h.mixU32(static_cast<uint32_t>(c.brush.kind));
@@ -502,6 +509,29 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
         p.bounds = cmd.rect;
         break;
 
+    case CmdType::Shadow: {
+        // 形状 = 卡片矩形向外扩 spread（内阴影不扩），再模糊。遮罩按"形状尺寸+圆角+模糊"
+        // 缓存：一张卡片跑动画时尺寸不变，就只在第一帧算一次，之后每帧只是一次 blit。
+        if (cmd.rect.w <= 0 || cmd.rect.h <= 0) break;
+        const int sp = cmd.shInset ? 0 : static_cast<int>(std::lround(cmd.shSpread));
+        const int sw = cmd.rect.w + 2 * sp;
+        const int sh = cmd.rect.h + 2 * sp;
+        if (sw <= 0 || sh <= 0) break;
+        const float rad = std::max(0.f, cmd.radius + static_cast<float>(sp));
+        const int dx = static_cast<int>(std::lround(cmd.shDx));
+        const int dy = static_cast<int>(std::lround(cmd.shDy));
+        p.shadow = shadowMaskFor(sw, sh, rad, cmd.shBlur, dx, dy, cmd.shInset);
+        if (!p.shadow) break;
+        if (cmd.shInset) {
+            p.shadowAt = Point(cmd.rect.x, cmd.rect.y);
+        } else {
+            // spread 那次外扩已经把 pad 吃进形状尺寸里，落点再退回来
+            p.shadowAt = Point(cmd.rect.x - sp - p.shadow->pad + dx, cmd.rect.y - sp - p.shadow->pad + dy);
+        }
+        p.bounds = Rect(p.shadowAt.x, p.shadowAt.y, p.shadow->w, p.shadow->h);
+        break;
+    }
+
     case CmdType::FillRoundRect:
         p.bounds = cmd.rect;
         p.contours = makeRoundRectContour(cmd.rect, cmd.radius);
@@ -659,13 +689,64 @@ const Renderer::Mask* Renderer::maskForPath(const PathClip& pc) {
     return &res.first->second;
 }
 
+// 阴影遮罩缓存。键 = 尺寸 + 圆角 + 模糊 + 内阴影 + 偏移。
+// 外阴影的偏移不进键：它只是落点平移，模糊结果与偏移无关（dx/dy 传 0 算一份就够）。
+// 量化到 1/16 设备像素：动画中间帧的浮点抖动不该把缓存打散成几十份。
+const ShadowMask* Renderer::shadowMaskFor(int w, int h, float radius, float blur, int dx, int dy, bool inset) {
+    if (w <= 0 || h <= 0) return nullptr;
+    const uint32_t rq = static_cast<uint32_t>(std::max(0.f, radius) * 16.f + 0.5f);
+    const uint32_t bq = static_cast<uint32_t>(std::max(0.f, blur) * 16.f + 0.5f);
+    // 字段加起来放不进 64 位（w/h 各 14 + 圆角/模糊各 16 + 偏移各 12 + 1），直接混哈希
+    uint64_t key = 1469598103934665603ull;
+    const uint32_t fields[6] = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), rq, bq,
+                                static_cast<uint32_t>(inset ? dx + 4096 : 0),
+                                static_cast<uint32_t>(inset ? dy + 4096 : 0)};
+    for (uint32_t f : fields) {
+        key ^= f;
+        key *= 1099511628211ull;
+    }
+    key ^= inset ? 1ull : 0ull;
+    auto it = shadowMasks_.find(key);
+    if (it != shadowMasks_.end()) {
+        it->second.frame = frameNo_;
+        return &it->second.mask;
+    }
+    ShadowEntry e;
+    e.frame = frameNo_;
+    e.mask = inset ? makeInnerShadowMask(w, h, radius, blur, dx, dy) : makeOuterShadowMask(w, h, radius, blur);
+    auto res = shadowMasks_.emplace(key, std::move(e));
+    return &res.first->second.mask;
+}
+
 void Renderer::pruneMasks() {
     // 遮罩只在"尺寸变了"时才需要新的一张；总量很小（一张 300×200 约 60 KB）。
     // 这里只做兜底：超过 16 MB 就按最久未用淘汰，正常界面永远走不到这一步。
     size_t bytes = 0;
     for (const auto& kv : masks_) bytes += kv.second.bits.size();
     lastMaskBytes_ = bytes;
+    // 阴影遮罩单独记账消费：一张 200×200 的软影约 40 KB，比圆角遮罩大得多，
+    // 尺寸/模糊一起变（拖拽缩放）时会积得快，同样按最久未用淘汰。
+    size_t sbytes = 0;
+    for (const auto& kv : shadowMasks_) sbytes += kv.second.mask.alpha.size();
+    lastShadowBytes_ = sbytes;
     constexpr size_t kBudget = 16u * 1024u * 1024u;
+    if (sbytes > kBudget) {
+        std::vector<uint64_t> sorder;
+        sorder.reserve(shadowMasks_.size());
+        for (const auto& kv : shadowMasks_) sorder.push_back(kv.first);
+        std::sort(sorder.begin(), sorder.end(), [&](uint64_t a, uint64_t b) {
+            return shadowMasks_[a].frame < shadowMasks_[b].frame;
+        });
+        for (uint64_t k : sorder) {
+            if (sbytes <= kBudget) break;
+            auto it = shadowMasks_.find(k);
+            if (it == shadowMasks_.end()) continue;
+            if (it->second.frame >= frameNo_) continue;  // 本帧在用的绝不能删
+            sbytes -= it->second.mask.alpha.size();
+            shadowMasks_.erase(it);
+        }
+        lastShadowBytes_ = sbytes;
+    }
     if (bytes <= kBudget) return;
     std::vector<uint64_t> order;
     order.reserve(masks_.size());
@@ -1346,6 +1427,16 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
     const bool grad = p.brush.isGradient();
 
     switch (p.type) {
+    case CmdType::Shadow: {
+        // 阴影的整张 alpha 图已经在准备阶段算好并缓存，这里只做一次"覆盖率贴图"。
+        // 软影面积大（一张卡片的外扩区域），用现成 blitCoverage：它已经把
+        // "覆盖率 × 阴影色 alpha" 合进一个 mulCoverage，不需要额外分支。
+        if (!p.shadow || p.shadow->alpha.empty()) break;
+        raster.blitCoverage(s, p.shadowAt.x, p.shadowAt.y, p.shadow->alpha.data(), p.shadow->w, p.shadow->h,
+                            p.shadow->w, brush, cm);
+        break;
+    }
+
     case CmdType::FillRect:
         if (grad) {
             raster.fillRectGradient(s, p.rect, p.brush, s.format, gamma, cm);
@@ -1355,8 +1446,7 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
         break;
 
     case CmdType::FillRoundRect: {
-        // 分块光栅下轮廓路径的账不在扫描线本身，而在"每 tile 每行都要重扫一遍轮廓"：
-        // 整屏圆角矩形 1 tile 是 0.23ms、40 tile 是 0.59ms，同样的像素量差 2.5 倍。
+        // 分块光栅下轮廓路径的账不在扫描线本身，而在"每 tile 每行都要重扫一遍轮廓"：        // 整屏圆角矩形 1 tile 是 0.23ms、40 tile 是 0.59ms，同样的像素量差 2.5 倍。
         // 但一块 tile 只要整块落在直边带里（碰不到任何圆角），覆盖率就恒为 255，
         // 与 fillRectFast 逐位相同 —— 这类 tile 占绝大多数，直接走矩形快路。
         if (roundRectBodyContains(p.rect, p.radius, s.safeClip())) {

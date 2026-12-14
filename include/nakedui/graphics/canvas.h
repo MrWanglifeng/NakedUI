@@ -87,6 +87,20 @@ enum TextFlag {
 
 class Canvas {
 public:
+    // 阴影参数（设备无关：所有长度都是逻辑像素，录制时按 DPI 缩放成设备像素）。
+    //   dx/dy    投影方向（正 = 右下），默认"往下 2px"
+    //   blur     高斯模糊半径（sigma）。0 = 硬阴影；内部用三次盒式模糊逼近
+    //   spread   形状先向外扩这么多再模糊（负值内缩）。内阴影忽略它
+    //   inset    true = 内阴影（只画在形状内部，暗边在 -dx/-dy 那一侧）
+    //   color    阴影颜色；其 alpha 是"最深处"的不透明度，边缘由模糊自然衰减
+    struct ShadowSpec {
+        float dx = 0.f;
+        float dy = 2.f;
+        float blur = 8.f;
+        float spread = 0.f;
+        Color color = Color(0, 0, 0, 96);
+        bool inset = false;
+    };
     virtual ~Canvas() = default;
 
     // 设备缩放比（96 DPI = 1.0）
@@ -179,6 +193,16 @@ public:
     virtual void fillEllipse(const Rect& r, const Brush& b) = 0;
     virtual void strokeEllipse(const Rect& r, const Color& c, int width = 1) = 0;
     virtual void drawPolyline(const Point* pts, int count, const Color& c, int width = 1) = 0;
+
+    // 阴影：把 rect（圆角 radius）投一层模糊阴影。rect 是"卡片本身"的矩形，
+    // 不是阴影的矩形 —— 外扩量由 blur/spread/偏移算出来，绘制范围自动包含它，
+    // 调用方不用管"我要往外画多少"（Widget::shadowExtent() 报的就是这个外扩量）。
+    // 默认实现空转（不画阴影），不重写的后端不会因此崩。
+    virtual void drawShadow(const Rect& rect, int radius, const ShadowSpec& spec) {
+        (void)rect;
+        (void)radius;
+        (void)spec;
+    }
 
     // 任意多边形集合填充（非零环绕）。at 是几何原点的落点（当前局部坐标）。
     // 几何本身是共享的：图标这类"同一形状多处复用"的场景只付一次构造成本。

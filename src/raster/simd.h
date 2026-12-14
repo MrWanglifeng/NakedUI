@@ -79,5 +79,11 @@ void gradRow(uint32_t* dst, int x0, int n, const GradRow& p, const uint32_t* lut
 // 遮罩行里 255 是绝大多数（圆角遮罩内部全 255），把行切成"整段走 SIMD + 零散逐像素"。
 bool mask255Run(const uint8_t* m, int n, int& pos, int& s, int& e);
 
+// 一行"覆盖率遮罩 × 常量预乘色"的合成：dst[i] = blendPremultiplied(dst[i], srgb, cov[i])。
+// 逐位等价于 rasterizer.cpp::blitCoverage 的标量循环（gamma=false 分支）。
+// 阴影软边、字形贴图、圆角遮罩填充都落在这一条上 —— 它是"每像素 7 次 /255"的热点。
+// 只有 AVX2 / AVX-512 有内核；SSE2 没有 pmulld（32 位 lane 乘不出来），留在标量。
+void blendMaskRow(uint32_t* dst, const uint8_t* cov, int n, uint32_t srgb);
+
 } // namespace simd
 } // namespace nui
