@@ -9,6 +9,7 @@
 //   * 通道拼装顺序、钳位位置都与标量代码一模一样，不做任何"顺手优化"。
 #include "simd.h"
 
+#include <cstdio>
 #include <cstring>
 
 // immintrin.h 必须在任何 namespace 之外包含：放进匿名 namespace 会把 <cstdlib> 也拽进去，
@@ -149,6 +150,89 @@ __attribute__((target("avx512f,avx512bw"))) void compositeAvx512(uint32_t* dst, 
     for (; i < n; ++i) dst[i] = compositeOne(dst[i], src[i], a);
 }
 
+// ---------------------------------------------------------------- SSE2（保底档）
+
+// SSE2 没有 32 位乘法（vpmulld 要 SSE4.1），但**16 位车道正好够用**：
+// 通道 8 位 × alpha 8 位 ≤ 65025 落在 16 位内，floor(x/255) 复用同一个恒等式
+//   vpmulhuw(x,0x8081)>>7 == (x*0x8081)>>23 == x/255   （x ≤ 65025）
+// 一个 xmm 装 4 像素（解包后 16 个 16 位通道），和 AVX2 的算法一模一样，只是车道宽一半。
+__attribute__((target("sse2"))) void compositeSse2(uint32_t* dst, const uint32_t* src, int n, uint32_t a) {
+    if (a == 0) return;
+    const __m128i va = _mm_set1_epi16(static_cast<short>(a));
+    const __m128i v255 = _mm_set1_epi16(255);
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i magic = _mm_set1_epi16(static_cast<short>(0x8081));
+    const __m128i amask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+
+    // floor(x/255)，x ≤ 65025；16 位车道下等价于 (x*0x8081)>>23
+#define NUI_DIV255(v) _mm_srli_epi16(_mm_mulhi_epu16((v), magic), 7)
+    // 乘一个 8 位系数再除 255 —— 系数必须显式传进来，不能把 a 焊死进宏：
+    // over 那一半要乘的是 (255 - pa)，不是 a，焊死就会多乘一次 a（写这个宏时正好踩了）
+#define NUI_SCALE16(v, mul) NUI_DIV255(_mm_mullo_epi16((v), (mul)))
+    // 把每像素 lane 3 的 alpha 复制满该像素的 4 条 lane
+#define NUI_SPLAT_A(v) _mm_shufflehi_epi16(_mm_shufflelo_epi16(v, 0xFF), 0xFF)
+
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(s, amask), zero)) == 0xFFFF) continue;
+        const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i));
+
+        const __m128i sLo = _mm_unpacklo_epi8(s, zero);
+        const __m128i sHi = _mm_unpackhi_epi8(s, zero);
+        const __m128i dLo = _mm_unpacklo_epi8(d, zero);
+        const __m128i dHi = _mm_unpackhi_epi8(d, zero);
+
+        const __m128i paLo = NUI_SCALE16(sLo, va);
+        const __m128i paHi = NUI_SCALE16(sHi, va);
+        const __m128i aLo = NUI_SPLAT_A(paLo);  // 预乘后的 alpha，铺满四通道
+        const __m128i aHi = NUI_SPLAT_A(paHi);
+        const __m128i iaLo = _mm_sub_epi16(v255, aLo);
+        const __m128i iaHi = _mm_sub_epi16(v255, aHi);
+
+        // over：min(255, sp + floor(d * (255 - pa) / 255))
+        // 上限 510，用 adds_epu16 保证不绕回，再 min_epi16（值都 < 32767，符号 min 等价于无符号）
+        const __m128i rLo = _mm_min_epi16(_mm_adds_epu16(paLo, NUI_SCALE16(dLo, iaLo)), v255);
+        const __m128i rHi = _mm_min_epi16(_mm_adds_epu16(paHi, NUI_SCALE16(dHi, iaHi)), v255);
+
+        // pa 的 alpha 为 0（含"源 alpha 就是 0"）→ 标量是原样返回 dst
+        const __m128i keepLo = _mm_cmpeq_epi16(aLo, zero);
+        const __m128i keepHi = _mm_cmpeq_epi16(aHi, zero);
+        const __m128i resLo = _mm_or_si128(_mm_andnot_si128(keepLo, rLo), _mm_and_si128(keepLo, dLo));
+        const __m128i resHi = _mm_or_si128(_mm_andnot_si128(keepHi, rHi), _mm_and_si128(keepHi, dHi));
+
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_packus_epi16(resLo, resHi));
+    }
+#undef NUI_SPLAT_A
+#undef NUI_SCALE16
+    for (; i < n; ++i) dst[i] = compositeOne(dst[i], src[i], a);
+}
+
+__attribute__((target("sse2"))) void fillSse2(uint32_t* dst, int n, uint32_t srgb) {
+    const uint32_t sa = srgb >> 24;
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i ia16 = _mm_set1_epi16(static_cast<short>(255u - sa));
+    const __m128i magic = _mm_set1_epi16(static_cast<short>(0x8081));
+    const __m128i v255 = _mm_set1_epi16(255);
+    // set1_epi32 让同一个像素重复 4 遍，解包后每个像素的 [b,g,r,a] 正好铺满自己的 4 条 lane
+    const __m128i sv = _mm_set1_epi32(static_cast<int>(srgb));
+    const __m128i sLo = _mm_unpacklo_epi8(sv, zero);
+    const __m128i sHi = _mm_unpackhi_epi8(sv, zero);
+
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i));
+        __m128i lo = _mm_unpacklo_epi8(d, zero);
+        __m128i hi = _mm_unpackhi_epi8(d, zero);
+        lo = _mm_srli_epi16(_mm_mulhi_epu16(_mm_mullo_epi16(lo, ia16), magic), 7);
+        hi = _mm_srli_epi16(_mm_mulhi_epu16(_mm_mullo_epi16(hi, ia16), magic), 7);
+        lo = _mm_min_epi16(_mm_adds_epu16(lo, sLo), v255);
+        hi = _mm_min_epi16(_mm_adds_epu16(hi, sHi), v255);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_packus_epi16(lo, hi));
+    }
+    for (; i < n; ++i) dst[i] = overRef(dst[i], srgb);
+}
+
 #endif // NUI_X86_SIMD
 
 } // namespace
@@ -256,12 +340,19 @@ bool verifyLevel(Level lv) {
     switch (lv) {
     case Level::Avx512: compositeAvx512(dst, src, 16, 137u); break;
     case Level::Avx2: compositeAvx2(dst, src, 16, 137u); break;
-    case Level::Sse2: compositeScalar(dst, src, 16, 137u); break;
+    case Level::Sse2: compositeSse2(dst, src, 16, 137u); break;
     default: return true;
     }
+    bool ok = true;
     for (int i = 0; i < 16; ++i) {
-        if (dst[i] != compositeOne(kSelfDst[i], kSelfSrc[i], 137u)) return false;
+        if (dst[i] != compositeOne(kSelfDst[i], kSelfSrc[i], 137u)) {
+            std::fprintf(stderr, "[verifyLevel] %s composite 第 %d 个探针不等: src=%08X dst=%08X got=%08X want=%08X\n",
+                         levelName(lv), i, kSelfSrc[i], kSelfDst[i], dst[i],
+                         compositeOne(kSelfDst[i], kSelfSrc[i], 137u));
+            ok = false;
+        }
     }
+    if (!ok) return false;
     // 常量色填充内核：三个边界（半透明 / 全不透明 / 全透明）各跑一遍
     const uint32_t probes[3] = {0x80FF7F3Fu, 0xFFFFFFFFu, 0x00000000u};
     for (uint32_t pr : probes) {
@@ -269,6 +360,7 @@ bool verifyLevel(Level lv) {
         switch (lv) {
         case Level::Avx512: fillAvx512(dst, 16, pr); break;
         case Level::Avx2: fillAvx2(dst, 16, pr); break;
+        case Level::Sse2: fillSse2(dst, 16, pr); break;
         default: fillScalar(dst, 16, pr); break;
         }
         for (int i = 0; i < 16; ++i) {
@@ -305,15 +397,18 @@ Level checkedLevel() {
 
 } // namespace
 
+Level activeLevel() { return checkedLevel(); }
+
 void compositePremulRow(uint32_t* dst, const uint32_t* src, int n, uint32_t a) {
     if (n <= 0 || a == 0) return;
     switch (checkedLevel()) {
     case Level::Avx512: compositeAvx512(dst, src, n, a); return;
     case Level::Avx2: compositeAvx2(dst, src, n, a); return;
+#ifdef NUI_USE_X86_SIMD
+    case Level::Sse2: compositeSse2(dst, src, n, a); return;
+#endif
     default: break;
     }
-    // SSE2 档（以及非 x86）：标量参考。32 位整数乘法在 SSE2 下要拆成 16 位，
-    // 收益被拆解开销吃掉，暂不单独写，档位仍然存在于分发链里。
     compositeScalar(dst, src, n, a);
 }
 
@@ -325,6 +420,9 @@ void fillRowPremul(uint32_t* dst, int n, uint32_t srgb) {
     switch (checkedLevel()) {
     case Level::Avx512: fillAvx512(dst, n, srgb); return;
     case Level::Avx2: fillAvx2(dst, n, srgb); return;
+#ifdef NUI_USE_X86_SIMD
+    case Level::Sse2: fillSse2(dst, n, srgb); return;
+#endif
     default: break;
     }
     fillScalar(dst, n, srgb);
@@ -420,10 +518,6 @@ __attribute__((target("avx2"))) void bilinearRowAvx2(uint32_t* dst, const uint32
         NUI_BILERP_CH(8, cg);
         NUI_BILERP_CH(0, cb);
 #undef NUI_BILERP_CH
-
-        const __m256i res = _mm256_or_si256(
-            _mm256_or_si256(_mm256_slli_epi32(ca, 24), _mm256_slli_epi32(cr, 16)),
-            _mm256_or_si256(_mm256_slli_epi32(cg, 8), cb));
 
         // over（cov 恒 255）：sa==0 / sa==255 都被同一式覆盖，无需分支
         const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));

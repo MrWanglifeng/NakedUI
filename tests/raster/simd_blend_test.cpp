@@ -59,6 +59,10 @@ const Level kLevels[] = {Level::Scalar, Level::Sse2, Level::Avx2, Level::Avx512}
 
 bool supported(Level lv) { return static_cast<int>(lv) <= static_cast<int>(simd::cpuLevel()); }
 
+// 请求的档位必须真的生效：自检失败会悄悄退回标量，那样"逐位一致"其实比的是标量对标量，
+// 一行 SIMD 都没跑到（SSE2 内核写错过一次，就是靠这条才发现的）。
+bool levelTook(Level lv) { return simd::activeLevel() == lv; }
+
 void testExhaustive() {
     std::printf("\n[1] 穷举 通道值 x 组 alpha x 源 alpha 档位\n");
     std::vector<uint32_t> dst(256), src(256);
@@ -70,6 +74,8 @@ void testExhaustive() {
             continue;
         }
         simd::setLevelOverride(lv);
+        check(levelTook(lv), (std::string("生效档位 = ") + simd::levelName(lv)).c_str(),
+              simd::levelName(simd::activeLevel()));
         bool ok = true;
         std::string where;
         for (uint32_t a = 1; a <= 255 && ok; ++a) {
@@ -218,6 +224,23 @@ void testFillRow() {
     }
 }
 
+void testLevelLadder() {
+    std::printf("\n[6] 档位阶梯（请求的档必须真的生效）\n");
+    for (Level lv : kLevels) {
+        if (!supported(lv)) {
+            std::printf("      跳过 %s（本机不支持）\n", simd::levelName(lv));
+            continue;
+        }
+        simd::setLevelOverride(lv);
+        check(simd::activeLevel() == lv, (std::string("active = ") + simd::levelName(lv)).c_str(),
+              simd::levelName(simd::activeLevel()));
+    }
+    // 往高请求只能被硬件能力钳住，不能越过 cpuLevel()
+    simd::setLevelOverride(Level::Avx512);
+    check(static_cast<int>(simd::activeLevel()) <= static_cast<int>(simd::cpuLevel()),
+          "请求超过硬件上限时不动声色地钳住", simd::levelName(simd::activeLevel()));
+}
+
 } // namespace
 
 int main() {
@@ -227,6 +250,7 @@ int main() {
     testFullyTransparentSrc();
     testOpaqueSrcShortcut();
     testFillRow();
+    testLevelLadder();
     simd::setLevelOverride(Level::Avx512);
     std::printf("\n比较像素数: %d\n%s (%d 项失败)\n", g_checked, g_fails == 0 ? "ALL PASS" : "FAILED", g_fails);
     return g_fails == 0 ? 0 : 1;

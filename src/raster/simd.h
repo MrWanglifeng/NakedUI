@@ -31,6 +31,10 @@ Level cpuLevel();
 // 当前生效档位（cpuLevel() 与 NAKEDUI_SIMD / setLevelOverride 的交集）
 Level level();
 void setLevelOverride(Level lv);
+// 真正在跑的档位：level() 再经过开机自检降档之后的结果。
+// 与 level() 分开暴露，是为了让测试能发现"请求了某档但自检失败悄悄退回标量"这种情况 ——
+// 否则逐位比对全过，实际一行 SIMD 都没跑到（踩过一次）。
+Level activeLevel();
 const char* levelName(Level lv);
 
 // 一行"组透明合成"：dst = over(dst, scalePremul(src, a))，全部预乘像素。

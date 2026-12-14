@@ -171,6 +171,11 @@ add_executable(nakedui_bench bench/bench.cpp)
 target_include_directories(nakedui_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(nakedui_bench PRIVATE nakedui)
 
+# 内核隔离测速：只看 blend 内核本身，不掺光栅与任务图
+add_executable(nakedui_simd_bench bench/simd_bench.cpp)
+target_include_directories(nakedui_simd_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(nakedui_simd_bench PRIVATE nakedui)
+
 # ---------------------------------------------------------------- 单元测试
 #
 # 一个函数 + 一张清单：新增单测 = 加一行。三条约定写死在函数里，避免各块漂移：
