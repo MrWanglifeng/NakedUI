@@ -20,15 +20,18 @@ add_subdirectory(nkfont)
 add_library(nakedui STATIC
     src/core/anim.cpp
     src/core/application.cpp
+    src/core/dispatch.cpp
     src/core/dirty.cpp
     src/core/easing.cpp
     src/core/engine.cpp
+    src/core/file.cpp
     src/core/glyphs.cpp
     src/core/icon.cpp
     src/core/json.cpp
     src/core/layout.cpp
     src/core/path.cpp
     src/core/placement.cpp
+    src/core/task_queue.cpp
     src/core/string.cpp
     src/core/style.cpp
     src/core/filter_table_model.cpp
@@ -36,16 +39,20 @@ add_library(nakedui STATIC
     src/core/tree_model.cpp
     src/core/tree_proxy_model.cpp
     src/core/sort.cpp
+    src/core/settings.cpp
     src/core/theme.cpp
     src/core/thread_pool.cpp
     src/core/tooltip.cpp
     src/core/widget.cpp
     src/core/window.cpp
+    src/image/bitmap.cpp
+    src/image/bmp.cpp
     src/image/image.cpp
     src/image/inflate.cpp
     src/image/png.cpp
     src/raster/display_list_canvas.cpp
     src/raster/rasterizer.cpp
+    src/raster/stroke.cpp
     src/raster/text_tuning.cpp
     src/raster/renderer.cpp
     src/raster/shapes.cpp
@@ -69,6 +76,7 @@ add_library(nakedui STATIC
     src/widgets/expander.cpp
     src/widgets/contentpanel.cpp
     src/widgets/segmented.cpp
+    src/widgets/sidebar.cpp
     src/widgets/statusbar.cpp
     src/widgets/breadcrumb.cpp
     src/widgets/image.cpp
@@ -84,6 +92,7 @@ add_library(nakedui STATIC
     src/widgets/colorpicker_editor.cpp
     src/widgets/progressbar.cpp
     src/widgets/scrollarea.cpp
+    src/widgets/scrollbar.cpp
     src/widgets/scrollview.cpp
     src/widgets/slider.cpp
     src/widgets/spinbox.cpp
@@ -121,7 +130,7 @@ if(WIN32)
         src/platform/win32/win32_uia.cpp
     )
     target_compile_definitions(nakedui PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-    target_link_libraries(nakedui PUBLIC user32 gdi32 imm32)
+    target_link_libraries(nakedui PUBLIC user32 gdi32 imm32 shell32)
     target_link_libraries(nakedui PRIVATE uiautomationcore oleaut32)
 endif()
 
@@ -392,6 +401,73 @@ else()
     target_compile_options(ribbon_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
 
+# ---------------------------------------------------------------- 事件体系验收
+# Event 基类 / 类型标签 / eventFilter 先于虚函数 / 换屏与 DPI 通知
+add_executable(event_test tests/event_test.cpp)
+target_link_libraries(event_test PRIVATE nakedui)
+set_target_properties(event_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
+if(MSVC)
+    target_compile_options(event_test PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(event_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+# ---------------------------------------------------------------- 每线程任务队列验收
+# UI → worker 的反方向投递：post / postUnique / postSync / attach / stop / Signal 定向排队
+add_executable(task_queue_test tests/task_queue_test.cpp)
+target_link_libraries(task_queue_test PRIVATE nakedui)
+set_target_properties(task_queue_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
+if(MSVC)
+    target_compile_options(task_queue_test PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(task_queue_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+# ---------------------------------------------------------------- 基础设施验收
+# 跨线程投递 / 连接类型 / 生命周期守卫 / 配置 / 文件工具（不建窗口，手动泵队列）
+add_executable(dispatch_test tests/dispatch_test.cpp)
+target_link_libraries(dispatch_test PRIVATE nakedui)
+set_target_properties(dispatch_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
+if(MSVC)
+    target_compile_options(dispatch_test PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(dispatch_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+# ---------------------------------------------------------------- 变换与描边验收
+# Canvas 变换栈（含旋转，逐像素）+ 虚线/线帽/拐角/样式作用域
+add_executable(canvas_xform_test tests/canvas_xform_test.cpp)
+target_link_libraries(canvas_xform_test PRIVATE nakedui)
+target_include_directories(canvas_xform_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+set_target_properties(canvas_xform_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
+if(MSVC)
+    target_compile_options(canvas_xform_test PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(canvas_xform_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+# ---------------------------------------------------------------- 滚动条验收
+# ScrollBar：范围/夹紧、滑块比例、翻页步长、拖动映射、命中带
+add_executable(scrollbar_test tests/scrollbar_test.cpp)
+target_link_libraries(scrollbar_test PRIVATE nakedui)
+set_target_properties(scrollbar_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
+if(MSVC)
+    target_compile_options(scrollbar_test PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(scrollbar_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+# ---------------------------------------------------------------- 位图验收
+# 值语义 Bitmap：构造 / 采样核 / 旋转映射 / PNG 往返 / BMP 解码
+add_executable(image_test tests/image_test.cpp)
+target_link_libraries(image_test PRIVATE nakedui)
+set_target_properties(image_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
+if(MSVC)
+    target_compile_options(image_test PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(image_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
 # ---------------------------------------------------------------- 字体引擎一致性验收
 # 只在 Windows 上有意义：对比 GDI 引擎与自研 TTF 引擎的度量、advance、轮廓包围盒。
 if(WIN32)
@@ -551,7 +627,7 @@ else()
 endif()
 
 # ---------------------------------------------------------------- 容器与导航件验收
-foreach(nav_test contentpanel segmented statusbar breadcrumb)
+foreach(nav_test contentpanel segmented statusbar breadcrumb sidebar)
     add_executable(${nav_test}_test tests/${nav_test}_test.cpp)
     target_link_libraries(${nav_test}_test PRIVATE nakedui nkfont)
     target_include_directories(${nav_test}_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

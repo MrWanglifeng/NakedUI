@@ -1,0 +1,810 @@
+#include "nakedui/widgets/sidebar.h"
+
+#include "nakedui/color_util.h"
+#include "nakedui/easing.h"
+#include "nakedui/path.h"
+#include "nakedui/theme.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <vector>
+
+namespace nui {
+
+namespace {
+constexpr int kStripPad = 4;      // 窄条上下留白
+constexpr int kStripSidePad = 2;  // 窄条左右留白
+constexpr int kButtonGap = 2;
+constexpr int kGripWidth = 4;
+constexpr float kPi = 3.14159265358979323846f;
+
+inline void setFontOf(Canvas& c, const Theme& t, int pt, bool bold) {
+    FontSpec f;
+    f.family = t.fontFamily;
+    f.pointSize = pt;
+    f.bold = bold;
+    c.setFont(f);
+}
+
+// 四角不同半径的圆角矩形轮廓（屏幕坐标 y 向下，顺时针）。
+void addRoundRectContour(PathData& p, float x, float y, float w, float h, float rtl, float rtr, float rbr,
+                         float rbl, bool clockwise) {
+    constexpr int kSteps = 8;
+    struct Arc {
+        float cx, cy, r, a0, a1;
+    };
+    const Arc arcs[4] = {
+        {x + rtl, y + rtl, rtl, kPi, kPi * 1.5f},                 // 左上
+        {x + w - rtr, y + rtr, rtr, kPi * 1.5f, kPi * 2.f},       // 右上
+        {x + w - rbr, y + h - rbr, rbr, 0.f, kPi * 0.5f},         // 右下
+        {x + rbl, y + h - rbl, rbl, kPi * 0.5f, kPi},             // 左下
+    };
+
+    std::vector<PointF> pts;
+    pts.reserve(4 * (kSteps + 1));
+    for (int k = 0; k < 4; ++k) {
+        const Arc& a = arcs[k];
+        for (int i = 0; i <= kSteps; ++i) {
+            const float t = static_cast<float>(i) / kSteps;
+            const float ang = a.a0 + (a.a1 - a.a0) * t;
+            pts.push_back(PointF{a.cx + a.r * std::cos(ang), a.cy + a.r * std::sin(ang)});
+        }
+    }
+
+    p.beginContour();
+    if (clockwise) {
+        for (const PointF& pt : pts) p.addPoint(pt.x, pt.y);
+    } else {
+        for (auto it = pts.rbegin(); it != pts.rend(); ++it) p.addPoint(it->x, it->y);
+    }
+}
+
+PathRef makePath(const Rect& r, float w, float h, float rtl, float rtr, float rbr, float rbl, bool clockwise) {
+    auto data = std::make_shared<PathData>();
+    addRoundRectContour(*data, static_cast<float>(r.x), static_cast<float>(r.y), w, h, rtl, rtr, rbr, rbl,
+                        clockwise);
+    data->computeBounds();
+    return data;
+}
+}  // namespace
+
+Sidebar::Sidebar(Widget* parent) : Sidebar(Side::Left, parent) {}
+
+Sidebar::Sidebar(Side side, Widget* parent) : Widget(parent), side_(side) {
+    setCursor(CursorShape::Arrow);
+    // 外框那一圈线要压在页面内容之上，所以走装饰层（在所有子控件之后画）
+    setDecorPaint(VisualPaint(
+        [](void* user, Canvas& c, const Rect& r, const VisualState& st) {
+            (void)r;
+            (void)st;
+            static_cast<Sidebar*>(user)->paintFrameBorder(c);
+        },
+        this));
+}
+
+// ------------------------------------------------------------------ 页面
+
+int Sidebar::addPage(IconId icon, std::string title, Widget* content) {
+    return insertPage(static_cast<int>(pages_.size()), icon, std::move(title), content);
+}
+
+int Sidebar::insertPage(int index, IconId icon, std::string title, Widget* content) {
+    index = std::clamp(index, 0, static_cast<int>(pages_.size()));
+    Page page;
+    page.icon = icon;
+    page.title = std::move(title);
+    page.content = content;
+    if (content) {
+        // 页面永远是本控件的直接子控件：父链一建立，生命周期就跟着 Sidebar 走
+        if (content->parent() != this) content->setParent(this);
+        content->setVisible(false);
+    }
+    pages_.insert(pages_.begin() + index, page);
+    if (currentIndex_ >= index) ++currentIndex_;
+    if (currentIndex_ < 0) currentIndex_ = index;
+    invalidatePaths();
+    applyContentState();
+    updateChildGeometry();
+    update();
+    return index;
+}
+
+Widget* Sidebar::takePage(int index) {
+    if (index < 0 || index >= pageCount()) return nullptr;
+    Widget* content = pages_[size_t(index)].content;
+    pages_.erase(pages_.begin() + index);
+    if (content && content->parent() == this) content->setParent(nullptr);
+    if (currentIndex_ > index) {
+        --currentIndex_;
+    } else if (currentIndex_ == index) {
+        currentIndex_ = pages_.empty() ? -1 : std::min(index, pageCount() - 1);
+    }
+    invalidatePaths();
+    applyContentState();
+    updateChildGeometry();
+    update();
+    return content;
+}
+
+void Sidebar::removePage(int index) {
+    if (index < 0 || index >= pageCount()) return;
+    Widget* content = pages_[size_t(index)].content;
+    pages_.erase(pages_.begin() + index);
+    if (content && content->parent() == this) {
+        content->setParent(nullptr);
+        delete content;
+    }
+    if (currentIndex_ > index) {
+        --currentIndex_;
+    } else if (currentIndex_ == index) {
+        currentIndex_ = pages_.empty() ? -1 : std::min(index, pageCount() - 1);
+    }
+    invalidatePaths();
+    applyContentState();
+    updateChildGeometry();
+    update();
+}
+
+void Sidebar::clearPages() {
+    for (Page& p : pages_) {
+        if (p.content && p.content->parent() == this) {
+            p.content->setParent(nullptr);
+            delete p.content;
+        }
+    }
+    pages_.clear();
+    currentIndex_ = -1;
+    applyContentState();
+    update();
+}
+
+void Sidebar::setCurrentIndex(int index) {
+    if (index < -1 || index >= pageCount()) return;
+    if (index == currentIndex_) return;
+    currentIndex_ = index;
+    invalidatePaths();
+    applyContentState();
+    updateChildGeometry();
+    update();
+    currentIndexChanged.emit(currentIndex_);
+}
+
+Widget* Sidebar::currentPage() const { return pageAt(currentIndex_); }
+
+Widget* Sidebar::pageAt(int index) const {
+    if (index < 0 || index >= pageCount()) return nullptr;
+    return pages_[size_t(index)].content;
+}
+
+std::string Sidebar::pageTitle(int index) const {
+    if (index < 0 || index >= pageCount()) return {};
+    return pages_[size_t(index)].title;
+}
+
+void Sidebar::setPageTitle(int index, std::string title) {
+    if (index < 0 || index >= pageCount()) return;
+    if (pages_[size_t(index)].title == title) return;
+    pages_[size_t(index)].title = std::move(title);
+    update();
+}
+
+IconId Sidebar::pageIcon(int index) const {
+    if (index < 0 || index >= pageCount()) return IconId::None;
+    return pages_[size_t(index)].icon;
+}
+
+void Sidebar::setPageIcon(int index, IconId icon) {
+    if (index < 0 || index >= pageCount()) return;
+    if (pages_[size_t(index)].icon == icon) return;
+    pages_[size_t(index)].icon = icon;
+    update();
+}
+
+// ------------------------------------------------------------------ 收起 / 宽度
+
+void Sidebar::setCollapsed(bool on) {
+    if (on == collapsed_) return;
+    collapsed_ = on;
+    if (on) draggingGrip_ = false;
+    const int to = totalWidthFor(on ? 0 : expandedWidth_);
+    if (parent() == nullptr && width() > 0) {
+        applyWidthNow(to);
+    } else if (width() > 0) {
+        animateWidthTo(to);
+    } else {
+        applyWidthNow(to);
+    }
+    applyContentState();
+    updateChildGeometry();
+    update();
+    collapsedChanged.emit(collapsed_);
+}
+
+void Sidebar::setExpandedWidth(int px) {
+    const int v = std::clamp(px, std::min(minExpandedWidth_, maxExpandedWidth_), maxExpandedWidth_);
+    if (v == expandedWidth_) return;
+    expandedWidth_ = v;
+    if (!collapsed_ && !animating_) applyWidthNow(totalWidthFor(v));
+    updateChildGeometry();
+    update();
+    expandedWidthChanged.emit(expandedWidth_);
+}
+
+void Sidebar::setWidthLimits(int minPx, int maxPx) {
+    minExpandedWidth_ = std::max(dp(80), minPx);
+    maxExpandedWidth_ = std::max(minExpandedWidth_, maxPx);
+    setExpandedWidth(expandedWidth_);
+}
+
+int Sidebar::stripThickness() const { return stripWidthPx(); }
+
+int Sidebar::stripWidthPx() const {
+    // 和 PipeUI 同口径：一条字高再多给点余量，图标按钮放进去不挤
+    FontSpec f;
+    f.family = theme().fontFamily;
+    f.pointSize = theme().fontNormal;
+    const int textH = measureTextStandalone("Ag", f, scaleFactor()).h;
+    const int base = std::max(dp(30), textH + dp(12));
+    return std::max(base, dp(iconSize_) + dp(16));
+}
+
+int Sidebar::radiusPx() const {
+    const int logical = cornerRadius_ >= 0 ? cornerRadius_ : theme().radius;
+    return std::max(0, dp(logical));
+}
+
+void Sidebar::setIconSize(int px) {
+    const int v = std::clamp(px, 8, 48);
+    if (v == iconSize_) return;
+    iconSize_ = v;
+    invalidatePaths();
+    updateGeometry();
+    updateChildGeometry();
+    update();
+}
+
+void Sidebar::setSide(Side side) {
+    if (side == side_) return;
+    side_ = side;
+    invalidatePaths();
+    updateChildGeometry();
+    update();
+}
+
+void Sidebar::setResizable(bool on) {
+    if (on == resizable_) return;
+    resizable_ = on;
+    updateChildGeometry();
+    update();
+}
+
+void Sidebar::setPageHeaderVisible(bool on) {
+    if (on == headerVisible_) return;
+    headerVisible_ = on;
+    updateChildGeometry();
+    update();
+}
+
+int Sidebar::headerHeightPx() const {
+    if (headerHeightOverride_ > 0) return dp(headerHeightOverride_);
+    FontSpec f;
+    f.family = theme().fontFamily;
+    f.pointSize = theme().fontNormal;
+    f.bold = true;
+    const int textH = measureTextStandalone("Ag", f, scaleFactor()).h;
+    const int want = std::max(dp(28), textH + dp(12));
+    // 别比窄条还厚：收起/展开时标题带不该跳一下
+    return std::min(want, std::max(dp(24), stripWidthPx() - dp(2)));
+}
+
+int Sidebar::pageHeaderHeight() const { return headerHeightPx(); }
+
+void Sidebar::setPageHeaderHeight(int px) {
+    const int v = std::max(0, px);
+    if (v == headerHeightOverride_) return;
+    headerHeightOverride_ = v;
+    invalidatePaths();
+    updateChildGeometry();
+    update();
+}
+
+void Sidebar::setPageCloseVisible(bool on) {
+    if (on == closeVisible_) return;
+    closeVisible_ = on;
+    update();
+}
+
+void Sidebar::setBorderVisible(bool on) {
+    if (on == borderVisible_) return;
+    borderVisible_ = on;
+    update();
+}
+
+void Sidebar::setCornerRadius(int dpRadius) {
+    if (dpRadius == cornerRadius_) return;
+    cornerRadius_ = dpRadius;
+    invalidatePaths();
+    update();
+}
+
+void Sidebar::setFrameMargin(int dpMargin) {
+    const int v = std::max(0, dpMargin);
+    if (v == frameMargin_) return;
+    frameMargin_ = v;
+    invalidatePaths();
+    updateChildGeometry();
+    update();
+}
+
+// ------------------------------------------------------------------ 状态
+
+std::string Sidebar::saveState() const {
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "index=%d;collapsed=%d;width=%d", currentIndex_, collapsed_ ? 1 : 0,
+                  expandedWidth_);
+    return std::string(buf);
+}
+
+bool Sidebar::restoreState(const std::string& state) {
+    if (state.empty()) return false;
+    int index = currentIndex_;
+    int collapsed = collapsed_ ? 1 : 0;
+    int width = expandedWidth_;
+    size_t pos = 0;
+    while (pos < state.size()) {
+        const size_t eq = state.find('=', pos);
+        if (eq == std::string::npos) break;
+        const size_t semi = state.find(';', eq);
+        const std::string key = state.substr(pos, eq - pos);
+        const std::string val = state.substr(eq + 1, (semi == std::string::npos ? state.size() : semi) - eq - 1);
+        if (key == "index") index = std::atoi(val.c_str());
+        else if (key == "collapsed") collapsed = std::atoi(val.c_str());
+        else if (key == "width") width = std::atoi(val.c_str());
+        if (semi == std::string::npos) break;
+        pos = semi + 1;
+    }
+    setExpandedWidth(width);
+    if (index >= 0 && index < pageCount()) setCurrentIndex(index);
+    setCollapsed(collapsed != 0 || pages_.empty());
+    return true;
+}
+
+// ------------------------------------------------------------------ 尺寸
+
+Size Sidebar::sizeHint() const {
+    const int w = collapsed_ ? totalWidthFor(0) : totalWidthFor(expandedWidth_);
+    const int h = std::max(height(), dp(320));
+    return Size(w, h);
+}
+
+Size Sidebar::minimumSizeHint() const { return Size(totalWidthFor(0), dp(120)); }
+
+int Sidebar::totalWidthFor(int contentWidth) const {
+    const int m = dp(frameMargin_) * 2;
+    const int strip = stripWidthPx();
+    if (contentWidth <= 0) return m + strip;
+    return m + strip + contentWidth + (resizable_ ? dp(kGripWidth) : 0);
+}
+
+int Sidebar::currentContentWidth() const {
+    const int total = width() - dp(frameMargin_) * 2 - stripWidthPx() - (resizable_ ? dp(kGripWidth) : 0);
+    return std::max(0, total);
+}
+
+// ------------------------------------------------------------------ 几何
+
+Rect Sidebar::frameRect() const {
+    const int m = dp(frameMargin_);
+    const Rect r = rect();
+    return Rect(r.x + m, r.y + m, std::max(0, r.w - m * 2), std::max(0, r.h - m * 2));
+}
+
+Rect Sidebar::stripRect() const {
+    const Rect f = frameRect();
+    const int w = std::min(stripWidthPx(), f.w);
+    return side_ == Side::Left ? Rect(f.x, f.y, w, f.h) : Rect(f.right() - w, f.y, w, f.h);
+}
+
+Rect Sidebar::contentRect() const {
+    const Rect f = frameRect();
+    const int strip = std::min(stripWidthPx(), f.w);
+    const int cw = std::max(0, f.w - strip);
+    return side_ == Side::Left ? Rect(f.x + strip, f.y, cw, f.h) : Rect(f.x, f.y, cw, f.h);
+}
+
+Rect Sidebar::headerRect() const {
+    if (!headerVisible_ || collapsed_ || currentIndex_ < 0) return Rect();
+    const Rect c = contentRect();
+    if (c.w <= 0) return Rect();
+    const int h = std::min(headerHeightPx(), c.h);
+    return Rect(c.x, c.y, c.w, h);
+}
+
+Rect Sidebar::pageAreaRect() const {
+    const Rect c = contentRect();
+    const Rect h = headerRect();
+    const int top = h.isEmpty() ? 0 : h.h;
+    const int grip = resizable_ ? dp(kGripWidth) : 0;
+    int x = c.x;
+    int w = c.w;
+    if (side_ == Side::Left) {
+        w = std::max(0, w - grip);
+    } else {
+        x += grip;
+        w = std::max(0, w - grip);
+    }
+    return Rect(x, c.y + top, w, std::max(0, c.h - top));
+}
+
+Rect Sidebar::buttonRect(int index) const {
+    const Rect s = stripRect();
+    const int extent = std::max(dp(24), s.w - dp(kStripSidePad) * 2);
+    const int y = s.y + dp(kStripPad) + index * (extent + dp(kButtonGap));
+    const int x = s.x + (s.w - extent) / 2;
+    return Rect(x, y, extent, extent);
+}
+
+Rect Sidebar::closeButtonRect() const {
+    const Rect h = headerRect();
+    if (h.isEmpty() || !closeVisible_) return Rect();
+    const int side = std::max(dp(16), h.h - dp(6));
+    const int x = side_ == Side::Left ? h.right() - dp(4) - side : h.x + dp(4);
+    return Rect(x, h.y + (h.h - side) / 2, side, side);
+}
+
+Rect Sidebar::gripRect() const {
+    if (!resizable_ || collapsed_ || currentIndex_ < 0) return Rect();
+    const Rect c = contentRect();
+    const int w = dp(kGripWidth);
+    if (c.w <= w) return Rect();
+    return side_ == Side::Left ? Rect(c.right() - w, c.y, w, c.h) : Rect(c.x, c.y, w, c.h);
+}
+
+int Sidebar::buttonAt(const Point& p) const {
+    for (int i = 0; i < pageCount(); ++i) {
+        if (buttonRect(i).contains(p)) return i;
+    }
+    return -1;
+}
+
+// ------------------------------------------------------------------ 状态同步
+
+void Sidebar::applyContentState() {
+    for (int i = 0; i < pageCount(); ++i) {
+        Widget* w = pages_[size_t(i)].content;
+        if (!w) continue;
+        const bool visible = !collapsed_ && i == currentIndex_;
+        if (w->isVisible() != visible) w->setVisible(visible);
+    }
+}
+
+void Sidebar::updateChildGeometry() {
+    const Rect area = pageAreaRect();
+    for (int i = 0; i < pageCount(); ++i) {
+        Widget* w = pages_[size_t(i)].content;
+        if (!w) continue;
+        if (i == currentIndex_ && !collapsed_ && !area.isEmpty()) {
+            const Rect g = w->geometry();
+            if (g.x != area.x || g.y != area.y || g.w != area.w || g.h != area.h) w->setGeometry(area);
+        }
+    }
+    applyContentState();
+}
+
+void Sidebar::notifyStyleChanged() {
+    Widget::notifyStyleChanged();
+    invalidatePaths();
+    updateChildGeometry();
+    update();
+}
+
+void Sidebar::resizeEvent(const Size& oldSize) {
+    Widget::resizeEvent(oldSize);
+    invalidatePaths();
+    updateChildGeometry();
+}
+
+// ------------------------------------------------------------------ 动画
+
+void Sidebar::animateWidthTo(int targetTotal) {
+    if (targetTotal == width()) {
+        applyWidthNow(targetTotal);
+        return;
+    }
+    animFrom_ = width();
+    animTo_ = targetTotal;
+    animT_ = 0.f;
+    if (!animating_) {
+        animating_ = true;
+        setAnimated(true);
+        beginAnimating();
+    }
+    update();
+}
+
+void Sidebar::applyWidthNow(int totalWidth) {
+    if (totalWidth <= 0 || width() == totalWidth) return;
+    applyingGeometry_ = true;
+    setGeometry(Rect(x(), y(), totalWidth, height()));
+    applyingGeometry_ = false;
+}
+
+bool Sidebar::animate(double dtMs) {
+    if (!animating_) return false;
+    const int duration = std::max(1, theme().motionSlowMs);
+    animT_ += static_cast<float>(dtMs) / static_cast<float>(duration);
+    const float t = std::clamp(animT_, 0.f, 1.f);
+    const Easing easing = ease::inOutCubic();
+    const int w = animFrom_ + static_cast<int>(std::lround((animTo_ - animFrom_) * easing(t)));
+    applyWidthNow(w);
+    // 收起动画最后把页面藏掉，避免"宽度已经到窄条、内容还挤在 1px 里"
+    applyContentState();
+    updateChildGeometry();
+    update();
+    if (t >= 1.f) {
+        animating_ = false;
+        setAnimated(false);
+        endAnimating();
+        applyWidthNow(animTo_);
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ 路径缓存
+
+void Sidebar::invalidatePaths() { ++shapeVersion_; }
+
+void Sidebar::buildShapes() const {
+    if (builtVersion_ == shapeVersion_ && framePath_ && ringPath_ && headerPath_) return;
+    builtVersion_ = shapeVersion_;
+
+    const Rect f = frameRect();
+    const int radius = radiusPx();
+    const float r = static_cast<float>(radius);
+    const bool innerRight = (side_ == Side::Left);
+    const float rtl = innerRight ? 0.f : r;
+    const float rtr = innerRight ? r : 0.f;
+    const float rbr = innerRight ? r : 0.f;
+    const float rbl = innerRight ? 0.f : r;
+
+    // 内容区底板
+    framePath_ = makePath(f, static_cast<float>(f.w), static_cast<float>(f.h), rtl, rtr, rbr, rbl, true);
+
+    // 1px 外框环：外轮廓顺时针 + 内轮廓逆时针（nonzero 下正好挖空中间）
+    const float bw = static_cast<float>(std::max(1, dp(1)));
+    const float ir = std::max(0.f, r - bw);
+    const float irtl = innerRight ? 0.f : ir;
+    const float irtr = innerRight ? ir : 0.f;
+    const float irbr = innerRight ? ir : 0.f;
+    const float irbl = innerRight ? 0.f : ir;
+    auto ring = std::make_shared<PathData>();
+    addRoundRectContour(*ring, static_cast<float>(f.x), static_cast<float>(f.y), static_cast<float>(f.w),
+                        static_cast<float>(f.h), rtl, rtr, rbr, rbl, true);
+    addRoundRectContour(*ring, static_cast<float>(f.x) + bw, static_cast<float>(f.y) + bw,
+                        std::max(0.f, static_cast<float>(f.w) - bw * 2),
+                        std::max(0.f, static_cast<float>(f.h) - bw * 2), irtl, irtr, irbr, irbl, false);
+    ring->computeBounds();
+    ringPath_ = ring;
+
+    // 标题带底板：只圆靠工作区那一侧的上角
+    const Rect h = headerRect();
+    headerPath_ = makePath(h, static_cast<float>(h.w), static_cast<float>(h.h), innerRight ? 0.f : r,
+                           innerRight ? r : 0.f, 0.f, 0.f, true);
+}
+
+// ------------------------------------------------------------------ 绘制
+
+void Sidebar::paintFrameBorder(Canvas& c) {
+    if (!borderVisible_) return;
+    const Rect f = frameRect();
+    if (f.isEmpty()) return;
+    buildShapes();
+    if (!ringPath_) return;
+    c.fillPath(ringPath_, Point(0, 0), theme().border);
+}
+
+void Sidebar::paint(Canvas& c) {
+    const Theme& t = theme();
+    const Rect f = frameRect();
+    if (f.isEmpty()) return;
+    const int radius = radiusPx();
+    buildShapes();
+
+    // ---- 1. 内容区底色（只圆贴工作区那两侧的角）----
+    if (!collapsed_ || borderVisible_) {
+        if (framePath_) c.fillPath(framePath_, Point(0, 0), t.surface);
+    }
+
+    // ---- 2. 窄条 ----
+    const Rect s = stripRect();
+    if (!s.isEmpty()) {
+        c.fillRect(s, t.windowBackground);
+        // 窄条靠内容那一条分隔线：掺一点主色，别用纯 border（两块不同中性的底会糊成一片）
+        const Color line = mixColor(t.border, t.accent, 0.12f);
+        const int lw = std::max(1, dp(1));
+        const int x = side_ == Side::Left ? s.right() - lw : s.x;
+        const int inset = (f.w <= stripWidthPx() + dp(1) && radius > 0) ? radius : 0;
+        const Rect div(x, s.y + inset, lw, std::max(0, s.h - inset * 2));
+        if (!div.isEmpty()) c.fillRect(div, line);
+    }
+
+    // ---- 3. 页面按钮（互斥，选中态一套底色 + 主色图标）----
+    const int iconPx = std::max(1, std::min(dp(iconSize_), s.w - dp(6)));
+    for (int i = 0; i < pageCount(); ++i) {
+        const Rect b = buttonRect(i);
+        if (b.isEmpty() || b.bottom() > s.bottom() - dp(kStripPad)) continue;
+        const bool selected = !collapsed_ && i == currentIndex_;
+        const bool hot = (i == hoverButton_) || (i == pressedButton_);
+        if (selected || hot) {
+            const Color bg = selected ? mixColor(t.surface, t.accent, hot ? 0.30f : 0.22f) : t.controlHover;
+            c.fillRoundRect(b, std::max(1, dp(6)), bg);
+        }
+        const PathRef g = iconGeometry(pages_[size_t(i)].icon, iconPx, 1.6f);
+        if (!g) continue;
+        const Color col = selected ? t.accent : (hot ? t.textPrimary : t.textSecondary);
+        c.fillPath(g, Point(b.x + (b.w - iconPx) / 2, b.y + (b.h - iconPx) / 2),
+                   isEnabled() ? col : t.textDisabled);
+    }
+
+    // ---- 4. 标题带 ----
+    const Rect h = headerRect();
+    if (!h.isEmpty()) {
+        if (headerPath_) c.fillPath(headerPath_, Point(0, 0), t.surfaceAlt);
+        const Color line = mixColor(t.border, t.accent, 0.12f);
+        const int lw = std::max(1, dp(1));
+        c.fillRect(Rect(h.x, h.bottom() - lw, h.w, lw), line);
+
+        const Rect closeR = closeButtonRect();
+        const int titleLeft = h.x + dp(10);
+        const int titleRight = closeR.isEmpty() || side_ == Side::Left ? (closeR.isEmpty() ? h.right() - dp(10) : closeR.x - dp(6))
+                                                                     : closeR.right() + dp(6);
+        Rect titleRect = Rect(titleLeft, h.y, std::max(0, titleRight - titleLeft), h.h);
+        if (side_ == Side::Right) titleRect = Rect(titleLeft, h.y, std::max(0, titleRight - titleLeft), h.h);
+
+        const Page* page = (currentIndex_ >= 0 && currentIndex_ < pageCount()) ? &pages_[size_t(currentIndex_)]
+                                                                             : nullptr;
+        if (page && !page->title.empty() && titleRect.w > 0) {
+            setFontOf(c, t, t.fontNormal, true);
+            c.drawText(titleRect, page->title, isEnabled() ? t.textPrimary : t.textDisabled,
+                       AlignLeft | AlignVCenter | TextEllipsis);
+        }
+
+        // 关闭键：方块按钮 + 叉号
+        if (!closeR.isEmpty()) {
+            if (hoverClose_) c.fillRoundRect(closeR, std::max(1, dp(4)), t.controlHover);
+            const int gpx = std::max(1, closeR.w / 2);
+            const PathRef g = iconGeometry(IconId::Close, gpx, 1.6f);
+            if (g) {
+                c.fillPath(g, Point(closeR.x + (closeR.w - gpx) / 2, closeR.y + (closeR.h - gpx) / 2),
+                           hoverClose_ ? t.textPrimary : t.textSecondary);
+            }
+        }
+    }
+
+    // ---- 5. 内侧抓手（悬停/拖动时才画三颗点）----
+    if (hoverGrip_ || draggingGrip_) {
+        const Rect g = gripRect();
+        if (!g.isEmpty()) {
+            const int dot = std::max(2, dp(2));
+            const int cx = g.x + g.w / 2;
+            const int cy = g.y + g.h / 2;
+            for (int k = -1; k <= 1; ++k) {
+                c.fillRoundRect(Rect(cx - dot / 2, cy + k * dp(6) - dot / 2, dot, dot), dot, t.textDisabled);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ 交互
+
+bool Sidebar::mousePressEvent(MouseEvent& e) {
+    if (!isEnabled() || e.button() != MouseButton::Left) return false;
+
+    const Rect g = gripRect();
+    if (!g.isEmpty() && g.contains(e.pos())) {
+        draggingGrip_ = true;
+        dragStartX_ = e.pos().x;
+        dragStartWidth_ = currentContentWidth();
+        setCursor(CursorShape::SizeWE);
+        update();
+        e.accept();
+        return true;
+    }
+
+    const Rect closeR = closeButtonRect();
+    if (!closeR.isEmpty() && closeR.contains(e.pos())) {
+        e.accept();
+        const int index = currentIndex_;
+        setCollapsed(true);
+        pageCloseRequested.emit(index);
+        return true;
+    }
+
+    const int idx = buttonAt(e.pos());
+    if (idx >= 0) {
+        pressedButton_ = idx;
+        update();
+        e.accept();
+        return true;
+    }
+    return false;
+}
+
+bool Sidebar::mouseReleaseEvent(MouseEvent& e) {
+    if (draggingGrip_) {
+        draggingGrip_ = false;
+        setCursor(hoverGrip_ ? CursorShape::SizeWE : CursorShape::Arrow);
+        update();
+        e.accept();
+        return true;
+    }
+    if (pressedButton_ < 0) return false;
+    const int idx = pressedButton_;
+    pressedButton_ = -1;
+    update();
+    if (buttonAt(e.pos()) != idx) return false;
+    e.accept();
+    pageButtonClicked.emit(idx);
+    // 收起态点任意一枚 = 展开并切过去；展开态点当前那一枚 = 收起；点别的 = 切页
+    if (buttonAt(e.pos()) == idx) {
+        if (collapsed_) {
+            setCollapsed(false);
+            setCurrentIndex(idx);
+            return true;
+        }
+        if (idx == currentIndex_) {
+            setCollapsed(true);
+            return true;
+        }
+        setCurrentIndex(idx);
+    }
+    return true;
+}
+
+bool Sidebar::mouseMoveEvent(MouseEvent& e) {
+    if (!isEnabled()) return false;
+
+    if (draggingGrip_) {
+        const int delta = e.pos().x - dragStartX_;
+        const int want = side_ == Side::Left ? dragStartWidth_ + delta : dragStartWidth_ - delta;
+        const int clamped = std::clamp(want, minExpandedWidth_, maxExpandedWidth_);
+        if (clamped != expandedWidth_) {
+            expandedWidth_ = clamped;
+            applyWidthNow(totalWidthFor(clamped));
+            updateChildGeometry();
+            update();
+        }
+        e.accept();
+        return true;
+    }
+
+    const int idx = buttonAt(e.pos());
+    const Rect closeR = closeButtonRect();
+    const Rect g = gripRect();
+    const bool onClose = !closeR.isEmpty() && closeR.contains(e.pos());
+    const bool onGrip = !g.isEmpty() && g.contains(e.pos());
+    if (idx != hoverButton_ || onClose != hoverClose_ || onGrip != hoverGrip_) {
+        hoverButton_ = idx;
+        hoverClose_ = onClose;
+        hoverGrip_ = onGrip;
+        setCursor(onGrip ? CursorShape::SizeWE : (onClose || idx >= 0 ? CursorShape::Hand : CursorShape::Arrow));
+        update();
+    }
+    return false;
+}
+
+void Sidebar::leaveEvent() {
+    if (hoverButton_ >= 0 || hoverClose_ || hoverGrip_) {
+        hoverButton_ = -1;
+        hoverClose_ = false;
+        hoverGrip_ = false;
+        setCursor(CursorShape::Arrow);
+        update();
+    }
+    pressedButton_ = -1;
+}
+
+} // namespace nui

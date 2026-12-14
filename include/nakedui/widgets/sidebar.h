@@ -1,0 +1,190 @@
+// NakedUI - 侧边栏（Sidebar）
+//
+// PipeUI Sidebar 的对应物：外侧一条窄条（互斥图标按钮）+ 内侧内容区
+// （顶部标题带 + 页面栈）。放在窗口一侧时它通栏，视觉上是窗口自己的左/右边界。
+//
+// 交互口径和 VS Code 的 activity bar / PipeUI Sidebar 完全一致：
+//   点未选中的按钮 → 切那一页（收起态下顺带展开）
+//   点当前按钮     → 收起（只剩窄条，按钮取消选中）
+//   收起态点任意按钮 → 展开并切到那一页
+//   标题带右侧的关闭键 → 收起，并发出 pageCloseRequested（想真删页就在槽里 removePage）
+//
+// 尺寸：宽度自己管。收起/展开是把**本控件宽度**动画到 (frameMargin*2 + 窄条) / (+ 内容宽)，
+// 所以它适合直接摆在窗口或停靠窗里用 setGeometry 控制；放进 Layout 时只能吃到静态
+// sizeHint（布局会按自己的分配覆盖每帧宽度，动画就看不见了）。
+//
+// 页面内容是普通 Widget，加进来后由 Sidebar 摆到内容区、跟着切页显示/隐藏。
+#pragma once
+
+#include "nakedui/icon.h"
+#include "nakedui/path.h"
+#include "nakedui/widget.h"
+
+#include <string>
+#include <vector>
+
+namespace nui {
+
+class Sidebar : public Widget {
+public:
+    enum class Side { Left, Right };
+
+    explicit Sidebar(Widget* parent = nullptr);
+    explicit Sidebar(Side side, Widget* parent = nullptr);
+
+    // ---- 页面 ----
+    int addPage(IconId icon, std::string title, Widget* content);
+    int insertPage(int index, IconId icon, std::string title, Widget* content);
+    // 摘走页面内容（所有权交回调用方），同时删掉这一页。
+    Widget* takePage(int index);
+    void removePage(int index);
+    void clearPages();
+    int pageCount() const { return static_cast<int>(pages_.size()); }
+
+    int currentIndex() const { return currentIndex_; }
+    void setCurrentIndex(int index);
+    Widget* currentPage() const;
+    Widget* pageAt(int index) const;
+
+    std::string pageTitle(int index) const;
+    void setPageTitle(int index, std::string title);
+    IconId pageIcon(int index) const;
+    void setPageIcon(int index, IconId icon);
+
+    // ---- 收起 / 宽度 ----
+    bool isCollapsed() const { return collapsed_; }
+    void setCollapsed(bool collapsed);
+    void toggleCollapsed() { setCollapsed(!collapsed_); }
+
+    // 展开时给内容区的宽度（不含窄条与外框留白）
+    int expandedWidth() const { return expandedWidth_; }
+    void setExpandedWidth(int px);
+    void setWidthLimits(int minPx, int maxPx);
+
+    int stripThickness() const;
+    int iconSize() const { return iconSize_; }
+    void setIconSize(int px);
+
+    Side side() const { return side_; }
+    void setSide(Side side);
+
+    // 内侧（贴工作区那一侧）那条 4dp 抓手：拖动改内容区宽度
+    bool isResizable() const { return resizable_; }
+    void setResizable(bool on);
+
+    // ---- 外观 ----
+    bool isPageHeaderVisible() const { return headerVisible_; }
+    void setPageHeaderVisible(bool on);
+    int pageHeaderHeight() const;                 // 返回实算高度
+    void setPageHeaderHeight(int px);             // 0 = 自动
+    bool isPageCloseVisible() const { return closeVisible_; }
+    void setPageCloseVisible(bool on);
+
+    bool isBorderVisible() const { return borderVisible_; }
+    void setBorderVisible(bool on);
+    // 只圆贴工作区那两个角（外框那一侧永远是直角），0 = 直角，负值 = 跟随主题 radius
+    int cornerRadius() const { return cornerRadius_; }
+    void setCornerRadius(int dpRadius);
+    int frameMargin() const { return frameMargin_; }
+    void setFrameMargin(int dpMargin);
+
+    // ---- 状态（index / collapsed / width 三项）----
+    std::string saveState() const;
+    bool restoreState(const std::string& state);
+
+    Size sizeHint() const override;
+    Size minimumSizeHint() const override;
+
+    void paint(Canvas& c) override;
+    void resizeEvent(const Size& oldSize) override;
+    bool animate(double dtMs) override;
+    void notifyStyleChanged() override;
+
+    bool mousePressEvent(MouseEvent& e) override;
+    bool mouseReleaseEvent(MouseEvent& e) override;
+    bool mouseMoveEvent(MouseEvent& e) override;
+    void leaveEvent() override;
+
+    Signal<int> currentIndexChanged;
+    Signal<bool> collapsedChanged;
+    Signal<int> expandedWidthChanged;
+    Signal<int> pageButtonClicked;
+    Signal<int> pageCloseRequested;
+
+private:
+    struct Page {
+        IconId icon = IconId::None;
+        std::string title;
+        Widget* content = nullptr;
+    };
+
+    // ---- 几何 ----
+    Rect frameRect() const;
+    Rect stripRect() const;
+    Rect contentRect() const;
+    Rect headerRect() const;
+    Rect pageAreaRect() const;
+    Rect buttonRect(int index) const;
+    Rect closeButtonRect() const;
+    Rect gripRect() const;
+    int buttonAt(const Point& p) const;
+    int stripWidthPx() const;
+    int radiusPx() const;   // cornerRadius_ 解析成设备像素（负值取主题 radius）
+    int totalWidthFor(int contentWidth) const;
+    int currentContentWidth() const;
+    int headerHeightPx() const;
+
+    // ---- 内部 ----
+    void applyContentState();
+    void updateChildGeometry();
+    void animateWidthTo(int targetTotal);
+    void applyWidthNow(int totalWidth);
+    void invalidatePaths();
+    // 形状按"失效版本"缓存：几何/半径/换边一变就版本 +1，静态重绘不重建路径
+    void buildShapes() const;
+    void paintFrameBorder(Canvas& c);
+
+    std::vector<Page> pages_;
+    int currentIndex_ = -1;
+
+    bool collapsed_ = false;
+    int expandedWidth_ = 240;   // 逻辑像素
+    int minExpandedWidth_ = 140;
+    int maxExpandedWidth_ = 480;
+
+    int iconSize_ = 18;
+    Side side_ = Side::Left;
+    bool resizable_ = true;
+    bool headerVisible_ = true;
+    bool closeVisible_ = true;
+    bool borderVisible_ = true;
+    int cornerRadius_ = -1;     // -1 = 跟随主题 radius
+    int frameMargin_ = 0;
+
+    int headerHeightOverride_ = 0;
+
+    // 动画
+    int animFrom_ = 0;
+    int animTo_ = 0;
+    float animT_ = 0.f;
+    bool animating_ = false;
+
+    // 交互
+    int hoverButton_ = -1;
+    bool hoverClose_ = false;
+    bool hoverGrip_ = false;
+    int pressedButton_ = -1;
+    bool draggingGrip_ = false;
+    int dragStartX_ = 0;
+    int dragStartWidth_ = 0;
+    bool applyingGeometry_ = false;
+
+    // 形状缓存（路径按"失效版本"缓存，静态重绘不重建几何）
+    mutable PathRef framePath_;
+    mutable PathRef ringPath_;
+    mutable PathRef headerPath_;
+    mutable int shapeVersion_ = 1;
+    mutable int builtVersion_ = 0;
+};
+
+} // namespace nui
