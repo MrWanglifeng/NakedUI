@@ -50,7 +50,25 @@ int main() {
 
     const simd::Level kLevels[] = {simd::Level::Scalar, simd::Level::Sse2, simd::Level::Avx2,
                                    simd::Level::Avx512};
-    std::printf("%-11s %14s %14s %10s\n", "档位", "composite", "fill", "实测档");
+    // 渐变行：LUT 用 alpha 阶梯（合法预乘），几何用一条对角线性 —— 每像素一次除法 + 查表
+    std::vector<uint32_t> lut(256);
+    for (int i = 0; i < 256; ++i) {
+        const uint32_t a = static_cast<uint32_t>(i);
+        lut[static_cast<size_t>(i)] = (a << 24) | (((a * 200u) / 255u) << 16) | (((a * 77u) / 255u) << 8) |
+                                      ((a * 251u) / 255u);
+    }
+    simd::GradRow lin;
+    lin.cy = 0.5f;
+    lin.ox = 1.5f;
+    lin.oy = -0.75f;
+    lin.dx = 3.7f;
+    lin.dy = -2.3f;
+    lin.len2 = lin.dx * lin.dx + lin.dy * lin.dy;
+    simd::GradRow rad = lin;
+    rad.radial = true;
+    rad.len2 = 900.f;
+
+    std::printf("%-11s %14s %14s %12s %12s %10s\n", "档位", "composite", "fill", "grad线性", "grad径向", "实测档");
     for (simd::Level lv : kLevels) {
         if (static_cast<int>(lv) > static_cast<int>(simd::cpuLevel())) {
             std::printf("%-11s %14s\n", simd::levelName(lv), "跳过（本机不支持）");
@@ -59,7 +77,9 @@ int main() {
         simd::setLevelOverride(lv);
         const double c = bestMs([&] { simd::compositePremulRow(dst.data(), src.data(), kPixels, 128u); });
         const double f = bestMs([&] { simd::fillRowPremul(dst.data(), kPixels, 0x80C0D0E0u); });
-        std::printf("%-11s %10.3f ms %10.3f ms %10s\n", simd::levelName(lv), c, f,
+        const double gl = bestMs([&] { simd::gradRow(dst.data(), 0, kPixels, lin, lut.data(), false); });
+        const double gr = bestMs([&] { simd::gradRow(dst.data(), 0, kPixels, rad, lut.data(), true); });
+        std::printf("%-11s %10.3f ms %10.3f ms %8.3f ms %8.3f ms %10s\n", simd::levelName(lv), c, f, gl, gr,
                     simd::levelName(simd::activeLevel()));
     }
     // 还原成自动档，不影响同进程里别的东西

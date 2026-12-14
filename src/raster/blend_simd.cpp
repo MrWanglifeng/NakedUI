@@ -9,6 +9,7 @@
 //   * 通道拼装顺序、钳位位置都与标量代码一模一样，不做任何"顺手优化"。
 #include "simd.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -55,6 +56,35 @@ inline uint32_t compositeOne(uint32_t dst, uint32_t src, uint32_t a) {
 
 void compositeScalar(uint32_t* dst, const uint32_t* src, int n, uint32_t a) {
     for (int i = 0; i < n; ++i) dst[i] = compositeOne(dst[i], src[i], a);
+}
+
+// ---------------------------------------------------------------- 渐变行（标量参考）
+
+// 与 rasterizer.cpp::lutIndex 逐位一致：v = t*255+0.5，[0,255] 夹取后截断取整。
+inline int gradIndexRef(float t) {
+    const float v = t * 255.f + 0.5f;
+    if (v <= 0.f) return 0;
+    if (v >= 255.f) return 255;
+    return static_cast<int>(v);
+}
+
+inline float gradTRef(const GradRow& p, float x) {
+    if (!p.radial) {
+        // 与 gradientT 的线性分支一字不差（含运算顺序）：先 (x-from.x)*dx，
+        // 再与行常量 (cy-from.y)*dy 相加，最后除以 len2。不许换成乘倒数。
+        return (((x - p.ox) * p.dx + (p.cy - p.oy) * p.dy) / p.len2);
+    }
+    const float ddx = x - p.ox;
+    const float ddy = p.cy - p.oy;
+    return std::sqrt(ddx * ddx + ddy * ddy) / p.len2;
+}
+
+void gradRowScalar(uint32_t* dst, int x0, int n, const GradRow& p, const uint32_t* lut, bool over) {
+    for (int k = 0; k < n; ++k) {
+        const int j = x0 + k;
+        const uint32_t px = lut[gradIndexRef(gradTRef(p, static_cast<float>(j) + 0.5f))];
+        dst[j] = over ? overRef(dst[j], px) : px;
+    }
 }
 
 // ---------------------------------------------------------------- AVX2
@@ -106,6 +136,81 @@ __attribute__((target("avx2"))) void compositeAvx2(uint32_t* dst, const uint32_t
     for (; i < n; ++i) dst[i] = compositeOne(dst[i], src[i], a);
 }
 
+// ---------------------------------------------------------------- 渐变行 AVX2
+
+// 每批 8 像素，三件事都在寄存器里做完：
+//   ① 算 t：cvtepi32_ps → (x-ox)*dx + (cy-oy)*dy（运算顺序与标量一字不差）→ divps
+//   ② 取色：idx = cvttps(clamp(t*255+0.5)) → vpgatherdd 从 256 项 LUT 抓
+//   ③ 落点：直写，或 16 位车道 over（8 位通道 × 8 位 alpha 天生落 16 位，vpmulhuw 直接给高位）
+// 注意：浮点部分只能出现在 target("avx2") 里 —— 这一档没有 FMA，
+// GCC 就没法把 mul+add 收缩成 fma，结果才和标量逐位相同。
+// （目标带 avx512f 的版本会额外带 -ffp-contract=off，见 CMakeLists.txt）
+__attribute__((target("avx2"))) void gradRowAvx2(uint32_t* dst, int x0, int n, const GradRow& p,
+                                                 const uint32_t* lut, bool over) {
+    const __m256i vzero8 = _mm256_setzero_si256();
+    const __m256 vhalf = _mm256_set1_ps(0.5f);
+    const __m256 v255f = _mm256_set1_ps(255.f);
+    const __m256 vf0 = _mm256_setzero_ps();
+    const __m256 vox = _mm256_set1_ps(p.ox);
+    const __m256 vlen = _mm256_set1_ps(p.len2);
+    const __m256 vdx = _mm256_set1_ps(p.dx);
+    // 行不变量：(cy - oy) 与 (cy - oy) * dy 每行只算一次，同值同序 → 位精确
+    const __m256 vdyc = _mm256_set1_ps(p.cy - p.oy);
+    const __m256 vrowc = _mm256_set1_ps((p.cy - p.oy) * p.dy);
+    const __m256i vlane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i vstep8 = _mm256_set1_epi32(8);
+    const __m256i va255 = _mm256_set1_epi16(255);
+    const __m256i vmagic = _mm256_set1_epi16(static_cast<short>(0x8081));
+
+#define NUI_SPLAT_A16(v) _mm256_shufflehi_epi16(_mm256_shufflelo_epi16((v), 0xFF), 0xFF)
+    // over（预乘，cov 恒 255，等价 overPremultiplied）：min(255, src + floor(dst*(255-sa)/255))
+    // 逐 lane 各自算 alpha，所以不能像常量色那样把 ia 提到循环外。
+#define NUI_GRAD_OVER16(sv, dv)                                                                       \
+    _mm256_min_epu16(                                                                                 \
+        _mm256_adds_epu16(                                                                            \
+            (sv), _mm256_srli_epi16(                                                                  \
+                      _mm256_mulhi_epu16(_mm256_mullo_epi16((dv), _mm256_sub_epi16(va255, NUI_SPLAT_A16(sv))), \
+                                         vmagic),                                                 \
+                      7)),                                                                        \
+        va255)
+
+    __m256i vx = _mm256_add_epi32(_mm256_set1_epi32(x0), vlane);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 xf = _mm256_add_ps(_mm256_cvtepi32_ps(vx), vhalf);
+        __m256 t;
+        if (!p.radial) {
+            t = _mm256_div_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(xf, vox), vdx), vrowc), vlen);
+        } else {
+            const __m256 ddx = _mm256_sub_ps(xf, vox);
+            const __m256 ss = _mm256_add_ps(_mm256_mul_ps(ddx, ddx), _mm256_mul_ps(vdyc, vdyc));
+            t = _mm256_div_ps(_mm256_sqrt_ps(ss), vlen);
+        }
+        // lutIndex：先按浮点夹到 [0,255] 再截断 —— cvttps 对超出 int 范围的值给 INT_MIN，
+        // 直接截断会把 t=+inf 变成 0 号色，所以夹取必须在转换之前。
+        const __m256 v = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(t, v255f), vhalf), vf0), v255f);
+        const __m256i idx = _mm256_cvttps_epi32(v);
+        const __m256i px = _mm256_i32gather_epi32(reinterpret_cast<const int*>(lut), idx, 4);
+        uint32_t* out = dst + x0 + i;
+        if (!over) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), px);
+        } else {
+            const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(out));
+            const __m256i sLo = _mm256_unpacklo_epi8(px, vzero8);
+            const __m256i sHi = _mm256_unpackhi_epi8(px, vzero8);
+            const __m256i dLo = _mm256_unpacklo_epi8(d, vzero8);
+            const __m256i dHi = _mm256_unpackhi_epi8(d, vzero8);
+            const __m256i lo = NUI_GRAD_OVER16(sLo, dLo);
+            const __m256i hi = NUI_GRAD_OVER16(sHi, dHi);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), _mm256_packus_epi16(lo, hi));
+        }
+        vx = _mm256_add_epi32(vx, vstep8);
+    }
+#undef NUI_GRAD_OVER16
+#undef NUI_SPLAT_A16
+    if (i < n) gradRowScalar(dst, x0 + i, n - i, p, lut, over);
+}
+
 // ---------------------------------------------------------------- AVX-512BW
 
 __attribute__((target("avx512f,avx512bw"))) void compositeAvx512(uint32_t* dst, const uint32_t* src, int n,
@@ -148,6 +253,77 @@ __attribute__((target("avx512f,avx512bw"))) void compositeAvx512(uint32_t* dst, 
         _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), _mm512_mask_mov_epi32(res, keep, d));
     }
     for (; i < n; ++i) dst[i] = compositeOne(dst[i], src[i], a);
+}
+
+// ---------------------------------------------------------------- 渐变行 AVX-512BW
+
+// 16 像素一批。浮点算式与 AVX2 档一字不差（这一档带 FMA，所以 TU 上加了
+// -ffp-contract=off，禁止 GCC 把 mul+add 收缩成 fma —— 收缩就会改最低位）。
+// 合成走 32 位车道（和 compositeAvx512 同一套 mulhi 恒等式），不换 16 位车道：
+// 这一档的 32 位乘法是单周期，拆 16 位反而多两道 unpack。
+__attribute__((target("avx512f,avx512bw"))) void gradRowAvx512(uint32_t* dst, int x0, int n, const GradRow& p,
+                                                               const uint32_t* lut, bool over) {
+    const __m512 vhalf = _mm512_set1_ps(0.5f);
+    const __m512 v255f = _mm512_set1_ps(255.f);
+    const __m512 vf0 = _mm512_setzero_ps();
+    const __m512 vox = _mm512_set1_ps(p.ox);
+    const __m512 vlen = _mm512_set1_ps(p.len2);
+    const __m512 vdx = _mm512_set1_ps(p.dx);
+    const __m512 vdyc = _mm512_set1_ps(p.cy - p.oy);
+    const __m512 vrowc = _mm512_set1_ps((p.cy - p.oy) * p.dy);
+    const __m512i v255 = _mm512_set1_epi32(255);
+    const __m512i vmagic = _mm512_set1_epi32(0x8081);
+    const __m512i vlane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m512i vstep16 = _mm512_set1_epi32(16);
+
+    __m512i vx = _mm512_add_epi32(_mm512_set1_epi32(x0), vlane);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 xf = _mm512_add_ps(_mm512_cvtepi32_ps(vx), vhalf);
+        __m512 t;
+        if (!p.radial) {
+            t = _mm512_div_ps(_mm512_add_ps(_mm512_mul_ps(_mm512_sub_ps(xf, vox), vdx), vrowc), vlen);
+        } else {
+            const __m512 ddx = _mm512_sub_ps(xf, vox);
+            const __m512 ss = _mm512_add_ps(_mm512_mul_ps(ddx, ddx), _mm512_mul_ps(vdyc, vdyc));
+            t = _mm512_div_ps(_mm512_sqrt_ps(ss), vlen);
+        }
+        const __m512 v = _mm512_min_ps(_mm512_max_ps(_mm512_add_ps(_mm512_mul_ps(t, v255f), vhalf), vf0), v255f);
+        const __m512i idx = _mm512_cvttps_epi32(v);
+        const __m512i px = _mm512_i32gather_epi32(idx, reinterpret_cast<const int*>(lut), 4);
+        uint32_t* out = dst + x0 + i;
+        if (!over) {
+            _mm512_storeu_si512(reinterpret_cast<void*>(out), px);
+        } else {
+            const __m512i d = _mm512_loadu_si512(reinterpret_cast<const void*>(out));
+            const __m512i ia = _mm512_sub_epi32(v255, _mm512_srli_epi32(px, 24));
+#define NUI_GRAD_CH512(sh, resvar)                                                                          \
+    const __m512i resvar = _mm512_min_epu32(                                                                \
+        _mm512_add_epi32(                                                                                   \
+            _mm512_and_si512(_mm512_srli_epi32(px, sh), v255),                                               \
+            _mm512_srli_epi32(                                                                              \
+                _mm512_mullo_epi32(_mm512_mullo_epi32(_mm512_and_si512(_mm512_srli_epi32(d, sh), v255), ia), \
+                                   vmagic),                                                                 \
+                23)),                                                                                       \
+        v255)
+            NUI_GRAD_CH512(16, rr);
+            NUI_GRAD_CH512(8, gg);
+            NUI_GRAD_CH512(0, bb);
+#undef NUI_GRAD_CH512
+            const __m512i aa = _mm512_min_epu32(
+                _mm512_add_epi32(_mm512_srli_epi32(px, 24),
+                                 _mm512_srli_epi32(_mm512_mullo_epi32(
+                                                       _mm512_mullo_epi32(_mm512_srli_epi32(d, 24), ia), vmagic),
+                                                   23)),
+                v255);
+            const __m512i res = _mm512_or_si512(
+                _mm512_or_si512(_mm512_slli_epi32(aa, 24), _mm512_slli_epi32(rr, 16)),
+                _mm512_or_si512(_mm512_slli_epi32(gg, 8), bb));
+            _mm512_storeu_si512(reinterpret_cast<void*>(out), res);
+        }
+        vx = _mm512_add_epi32(vx, vstep16);
+    }
+    if (i < n) gradRowScalar(dst, x0 + i, n - i, p, lut, over);
 }
 
 // ---------------------------------------------------------------- SSE2（保底档）
@@ -232,6 +408,7 @@ __attribute__((target("sse2"))) void fillSse2(uint32_t* dst, int n, uint32_t srg
     }
     for (; i < n; ++i) dst[i] = overRef(dst[i], srgb);
 }
+
 
 #endif // NUI_X86_SIMD
 
@@ -367,6 +544,51 @@ bool verifyLevel(Level lv) {
             if (dst[i] != overRef(kSelfDst[i], pr)) return false;
         }
     }
+
+    // 渐变行：造一张 alpha 阶梯（合法预乘）的 LUT，线性 / 径向各跑一遍，
+    // 直写 / over 两种落点都比。t 会跑出 [0,1]，正好把两端的夹取也覆盖上。
+    // 只有 AVX2 / AVX-512 有渐变内核，别的档位不用比（比就是拿没动过的缓冲当结果）。
+    if (lv != Level::Avx2 && lv != Level::Avx512) return true;
+    uint32_t lut[256];
+    for (int i = 0; i < 256; ++i) {
+        const uint32_t a = static_cast<uint32_t>(i);
+        lut[i] = (a << 24) | (((a * 200u) / 255u) << 16) | (((a * 77u) / 255u) << 8) | ((a * 251u) / 255u);
+    }
+    GradRow lin;
+    lin.ox = 1.5f;
+    lin.oy = -0.75f;
+    lin.dx = 3.7f;
+    lin.dy = -2.3f;
+    lin.cy = 12.5f;
+    lin.len2 = lin.dx * lin.dx + lin.dy * lin.dy;
+    GradRow rad;
+    rad.radial = true;
+    rad.ox = 30.5f;
+    rad.oy = 20.5f;
+    rad.cy = 40.25f;
+    rad.len2 = 17.3f;
+    const GradRow* geoms[2] = {&lin, &rad};
+    uint32_t got[64], want[64];
+    for (const GradRow* gp : geoms) {
+        for (int over = 0; over < 2; ++over) {
+            for (int i = 0; i < 64; ++i) want[i] = kSelfDst[i % 16];
+            std::memcpy(got, want, sizeof got);
+            gradRowScalar(want, 0, 64, *gp, lut, over != 0);
+            switch (lv) {
+            case Level::Avx512: gradRowAvx512(got, 0, 64, *gp, lut, over != 0); break;
+            case Level::Avx2: gradRowAvx2(got, 0, 64, *gp, lut, over != 0); break;
+            default: break;  // SSE2 档没有渐变内核（见 gradRow 的注释），标量即参考
+            }
+            for (int i = 0; i < 64; ++i) {
+                if (got[i] != want[i]) {
+                    std::fprintf(stderr,
+                                 "[verifyLevel] %s grad %s over=%d 第 %d 像素不等: got=%08X want=%08X\n",
+                                 levelName(lv), gp->radial ? "radial" : "linear", over, i, got[i], want[i]);
+                    return false;
+                }
+            }
+        }
+    }
     return true;
 #else
     (void)lv;
@@ -426,6 +648,88 @@ void fillRowPremul(uint32_t* dst, int n, uint32_t srgb) {
     default: break;
     }
     fillScalar(dst, n, srgb);
+}
+
+void gradRow(uint32_t* dst, int x0, int n, const GradRow& p, const uint32_t* lut, bool over) {
+    if (n <= 0 || !lut) return;
+    switch (checkedLevel()) {
+#ifdef NUI_USE_X86_SIMD
+    case Level::Avx512: gradRowAvx512(dst, x0, n, p, lut, over); return;
+    case Level::Avx2: gradRowAvx2(dst, x0, n, p, lut, over); return;
+    // SSE2 档**故意**没有内核：这一档没有 gather，索引算出来还得逐像素标量查表，
+    // 实测两条实现都比纯标量慢（一次是 _mm_setr_epi32 展开成移位串，一次是
+    // 4 次 4 字节写 + 16 字节读的存储转发停顿）。没有 gather 的架构上这活儿做不划算。
+#endif
+    default: break;
+    }
+    gradRowScalar(dst, x0, n, p, lut, over);
+}
+
+namespace {
+
+bool mask255RunScalar(const uint8_t* m, int n, int& pos, int& s, int& e) {
+    int i = pos;
+    while (i < n && m[i] != 255u) ++i;
+    if (i >= n) {
+        pos = n;
+        return false;
+    }
+    s = i;
+    while (i < n && m[i] == 255u) ++i;
+    e = i;
+    pos = i;
+    return true;
+}
+
+#ifdef NUI_USE_X86_SIMD
+
+__attribute__((target("avx2"))) bool mask255RunAvx2(const uint8_t* m, int n, int& pos, int& s, int& e) {
+    const __m256i v255 = _mm256_set1_epi8(static_cast<char>(0xFF));
+    int i = pos;
+    // 整块 32 字节里一个 255 都没有 → 直接跳过（圆角遮罩的"全是 0"外圈走这条）
+    while (i + 32 <= n) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(m + i));
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v255)) != 0) break;
+        i += 32;
+    }
+    while (i < n && m[i] != 255u) ++i;
+    if (i >= n) {
+        pos = n;
+        return false;
+    }
+    s = i;
+    while (i + 32 <= n) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(m + i));
+        const unsigned mk = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v255)));
+        if (mk == 0xFFFFFFFFu) {
+            i += 32;
+            continue;
+        }
+        i += __builtin_ctz(~mk);  // 段尾就藏在第一个"不是 255"的位
+        e = i;
+        pos = i;
+        return true;
+    }
+    while (i < n && m[i] == 255u) ++i;
+    e = i;
+    pos = i;
+    return true;
+}
+
+#endif // NUI_USE_X86_SIMD
+
+} // namespace
+
+bool mask255Run(const uint8_t* m, int n, int& pos, int& s, int& e) {
+    if (!m || pos >= n || n <= 0) return false;
+#ifdef NUI_USE_X86_SIMD
+    switch (checkedLevel()) {
+    case Level::Avx512:
+    case Level::Avx2: return mask255RunAvx2(m, n, pos, s, e);  // 纯字节比较，两档同一份实现
+    default: break;
+    }
+#endif
+    return mask255RunScalar(m, n, pos, s, e);
 }
 
 namespace {

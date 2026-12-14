@@ -395,6 +395,114 @@ inline int lutIndex(float t) {
     return static_cast<int>(v);
 }
 
+// 渐变 LUT 缓存。
+// 为什么值得：LUT 只跟"色标 + 像素格式"有关，跟图元落在哪一像素无关；而 UI 里同一支
+// 主题渐变会被成百个控件反复画。一张 120x40 的小卡片逐像素成本约 1.4 us，
+// 重新构建这 256 项 LUT 又是差不多的时间 —— 小渐变上等于翻倍。
+// 4 条容量覆盖同屏几支主渐变足够（同屏渐变超过 4 支时退化成"每次重建"，行为正确）。
+struct GradLutCache {
+    uint64_t h[4] = {0, 0, 0, 0};
+    bool used[4] = {false, false, false, false};
+    GradLut lut[4];
+    int next = 0;
+};
+
+inline void gradLutHashMix(uint64_t& h, uint32_t v) {
+    h ^= v;
+    h *= 1099511628211ull;  // FNV-1a
+}
+
+inline uint64_t gradLutHash(const Brush& g, PixelFormat fmt) {
+    uint64_t h = 1469598103934665603ull;
+    gradLutHashMix(h, static_cast<uint32_t>(g.kind));
+    gradLutHashMix(h, static_cast<uint32_t>(fmt));
+    gradLutHashMix(h, static_cast<uint32_t>(g.stopCount));
+    gradLutHashMix(h, g.color.argbValue());
+    for (int i = 0; i < g.stopCount; ++i) {
+        uint32_t posBits = 0;
+        std::memcpy(&posBits, &g.stops[i].pos, sizeof posBits);  // 按位比较，-0.0 / NaN 也不会混
+        gradLutHashMix(h, posBits);
+        gradLutHashMix(h, g.stops[i].color.argbValue());
+    }
+    return h;
+}
+
+const GradLut& gradLutFor(const Brush& g, PixelFormat fmt) {
+    static thread_local GradLutCache cache;
+    const uint64_t h = gradLutHash(g, fmt);
+    for (int i = 0; i < 4; ++i) {
+        if (cache.used[i] && cache.h[i] == h) return cache.lut[i];
+    }
+    const int slot = cache.next;
+    cache.next = (cache.next + 1) & 3;
+    buildGradLut(g, fmt, false, cache.lut[slot]);
+    cache.h[slot] = h;
+    cache.used[slot] = true;
+    return cache.lut[slot];
+}
+
+// Brush → 一行渐变内核的参数。只有线性 / 径向能翻（角度渐变要 atan2 + fmod，
+// 逐像素复刻到 SIMD 里付出的复杂度换不回收益）；退化线性返回 false 由调用方单独处理。
+inline bool makeGradRow(const Brush& g, float cy, simd::GradRow& p) {
+    p.cy = cy;
+    if (g.kind == BrushKind::LinearGradient) {
+        const float dx = g.to.x - g.from.x;
+        const float dy = g.to.y - g.from.y;
+        const float len2 = dx * dx + dy * dy;
+        if (!(len2 > 1e-6f)) return false;  // gradientT 里这一支恒返回 0
+        p.radial = false;
+        p.ox = g.from.x;
+        p.oy = g.from.y;
+        p.dx = dx;
+        p.dy = dy;
+        p.len2 = len2;
+        return true;
+    }
+    if (g.kind == BrushKind::RadialGradient) {
+        p.radial = true;
+        p.ox = g.center.x;
+        p.oy = g.center.y;
+        p.len2 = g.radius <= 0.f ? 1.f : g.radius;  // 与 gradientT 的兜底一致
+        return true;
+    }
+    return false;
+}
+
+// 渐变一行的快路径：把 [x0, x1) 按覆盖率 255 切成段，整段交给 SIMD 内核，
+// 遮罩边缘那圈零散像素仍走逐像素标量（与改动前的代码一字不差）。
+// 返回 false 表示这一行没碰，调用方继续走自己的标量循环。
+//
+// 为什么值得切段：圆角遮罩的覆盖率行里 255 是绝大多数（一整行内部全 255），
+// 真正的"边缘"只有左右各一两像素。
+inline bool gradRowSpan(Surface& s, int y, int x0, int x1, const Brush& g, const GradLut& lut, bool cover,
+                        const ClipMask* cm) {
+    if (x1 <= x0) return true;
+    simd::GradRow gr;
+    if (!makeGradRow(g, static_cast<float>(y) + 0.5f, gr)) return false;
+    uint32_t* row = s.row(y);
+    const int n = x1 - x0;
+    if (!cm || cm->count == 0) {
+        // 无遮罩：整段一次搞定。cover（LUT 全不透明）直接写，否则 over 合成 ——
+        // overPremultiplied 与 blendPremultiplied(dst, px, 255) 逐位相同。
+        simd::gradRow(row, x0, n, gr, lut.px, !cover);
+        return true;
+    }
+    if (cm->count != 1) return false;  // 多层遮罩要把各层乘起来，退回标量
+    const uint8_t* m = cm->rowBase(y, 0) + x0;
+    int pos = 0, rs = 0, re = 0;
+    while (simd::mask255Run(m, n, pos, rs, re)) simd::gradRow(row, x0 + rs, re - rs, gr, lut.px, !cover);
+    // 剩下的非 255 像素：逐像素（含 m==0 的跳过）
+    const float cy = static_cast<float>(y) + 0.5f;
+    for (int i = 0; i < n; ++i) {
+        const uint32_t mv = m[i];
+        if (mv >= 255u || mv == 0u) continue;
+        const int x = x0 + i;
+        const uint32_t px = lut.px[lutIndex(gradientT(g, static_cast<float>(x) + 0.5f, cy))];
+        row[x] = blendPremultiplied(row[x], px, mv);
+    }
+    return true;
+}
+
 } // namespace
 
 void Rasterizer::fillRectFast(Surface& s, const Rect& r, const RasterBrush& brush, const ClipMask* cm) const {
@@ -566,24 +674,30 @@ void Rasterizer::fillGradient(Surface& s, const Contours& cs, const Rect& bounds
     const Rect area = boundsHint.intersected(s.safeClip());
     if (area.isEmpty()) return;
 
-    GradLut lut;
+    static const GradLut noLut{};  // gamma 分支不查表，占位用（进 .bss，零成本）
     const bool fast = !gamma;
-    if (fast) buildGradLut(g, fmt, gamma, lut);
+    const GradLut& lut = fast ? gradLutFor(g, fmt) : noLut;
     const bool cover = fast && lut.opaque && cm == nullptr;
 
     static thread_local std::vector<float> cov;
     scanContours(cs, area, cov, true, kSubSamples, [&](int y, int base, const float* c, int w, int iStart, int iEnd) {
         uint32_t* row = s.row(y);
         const float cy = static_cast<float>(y) + 0.5f;
-        for (int x = iStart; x < iEnd; ++x) {
-            const uint32_t m = cm ? cm->at(x, y) : 255u;
-            if (m == 0) continue;
-            if (!fast) {
-                row[x] = blendColor(row[x], sampleGradient(g, static_cast<float>(x) + 0.5f, cy), m, fmt, gamma);
-                continue;
+        // 内部整段：能 SIMD 就整段交给行内核（覆盖率为 255 的部分直写 / over），
+        // 遮罩边缘与角度渐变留给下面的标量循环。
+        if (fast && iEnd > iStart && gradRowSpan(s, y, iStart, iEnd, g, lut, cover, cm)) {
+            // 已处理
+        } else {
+            for (int x = iStart; x < iEnd; ++x) {
+                const uint32_t m = cm ? cm->at(x, y) : 255u;
+                if (m == 0) continue;
+                if (!fast) {
+                    row[x] = blendColor(row[x], sampleGradient(g, static_cast<float>(x) + 0.5f, cy), m, fmt, gamma);
+                    continue;
+                }
+                const uint32_t px = lut.px[lutIndex(gradientT(g, static_cast<float>(x) + 0.5f, cy))];
+                row[x] = (cover && m >= 255u) ? px : blendPremultiplied(row[x], px, m);
             }
-            const uint32_t px = lut.px[lutIndex(gradientT(g, static_cast<float>(x) + 0.5f, cy))];
-            row[x] = (cover && m >= 255u) ? px : blendPremultiplied(row[x], px, m);
         }
 
         const int leftTo = std::max(0, iStart - base);
@@ -726,16 +840,15 @@ void Rasterizer::fillRectGradient(Surface& s, const Rect& r, const Brush& g, Pix
     const Rect d = r.intersected(s.safeClip());
     if (d.isEmpty()) return;
 
-    GradLut lut;
+    static const GradLut noLut{};  // gamma 分支不查表，占位用（进 .bss，零成本）
     const bool fast = !gamma;
-    if (fast) buildGradLut(g, fmt, gamma, lut);
+    const GradLut& lut = fast ? gradLutFor(g, fmt) : noLut;
     const bool cover = fast && lut.opaque && cm == nullptr;
 
     // 最常见的两种：纯竖向 / 纯横向线性渐变。
     // 竖向渐变每行的 t 是常量 → 一整行同色，可以直接 fill，快得像铺纯色。
     const bool linear = g.kind == BrushKind::LinearGradient;
     const bool vertical = linear && g.from.x == g.to.x && g.from.y != g.to.y;
-    const bool horizontal = linear && g.from.y == g.to.y && g.from.x != g.to.x;
 
     for (int y = d.top(); y < d.bottom(); ++y) {
         uint32_t* row = s.row(y);
@@ -752,14 +865,9 @@ void Rasterizer::fillRectGradient(Surface& s, const Rect& r, const Brush& g, Pix
             std::fill(row + d.left(), row + d.right(), lut.px[lutIndex(gradientT(g, cy, cy))]);
             continue;
         }
-        if (cover && horizontal) {
-            // t 随 x 线性变化：按增量推进，避免每像素一次除法
-            const float inv = 1.f / (g.to.x - g.from.x);
-            float t = (static_cast<float>(d.left()) + 0.5f - g.from.x) * inv;
-            const float dt = inv;
-            for (int x = d.left(); x < d.right(); ++x, t += dt) row[x] = lut.px[lutIndex(t)];
-            continue;
-        }
+        // 横向渐变原来有一条 "t += dt" 的增量快路：它和 "每像素重算 t" 的结果并不逐位相同
+        // （增量会漂），而且现在已经打不过 SIMD 行内核，直接去掉 —— 走下面的精确路径。
+        if (!gamma && gradRowSpan(s, y, d.left(), d.right(), g, lut, cover, cm)) continue;
         for (int x = d.left(); x < d.right(); ++x) {
             const uint32_t cov = cm ? cm->at(x, y) : 255u;
             if (cov == 0) continue;

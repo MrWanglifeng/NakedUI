@@ -149,6 +149,10 @@ if(MSVC)
     target_compile_options(nakedui PRIVATE /W4 /utf-8)
 else()
     target_compile_options(nakedui PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    # 渐变行内核算 t 是浮点，必须逐位复刻标量：AVX-512 目标自带 FMA，
+    # 不关掉 fp-contract 就会被收缩成 fma（最低位变、像素差 1）。整数内核不受影响。
+    set_source_files_properties(src/raster/blend_simd.cpp
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 
 # ---------------------------------------------------------------- 示例
@@ -216,6 +220,7 @@ nui_unit_test(icon_dpi_test         tests/raster/icon_dpi_test.cpp)
 # 测试要能直接调 simd 分发，所以链接内部实现（simd.cpp 已在静态库里）
 nui_unit_test(simd_blend_test       tests/raster/simd_blend_test.cpp)
 nui_unit_test(bilinear_simd_test    tests/raster/bilinear_simd_test.cpp)
+nui_unit_test(gradient_simd_test    tests/raster/gradient_simd_test.cpp)
 nui_unit_test(group_fold_test       tests/raster/group_fold_test.cpp)
 nui_unit_test(ninepatch_test        tests/raster/ninepatch_test.cpp)
 nui_unit_test(subpixel_test         tests/raster/subpixel_test.cpp)

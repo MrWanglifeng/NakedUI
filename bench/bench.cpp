@@ -371,6 +371,26 @@ void runVisualVerify(int w, int h) {
 
         const double tSolid = bench("solid", [&](Canvas& c) { c.fillRect(Rect(0, 0, bw, bh), solid); });
         const double tGrad = bench("grad", [&](Canvas& c) { c.fillRect(Rect(0, 0, bw, bh), grad); });
+
+        // 真·对角 / 径向：走不了"一行一色"的快路，每像素都要算 t + 查表 + 合成，
+        // 这才是渐变真正的成本所在（竖向渐变那条曲线漂亮是因为它退化成逐行 fill）。
+        const Brush gradH = Brush::linear(Rect(0, 0, bw, bh), false)
+                                .stop(0.f, Color::fromHex(0x303C56))
+                                .stop(1.f, Color::fromHex(0x101620));
+        const Brush gradDiag = Brush::linear(PointF(0.f, 0.f), PointF(static_cast<float>(bw), static_cast<float>(bh)))
+                                   .stop(0.f, Color::fromHex(0x303C56))
+                                   .stop(1.f, Color::fromHex(0x101620));
+        const Brush gradRadial = Brush::radial(PointF(bw * 0.5f, bh * 0.5f), bh * 0.7f)
+                                     .stop(0.f, Color::fromHex(0x6BA1FF))
+                                     .stop(1.f, Color::fromHex(0x1B2A44));
+        const double tGradH = bench("gradH", [&](Canvas& c) { c.fillRect(Rect(0, 0, bw, bh), gradH); });
+        const double tGradDiag = bench("gradDiag", [&](Canvas& c) { c.fillRect(Rect(0, 0, bw, bh), gradDiag); });
+        const double tGradRadial =
+            bench("gradRadial", [&](Canvas& c) { c.fillRect(Rect(0, 0, bw, bh), gradRadial); });
+        // 圆角 + 斜向渐变：走轮廓填充（每像素还有覆盖率），是卡片/按钮最常见的形态
+        const double tGradRound = bench("gradRound", [&](Canvas& c) {
+            c.fillRoundRect(Rect(0, 0, bw, bh), 40, gradDiag);
+        });
         const double tMask = bench("mask", [&](Canvas& c) {
             c.clipRoundRect(Rect(0, 0, bw, bh), 40);
             c.fillRect(Rect(0, 0, bw, bh), solid);
@@ -404,6 +424,15 @@ void runVisualVerify(int w, int h) {
         };
         const double tCardDirect = bench("cardsDirect", [&](Canvas& c) { cards(c, false); });
         const double tCardGroup = bench("cardsGroup", [&](Canvas& c) { cards(c, true); });
+        // 小渐变卡片：真实 UI 里渐变几乎都是卡片/按钮那么小，这时 256 项 LUT 的构建
+        // 成本会和逐像素成本同量级 —— 这一行专门检验 LUT 缓存。
+        const Brush cardGrad = Brush::linear(PointF(0.f, 0.f), PointF(120.f, 40.f))
+                                   .stop(0.f, Color::fromHex(0x3A4A66))
+                                   .stop(1.f, Color::fromHex(0x1B2436));
+        const double tCardGrad = bench("cardsGrad", [&](Canvas& c) {
+            for (int gy = 0; gy < 10; ++gy)
+                for (int gx = 0; gx < 20; ++gx) c.fillRect(Rect(gx * 94 + 4, gy * 104 + 4, 120, 40), cardGrad);
+        });
 
         // TEMP: 纯每-组固定开销探针（2x2 卡片，2000 组）
         const double tTiny = bench("tinyGroup", [&](Canvas& c) {
@@ -417,12 +446,17 @@ void runVisualVerify(int w, int h) {
         const double px = static_cast<double>(bw) * bh;
         std::printf("  单色铺满 1920x1080     : %6.3f ms  (%.0f MPix/s)\n", tSolid, px / 1e6 / (tSolid / 1000.0));
         std::printf("  渐变铺满              : %6.3f ms  (%.2fx 单色)\n", tGrad, tGrad / tSolid);
+        std::printf("  横向渐变铺满          : %6.3f ms  (%.2fx 单色)\n", tGradH, tGradH / tSolid);
+        std::printf("  对角渐变铺满          : %6.3f ms  (%.2fx 单色)\n", tGradDiag, tGradDiag / tSolid);
+        std::printf("  径向渐变铺满          : %6.3f ms  (%.2fx 单色)\n", tGradRadial, tGradRadial / tSolid);
+        std::printf("  圆角 + 斜向渐变        : %6.3f ms  (%.2fx 单色)\n", tGradRound, tGradRound / tSolid);
         std::printf("  圆角遮罩 + 单色        : %6.3f ms  (%.2fx 单色)\n", tMask, tMask / tSolid);
         std::printf("  组透明 0.5 + 单色      : %6.3f ms  (%.2fx 单色)\n", tGroup, tGroup / tSolid);
         std::printf("  半透明单色 50%%         : %6.3f ms  (%.2fx 单色)\n", tScrim, tScrim / tSolid);
         std::printf("  圆角遮罩 + 半透明      : %6.3f ms  (%.2fx 单色)\n", tScrimMask, tScrimMask / tSolid);
         std::printf("  圆角半透明填充         : %6.3f ms  (%.2fx 单色)\n", tScrimRound, tScrimRound / tSolid);
         std::printf("  200 小卡片 直绘        : %6.3f ms\n", tCardDirect);
+        std::printf("  200 小卡片 对角渐变    : %6.3f ms  (%.2fx 直绘)\n", tCardGrad, tCardGrad / tCardDirect);
         std::printf("  200 小卡片 组透明 0.5  : %6.3f ms  (%.2fx 直绘)\n", tCardGroup, tCardGroup / tCardDirect);
         std::printf("  2000 个 2x2 组透明(固定开销): %6.3f ms  (%.3f us/组)\n", tTiny, tTiny * 1000.0 / 2000.0);
     }

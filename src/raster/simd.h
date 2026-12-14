@@ -54,5 +54,30 @@ void bilinearRowPremul(uint32_t* dst, const uint32_t* row0, const uint32_t* row1
 // surface.h::overPremultiplied，含 sa==0 / sa==255 两个边界。
 void fillRowPremul(uint32_t* dst, int n, uint32_t srgb);
 
+// 渐变行的参数。t 的算法逐位复刻 rasterizer.cpp::gradientT：
+//   线性：t = ((x - ox) * dx + (cy - oy) * dy) / len2
+//   径向：t = sqrt((x - ox)^2 + (cy - oy)^2) / len2      （len2 这一格传 radius，调用方已处理 <=0）
+// 角度渐变（atan2 + fmod）不复刻，调用方自己走标量。
+struct GradRow {
+    bool radial = false;
+    float cy = 0.f;    // 行中心 y + 0.5
+    float ox = 0.f;    // 线性：from.x；径向：center.x
+    float oy = 0.f;    // 线性：from.y；径向：center.y
+    float dx = 0.f;    // 线性：to.x - from.x
+    float dy = 0.f;    // 线性：to.y - from.y
+    float len2 = 1.f;  // 线性：dx*dx + dy*dy；径向：radius
+};
+
+// 渐变一行：x ∈ [x0, x0+n)，逐像素算 t → lutIndex → 查 256 项 LUT。
+// over=false：dst = lut[i]（LUT 全不透明且无遮罩时的直写路径）
+// over=true ：dst = overPremultiplied(dst, lut[i])（半透明色标 / 覆盖率为 255 的段）
+// 与 gradRowScalar 逐位一致（含 lutIndex 的 [0,255] 夹取）。
+// 只有 AVX2 / AVX-512 两档有内核：SSE2 没有 gather，实测比标量还慢，落在标量。
+void gradRow(uint32_t* dst, int x0, int n, const GradRow& p, const uint32_t* lut, bool over);
+
+// 在覆盖率行 m[0..n) 里从 pos 起找下一个"整段 255"的区间 [s, e)，找不到返回 false。
+// 遮罩行里 255 是绝大多数（圆角遮罩内部全 255），把行切成"整段走 SIMD + 零散逐像素"。
+bool mask255Run(const uint8_t* m, int n, int& pos, int& s, int& e);
+
 } // namespace simd
 } // namespace nui
