@@ -11,6 +11,7 @@
 #include "nakedui/theme.h"
 #include "nakedui/widgets/dialog.h"
 #include "nakedui/widgets/dockarea.h"
+#include "nakedui/widgets/dockautohide.h"
 #include "nakedui/widgets/dockcontainer.h"
 #include "nakedui/widgets/dockmanager.h"
 #include "nakedui/widgets/dockwidget.h"
@@ -365,6 +366,52 @@ void testAutoHide() {
     expectInt("又回到容器", static_cast<int>(mgr->container()->areas().size()), 1);
     check(a->area() != nullptr, "有了新区域", "");
     (void)area;
+}
+
+// 收边条上悬停 → 弹出层。两条不变量：
+//   ① 弹出层的落点在容器区（收边条右边），不盖住收边条那一条 —— 盖住就会让悬停高亮
+//      在 leaveEvent 里被抹掉，看起来是"鼠标一放到标签上，竖条闪一下"；
+//   ② 收边条的弹出层不走滑动入场（setEnterAnimation(false)），开着的话横穿收边条
+//      的中间帧本身就是一次闪烁。
+void testAutoHideFlyoutEntrance() {
+    std::printf("\n[14] 自动隐藏弹出层的落位\n");
+    Window win;
+    win.resize(1200, 800);
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 1200, 800));
+
+    DockWidget* a = makeDock(mgr, "a", "图层");
+    mgr->addDockWidget(DockSide::Left, a);
+    mgr->setDockWidgetAutoHidden(a, true);
+    mgr->openAutoHideFlyout(a);
+
+    auto* fly = dynamic_cast<DockFlyout*>(win.topOverlay());
+    check(fly != nullptr, "弹出层挂上了", "");
+    if (!fly) return;
+
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "x=%d w=%d h=%d", fly->x(), fly->width(), fly->height());
+    check(!fly->enterAnimation(), "收边条弹出层不走滑动入场", "");
+    check(fly->width() > 0 && fly->x() > 0, "落点在收边条右边、不盖条", buf);
+    check(fly->x() + fly->width() <= 1200, "不越出容器右边界", buf);
+
+    // 一帧都不该再动：落位即到位
+    const Rect settled = fly->geometry();
+    fly->animate(16.0);
+    check(fly->geometry().x == settled.x && fly->geometry().w == settled.w, "落位后不再位移", "");
+
+    // 展开的那一格在收边条上标成选中，收起后清掉
+    DockAutoHideBar* bar = nullptr;
+    for (Widget* child : mgr->children())
+        if (auto* b = dynamic_cast<DockAutoHideBar*>(child)) {
+            if (b->side() == DockSide::Left) bar = b;
+        }
+    check(bar != nullptr, "找到左边条", "");
+    if (bar) check(bar->activeDock() == a, "展开的标签标为选中", "");
+
+    mgr->closeAutoHideFlyout();
+    check(win.topOverlay() == nullptr, "收起后浮层摘掉", "");
+    if (bar) check(bar->activeDock() == nullptr, "收起后清掉选中", "");
 }
 
 // ---------------------------------------------------------------- 7. 对话框
@@ -1000,6 +1047,7 @@ int main() {
     testCentralWidget();
     testFloating();
     testAutoHide();
+    testAutoHideFlyoutEntrance();
     testDialog();
     testToast();
     testShortcutsAndFiles();

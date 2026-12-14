@@ -194,6 +194,19 @@ workspace->addDockWidget(DockSide::Center, new DockWidget("doc2", "弯头 R=1.5D
 
 **回归口径**：`dock_test` 全绿、`nakedui_bench --verify` 仍是 `0 / 8294400 px differ`。观感用离线渲染取证（`build/shot_autohide.cpp`，临时工具不进仓库）：左/右竖条 + 下边横条各一张，量过图标与文字的墨迹中心都落在格子中线上、图文净空 4px。
 
+### 4.11 悬停收边条标签时竖条闪一下（已完成，留作回归口径）
+
+现象：面板收起后，鼠标一放到收边条标签上，那条竖条先闪一下才出面板。
+
+真因是入场动画穿过收边条：`DockFlyout::position()` 老实现先 `setGeometry(target_)`（面板直接摆到最终位置，横跨收边条那一条）再 `setAnimated(true)`，下一帧把 `progress_` 归 0 从窗口外滑回来；中间这一帧加上滑入的若干帧都把收边条压住，横穿期间 `leaveEvent` 又抹掉悬停高亮，于是看着就是"闪一下"。
+
+- `DockFlyout` 新增 `setEnterAnimation(bool)` / `enterAnimation()`：`position()` 里"落位即到位"分支把 `progress_` 直接置 1、`animatedIn_ = true` 再 `setGeometry(target_)`，不走 park 到画面外再滑回。
+- 入场帧公式抽成 `frameFor(float progress)`，`position()` 的 park 与 `animate()` 共用，不再两处各算一遍偏移。
+- `DockManager::openAutoHideFlyout()` 里对收边条弹出层关掉入场动画（落点本就在容器区，滑入必然横穿收边条）；普通浮出面板的动画能力保留。
+- 顺带补一条可见性缺口：面板不再压住收边条以后，"当前展开的那一格"必须自己标出选中态，否则面板开着时整条看着没人选。`DockAutoHideBar::setActiveDock()` 由 `openAutoHideFlyout` / `closeAutoHideFlyout` 成对维护。
+
+**回归口径**：`dock_test` 的 `[14] 自动隐藏弹出层的落位`——弹出层不走入场动画、落点 x 落在收边条右边（容器区内）、一帧 `animate()` 后几何不再变、展开时该格标签为选中且收起后清空。真机复核要看运行时数字而不是屏幕像素：窗口在 125% DPI 下自身坐标是 1568×1034，PowerShell 侧拿到的是虚拟化后的尺寸，用屏幕坐标去猜条的位置一定会猜偏。
+
 ### 4.5 Ribbon UIA + i18n
 
 UIA：provider 已经写完（`src/platform/win32/win32_uia.cpp`，TreeView 节点与 Ribbon 页签/组/命令都在里面，模式覆盖 `Invoke` / `Toggle` / `ExpandCollapse` / `Selection`）。缺的是回归：`treeview_uia_test` 本机卡在 `ElementFromHandle`，**按用户决定挂起**。收口时先查同进程 MTA 客户端查刚显示窗口这条路径，别急着改 provider 逻辑。

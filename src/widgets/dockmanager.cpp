@@ -1100,10 +1100,14 @@ void DockManager::openAutoHideFlyout(DockWidget* dock) {
     installWindowHooks();
     auto* fly = new DockFlyout(this, it->side, area, tabMode_ == DockAutoHideTabMode::DockTabs);
     fly->setResizable(flyoutResizable_);
+    // 收边条的弹出层不走过场动画：它的落点是容器区（收边条右边一格），从窗口外滑进来
+    // 会横穿收边条，那几帧里竖条被压住、悬停高亮又掉了，看着就是"鼠标一上去闪一下"。
+    fly->setEnterAnimation(false);
     flyout_ = fly;
     expandedArea_ = area;
     window()->addOverlay(fly, Window::OverlayPolicy::Sticky);
     positionFlyout();
+    if (auto* bar = barForSide(it->side)) bar->setActiveDock(dock);
     autoHideTimer_.startRepeating(140, [this] { checkAutoHideCollapse(); });
 }
 
@@ -1148,6 +1152,7 @@ void DockManager::closeAutoHideFlyout() {
     DockArea* area = expandedArea_;
     flyout_ = nullptr;
     expandedArea_ = nullptr;
+    if (auto* bar = barForSide(fly->side())) bar->setActiveDock(nullptr);
     fly->detachArea();
     area->setParent(this);
     area->setVisible(false);

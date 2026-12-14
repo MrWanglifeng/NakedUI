@@ -139,7 +139,14 @@ void DockAutoHideBar::setAreas(std::vector<DockArea*> areas, DockAutoHideTabMode
     labelMode_ = label;
     orientation_ = orientation;
     hover_ = -1;
+    if (std::ranges::find(cells_, active_) == cells_.end()) active_ = nullptr;
     setVisible(!cells_.empty());
+    update();
+}
+
+void DockAutoHideBar::setActiveDock(DockWidget* dock) {
+    if (active_ == dock) return;
+    active_ = dock;
     update();
 }
 
@@ -216,7 +223,8 @@ void DockAutoHideBar::paint(Canvas& c) {
     c.setFont(labelFont(t));
     for (int i = 0; i < cellCount(); ++i) {
         const Rect cell = tabRect(i);
-        if (i == hover_ || (i == dropCell_ && !insertMarker_)) c.fillRect(cell, t.controlHover);
+        if (i == hover_ || cells_[i] == active_ || (i == dropCell_ && !insertMarker_))
+            c.fillRect(cell, t.controlHover);
         const auto* page = cells_[i];
         const bool showIcon = labelMode_ != DockAutoHideLabelMode::TextOnly && page->icon() != 0;
         const bool showText = labelMode_ != DockAutoHideLabelMode::IconOnly;
@@ -334,6 +342,21 @@ void DockFlyout::detachArea() {
 
 bool DockFlyout::vertical() const { return sideIsVertical(side_); }
 
+// 滑动入场的第 progress 帧：0 = 整份藏在窗口外，1 = 正好落在 target_ 上。
+// 注意：收边条的弹出层**默认不走**入场动画（见 setEnterAnimation），因为它的落点是
+// 容器区（收边条右边一格），从窗口外滑进来必然要横穿收边条那一条：横穿的这几帧里
+// 竖条被面板压住、悬停高亮又被 leaveEvent 抹掉，看起来就是"鼠标一放上去竖条闪一下"。
+// 动画本体留着（外壳参数化），要动效时再开。
+Rect DockFlyout::frameFor(float progress) const {
+    const int offset = static_cast<int>((1.f - progress) * (vertical() ? target_.w : target_.h));
+    Rect frame = target_;
+    if (side_ == DockSide::Left) frame.x -= offset;
+    else if (side_ == DockSide::Right) frame.x += offset;
+    else if (side_ == DockSide::Top) frame.y -= offset;
+    else frame.y += offset;
+    return frame;
+}
+
 void DockFlyout::position(const Rect& container, int extent) {
     const int limit = vertical() ? container.w : container.h;
     const int size = std::clamp(dp(extent), 0, std::max(0, limit - dp(40)));
@@ -345,8 +368,21 @@ void DockFlyout::position(const Rect& container, int extent) {
         target_.h = size;
         if (side_ == DockSide::Bottom) target_.y += container.h - size;
     }
-    if (!animatedIn_) setAnimated(true);
-    setGeometry(target_);
+    if (animatedIn_) {
+        setGeometry(target_);
+        return;
+    }
+    if (!enterAnimated_) {
+        // 直接落位：收边条的弹出层走这条，避免滑入过程压着收边条那一条
+        progress_ = 1.f;
+        animatedIn_ = true;
+        setGeometry(target_);
+        return;
+    }
+    // 还没进场：直接落到滑入起点（窗口外），再打开动画。
+    progress_ = 0.f;
+    setGeometry(frameFor(progress_));
+    setAnimated(true);
 }
 
 void DockFlyout::open(const Rect& client, const Rect& bar) {
@@ -441,13 +477,7 @@ bool DockFlyout::keyPressEvent(KeyEvent& e) {
 
 bool DockFlyout::animate(double dtMs) {
     progress_ = std::min(1.f, progress_ + static_cast<float>(dtMs / 140.0));
-    const int offset = static_cast<int>((1.f - progress_) * (vertical() ? target_.w : target_.h));
-    Rect frame = target_;
-    if (side_ == DockSide::Left) frame.x -= offset;
-    else if (side_ == DockSide::Right) frame.x += offset;
-    else if (side_ == DockSide::Top) frame.y -= offset;
-    else frame.y += offset;
-    setGeometry(frame);
+    setGeometry(frameFor(progress_));
     animatedIn_ = progress_ >= 1.f;
     if (animatedIn_) setAnimated(false);
     return !animatedIn_;
