@@ -107,15 +107,18 @@
 - 落点预览**已是**置顶分层透明窗（`WS_EX_LAYERED|WS_EX_TRANSPARENT` + `UpdateLayeredWindow`），跨窗口也能盖住浮窗；旧记录"在主窗里绘制"作废。
 - 浮窗拖到只剩一页自动收起页签带（`DockArea::tabsChanged` → `DockFloatWindow::syncTabs`），与 PipeUI 一致，不再需要切页签才刷新。
 - 悬停其它浮窗正文给落点提示（多页签：页签带末尾插入线；单页签：整窗描边），以前正文一律无提示。
+- **浮窗自带停靠容器**（2026-12-14）：每扇 `DockFloatWindow` 里挂一棵 `DockContainer`（`content_` / `container()` / `adopt` / `release` / `rebindArea`，`DockArea::setContainer` 把区域的坐标终点换成浮窗容器），浮窗内部因此是真停靠树——**窗内四边箭头、窗内切一刀、把页签插进窗内另一格的页签带**全部复用主窗同一套 `dropTargetAt` / `applyDrop` / `paintDropPreview`，没有第二套判定。`refreshDragTarget` 新增 `dropContainer_`，落点在哪棵树就交给哪棵树的 `applyDrop`。
+- **浮窗独立于主窗**（2026-12-14）：`floatArea` 不再给浮窗设 owner（owned 窗口会被 owner 最小化带着一起隐藏），改用 `WS_EX_TOOLWINDOW`（不进任务栏/Alt+Tab）+ `HWND_TOPMOST`。主窗最小化后浮窗仍在屏上、仍压在主窗之上。
 
 **仍然开放的**：
 
 1. 浮窗仍是自绘无边框（`setFrameless(true)`），是否改成"带系统标题栏"（Win11 圆角/阴影/双击最大化）——待拍板。
-2. 落点提示只覆盖"主容器四边箭头 + 页签带插入线 + 浮窗正文并组描边"；**浮窗内部拆分**（在浮窗里按四边箭头再分格）没有做，需要单独的容器级落点支持。
+2. 浮窗内拆分后，若"主区域"被拖回主窗或关掉，剩下那块会顶上来当主区域（`rebindArea` 会把 `titleWasVisible_` 重置为 true，多页时页签带必定显示）。想保持原样就还得再加一层"记住原主区域"的状态。
 3. 落点偏移（`dp()` 与物理像素混用）需要真机重测一次。
 4. 跨窗口拖拽只认"主窗 ↔ 浮窗"，第三个不相干窗口不认（PipeUI 也不认，可以留）。
 5. `layers` 场景 `--verify` 有 9939px 的 ±1~2 通道差（图层/平面两条路径的舍入差，非回归项）。
-6. 原浮窗正文按设计仍是"拆成独立窗口"，拖自己的页签回来不并组（`dock_test` 有守护用例）。
+6. 原浮窗正文按设计仍是"拆成独立窗口"，拖自己的页签回来不并组（`dock_test` 有守护用例）；浮窗正文里贴边的 60px 带子是"在窗内切一刀"，两者不冲突。
+7. 浮窗内拆分后的多区域树还没进快照：`saveState/restoreState` 仍是"一浮窗 = 一组 docks"。`DockContainer::saveLayout/restoreLayout` 已能存 `area`/`split` 两种节点，接上即可。
 
 ### 4.3 库级缺口
 
@@ -169,6 +172,8 @@
 | TreeView | `setAllExpanded` 只展开已加载分支 | 惰性模型下要逐层 `fetchChildren`，一次性全展开拿不到未加载的子孙 |
 | TableView | 框选拖出视口不滚动 | 只能选到可见范围 |
 | Window | ~~无 Snap Layouts~~ 已修 | 最大化按钮改报 `HTMAXBUTTON`（Snap 浮窗的唯一开关），按下自己 `toggleMaximize` 避免系统重复最大化；悬停转发 `WM_NCMOUSEMOVE` + `WM_NCMOUSELEAVE` 保住自绘高亮。最小化/关闭仍是 `HTCLIENT` |
+| Dock | 浮窗内拆分没进快照 | 一扇浮窗里切出来的多格树只在内存里；`saveState` 仍按"一浮窗 = 一组 docks"落盘，重启回到单格 |
+| Dock | 浮窗置顶是硬 TOPMOST | 压住所有其它应用窗口（PipeUI 同款取舍）；如果要做"跟着主窗的层级"，得改成 owner + 手动跟随最小化 |
 | Window | 菜单/浮层无真投影 | `Menu::shadowExtent()` 返回 0（"控件矩形即脏区"，不越界绘制），是设计取舍 |
 | 文字 | gamma 校正默认关闭 | 已实现（`EngineOptions::gammaCorrectBlend`，rasterizer 有 gamma 表），默认 `false`；深底浅字是否默认开启待定 |
 | 文字 | 竖排尚未接进控件 | `Canvas::drawTextRotated` 已有且测试通过，但全库没有控件调用它；`Label` 不支持竖排 |

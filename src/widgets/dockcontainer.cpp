@@ -282,8 +282,10 @@ void DockContainer::splitHalf(Splitter* splitter, Widget* ref, Widget* fresh) {
 
 void DockContainer::removeArea(DockArea* area) {
     if (!area) return;
-    // 浮窗 / 自动隐藏里的区域已经不在容器树上了，生死归管理器
-    if (manager_ && manager_->isManagedOutsideContainer(area)) return;
+    // 浮窗 / 自动隐藏里的区域已经不在容器树上了，生死归管理器。
+    // 但浮窗自己也有一棵 DockContainer（浮窗内拆分），那一刻容器就是"它自己的家"，
+    // 不能再用这个判据挡掉，否则空区域永远留在浮窗树里。
+    if (manager_ && area->container() != this && manager_->isManagedOutsideContainer(area)) return;
 
     Splitter* parent = dynamic_cast<Splitter*>(area->parent());
     if (parent) {
@@ -436,7 +438,9 @@ Size DockContainer::sizeHint() const { return Size(dp(600), dp(400)); }
 
 void DockContainer::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
-    if (root_) root_->setGeometry(rect());
+    // 走 relayoutTree 而不是只 setGeometry：浮窗容器是先挂区域后定位的，
+    // 只设根矩形不 updateGeometry，区域会停在 0×0（浮窗里看不见内容）。
+    relayoutTree();
 }
 
 // 空容器（所有面板都关了 / 被浮出去 / 被自动隐藏）时给一行提示。

@@ -237,6 +237,9 @@ public:
     DockFloatCaption(DockManager* manager, DockArea* area, Window* floating)
         : Widget(floating), manager_(manager), area_(area), floating_(floating) {}
 
+    // 浮窗的主区域换了（原主区域被拖回主窗 / 关闭），标题栏按钮要跟着换目标
+    void setArea(DockArea* area) { area_ = area; }
+
     void paint(Canvas& c) override {
         const auto& colors = theme();
         c.fillRect(rect(), colors.surfaceAlt);
@@ -351,11 +354,40 @@ public:
         setFrameBorder(detail::WindowFrameBorder::Native);
         setMinimumWindowSize(grouped ? Size(240, 160) : Size(280, 200));
         if (!grouped_) area->setTitleBarVisible(false);
+        // 浮窗里自成一棵小停靠树：这样拖到窗内的四边才有地方切一刀（PipeUI 里浮窗也是容器）。
+        // 只有一块区域时这棵树只挂一个子项，外观和直接用区域完全一样。
+        content_ = new DockContainer(manager, this);
+        layoutContent();
     }
 
     ~DockFloatWindow() override {
         if (area_ && titleConnection_) area_->currentChanged.disconnect(titleConnection_);
         if (area_ && tabsConnection_) area_->tabsChanged.disconnect(tabsConnection_);
+    }
+
+    DockContainer* container() const { return content_; }
+    DockArea* area() const { return area_; }
+
+    // 把一块区域收进浮窗（区域可能刚从主树里摘下来）
+    void adopt(DockArea* area) {
+        if (!area) return;
+        area->setContainer(content_);
+        content_->reattachArea(area, DockAreaPlacement{});
+        layoutContent();
+    }
+
+    // 把区域从浮窗容器里摘出来（它接下来要么进主树，要么被销毁）
+    void release(DockArea* area) {
+        if (!area) return;
+        content_->detachArea(area);
+        area->setContainer(manager_->container());
+    }
+
+    // 浮窗的"主区域"换成另一块（原来那块被摘走/关掉了）
+    void rebindArea(DockArea* next) {
+        area_ = next;
+        titleWasVisible_ = true;   // 换了主区域就按"多页时该有页签带"重算
+        if (caption_) caption_->setArea(next);
     }
 
     bool grouped() const { return grouped_ || (area_ && area_->count() > 1); }
@@ -377,7 +409,7 @@ public:
         DockArea* area = area_;
         if (!area) return true;
         manager_->closeFloatingArea(area);
-        return area->count() == 0;
+        return content_->areas().empty();
     }
 
     bool keyPressEvent(KeyEvent& e) override {
@@ -387,21 +419,42 @@ public:
     void resizeEvent(const Size& oldSize) override {
         Window::resizeEvent(oldSize);
         const int captionHeight = std::min(height(), dp(34));
-        caption_->setGeometry(Rect(0, 0, width(), captionHeight));
-        if (area_) {
-            area_->setGeometry(Rect(0, captionHeight, width(), height() - captionHeight));
-        }
+        if (caption_) caption_->setGeometry(Rect(0, 0, width(), captionHeight));
+        layoutContent();
     }
 
 private:
+    void layoutContent() {
+        if (!content_) return;
+        const int captionHeight = std::min(height(), dp(34));
+        content_->setGeometry(Rect(0, captionHeight, width(), std::max(0, height() - captionHeight)));
+    }
+
     DockManager* manager_;
     DockArea* area_;
     DockFloatCaption* caption_;
+    DockContainer* content_ = nullptr;
     bool titleWasVisible_;
     bool grouped_;
     int titleConnection_ = 0;
     int tabsConnection_ = 0;
 };
+
+// 浮窗标题 + 页签带跟着主区域的当前页/页数走。主区域被换掉（拆出、拖回、关闭）时要重绑。
+void bindFloatCaption(DockFloatWindow* floating, DockArea* area) {
+    auto updateTitle = [floating, area] {
+        if (DockWidget* active = area->currentDock()) {
+            floating->syncTabs();
+            std::string title = active->title();
+            if (area->count() > 1) title += " 等 " + std::to_string(area->count()) + " 个面板";
+            floating->setTitle(title);
+            floating->update();
+        }
+    };
+    updateTitle();
+    floating->setTitleConnection(area->currentChanged.connect(updateTitle));
+    floating->setTabsConnection(area->tabsChanged.connect(updateTitle));
+}
 
 const char* sideName(DockSide s) {
     switch (s) {
@@ -690,27 +743,42 @@ void DockManager::floatDockArea(DockArea* area) {
     layoutBars();
 }
 
-void DockManager::releaseFloatWindow(DockArea* area) {
+void DockManager::releaseFloatWindow(DockArea* area, FloatOrigin* keepOrigin) {
     auto it = floatWindows_.find(area);
     if (it == floatWindows_.end()) return;
-    Window* floating = it->second;
+    auto* floating = static_cast<DockFloatWindow*>(it->second);
     floatWindows_.erase(it);
     if (dragHost_ == floating) {
         floating->setMouseGrab(nullptr);
         dragHost_ = nullptr;
     }
-    static_cast<DockFloatWindow*>(floating)->unbindArea();
+    floating->unbindArea();
+    floating->release(area);
     area->setParent(nullptr);
     area->setWindowContent(false);
+    // 浮窗内拆分过：拿走一块不等于关窗，换一块区域继续当主区域
+    const auto rest = floating->container()->areas();
+    auto origin = floatOrigin_.extract(area);
+    if (keepOrigin) *keepOrigin = origin.empty() ? FloatOrigin{} : origin.mapped();
+    if (!rest.empty()) {
+        DockArea* next = rest.front();
+        floatWindows_[next] = floating;
+        // 调用方要拿这块区域回主树时，origin 归它；否则挪给新的主区域，别丢了回停靠点的位置
+        if (!keepOrigin && !origin.empty()) floatOrigin_[next] = origin.mapped();
+        floating->rebindArea(next);
+        bindFloatCaption(floating, next);
+        floating->update();
+        return;
+    }
     floating->hide();
     scheduleDelete(floating);
 }
 
 void DockManager::dockAreaBack(DockArea* area) {
     if (!area || !floatWindows_.contains(area)) return;
-    releaseFloatWindow(area);
-    const auto origin = floatOrigin_.extract(area);
-    container_->reattachArea(area, origin.empty() ? DockAreaPlacement{} : resolveOrigin(origin.mapped()));
+    FloatOrigin origin;
+    releaseFloatWindow(area, &origin);
+    container_->reattachArea(area, origin.index < 0 ? DockAreaPlacement{} : resolveOrigin(origin));
     for (DockWidget* dock : area->docks()) modes_[dock] = ViewMode::Docked;
     area->setCurrentIndex(area->currentIndex());
     layoutBars();
@@ -731,10 +799,16 @@ void DockManager::redockDockArea(DockArea* area) {
 }
 
 void DockManager::closeFloatingArea(DockArea* area) {
-    if (!area || !floatWindows_.contains(area)) return;
-    const auto docks = area->docks();
-    for (DockWidget* dock : docks) {
-        if (dock->hasFeature(DockFeature::Closable)) dock->close();
+    if (!area) return;
+    const auto window = floatWindows_.find(area);
+    if (window == floatWindows_.end()) return;
+    // 浮窗里拆分过就关整扇窗：点标题栏的关闭/停靠按钮，语义是"这扇浮窗"而不是"某一格"
+    DockContainer* fc = static_cast<DockFloatWindow*>(window->second)->container();
+    const auto areasInWindow = fc->areas();
+    for (DockArea* page : areasInWindow) {
+        for (DockWidget* dock : page->docks()) {
+            if (dock->hasFeature(DockFeature::Closable)) dock->close();
+        }
     }
 }
 
@@ -777,26 +851,14 @@ void DockManager::floatArea(DockArea* area, const Point& position, bool grouped)
         KeyEvent event(key, modifiers, {});
         return keyPressEvent(event);
     });
-    auto updateTitle = [floating, area] {
-        if (DockWidget* active = area->currentDock()) {
-            floating->syncTabs();
-            std::string title = active->title();
-            if (area->count() > 1) title += " 等 " + std::to_string(area->count()) + " 个面板";
-            floating->setTitle(title);
-            floating->update();
-        }
-    };
     floatWindows_[area] = floating;
-    updateTitle();
-    floating->setTitleConnection(area->currentChanged.connect(updateTitle));
-    floating->setTabsConnection(area->tabsChanged.connect(updateTitle));
-    area->setParent(floating);
+    bindFloatCaption(floating, area);
     area->setWindowContent(true);
+    floating->adopt(area);
     const Size extent = hasPendingFloatSize_ ? pendingFloatSize_ : floatingSize(area, area->count() > 1);
     hasPendingFloatSize_ = false;
     const Rect frame(position.x, position.y, extent.w, extent.h);
     floating->setGeometry(frame);
-    floating->resizeEvent(Size(0, 0));
     area->setVisible(true);
     area->setCurrentIndex(area->currentIndex());
     if (dragging_ && !dragWindow_) floating->setNoActivate(true);
@@ -804,8 +866,13 @@ void DockManager::floatArea(DockArea* area, const Point& position, bool grouped)
     floating->setGeometry(frame);
 #ifdef _WIN32
     if (auto handle = static_cast<HWND>(floating->nativeHandle())) {
-        if (Window* host = window()) SetWindowLongPtrW(handle, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(host->nativeHandle()));
-        SetWindowPos(handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // 浮窗**不设 owner**：owner 被最小化时系统会把 owned 窗口一起藏起来，
+        // 而浮窗要能独立显示。改用 WS_EX_TOOLWINDOW 换掉"任务栏 + Alt+Tab 里多一个"
+        // 的副作用，层级靠 HWND_TOPMOST 保证压在主窗之上。
+        const LONG_PTR ex = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW);
+        SetWindowLongPtrW(handle, GWLP_HWNDPARENT, 0);
+        SetWindowPos(handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 #endif
 }
@@ -1258,6 +1325,7 @@ void DockManager::refreshDragTarget(const Point& globalPos) {
     if (!dragging_ || !preview_) return;
     target_ = {};
     hoverArea_ = nullptr;
+    dropContainer_ = container_;
     dragAutoHideSide_ = DockSide::None;
     dragAutoHideTarget_ = nullptr;
     dragAutoHideIndex_ = -1;
@@ -1273,6 +1341,8 @@ void DockManager::refreshDragTarget(const Point& globalPos) {
         const int index = bar->tabInsertionIndex(bar->mapFromGlobal(globalPos));
         if (index >= 0) {
             target_ = {dragSourceArea_, DockSide::Center, {}, index};
+            // 重排就发生在它现在这棵树里（主窗或某扇浮窗自己的容器），落地时不能把它摘出去
+            dropContainer_ = dragSourceArea_->container() ? dragSourceArea_->container() : container_;
             preview_->showTabInsertion(window(), *bar, target_);
         } else {
             preview_->hide();
@@ -1313,39 +1383,41 @@ void DockManager::refreshDragTarget(const Point& globalPos) {
         Window* under = detail::platformWindowAtPointBesides(globalPos.x, globalPos.y,
                                                               dragWindow_ ? dragWindow_->nativeHandle() : nullptr);
         for (const auto& entry : floatWindows_) {
-            if (!under || under != entry.second) continue;
-            DockArea* area = entry.first;
-            const bool isOrigin = area == dragOriginArea_ || area == dragSourceArea_ || area == dragging_->area();
-            // 整组拖动压在自己的窗口正文上：不当作落点（保持原行为，别自己放回自己）。
-            if (dragWholeArea_ && isOrigin) {
+            if (!under) {
+                // 拿不到平台窗口（无原生句柄的单测环境）：退回按浮窗容器矩形命中，
+                // 跳过跟着光标走的那扇窗，否则它永远压在自己下面
+                if (entry.second == dragWindow_) continue;
+            } else if (under != entry.second) {
+                continue;
+            }
+            auto* floatWin = static_cast<DockFloatWindow*>(entry.second);
+            DockContainer* fc = floatWin->container();
+            const Point local = fc->mapFromGlobal(globalPos);
+            if (!fc->rect().contains(local)) continue;
+            DockArea* hover = nullptr;
+            DockDropTarget t;
+            // 拖自己的页签经过自己这块区域时，只让页签带（①插页签）参与，
+            // 区域四边/中央都不给落点：那等于"原地放回"，语义上是拖出去另开窗口。
+            DockArea* exclude = dragWholeArea_ ? dragSourceArea_ : nullptr;
+            if (!exclude && dragSourceArea_ && dragSourceArea_->container() == fc) exclude = dragSourceArea_;
+            // 从这扇浮窗里拖出来的那枚页签：压回原来那格正文时保持"拖出去另开窗"，
+            // 只留页签带（并回这组）和容器四边（切到这扇窗边上）两种落点
+            if (!exclude && dragWindow_ && dragOriginArea_ && dragOriginArea_->container() == fc) {
+                exclude = dragOriginArea_;
+            }
+            // 浮窗里也是一棵真的停靠树：四边（窗内切一刀）、页签带（插页签）、中央（并组）
+            // 全都由容器自己算，和主窗走同一套判定，这才是"浮窗里也要有箭头"。
+            fc->dropTargetAt(local, &t, &hover, exclude, allowed);
+            // 整组拖动压在原窗口正文上：保持"拆成独立窗口"的老语义，不给并组/切分提示
+            if (dragWholeArea_ && t.valid() && t.area && t.area == dragSourceArea_ && t.side != DockSide::Center) {
                 preview_->hide();
                 return;
             }
-            DockTitleBar* bar = area->titleBar();
-            if (!area->rect().contains(area->mapFromGlobal(globalPos))) continue;
-            const Point inBar = bar->mapFromGlobal(globalPos);
-            const bool onTabs = bar->isVisible() && bar->tabStripRect().contains(inBar);
-            int index = onTabs ? bar->tabInsertionIndex(inBar) : -1;
-            // 原窗口正文：按设计保持"拆成独立窗口"，这里不给并组提示。
-            if (index < 0 && isOrigin) {
-                preview_->hide();
-                return;
-            }
-            // 别的浮窗正文也是合法落点（落下去就是那扇窗的一枚页签 / 并进整组），
-            // 但以前正文一律 hide()，屏幕上什么都不显示 —— 表现就是"拖到浮窗上没反应"。
-            // 正文按"追加到页签带末尾"给提示。
-            if (index < 0 && bar->isVisible()) index = area->count();
-            target_ = {area, DockSide::Center, {}, index};
-            if (index >= 0) {
-                preview_->showTabInsertion(window(), *bar, target_);
-            } else if (area->count() > 0) {
-                // 单页签浮窗没有页签带，用整窗描边表示"会并进这扇窗"。
-                const Point origin = area->mapToGlobal(Point(0, 0));
-                preview_->showSnap(window(), Rect(origin.x, origin.y, area->width(), area->height()),
-                                   area->scaleFactor(), theme().accent);
-            } else {
-                preview_->hide();
-            }
+            dropContainer_ = fc;
+            target_ = t;
+            hoverArea_ = hover;
+            if (t.valid()) preview_->show(*fc, t, hover, dragWholeArea_, allowed);
+            else preview_->hide();
             return;
         }
     }
@@ -1384,10 +1456,26 @@ void DockManager::endDockDrag(const Point& globalPos) {
     const auto target = target_;
     const Rect snap = dragSnap_;
     const bool maximize = dragSnapMaximize_;
-    const auto landedMode = floatWindows_.contains(target.area) ? ViewMode::Floating : ViewMode::Docked;
+    const auto landedMode = (dropContainer_ && dropContainer_ != container_) ? ViewMode::Floating : ViewMode::Docked;
     const DockSide barSide = dragAutoHideSide_;
     DockArea* merge = dragAutoHideTarget_;
     DockArea* insertBefore = barSide == DockSide::None ? nullptr : barForSide(barSide)->areaAt(dragAutoHideIndex_);
+    DockContainer* dropInto = dropContainer_ ? dropContainer_ : container_;
+    // 源区域可能躺在某扇浮窗自己的树里：落地前必须先从那个容器里摘出来
+    auto unfloatSource = [&](DockArea* area) {
+        if (!area) return;
+        // 落点就在源区域所在的那棵树里（浮窗内重排页签 / 窗内切分）：原地的事，不能摘
+        if (area->container() == dropInto) return;
+        if (floatWindows_.contains(area)) {
+            releaseFloatWindow(area);
+            floatOrigin_.erase(area);
+            return;
+        }
+        if (area->container() && area->container() != container_) {
+            area->container()->detachArea(area);
+            area->setContainer(container_);
+        }
+    };
     cleanupDrag();
 
     if (barSide != DockSide::None) {
@@ -1411,17 +1499,13 @@ void DockManager::endDockDrag(const Point& globalPos) {
             }
         }
     } else if (target.valid() && source && target.area != source && whole) {
-        releaseFloatWindow(source);
-        floatOrigin_.erase(source);
+        unfloatSource(source);
         for (DockWidget* page : source->docks()) modes_[page] = landedMode;
-        container_->applyAreaDrop(target, source);
+        dropInto->applyAreaDrop(target, source);
     } else if (target.valid() && source) {
-        if (floating) {
-            releaseFloatWindow(source);
-            floatOrigin_.erase(source);
-        }
+        unfloatSource(source);
         modes_[dock] = landedMode;
-        container_->applyDrop(target, dock, source);
+        dropInto->applyDrop(target, dock, source);
     } else if (floating && !snap.isEmpty()) {
         if (maximize && !floating->isMaximized()) floating->toggleMaximize();
         else if (!maximize) floating->setGeometry(snap);
@@ -1442,11 +1526,23 @@ void DockManager::releaseAreaIfEmpty(DockArea* area) {
         scheduleDelete(area);
         refreshAutoHideBars();
     } else if (floatWindows_.contains(area)) {
+        auto* floating = static_cast<DockFloatWindow*>(floatWindows_.at(area));
         releaseFloatWindow(area);
         floatOrigin_.erase(area);
         scheduleDelete(area);
+        if (floating->container()->areas().empty()) floating->close();
     } else {
-        container_->removeArea(area);
+        // 区域在哪个容器里就从哪个容器里摘：主树，或者某扇浮窗自己的树
+        DockContainer* owner = area->container() ? area->container() : container_;
+        owner->removeArea(area);
+        if (owner != container_ && owner->areas().empty()) {
+            for (auto& entry : floatWindows_) {
+                if (static_cast<DockFloatWindow*>(entry.second)->container() == owner) {
+                    entry.second->close();
+                    break;
+                }
+            }
+        }
     }
 }
 

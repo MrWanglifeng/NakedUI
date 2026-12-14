@@ -309,9 +309,18 @@ void testFloating() {
     check(a->isVisible(), "浮出的面板可见", "");
     check(a->area()->geometry().w > 0 && a->area()->geometry().h > 0, "浮出的区域有尺寸", "");
     const Rect single = a->area()->geometry();
+    // 浮窗里现在装的是它自己的一棵 DockContainer（浮窗内可拆分），所以区域坐标是
+    // "浮窗内容区"坐标：贴内容区三边、内容区本身贴窗宽并接在标题栏下面
+    DockContainer* floatTree = a->area()->container();
+    const Rect treeRect = floatTree ? floatTree->geometry() : Rect();
     const Rect floatClient = a->window()->rect();
-    check(single.x == 0 && single.right() == floatClient.right() && single.bottom() == floatClient.bottom(),
-          "单面板浮窗正文贴合窗口三边", "");
+    check(single.x == 0 && single.right() == treeRect.w && single.bottom() == treeRect.h && treeRect.x == 0 &&
+              treeRect.w == floatClient.w && treeRect.bottom() == floatClient.bottom(),
+          "单面板浮窗正文贴合窗口三边",
+          "area=" + std::to_string(single.x) + "," + std::to_string(single.y) + "," + std::to_string(single.w) + "," +
+              std::to_string(single.h) + " tree=" + std::to_string(treeRect.x) + "," + std::to_string(treeRect.y) + "," +
+              std::to_string(treeRect.w) + "," + std::to_string(treeRect.h) + " win=" + std::to_string(floatClient.w) +
+              "," + std::to_string(floatClient.h));
     check(a->area()->contentRect() == a->area()->rect() && a->geometry() == a->area()->rect(),
           "单面板内容铺满标题栏以下区域", "");
 
@@ -587,14 +596,21 @@ void testFloatingTabDrag() {
 
     const Rect browserTab = tabs->tabRect(0).translated(barOrigin);
     const Point from(browserTab.x + browserTab.w / 2, browserTab.y + browserTab.h / 2);
-    const Point outside(from.x, from.y + floating->dp(66));
+    // 离开页签带、落在浮窗正文中部：既不贴容器四边（那是"在浮窗里切一刀"），也不压页签带
+    const Point outside(from.x + floating->dp(140), from.y + floating->dp(120));
     group->setCurrentIndex(1);
     press(from);
     move(outside);
     Window* detached = browser->window();
     const bool split = detached && detached != floating && detached != &win;
     check(split && layers->window() == floating && floating->frameGeometry() == originalFrame,
-          "拖离页签带只拆出浏览器，原浮窗继续显示图层", "");
+          "拖离页签带只拆出浏览器，原浮窗继续显示图层",
+          std::string("split=") + (split ? "1" : "0") + " layerWin=" + (layers->window() == floating ? "same" : "diff") +
+              " frame=" + std::to_string(floating->frameGeometry().x) + "," + std::to_string(floating->frameGeometry().y) +
+              "," + std::to_string(floating->frameGeometry().w) + "," + std::to_string(floating->frameGeometry().h) +
+              " orig=" + std::to_string(originalFrame.x) + "," + std::to_string(originalFrame.y) + "," +
+              std::to_string(originalFrame.w) + "," + std::to_string(originalFrame.h) + " dragging=" +
+              (manager->isDragging() ? "1" : "0"));
     manager->cancelDockDrag();
     check(browser->area() == group && browser->window() == floating && group->dockAt(0) == browser &&
           group->currentDock() == layers && browser->content() == browserContent,

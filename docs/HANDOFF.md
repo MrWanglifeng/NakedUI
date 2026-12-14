@@ -3,12 +3,12 @@
 > 这份文档只回答两件事：**下一步做什么、即将实现的部件长什么样**。
 > 能力总览、尾项全表、已完成部件的已知缺陷，见 `docs/OVERVIEW.md`。
 >
-> 基线：2026-12-13，`master`（含同事的 TreeView 高级档 `2fc0524`、`PlainTextEdit`、Popover + 取色系、`GroupBox` / `CardGroupBox`、`Expander` / `AccordionMenu`，以及本轮 `ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`）。接手前先跑一遍第五节的命令，确认基线是绿的。
+> 基线：2026-12-14，`master`（含同事的 TreeView 高级档 `2fc0524`、`PlainTextEdit`、Popover + 取色系、`GroupBox` / `CardGroupBox`、`Expander` / `AccordionMenu`、`ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`，以及 Dock 的浮窗容器化 / 浮窗独立于主窗）。接手前先跑一遍第五节的命令，确认基线是绿的。
 
 ## 一、当前进度判断
 
 - **Ribbon**：能力面已到 90% 左右。R1–R8 全部收口；R9（平台面）里 UIA provider 已随 TreeView 那批写好（`win32_uia.cpp`），i18n 还没开。加上已明确排除的动画、就地拖拽、特效，剩下的全是集成面：i18n、UIA 回归、布局差量节流、`effects` 消费方。
-- **Dock + 字体引擎**：两块底座已落地（分割树、四步落点、浮窗拖拽、Flyout、JSON 快照；GDI 与自研 TTF 双路径）。
+- **Dock + 字体引擎**：两块底座已落地（分割树、四步落点、浮窗拖拽、Flyout、JSON 快照；GDI 与自研 TTF 双路径）。浮窗从 2026-12-14 起**自带一棵 `DockContainer`**，窗内与主窗同构（四边箭头、窗内切分、页签跨格插入），并且**不随主窗最小化**（`WS_EX_TOOLWINDOW` + TOPMOST，无 owner）。
 - **TreeView**：高级档已由同事一次性实现并合入（`2fc0524`），原 23 条缺口（A1–A4 / B1–B10 / C1–C6 / D1–D2 / E1）全部落地，详见第二节。
 - **`PlainTextEdit`**：已落地（见 §4.2），十万行打开 7 ms，单测 63 条全绿。
 - **`Popover` + 取色系**：已落地（见 §4.3），四件套 + 浮层基座，单测 78 条全绿。
@@ -41,7 +41,7 @@
 ## 三、后续排队（按价值）
 
 1. **容器与导航件** —— 已完成（`GroupBox` / `CardGroupBox` 见 §4.4，`Expander` / `AccordionMenu` 见 §4.7，`ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` 见 §4.8）。
-2. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。只剩两条要拍板：浮窗是否改"带系统标题栏"、落点预览是否改置顶分层窗；另加一次落点偏移实测。清单见 `OVERVIEW.md` §4.2。
+2. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。2026-12-14 又补完两件：**浮窗自带 `DockContainer`（窗内四边箭头 + 窗内切分）**、**浮窗不随主窗最小化（去 owner + `WS_EX_TOOLWINDOW` + TOPMOST）**。剩三条：浮窗内多格树进快照、主区域被摘走后的 `rebindArea` 是否要"记住原主区域"、一次落点偏移实测。清单见 `OVERVIEW.md` §4.2。
 3. **Ribbon 集成面** —— `effects` 消费方、`setRole` 发信号、批量灌命令入口、`applyLayout` 差量节流。
 4. **UIA 收口** —— provider 已写好（TreeView + Ribbon），差的是回归测试；按用户决定最后处理，和 i18n 一批。`PlainTextEdit` / 取色系的 UIA 也并进这一批。
 5. **`effects` 与控件级动画编排** —— 最后做。

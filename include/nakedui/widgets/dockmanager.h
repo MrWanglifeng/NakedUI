@@ -174,7 +174,6 @@ private:
     // 中央块的能力位与能力按钮统一在这儿下发（换区域、恢复布局之后都要再走一遍）
     void applyCentralState();
     void dockAreaBack(DockArea* area);
-    void releaseFloatWindow(DockArea* area);
     void refreshAutoHideBars();
     void positionFlyout();
     void checkAutoHideCollapse();
@@ -200,6 +199,9 @@ private:
     };
     FloatOrigin detachWithOrigin(DockArea* area);
     DockAreaPlacement resolveOrigin(const FloatOrigin& origin) const;
+    // 把一块区域从浮窗里摘出来。keepOrigin 非空时把它的"原位"交给调用方（回停靠点用），
+    // 否则挪给浮窗里剩下的那块继续当主区域，免得丢掉回到原分割位置的能力。
+    void releaseFloatWindow(DockArea* area, FloatOrigin* keepOrigin = nullptr);
     struct HiddenGroup {
         DockArea* area;
         DockSide side;
@@ -264,6 +266,7 @@ private:
     std::unique_ptr<DockDropPreview> preview_;
     DockArea* hoverArea_ = nullptr;
     DockDropTarget target_;
+    DockContainer* dropContainer_ = nullptr;   // 落点所在的容器（主树，或某扇浮窗自己的树）
     // 跨 HWND：拖拽可能落在另一个顶层窗口上（浮窗 ←→ 主窗）
     Window* dragHost_ = nullptr;         // 起手时的宿主窗口（ghost 画在这里）
     // 拖到容器外松手时的落点（屏幕坐标）：浮窗就落在手松开的地方，

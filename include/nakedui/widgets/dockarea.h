@@ -104,6 +104,8 @@ public:
 
     DockManager* manager() const { return manager_; }
     DockContainer* container() const { return container_; }
+    // 区域换宿主容器（浮窗现在自己有 DockContainer，区域在"主树 ↔ 浮窗树"之间搬家）
+    void setContainer(DockContainer* c) { container_ = c; }
 
     void addDockWidget(DockWidget* dock, int index = -1);
     void removeDockWidget(DockWidget* dock, bool destroy = false);
