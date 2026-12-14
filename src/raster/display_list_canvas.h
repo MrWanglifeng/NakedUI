@@ -18,6 +18,13 @@ public:
     // 这里显式拉回来，老的 drawImage(…, true/false) 调用点不用改。
     using Canvas::drawImage;
 
+    // 派生类自己重载了同名接口，会隐藏基类的同名重载（含 Corners / align 版本），
+    // 这里把基类整组拉回来，调用方写 cv.strokeRoundRect(r, 8, c, 2, StrokeAlign::Inner) 才编得过。
+    using Canvas::clipRoundRect;
+    using Canvas::fillRoundRect;
+    using Canvas::strokeRect;
+    using Canvas::strokeRoundRect;
+    CanvasCaps caps() const override;
     float scaleFactor() const override { return scale_; }
 
     void save() override;

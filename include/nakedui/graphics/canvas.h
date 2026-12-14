@@ -85,6 +85,30 @@ enum TextFlag {
     TextRotate90 = 0x8000,
 };
 
+// 后端能力查询（S6）：让上层知道自己跑在什么后端上，而不是画错了才发现被静默降级。
+//
+// 口径（重要，别当成性能档位）：
+//   true  = 本后端真的按语义实现了，且有单测兜着（tests/raster/canvas_caps_test.cpp）；
+//   false = 基类默认实现会给出不画错、只是不做的降级（各虚函数注释写明了是哪种），
+//           调用方若要非它不可的效果，得自己做替代方案。
+// 新增能力时先加字段、先给 false，等真实现落地再翻 true —— 反过来做就等于撒谎。
+struct CanvasCaps {
+    bool clipPath = false;         // clipPath 真生效（false: 空转，什么都不裁）
+    bool clipRoundCorners = false; // 四角独立圆角裁剪（false: 退化成矩形 / 轮廓路径裁剪）
+    bool corners = false;          // fillRoundRect / strokeRoundRect 的四角独立圆角
+    bool strokeAlign = false;      // StrokeAlign::Inner / Outer 的描边落位
+    bool shadow = false;           // drawShadow（false: 空转，什么都不画）
+    bool ninePatch = false;        // drawNinePatch 是原生单指令（false: 退化成 9 次 drawImage）
+    bool imageXform = false;       // drawImage 的目标矩形可带旋转/斜切
+    bool imageQuality = false;     // ImageQuality 的 Box / CatmullRom / Lanczos3（false: 只有 Nearest/Bilinear）
+    bool mask = false;             // beginMask 软遮罩（图像 / 渐变）
+    bool blendModes = false;       // 混合模式
+    bool mipmap = false;           // 缩略图 mipmap
+    bool subpixel = false;         // 浮点几何坐标（G3）
+    bool gradientStroke = false;   // 渐变描边
+    bool rotatedText = false;      // drawTextRotated 真旋转（false: 退回 drawText）
+    int maxGradientStops = 4;      // 渐变 stop 上限（超出截断，不会画错）
+};
 class Canvas {
 public:
     // 阴影参数（设备无关：所有长度都是逻辑像素，录制时按 DPI 缩放成设备像素）。
@@ -102,6 +126,9 @@ public:
         bool inset = false;
     };
     virtual ~Canvas() = default;
+
+    // 本后端能力（默认全部 false：这是最保守也最诚实的默认值）
+    virtual CanvasCaps caps() const { return CanvasCaps(); }
 
     // 设备缩放比（96 DPI = 1.0）
     virtual float scaleFactor() const = 0;

@@ -69,6 +69,27 @@ void DisplayListCanvas::translate(int dx, int dy) {
     m_ = m_ * Mat2x3::translation(static_cast<float>(dx), static_cast<float>(dy));
 }
 
+CanvasCaps DisplayListCanvas::caps() const {
+    // 只翻录制端与渲染端都真按语义做了的项（每项都对应一条能录下来的 CmdType）
+    CanvasCaps c;
+    c.clipPath = true;
+    c.clipRoundCorners = true;
+    c.corners = true;
+    c.strokeAlign = true;
+    c.shadow = true;
+    c.ninePatch = true;
+    c.imageXform = true;
+    c.imageQuality = true;
+    c.rotatedText = true;
+    // 还没做的，一个都不许提前翻 true：
+    c.mask = false;           // S5 beginMask 未做
+    c.blendModes = false;     // C2 未做
+    c.mipmap = false;         // I1 未做
+    c.subpixel = false;       // G3 未做（几何仍是整数 Rect）
+    c.gradientStroke = false; // C6 未做
+    c.maxGradientStops = 4;   // brush.h 的 stops[4]
+    return c;
+}
 void DisplayListCanvas::scale(float sx, float sy) { m_ = m_ * Mat2x3::scaling(sx, sy); }
 
 void DisplayListCanvas::rotate(float degrees) { m_ = m_ * Mat2x3::rotation(degrees); }
