@@ -1025,3 +1025,80 @@ nakedui_bench --verify --gamma : 0 / 8294400 px differ，gamma 417956 px（5.039
 ```
 
 注意 `bench/golden/scene@2x.hash` 随基线重建而变（旧指纹记的是"丢掉下伸部"的错图）。
+
+### 10.22 S2：四角独立圆角 + `StrokeAlign`（已落地，提交 `141b942` / `0251798` / `433b170`）
+
+**为什么必须先有它**：现代 UI 里"只有一个角是圆的"是常态——聊天气泡尾巴、Tab 首尾、卡片顶角、
+列表分组首末行、面包屑分隔、PDF 批注框（批注锚点那一侧通常要方角）。以前只能整圈同半径，
+控件只能拿 `clipRect + 两层 clipRoundRect` 拼，拼出来的角上必然多一圈硬边。
+
+**分层改动**（三层都通，缺一层就等于没做）：
+
+1. **几何层**（`geometry.h` / `shapes.*` / `stroke.*` / `rasterizer.*`）
+   `struct Corners { float tl, tr, br, bl; }`（`uniform/maxRadius/empty/shrunk`）。
+   半径用 float 而不是 int：描边内缩是 `radius − width/2`，1.5 倍屏下取整两次会把角"跳"一像素。
+   `makeRoundRectContour(rect, Corners)`：每角独立夹到 `min(w,h)*0.5`，每角自己算弧段数
+   （`ceil(rad*0.5)`，夹 4..16；`rad ≤ 0.01` 时只出一个点 = 方角），遍历顺序与老路径一致
+   （TL→BL→BR→TR），**uniform 时直接转调老的 float 重载** —— 这是"默认路径逐位不变"的地基。
+   `makeRoundRectMask(w,h,Corners)`：uniform 转调老的解析式 SDF 版；非 uniform 走
+   `coverage(轮廓)`。两侧 AA 特性略有差异，但非 uniform 是**新**行为，没有历史像素要对齐。
+
+2. **录制层**（`display_list.h` / `display_list_canvas.*`）
+   `DrawCmd::corners`、`RoundClip::corners` + `effectiveCorners()`（只给了 radius 的老数据
+   自动补齐，读侧只认 `effectiveCorners()` 也够）。`DisplayListCanvas` 新增 4 个 Corners 重载，
+   **uniform 一律转调老的 int 接口**；4 个老 recorder 顺带写 `corners = Corners(radius)`。
+   `clipRoundRect(Corners)` 沿用老口径：两层上限、旋转退化矩形（宁可少切不多切）。
+
+3. **渲染层**（`renderer.cpp/.h`）
+   - `hashCmd`：非 uniform 时逐角进哈希。否则"只差一个角"的两条指令会撞哈希，
+     prim 跨帧复用会把上一个角的形状用到下一个角上（这是最隐蔽的一类错图）。
+   - `buildPrim`：`FillRoundRect` / `StrokeRoundRect` 用 `effectiveCorners()`；描边内圈逐角
+     `shrunk(t)`，不再"半径减 t 后四角同值"。
+   - `maskFor(Rect, Corners)`：缓存键 = 尺寸 | 四角各自量化到 0.25 设备像素 | 一个高位标记，
+     uniform 直接转调单半径版（键与像素都不变）。
+   - 摘遮罩快路（tile 整块落在直边带）取**四角最小半径**，保守判定，不会误摘。
+   - 阴影按**最大半径**近似（阴影本身要过模糊，角上差一两像素看不出来）。
+
+**`StrokeAlign`**（`stroke.h`）：`Center`（历史行为，中心线压在边界上）/ `Inner`（整体在框内，
+外沿贴边界）/ `Outer`（整体在框外）。`strokeCenterInset(width, align)` 是唯一口径来源
+（`w/2` / `w` / `-w/2`）。`strokeRectOutline`、`strokeRoundRectPath`（含 Corners 版）都带
+`align` 参数且**默认 Center**，默认参数下的输出与历史逐位相同。
+`Canvas::strokeRect/strokeRoundRect` 的 align 重载：`Center`（以及 `strokeRect` 的 `Inner`）
+直接转调老接口走快路，其余组合走轮廓路径 —— 像素正确，代价是每条指令多一次 `PathData` 构造。
+
+**明确不做的事**（避免以后有人"顺手修"）：
+
+- 不动 `fillRoundRect` 的 DPI 半径口径（`dp(radius) * scaleAvg()` 比 `strokeRect` 的
+  `width * scaleAvg()` 多乘一次 `scale_`）。修它会改 125%/150% 下的所有圆角像素，
+  属于"独立像素口径"问题，要在 §10.2 里统一谈，不在 S2 里夹带。
+- 不把 `align` 塞进 `StrokeRect` 的渲染快路（那条快路是"四条内带"，只有 Inner 语义）。
+- 不给非 uniform 圆角做解析式 SDF 遮罩：现在只在"尺寸 × 四角组合"变化时建一次，
+  `coverage(轮廓)` 的代价被缓存吃掉。
+
+**验收**（`tests/raster/roundrect_corners_test.cpp`，已入 CMake，42 段全 PASS）：
+
+```
+[1] Corners(rad) 与老的 int radius 逐字节相同（rad = 0/1/4/12/40/400）
+[2] 四角独立 == 直接 makeRoundRectContour(rect,corners) 整块填充（单线程/20 线程各一遍）
+    覆盖：单角 32、对角 36/0/36/0、0/24/0/24、8/16/24/32、铺满、全 0、500 夹取
+[3] 0 角真的方、40 角真的被切（四个角逐像素取样）
+[4] 半径 400 == 半径 min(w,h)/2
+[5] clipRoundRect(Corners) uniform == int；非 uniform 时 0 角放行 / 40 角挡住 / 中心放行 / 框外挡住
+[6] strokeRectOutline 默认 == 显式 Center；Inner/Outer 与 Center 严格由内到外递进
+[7] 圆角描边 Corners(16) 与老 float 接口逐点相同；四角描边 Inner 严格在 Center 之内
+```
+
+回归口径（与 §10.21 同一套，全部 0）：
+
+```
+golden --check scene.bin / scene-gamma.bin --gamma 1 / scene@2x.bin --dpi 2 -> 0 px differ
+golden --check scene@2x.bin --dpi 2 --tile 64 | --tile 512 | scene.bin --mt 0 -> 0 px differ
+golden --selfcheck -> 23/23
+nakedui_bench --verify --gamma -> verify 0 / 8294400, gamma 417956 px (5.0390%),
+  组透明 FF4B6BA7、圆角裁剪 OK、8x8 OK
+ut: 全绿，仅 commandgroup_test / ribbon_test / sidebar_test 失败（同事并行改控件，与渲染无关）
+```
+
+**给 PDF / 控件的用法**：`Corners(tl, tr, br, bl)` 直接进 `fillRoundRect` / `strokeRoundRect` /
+`clipRoundRect`；`StrokeAlign::Inner` 是"边框不吃控件尺寸"的标准写法（以前只能靠 `rect.adjusted`
+手算，宽 1px 奇数宽度时还会差半像素）。
