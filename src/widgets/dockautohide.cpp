@@ -1,6 +1,7 @@
 #include "nakedui/widgets/dockautohide.h"
 
 #include "nakedui/canvas.h"
+#include "nakedui/font.h"
 #include "nakedui/icon.h"
 #include "dockpaint.h"
 #include "nakedui/widgets/dockarea.h"
@@ -16,6 +17,16 @@
 namespace nui {
 namespace {
 
+// 收起条上一格的三段尺寸：图标方框 / 图标与文字的缝 / 两端与两侧的内缩。
+// 三个数在 cellExtent() 和 paint() 里必须用同一份，否则"量出来的格"和"画出来的内容"
+// 对不上，就会出现图标不居中、图标和文字之间空一大截。
+constexpr int kBarPad = 6;     // 条宽方向（自由轴）两侧内缩
+constexpr int kCellEnd = 4;    // 长度方向两端内缩
+constexpr int kIconBox = 16;   // 图标方框边长
+constexpr int kIconGapV = 2;   // 竖排：图标与文字的缝（文字块自带行首空白，这里压到视觉上正好）
+constexpr int kIconGapH = 5;   // 横排：图标与文字的缝
+constexpr int kIconInk = 14;   // 图标墨迹目标边长
+
 bool sideIsVertical(DockSide side) {
     return side == DockSide::Left || side == DockSide::Right;
 }
@@ -24,16 +35,66 @@ FontSpec labelFont(const Theme& theme) {
     return {theme.fontFamily, theme.fontSmall, false};
 }
 
-void paintIcon(Canvas& c, IconId icon, const Rect& box, int size, Color color) {
-    if (PathRef path = iconGeometry(icon, size, std::max(1.f, size / 12.f))) {
-        c.fillPath(path, Point(box.x + (box.w - size) / 2, box.y + (box.h - size) / 2), color);
+// 图标在 24 栅格里的落位并不统一：`iconGeometry` 只对"纯 path 画出来"的图标做了
+// 墨迹居中，搬家自 PipeDraw 的那批（fromGlyph）保留原始栅格坐标，栅格里的留白一偏，
+// 画到收起条这种窄条上就明显不居中。所以这里自己量一次墨迹框（几何点集极值，
+// strokeToFill 已经把描边外扩算进点里了），再按墨迹中心对上方框中心。
+// 缓存与 iconGeometry 同域：只在 UI 线程（录制阶段）访问。
+Rect iconInkBox(IconId id, int size) {
+    struct Entry {
+        int id;
+        int size;
+        Rect box;
+    };
+    static std::vector<Entry> cache;
+    for (const Entry& e : cache) if (e.id == static_cast<int>(id) && e.size == size) return e.box;
+    Rect out;
+    if (PathRef path = iconGeometry(id, size, std::max(1.f, size / 12.f))) {
+        if (!path->pts.empty()) {
+            float x0 = path->pts[0].x, x1 = x0;
+            float y0 = path->pts[0].y, y1 = y0;
+            for (const PointF& p : path->pts) {
+                x0 = std::min(x0, p.x);
+                x1 = std::max(x1, p.x);
+                y0 = std::min(y0, p.y);
+                y1 = std::max(y1, p.y);
+            }
+            out = Rect(static_cast<int>(std::floor(x0)), static_cast<int>(std::floor(y0)),
+                       static_cast<int>(std::ceil(x1 - x0)), static_cast<int>(std::ceil(y1 - y0)));
+        }
     }
+    cache.push_back({static_cast<int>(id), size, out});
+    return out;
+}
+
+void paintIcon(Canvas& c, IconId icon, const Rect& box, int size, Color color) {
+    PathRef path = iconGeometry(icon, size, std::max(1.f, size / 12.f));
+    if (!path) return;
+    const Rect ink = iconInkBox(icon, size);
+    float dx = box.x + box.w * 0.5f;
+    float dy = box.y + box.h * 0.5f;
+    if (!ink.isEmpty()) {
+        dx -= ink.x + ink.w * 0.5f;
+        dy -= ink.y + ink.h * 0.5f;
+    }
+    c.fillPath(path, Point(static_cast<int>(std::lround(dx)), static_cast<int>(std::lround(dy))), color);
 }
 
 Rect headerButton(const Widget& widget, bool close) {
     const int size = widget.dp(22);
     const int right = widget.width() - widget.dp(5);
     return Rect(right - size * (close ? 1 : 2) - (close ? 0 : widget.dp(4)), widget.dp(4), size, size);
+}
+
+// 竖排文字（TextRotate90）是"整段绕矩形中心转"，但字形块在字身盒里（基线上方 ascent、
+// 下方 descent），墨迹块心比矩形中心偏 (descent - ascent)/2 —— 直接用居中矩形，字会偏前
+// 半个字身（实测 9pt 下偏 4~5px）。这里把矩形中心后移同样的量补回来。
+int rotateCenterShift(const Font& font) {
+    FontEngine* fe = fontEngine();
+    const int asc = fe ? fe->ascent(font.id()) : 0;
+    const int lh = font.lineHeight();
+    if (asc <= 0 || lh <= 0) return 0;
+    return (asc - std::max(0, lh - asc)) / 2;
 }
 
 } // namespace
@@ -99,7 +160,15 @@ int DockAutoHideBar::cellExtent(int index) const {
     const bool icon = labelMode_ != DockAutoHideLabelMode::TextOnly && dock->icon() != 0;
     const bool label = labelMode_ != DockAutoHideLabelMode::IconOnly;
     const int text = label ? measureTextStandalone(dock->title(), labelFont(theme()), scaleFactor()).w : 0;
-    return std::clamp(dp(14) + (icon ? dp(16) : 0) + (icon && label ? dp(5) : 0) + text, dp(28), dp(160));
+    const int gap = rotated() ? dp(kIconGapV) : dp(kIconGapH);
+    // 长度 = 两端内缩 + 图标方框 + 缝 + 文字（竖排时文字宽度就是条上的长度）。
+    // 末尾留余量：measureTextStandalone 给的是纯步进，排版按字形取整落笔会再占几个像素，
+    // 贴着量出来的宽度会触发"省略号吃光"（横条上直接显示成 图…）。竖排空一行无所谓，
+    // 横排要留够，否则四个字的标题会被裁字。
+    const int slack = rotated() ? dp(2) : dp(6);
+    const int length = dp(kCellEnd) * 2 + (icon ? dp(kIconBox) : 0) + (icon && label ? gap : 0) + text +
+                       (label ? slack : 0);
+    return std::clamp(length, dp(28), dp(160));
 }
 
 Rect DockAutoHideBar::tabRect(int index) const {
@@ -151,30 +220,39 @@ void DockAutoHideBar::paint(Canvas& c) {
         const auto* page = cells_[i];
         const bool showIcon = labelMode_ != DockAutoHideLabelMode::TextOnly && page->icon() != 0;
         const bool showText = labelMode_ != DockAutoHideLabelMode::IconOnly;
-        Rect label = cell.adjusted(dp(6), dp(4), -dp(6), -dp(4));
-        if (showIcon) {
-            Rect icon = label;
-            if (showText && rotated()) {
-                icon.y = label.y + label.h - dp(16);
-                icon.h = dp(16);
-                label.h = std::max(0, label.h - dp(20));
-            } else if (showText) {
-                icon.w = dp(16);
-                label.x += dp(21);
-                label.w = std::max(0, label.w - dp(21));
+        // 内容盒：两侧各内缩 kBarPad（竖排时就是条宽方向），两端各内缩 kCellEnd。
+        // 注意 Rect::adjusted 的三、四两个参数是"从右边/下边再往里收多少"，收边要给正数。
+        Rect content = cell.adjusted(dp(kBarPad), dp(kCellEnd), dp(kBarPad), dp(kCellEnd));
+        if (rotated()) {
+            // 竖排：图标占满条宽、贴格子顶端，下面留固定一条缝再排文字。
+            // 格子长度按"两端内缩 + 图标方框 + 缝 + 文字"量出来，所以这里不需要再靠
+            // 居中去凑，图标和文字之间的间距就是 iconGap()。
+            if (showIcon) {
+                paintIcon(c, static_cast<IconId>(page->icon()),
+                          Rect(content.x, content.y, content.w, dp(kIconBox)), dp(kIconInk), t.textSecondary);
+                content.y += dp(kIconBox) + dp(kIconGapV);
+                content.h -= dp(kIconBox) + dp(kIconGapV);
             }
-            paintIcon(c, static_cast<IconId>(page->icon()), icon, dp(14), t.textSecondary);
-        }
-        if (showText && !label.isEmpty()) {
-            const int flags = AlignHCenter | AlignVCenter | TextEllipsis | TextClip;
-            if (rotated()) {
+            if (showText && !content.isEmpty()) {
                 c.save();
-                c.clipRect(label);
-                c.drawText(Rect(label.x - dp(2), label.y, label.w, label.h), page->title(), t.textPrimary,
-                           (flags & ~TextClip) | TextRotate90);
+                c.clipRect(content);
+                Rect text = content;
+                text.x += rotateCenterShift(Font(labelFont(t), scaleFactor()));
+                c.drawText(text, page->title(), t.textPrimary,
+                           AlignHCenter | AlignVCenter | TextEllipsis | TextRotate90);
                 c.restore();
-            } else {
-                c.drawText(label, page->title(), t.textPrimary, flags);
+            }
+        } else {
+            // 横排（上/下边条）：图标贴左，文字从图标右边紧接开始
+            if (showIcon) {
+                paintIcon(c, static_cast<IconId>(page->icon()),
+                          Rect(content.x, content.y, dp(kIconBox), content.h), dp(kIconInk), t.textSecondary);
+                content.x += dp(kIconBox) + dp(kIconGapH);
+                content.w -= dp(kIconBox) + dp(kIconGapH);
+            }
+            if (showText && !content.isEmpty()) {
+                c.drawText(content, page->title(), t.textPrimary,
+                           AlignLeft | AlignVCenter | TextEllipsis | TextClip);
             }
         }
     }

@@ -182,6 +182,18 @@ workspace->addDockWidget(DockSide::Center, new DockWidget("doc2", "弯头 R=1.5D
 
 **还没接的**：工作区文档能不能拖出成独立浮窗（内层管理器允许浮出，但"文档窗"是否算越出隔离边界用户没单独拍板）；跨内层/外层的 `focusNextDock` 轮换仍然各管各的。
 
+### 4.10 自动隐藏边缘条的小标签（已完成，留作回归口径）
+
+收进边缘的那枚竖条标签原本有三个毛病：图标看着偏右不居中、图标与竖排文字之间空一大截、横条（上/下边）上标题被省略号吃成 `图…`。
+
+- **居中**：`Rect::adjusted()` 的三、四两个参数是"从右边/下边再往里收多少"，收边要给正数；老代码传的是 `-dp(6)`，等于把内容盒**撑大** 6dp，图标和文字整体右移半个字身。现在两侧都用正数内缩。
+- **墨迹居中**：`iconGeometry()` 只对纯 path 图标做了墨迹归一，搬家自 PipeDraw 的那批（`fromGlyph`）保留原始 24 栅格坐标，窄条上偏得很明显；`paintIcon()` 现在用几何点集量一次墨迹框（`iconInkBox`，按 icon+size 缓存）再按墨迹中心对上方框中心。
+- **图文间距**：竖排时图标贴格子顶端、文字紧随其后，缝只有一个常量（`kIconGapV = 2`，横排 `kIconGapH = 5`）；`cellExtent()` 与 `paint()` 共用同一组常量，量出来的格和画出来的内容严格对齐。
+- **竖排文字偏前**：`TextRotate90` 是绕矩形中心转，但字形块在字身盒里（基线上方 ascent、下方 descent），墨迹块心比矩形中心偏 `(descent - ascent)/2`（9pt 下实测 4~5px），`rotateCenterShift()` 把矩形中心后移同样的量补回来。
+- **省略号吃光**：`measureTextStandalone()` 给的是纯步进，排版按字形取整落笔还要再占几个像素；`cellExtent()` 末尾留余量（竖排 `dp(2)`、横排 `dp(6)`），否则横条上四字标题直接显示成 `图…`。
+
+**回归口径**：`dock_test` 全绿、`nakedui_bench --verify` 仍是 `0 / 8294400 px differ`。观感用离线渲染取证（`build/shot_autohide.cpp`，临时工具不进仓库）：左/右竖条 + 下边横条各一张，量过图标与文字的墨迹中心都落在格子中线上、图文净空 4px。
+
 ### 4.5 Ribbon UIA + i18n
 
 UIA：provider 已经写完（`src/platform/win32/win32_uia.cpp`，TreeView 节点与 Ribbon 页签/组/命令都在里面，模式覆盖 `Invoke` / `Toggle` / `ExpandCollapse` / `Selection`）。缺的是回归：`treeview_uia_test` 本机卡在 `ElementFromHandle`，**按用户决定挂起**。收口时先查同进程 MTA 客户端查刚显示窗口这条路径，别急着改 provider 逻辑。
