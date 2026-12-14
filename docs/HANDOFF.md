@@ -207,6 +207,17 @@ workspace->addDockWidget(DockSide::Center, new DockWidget("doc2", "弯头 R=1.5D
 
 **回归口径**：`dock_test` 的 `[14] 自动隐藏弹出层的落位`——弹出层不走入场动画、落点 x 落在收边条右边（容器区内）、一帧 `animate()` 后几何不再变、展开时该格标签为选中且收起后清空。真机复核要看运行时数字而不是屏幕像素：窗口在 125% DPI 下自身坐标是 1568×1034，PowerShell 侧拿到的是虚拟化后的尺寸，用屏幕坐标去猜条的位置一定会猜偏。
 
+### 4.12 底部状态条与右下角缩放柄（已完成，留作回归口径）
+
+`dock_demo` 底部那条"就绪"原来是个裸 `Label`，不是 `StatusBar`——所以文字贴着左边缘、没有顶边框、右下角也没有缩放指示。换成 `StatusBar` 后前两样是现成的（`padX = 10` 的左侧留白、`border` 画的顶边线），第三样这轮补进组件：
+
+- `StatusBar::setSizeGripEnabled(bool)`（默认开）、`isSizeGripEnabled()`、`sizeGripRect()`；柄是右下角逐行收尖的三道斜点，颜色 `textDisabled`（透明则退回 `text`）。
+- 柄的占位从"右侧槽位左边界"与"消息区右边界"里一起扣掉，右侧常驻槽不会压到它（`rightAreaX()` 随之左移）。
+- 光标：柄上 `SizeNWSE`，`leaveEvent` 回 `Arrow`；为此 `CursorShape` 增 `SizeNWSE`，win32 侧映射 `IDC_SIZENWSE`。
+- **拖动窗口大小不归它管**：仍由窗口 `NCHITTEST` 报的 `HTBOTTOMRIGHT` 接（`win32_backend.cpp` 里自己算 `SM_CXSIZEFRAME + SM_CXPADDEDBORDER` 那圈），柄只做指示。
+
+**回归口径**：`nakedui_bench --verify` 仍是 `0 / 8294400 px differ`；观感用离线渲染（`build/shot_statusbar.cpp`，临时工具不进仓库）量 `grip=(686,12 14x14)`、`message=(10,0 520x26)`，左侧留白 10px、顶边框 1px、柄落在右下 14×14 内。
+
 ### 4.5 Ribbon UIA + i18n
 
 UIA：provider 已经写完（`src/platform/win32/win32_uia.cpp`，TreeView 节点与 Ribbon 页签/组/命令都在里面，模式覆盖 `Invoke` / `Toggle` / `ExpandCollapse` / `Selection`）。缺的是回归：`treeview_uia_test` 本机卡在 `ElementFromHandle`，**按用户决定挂起**。收口时先查同进程 MTA 客户端查刚显示窗口这条路径，别急着改 provider 逻辑。
