@@ -253,6 +253,9 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
     pendingLayers_.clear();
     ++frameNo_;
 
+    // T2：先把本帧要重建的文字字形并行栅格化进图集，下面这个循环里就是纯命中查表。
+    prewarmGlyphs(list);
+
     // 组透明的配对：Push/Pop 在指令流里是成对的，这里一次扫描把配对写进 Prim
     std::vector<size_t> openGroups;
 
@@ -341,6 +344,141 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
 
     pruneMasks();
     pruneLayers();
+}
+
+// ---- T2：字形缓存预热 ----
+//
+// 为什么要它：`prepare()` 是单线程顺序循环，遇到图集里没有的字形就当场"取轮廓 → 吸附 →
+// 扫描线覆盖率"。一屏中文 498 个字形、35~53 µs/字形，首帧 prepare 要 18~30 ms，
+// 表现就是"新字号/新页面第一次出现时卡一下"。
+//
+// 拆法：栅格化那一段（GlyphAtlas::rasterizeGlyph）不碰图集、只读引擎缓存，可以并行；
+// 装图集（shelf packing + 像素拷贝）占时极少，留在主线程。于是这条链变成
+// "收集 key → 主线程预填 advance → 并行栅格化 → 按 key 升序串行装入"。
+//
+// 两个要点：
+//   1) 只收集"本帧会重建"的指令。整条 Prim 原样复用的指令不重取字形，复用的帧不付这份成本。
+//   2) 装入必须按 key 升序。并行完成顺序随线程调度变化，若按完成顺序装，图集内部坐标就会
+//      随调度漂移，GlyphPlacement 的源矩形跟着变（像素内容一样，但 repack 时序会带来偶发差异）。
+//      排好序再装，图集布局与串行版本逐字节相同。
+//
+// 相位（phase）只能从排版结果里拿：它是亚像素 pen 位置量化出来的，不能靠"落笔点在哪儿"反推。
+// 排版本身有 LayoutCache（带 mutex），所以这里多跑一遍排版几乎不花钱，第二遍直接命中。
+void Renderer::prewarmGlyphs(const DisplayList& list) {
+    constexpr int kMinPrewarm = 24;  // 少于这么多字形，起线程池不划算
+
+    // 开关（默认开）：NAKEDUI_GLYPH_PREWARM=0 关掉。留给 A/B 对照，线上出问题也能一键回退。
+    static const bool prewarmOff = [] {
+        const char* v = std::getenv("NAKEDUI_GLYPH_PREWARM");
+        return v != nullptr && v[0] == '0';
+    }();
+    if (prewarmOff) return;
+
+    FontEngine* fe = fontEngine();
+    if (!fe) return;
+
+    std::vector<GlyphKey> keys;
+    for (size_t i = 0; i < list.cmds.size(); ++i) {
+        const DrawCmd& cmd = list.cmds[i];
+        if (cmd.type != CmdType::Text && cmd.type != CmdType::RichText) continue;
+        if (prims_[i].ready && i < prevHashes_.size() && prevHashes_[i] == hashCmd(cmd)) continue;
+        if (cmd.type == CmdType::Text) {
+            // 任意角度走"取轮廓 → 旋转 → 当填充路径画"，根本不经过图集
+            if (std::fabs(cmd.angle) > 0.01f) continue;
+            collectTextGlyphKeys(cmd, keys);
+        } else {
+            collectRichTextGlyphKeys(cmd, keys);
+        }
+    }
+    if (keys.size() < static_cast<size_t>(kMinPrewarm)) return;
+
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+
+    // 已经在图集里的不用再算
+    size_t kept = 0;
+    for (const GlyphKey& k : keys) {
+        if (!atlas_.contains(k.font, k.glyph, k.phase)) keys[kept++] = k;
+    }
+    keys.resize(kept);
+    if (keys.size() < static_cast<size_t>(kMinPrewarm)) return;
+
+    // TtfFontEngine::outline() 内部会取 advance，而 advanceCache 是无锁 unordered_map：
+    // 先在主线程把它们全部填进缓存，并行阶段就只剩命中读，不再有并发写。
+    for (const GlyphKey& k : keys) fe->advance(k.font, k.glyph);
+
+    std::vector<GlyphAtlas::Raster> rasters(keys.size());
+    const int count = static_cast<int>(keys.size());
+    auto work = [&keys, &rasters](int i) {
+        const GlyphKey& k = keys[static_cast<size_t>(i)];
+        GlyphAtlas::rasterizeGlyph(k.font, k.glyph, k.phase, rasters[static_cast<size_t>(i)]);
+    };
+    TaskScheduler* scheduler = effectiveScheduler();
+    if (scheduler != nullptr) {
+        scheduler->parallelFor(count, work);
+    } else {
+        for (int i = 0; i < count; ++i) work(i);
+    }
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const GlyphKey& k = keys[i];
+        atlas_.insertRaster(k.font, k.glyph, k.phase, std::move(rasters[i]));
+    }
+}
+
+void Renderer::collectTextGlyphKeys(const DrawCmd& cmd, std::vector<GlyphKey>& out) {
+    FontSpec spec;
+    spec.family = cmd.family;
+    spec.pointSize = cmd.pointSize;
+    spec.bold = cmd.bold;
+    spec.italic = cmd.italic;
+    spec.axes = cmd.axes;
+
+    const Font font(spec, cmd.scale);
+    if (!font.valid()) return;
+
+    const bool wrap = (cmd.textFlags & TextWordWrap) != 0;
+    const bool vertical = (cmd.textFlags & TextVertical) != 0;
+    const TextLayout layout = vertical ? layoutTextVertical(cmd.text, font, wrap ? cmd.rect.h : -1, wrap)
+                                       : layoutText(cmd.text, font, wrap ? cmd.rect.w : -1, wrap);
+    for (const TextLine& line : layout.lines) {
+        for (const PlacedGlyph& g : line.glyphs) {
+            out.push_back(GlyphKey{font.id(), g.glyph, g.sp & 3});
+        }
+    }
+}
+
+void Renderer::collectRichTextGlyphKeys(const DrawCmd& cmd, std::vector<GlyphKey>& out) {
+    if (cmd.spans.empty()) return;
+
+    std::vector<TextSpan> spans;
+    std::vector<Font> fonts;
+    spans.reserve(cmd.spans.size());
+    fonts.reserve(cmd.spans.size());
+    for (const RichTextSpan& rs : cmd.spans) {
+        FontSpec spec;
+        spec.family = rs.family;
+        spec.pointSize = rs.pointSize;
+        spec.bold = rs.bold;
+        spec.italic = rs.italic;
+        spec.axes = rs.axes;
+        TextSpan ts;
+        ts.text = rs.text;
+        ts.color = rs.color;
+        ts.font = spec;
+        spans.push_back(std::move(ts));
+        fonts.emplace_back(spec, cmd.scale);
+    }
+
+    const bool wrap = (cmd.textFlags & TextWordWrap) != 0;
+    const RichTextLayout layout = layoutRichText(spans, cmd.scale, wrap ? cmd.rect.w : -1, wrap);
+    for (const RichLine& line : layout.lines) {
+        for (const RichGlyph& g : line.glyphs) {
+            const std::size_t si = static_cast<std::size_t>(g.span);
+            if (si >= fonts.size()) continue;
+            out.push_back(GlyphKey{fonts[si].id(), g.glyph, g.sp & 3});
+        }
+    }
 }
 
 void Renderer::computeGroupBounds() {

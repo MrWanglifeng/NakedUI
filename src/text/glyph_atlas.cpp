@@ -113,74 +113,85 @@ void GlyphAtlas::touch(uint64_t key) {
     lru_.push_front(key);
 }
 
-const GlyphAtlas::Entry* GlyphAtlas::get(FontId font, GlyphId glyph, int phase) {
-    phase &= 3;
+uint64_t GlyphAtlas::keyOf(FontId font, GlyphId glyph, int phase) {
     // 低位塞相位：字形号实际只用低 26 位（槽位<<16 | gid），左移 2 位不会撞
-    const uint64_t key = (static_cast<uint64_t>(font) << 32) | ((static_cast<uint64_t>(glyph) & 0x3FFFFFFFull) << 2) |
-                         static_cast<uint64_t>(phase);
-    auto it = slots_.find(key);
-    if (it != slots_.end() && it->second.resident) {
-        touch(key);
-        return &it->second.e;
-    }
+    return (static_cast<uint64_t>(font) << 32) | ((static_cast<uint64_t>(glyph) & 0x3FFFFFFFull) << 2) |
+           static_cast<uint64_t>(phase & 3);
+}
+
+bool GlyphAtlas::contains(FontId font, GlyphId glyph, int phase) const {
+    // 判"这个 key 处理过没有"，不是"图集里有没有像素"：空白字形（空格）插入后
+    // resident=false（它确实不占位图），但再栅格化一次也不会有别的结果，
+    // 预取必须能跳过它，否则每帧都要重排一次空格。
+    return slots_.find(keyOf(font, glyph, phase)) != slots_.end();
+}
+
+// 纯计算的一段：轮廓 → 相位位移 → 竖笔/横笔吸附 → 掩码包围盒 → 覆盖率。
+// 不读写任何成员，因此可以并行跑。注意这里**不调 fe->advance()**：
+// TtfFontEngine::outline() 自己会取 advance（advanceCache 无锁），所以调用方要保证
+// 那双读是安全的——预取路径的做法是在并行前先把 advance 全部填进缓存。
+bool GlyphAtlas::rasterizeGlyph(FontId font, GlyphId glyph, int phase, Raster& out) {
+    out.w = 0;
+    out.h = 0;
+    out.offsetX = 0;
+    out.offsetY = 0;
+    out.advance = 0;
+    out.blank = false;
+    out.mask.clear();
 
     FontEngine* fe = fontEngine();
-    if (!fe) return nullptr;
-
-    Entry e;
-    bool have = false;
-    std::vector<uint8_t> mask;
-    int maskW = 0;
-    int maskH = 0;
+    if (!fe) return false;
 
     GlyphOutline outline;
-    if (fe->outline(font, glyph, outline) && !outline.contours.empty()) {
-        // 亚像素：整张掩码按相位右移 sp/4，落笔时仍用整数位置，偏移量由 offsetX 吸收。
-        // 位移后的轮廓再交给竖笔吸附（吸附目标是"绝对整数像素"，与相位叠加正好对齐）。
-        const float phasePx = static_cast<float>(phase) * 0.25f;
-        if (phasePx != 0.f) {
-            for (auto& c : outline.contours) {
-                for (auto& p : c) p.x += phasePx;
-            }
-        }
-        // 轮廓已是像素坐标：先做笔画吸附，再算掩码包围盒（吸附可能把边推到整数边界外一点点）。
-        // 竖笔管"左右"的锐利，横笔管"上下"的锐利；小字发糊两边都有份。
-        if (textTuning().stemAlign) alignVerticalStems(outline.contours, 1.f);
-        if (textTuning().hStemAlign) alignHorizontalStems(outline.contours, 1.f);
-        Rect b = contoursBounds(outline.contours);
-        e.advance = outline.advance;
-        e.offsetX = b.x;
-        e.offsetY = b.y;
-        maskW = b.w + 1;
-        maskH = b.h + 1;
-        if (maskW > 0 && maskH > 0) {
-            for (auto& c : outline.contours) {
-                for (auto& p : c) {
-                    p.x -= static_cast<float>(b.x);
-                    p.y -= static_cast<float>(b.y);
-                }
-            }
-            Rasterizer::coverage(outline.contours, maskW, maskH, mask);
-            have = true;
-        }
-    } else {
-        GlyphBitmap bm;
-        if (fe->bitmap(font, glyph, bm) && bm.width > 0 && bm.height > 0) {
-            e.advance = bm.advance;
-            e.offsetX = bm.offsetX;
-            e.offsetY = bm.offsetY;
-            maskW = bm.width;
-            maskH = bm.height;
-            mask = std::move(bm.coverage);
-            have = true;
-        }
+    if (!fe->outline(font, glyph, outline)) return false;
+    if (outline.contours.empty()) {
+        // 空字形（空格、不占位控制符）：只有步进。advance 由 insertRaster 在主线程补。
+        out.blank = true;
+        return true;
     }
 
-    if (!have) {
-        // 空白字形（空格等）：只记 advance，不占位图空间
+    // 亚像素：整张掩码按相位右移 sp/4，落笔时仍用整数位置，偏移量由 offsetX 吸收。
+    // 位移后的轮廓再交给竖笔吸附（吸附目标是"绝对整数像素"，与相位叠加正好对齐）。
+    const float phasePx = static_cast<float>(phase & 3) * 0.25f;
+    if (phasePx != 0.f) {
+        for (auto& c : outline.contours) {
+            for (auto& p : c) p.x += phasePx;
+        }
+    }
+    // 轮廓已是像素坐标：先做笔画吸附，再算掩码包围盒（吸附可能把边推到整数边界外一点点）。
+    // 竖笔管"左右"的锐利，横笔管"上下"的锐利；小字发糊两边都有份。
+    if (textTuning().stemAlign) alignVerticalStems(outline.contours, 1.f);
+    if (textTuning().hStemAlign) alignHorizontalStems(outline.contours, 1.f);
+    const Rect b = contoursBounds(outline.contours);
+    out.advance = static_cast<int>(outline.advance);
+    out.offsetX = b.x;
+    out.offsetY = b.y;
+    out.w = b.w + 1;
+    out.h = b.h + 1;
+    if (out.w <= 0 || out.h <= 0) {
+        out.blank = true;
+        return true;
+    }
+    for (auto& c : outline.contours) {
+        for (auto& p : c) {
+            p.x -= static_cast<float>(b.x);
+            p.y -= static_cast<float>(b.y);
+        }
+    }
+    Rasterizer::coverage(outline.contours, out.w, out.h, out.mask);
+    return true;
+}
+
+const GlyphAtlas::Entry* GlyphAtlas::insertRaster(FontId font, GlyphId glyph, int phase, Raster&& r) {
+    const uint64_t key = keyOf(font, glyph, phase);
+
+    if (r.blank || r.w <= 0 || r.h <= 0 || r.mask.empty()) {
+        // 空白字形（空格等）：只记 advance，不占位图空间。
+        // advance 必须走引擎（与 outline.advance 的口径不同），这一步只在主线程发生。
+        FontEngine* fe = fontEngine();
         Slot& s = slots_[key];
         s.e = Entry();
-        s.e.advance = fe->advance(font, glyph);
+        s.e.advance = fe ? fe->advance(font, glyph) : 0;
         s.resident = false;
         s.bits.clear();
         touch(key);
@@ -193,37 +204,71 @@ const GlyphAtlas::Entry* GlyphAtlas::get(FontId font, GlyphId glyph, int phase) 
     }
 
     int ax = 0, ay = 0;
-    bool ok = place(maskW, maskH, ax, ay);
+    bool ok = place(r.w, r.h, ax, ay);
     if (!ok) {
         // 碎片化：重打包一次再试
         rebuild();
-        ok = place(maskW, maskH, ax, ay);
+        ok = place(r.w, r.h, ax, ay);
     }
     while (!ok) {
         if (lru_.empty()) return nullptr;
         evictOne();
         rebuild();
-        ok = place(maskW, maskH, ax, ay);
+        ok = place(r.w, r.h, ax, ay);
     }
 
-    for (int y = 0; y < maskH; ++y) {
+    for (int y = 0; y < r.h; ++y) {
         uint8_t* dst = data_.data() + static_cast<size_t>(ay + y) * w_ + ax;
-        const uint8_t* src = mask.data() + static_cast<size_t>(y) * maskW;
-        std::copy(src, src + maskW, dst);
+        const uint8_t* src = r.mask.data() + static_cast<size_t>(y) * r.w;
+        std::copy(src, src + r.w, dst);
     }
 
+    Entry e;
     e.x = ax;
     e.y = ay;
-    e.w = maskW;
-    e.h = maskH;
+    e.w = r.w;
+    e.h = r.h;
+    e.offsetX = r.offsetX;
+    e.offsetY = r.offsetY;
+    e.advance = r.advance;
 
     Slot& s = slots_[key];
     s.e = e;
-    s.bits = std::move(mask);
+    s.bits = std::move(r.mask);
     s.resident = true;
     ++resident_;
     touch(key);
     return &slots_[key].e;
+}
+
+const GlyphAtlas::Entry* GlyphAtlas::get(FontId font, GlyphId glyph, int phase) {
+    phase &= 3;
+    const uint64_t key = keyOf(font, glyph, phase);
+    auto it = slots_.find(key);
+    if (it != slots_.end() && it->second.resident) {
+        touch(key);
+        return &it->second.e;
+    }
+
+    Raster r;
+    if (!rasterizeGlyph(font, glyph, phase, r) || r.blank) {
+        // 轮廓这条路给不出掩码：退回引擎位图（GDI 的 DC 绑定线程，这条只在主线程走）
+        FontEngine* fe = fontEngine();
+        GlyphBitmap bm;
+        if (fe && fe->bitmap(font, glyph, bm) && bm.width > 0 && bm.height > 0) {
+            r = Raster();
+            r.w = bm.width;
+            r.h = bm.height;
+            r.offsetX = bm.offsetX;
+            r.offsetY = bm.offsetY;
+            r.advance = bm.advance;
+            r.mask = std::move(bm.coverage);
+        } else {
+            r = Raster();
+            r.blank = true;
+        }
+    }
+    return insertRaster(font, glyph, phase, std::move(r));
 }
 
 } // namespace nui

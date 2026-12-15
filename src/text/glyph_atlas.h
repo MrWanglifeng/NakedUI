@@ -32,6 +32,35 @@ public:
     GlyphAtlas();
     explicit GlyphAtlas(int size, std::size_t maxGlyphs = 0);
 
+    // ---- 并行栅格化（T2）----
+    // Raster 是图集之外的中间态：只承载"轮廓 → 相位位移 → 笔画吸附 → 包围盒 → 覆盖率"。
+    // 这一层刻意不碰图集、也不额外调引擎的 advance()（TtfFontEngine 的 advanceCache 是
+    // **无锁** unordered_map，并行写就是数据竞争），所以可以在任意线程上跑。
+    struct Raster {
+        int w = 0;
+        int h = 0;
+        int offsetX = 0;   // 位图左上角相对字形原点
+        int offsetY = 0;   // 相对基线（y 向下，上为负）
+        int advance = 0;
+        bool blank = false;  // 空字形（空格等）：只有步进，不占图集空间
+        std::vector<uint8_t> mask;
+    };
+
+    // 纯计算、无共享状态，可任意线程调用。
+    // false = 引擎给不出轮廓（调用方自己决定要不要退 bitmap() 兜底）。
+    static bool rasterizeGlyph(FontId font, GlyphId glyph, int phase, Raster& out);
+
+    // 仅主线程：装进图集（上限淘汰 + shelf packing + 像素拷贝），返回稳定 Entry。
+    // blank 时只登记 advance，不占位图空间。
+    const Entry* insertRaster(FontId font, GlyphId glyph, int phase, Raster&& r);
+
+    // 该 (font,glyph,phase) 是否已经处理过（含不占位图的空白字形）。
+    // 预热用它跳过：已经装过的不再栅格化。
+    bool contains(FontId font, GlyphId glyph, int phase) const;
+
+    // 缓存键：低位塞相位（字形号实际只用低 26 位，左移 2 位不会撞）
+    static uint64_t keyOf(FontId font, GlyphId glyph, int phase);
+
     // phase = 水平亚像素相位（0..3，四分之一像素）。同一字形最多缓存 4 份。
     const Entry* get(FontId font, GlyphId glyph, int phase = 0);
     const std::vector<uint8_t>& pixels() const { return data_; }

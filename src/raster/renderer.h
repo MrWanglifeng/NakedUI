@@ -233,6 +233,27 @@ private:
     void prepare(const DisplayList& list, PixelFormat format, bool gamma);
     void buildPrim(const DrawCmd& cmd, Prim& p);
     void emitText(const DrawCmd& cmd, Prim& p);
+
+    // ---- T2：字形缓存预热 ----
+    // 一个待栅格化的字形实例（相位来自排版结果，不能靠猜）
+    struct GlyphKey {
+        FontId font = 0;
+        GlyphId glyph = 0;
+        int phase = 0;
+        bool operator==(const GlyphKey& o) const {
+            return font == o.font && glyph == o.glyph && phase == o.phase;
+        }
+        bool operator<(const GlyphKey& o) const {
+            if (font != o.font) return font < o.font;
+            if (glyph != o.glyph) return glyph < o.glyph;
+            return phase < o.phase;
+        }
+    };
+    // 本帧要重建的文字指令里，图集缺的那些字形先并行栅格化，正常循环里就全命中了。
+    // 只处理"会重建"的指令（与 prepare 的哈希复用判定一致），复用的帧不付这份成本。
+    void prewarmGlyphs(const DisplayList& list);
+    void collectTextGlyphKeys(const DrawCmd& cmd, std::vector<GlyphKey>& out);
+    void collectRichTextGlyphKeys(const DrawCmd& cmd, std::vector<GlyphKey>& out);
     // 富文本（S3b）：多字体共享基线排版，逐片段颜色/装饰线
     void emitRichText(const DrawCmd& cmd, Prim& p);
     // 把字形/彩色字形/装饰线的真实上墨范围并进 p.bounds（tile 裁剪按它判，见 §10.20）
