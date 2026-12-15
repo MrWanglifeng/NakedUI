@@ -210,6 +210,8 @@ private:
         float blurRadius = 0.f;
         // 混合模式（C2）：非 SourceOver 时这条指令先画进 tile 级离屏缓冲，再整片合成
         BlendMode blend = BlendMode::SourceOver;
+        // 填充规则（G7）：只有 FillPath 读它（内部生成的轮廓恒 NonZero）
+        FillRule fillRule = FillRule::NonZero;
     };
 
     // 一层离屏位图 + 它自己的 Prim 序列（与子列表同索引）

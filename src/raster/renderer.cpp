@@ -180,6 +180,8 @@ uint64_t hashCmd(const DrawCmd& c) {
     if (c.type == CmdType::FillPath) {
         h.mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.path.get())));
         h.mix(static_cast<uint64_t>(c.path ? c.path->pointCount() : 0));
+        // 填充规则决定"洞在哪"，同一份几何换个规则是另一张图（G7）
+        h.mixU32(static_cast<uint32_t>(c.fillRule));
     }
     // 位图：指针代表"哪张图"，源矩形/alpha/采样方式决定像素，三者都要参与。
     // 任意变换的六个分量也必须是哈希的一部分：方形图转 90°/180° 时 AABB 不变，
@@ -539,6 +541,7 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
     p.pathClip = cmd.pathClip;
     p.mask = cmd.mask;
     p.blend = cmd.blend;
+    p.fillRule = cmd.fillRule;
     p.contours.clear();
     p.glyphs.clear();
     p.glyphImages.clear();
@@ -976,7 +979,8 @@ const Renderer::Mask* Renderer::maskForPath(const PathClip& pc) {
                          (static_cast<uint64_t>(static_cast<uint32_t>(b.x)) << 17) ^
                          (static_cast<uint64_t>(static_cast<uint32_t>(b.y)) << 33) ^
                          (static_cast<uint64_t>(static_cast<uint32_t>(b.w)) << 3) ^
-                         (static_cast<uint64_t>(static_cast<uint32_t>(b.h)) << 47);
+                         (static_cast<uint64_t>(static_cast<uint32_t>(b.h)) << 47) ^
+                         (static_cast<uint64_t>(static_cast<uint32_t>(pc.rule)) << 61);
     auto it = masks_.find(key);
     if (it != masks_.end()) {
         it->second.frame = frameNo_;
@@ -1005,7 +1009,7 @@ const Renderer::Mask* Renderer::maskForPath(const PathClip& pc) {
     m.h = b.h;
     m.radius = -1.f;  // 标记：这是路径遮罩（不是圆角矩形），排障时一眼能分
     m.frame = frameNo_;
-    Rasterizer::coverage(cs, b.w, b.h, m.bits);
+    Rasterizer::coverage(cs, b.w, b.h, m.bits, pc.rule);
     // 覆盖率全 0 = 整块被裁掉，直接给空遮罩让调用方跳过（不留一整块 0）
     bool any = false;
     for (uint8_t v : m.bits)
@@ -2232,6 +2236,15 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
     }
 
     case CmdType::FillPath:
+        // 唯一吃 FillRule 的分支：用户几何。描边/环形的轮廓是内部生成的，
+        // 必须按非零环绕填（否则粗线自交处会被奇偶规则捅成洞）。
+        if (grad) {
+            raster.fillGradient(s, p.contours, p.bounds, p.brush, s.format, gamma, cm, p.fillRule);
+        } else {
+            raster.fill(s, p.contours, p.bounds, brush, cm, p.fillRule);
+        }
+        break;
+
     case CmdType::StrokeRoundRect:
     case CmdType::StrokeEllipse:
         if (grad) {

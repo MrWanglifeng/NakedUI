@@ -3,6 +3,7 @@
 
 #include "nakedui/graphics/brush.h"
 #include "nakedui/graphics/image.h"
+#include "nakedui/graphics/path.h"
 #include "nakedui/graphics/surface.h"
 #include "nakedui/graphics/transform.h"
 
@@ -64,11 +65,13 @@ struct ClipMask {
 
 class Rasterizer {
 public:
-    // 填充多边形（非零环绕规则，可含多个子路径）
-    void fill(Surface& s, const Contours& contours, const RasterBrush& brush, const ClipMask* cm = nullptr) const;
+    // 填充多边形（可含多个子路径）。rule 决定内外（G7）：
+    //   NonZero 默认，与历史行为逐位相同；EvenOdd 用于自交轮廓（星形/镂空图标/PDF 的 f*）。
+    void fill(Surface& s, const Contours& contours, const RasterBrush& brush, const ClipMask* cm = nullptr,
+              FillRule rule = FillRule::NonZero) const;
     // 同一填充，但外部已知轮廓包围盒：免去每 tile 重算包围盒（O(点数) × tile 数）
     void fill(Surface& s, const Contours& contours, const Rect& boundsHint, const RasterBrush& brush,
-              const ClipMask* cm = nullptr) const;
+              const ClipMask* cm = nullptr, FillRule rule = FillRule::NonZero) const;
 
     // 轴对齐矩形快速路径
     void fillRectFast(Surface& s, const Rect& r, const RasterBrush& brush, const ClipMask* cm = nullptr) const;
@@ -92,12 +95,13 @@ public:
     // ---- 渐变 ----
     // 逐像素采样的填充（线性/径向）。t 由几何直接算出，无纹理、无查找表。
     void fillGradient(Surface& s, const Contours& contours, const Rect& boundsHint, const Brush& g, PixelFormat fmt,
-                      bool gamma, const ClipMask* cm = nullptr) const;
+                      bool gamma, const ClipMask* cm = nullptr, FillRule rule = FillRule::NonZero) const;
     void fillRectGradient(Surface& s, const Rect& r, const Brush& g, PixelFormat fmt, bool gamma,
                           const ClipMask* cm = nullptr) const;
 
-    // 轮廓 -> 8 位覆盖图（用于字形图集）
-    static void coverage(const Contours& contours, int w, int h, std::vector<uint8_t>& out);
+    // 轮廓 -> 8 位覆盖图（用于字形图集、路径裁剪遮罩）
+    static void coverage(const Contours& contours, int w, int h, std::vector<uint8_t>& out,
+                         FillRule rule = FillRule::NonZero);
 };
 
 // 采样渐变在设备坐标 (x,y) 处的直通色（sRGB）

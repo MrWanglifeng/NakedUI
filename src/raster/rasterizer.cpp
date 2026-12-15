@@ -140,7 +140,7 @@ void addSpan(std::vector<float>& cov, int base, int width, float xa, float xb, f
 // 字形蒙版进图集后只生成一次，多花的这点光栅时间完全值。
 template <typename Sink>
 void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov, bool allowInterior,
-                  int subSamples, Sink&& sink) {
+                  int subSamples, FillRule rule, Sink&& sink) {
     const int W = area.w;
     if (W <= 0 || area.h <= 0) return;
 
@@ -166,6 +166,7 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
         }
     }
     if (edges.empty()) return;
+    const bool evenOdd = (rule == FillRule::EvenOdd);
 
     const int n = static_cast<int>(edges.size());
     order.resize(static_cast<size_t>(n));
@@ -261,28 +262,37 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
                     dirs[static_cast<size_t>(j + 1)] = d;
                 }
             }
+            // 环绕配对：非零按"绕组数 == 0 出、!= 0 入"，奇偶按"交点个数的奇偶"。
+            // 奇偶不看 dirs（与绕向无关，这正是它的用途），但排序规则完全一样 ——
+            // 排序必须是稳定的，否则相等 x 的边在两种规则下配出的 span 会抖。
+            // 奇偶规则不另写一份配对循环，而是把"规则"变成数据：
+            // 奇偶 = 每穿过一个交点就翻转内外，等价于让方向按 +1/-1 交替 ——
+            // 同一个"绕组归零出、非零入"的配对逻辑随即退化成按交点个数配对。
+            // 这样热循环（每条扫描行 × 每个子采样都要跑）的指令流与 G7 之前
+            // 逐字节相同，不会因为多一个恒假分支而挤掉寄存器或改变循环布局。
+            if (evenOdd) {
+                for (int i = 0; i < m; ++i) dirs[static_cast<size_t>(i)] = (i & 1) ? -1 : 1;
+            }
             int wind = 0;
             float st = 0.f;
             int cnt = 0;
             for (int i = 0; i < m; ++i) {
                 if (wind == 0) st = xs[static_cast<size_t>(i)];
                 wind += dirs[static_cast<size_t>(i)];
-                if (wind == 0) {
-                    const float en = xs[static_cast<size_t>(i)];
-                    if (en > st) {
-                        spans.push_back(st);
-                        spans.push_back(en);
-                        rowMin = std::min(rowMin, st);
-                        rowMax = std::max(rowMax, en);
-                        if (cnt == 0) {
-                            maxStart = std::max(maxStart, st);
-                            minEnd = std::min(minEnd, en);
-                        }
-                        ++cnt;
+                if (wind != 0) continue;  // 刚进内部，还没到出
+                const float en = xs[static_cast<size_t>(i)];
+                if (en > st) {
+                    spans.push_back(st);
+                    spans.push_back(en);
+                    rowMin = std::min(rowMin, st);
+                    rowMax = std::max(rowMax, en);
+                    if (cnt == 0) {
+                        maxStart = std::max(maxStart, st);
+                        minEnd = std::min(minEnd, en);
                     }
+                    ++cnt;
                 }
-            }
-            if (cnt != 1) uniform = false;
+            }            if (cnt != 1) uniform = false;
         }
 
         if (rowMin > rowMax) continue;
@@ -744,13 +754,14 @@ void Rasterizer::fillRectSub(Surface& s, const RectF& rf, const RasterBrush& bru
         blitCoverage(s, x, yl, cov.data(), 1, h, 1, brush, cm);
     }
 }
-void Rasterizer::fill(Surface& s, const Contours& cs, const RasterBrush& brush, const ClipMask* cm) const {
+void Rasterizer::fill(Surface& s, const Contours& cs, const RasterBrush& brush, const ClipMask* cm,
+                      FillRule rule) const {
     if (s.isEmpty() || cs.empty()) return;
-    fill(s, cs, contoursBounds(cs), brush, cm);
+    fill(s, cs, contoursBounds(cs), brush, cm, rule);
 }
 
 void Rasterizer::fill(Surface& s, const Contours& cs, const Rect& boundsHint, const RasterBrush& brush,
-                      const ClipMask* cm) const {
+                      const ClipMask* cm, FillRule rule) const {
     if (s.isEmpty() || cs.empty()) return;
     const Rect area = boundsHint.intersected(s.safeClip());
     if (area.isEmpty()) return;
@@ -758,7 +769,7 @@ void Rasterizer::fill(Surface& s, const Contours& cs, const Rect& boundsHint, co
     static thread_local std::vector<float> cov;
     // 只有"完全不透明的源"才能把实心段直接覆写；半透明源必须逐像素合成
     const bool opaque = brush.alpha >= 0.999f && cm == nullptr;
-    scanContours(cs, area, cov, true, shapeSubSamples(), [&](int y, int base, const float* c, int w, int iStart, int iEnd) {
+    scanContours(cs, area, cov, true, shapeSubSamples(), rule, [&](int y, int base, const float* c, int w, int iStart, int iEnd) {
         uint32_t* row = s.row(y);
         if (iEnd > iStart) {
             if (opaque) {
@@ -797,7 +808,7 @@ void Rasterizer::fill(Surface& s, const Contours& cs, const Rect& boundsHint, co
 }
 
 void Rasterizer::fillGradient(Surface& s, const Contours& cs, const Rect& boundsHint, const Brush& g, PixelFormat fmt,
-                              bool gamma, const ClipMask* cm) const {
+                              bool gamma, const ClipMask* cm, FillRule rule) const {
     if (s.isEmpty() || cs.empty() || !g.valid()) return;
     const Rect area = boundsHint.intersected(s.safeClip());
     if (area.isEmpty()) return;
@@ -808,7 +819,7 @@ void Rasterizer::fillGradient(Surface& s, const Contours& cs, const Rect& bounds
     const bool cover = fast && lut.opaque && cm == nullptr;
 
     static thread_local std::vector<float> cov;
-    scanContours(cs, area, cov, true, shapeSubSamples(), [&](int y, int base, const float* c, int w, int iStart, int iEnd) {
+    scanContours(cs, area, cov, true, shapeSubSamples(), rule, [&](int y, int base, const float* c, int w, int iStart, int iEnd) {
         uint32_t* row = s.row(y);
         const float cy = static_cast<float>(y) + 0.5f;
         // 内部整段：能 SIMD 就整段交给行内核（覆盖率为 255 的部分直写 / over），
@@ -921,14 +932,14 @@ void Rasterizer::blitCoverageRot90(Surface& s, int x, int y, const uint8_t* cov,
     }
 }
 
-void Rasterizer::coverage(const Contours& cs, int w, int h, std::vector<uint8_t>& out) {
+void Rasterizer::coverage(const Contours& cs, int w, int h, std::vector<uint8_t>& out, FillRule rule) {
     out.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
     if (cs.empty() || w <= 0 || h <= 0) return;
     std::vector<float> scratch;
     // 覆盖率先量化到 0..255，再过 gamma 查找表：字形边缘的半覆盖像素按视觉预期加权，
     // 小字号不会因为"几何面积正确、视觉偏细"而发灰。
     const uint8_t* lut = coverageLut();
-    scanContours(cs, Rect(0, 0, w, h), scratch, false, kGlyphSubSamples,
+    scanContours(cs, Rect(0, 0, w, h), scratch, false, kGlyphSubSamples, rule,
                  [&](int y, int base, const float* c, int width, int, int) {
                      uint8_t* dst = out.data() + static_cast<size_t>(y) * w;
                      for (int i = 0; i < width; ++i) {

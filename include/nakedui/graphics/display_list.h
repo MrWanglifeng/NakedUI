@@ -74,6 +74,9 @@ struct PathClip {
     PathRef path;
     Point at;
     Rect bounds;
+    // 裁剪规则（G7）：与填充同一套语义（SVG clip-rule / PDF 的 W n 与 W* n）。
+    // 旧数据（默认 NonZero）与既有行为逐位相同，遮罩缓存键里带上它。
+    FillRule rule = FillRule::NonZero;
 
     bool valid() const { return path && !path->empty() && !bounds.isEmpty(); }
 };
@@ -150,6 +153,10 @@ struct DrawCmd {
     // 混合模式（C2）：这条指令画完后按 BlendMode 合到背景上（SourceOver = 常规覆盖）。
     // 渲染端对非 SourceOver 的指令走"离屏隔离 + 整片合成"，不改变指令内部任何像素算法。
     BlendMode blend = BlendMode::SourceOver;
+    // 填充规则（G7）：只有 FillPath 读它。录制端在"内部生成的轮廓"（描边外扩、
+    // 旋转矩形、环）上**恒写 NonZero** —— 那些轮廓必须按非零环绕填，
+    // 奇偶规则会把粗线尖角的自交处捅成洞。
+    FillRule fillRule = FillRule::NonZero;
     // 阴影（type == Shadow）：投影方向 / 模糊 / 外扩 / 内阴影。全部是设备像素
     float shDx = 0.f;
     float shDy = 0.f;

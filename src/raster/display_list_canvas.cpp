@@ -54,6 +54,7 @@ void DisplayListCanvas::save() {
     st.mask = mask_;
     st.stroke = stroke_;
     st.blend = blend_;
+    st.fillRule = fillRule_;
     stack_.push_back(st);
 }
 
@@ -67,6 +68,7 @@ void DisplayListCanvas::restore() {
     mask_ = stack_.back().mask;
     stroke_ = stack_.back().stroke;
     blend_ = stack_.back().blend;
+    fillRule_ = stack_.back().fillRule;
     stack_.pop_back();
 }
 
@@ -94,6 +96,7 @@ CanvasCaps DisplayListCanvas::caps() const {
     c.mipmap = false;         // I1 未做
     c.subpixel = true;        // G3：RectF/PointF 几何真的不取整（fillRectSub + 浮点轮廓）
     c.gradientStroke = true;  // C6：四种描边形状 + 任意路径都能带 Brush，旋转也不再退化成中点色
+    c.fillRule = true;        // G7：fillPath / 路径裁剪按 setFillRule 走奇偶（自交轮廓才看得出区别）
     c.maxGradientStops = 4;   // brush.h 的 stops[4]
     return c;
 }
@@ -267,6 +270,7 @@ void DisplayListCanvas::clipPath(const PathRef& path, const Point& at) {
     pathClip_.path = path;
     pathClip_.at = at;
     pathClip_.bounds = box;
+    pathClip_.rule = fillRule_;  // 裁剪规则跟着当前填充规则走（SVG clip-rule 同口径）
 }
 
 DrawCmd& DisplayListCanvas::push(CmdType t) {
@@ -385,7 +389,8 @@ void DisplayListCanvas::transformPath(const PathData& src, const Mat2x3& m, Path
     out.computeBounds(1);
 }
 
-void DisplayListCanvas::emitPath(const PathData& geometry, const Color& c, bool deviceCoords, const Point& at) {
+void DisplayListCanvas::emitPath(const PathData& geometry, const Color& c, bool deviceCoords, const Point& at,
+                                 FillRule rule) {
     PathData mapped;
     const PathData* use = &geometry;
     if (!deviceCoords) {
@@ -402,12 +407,14 @@ void DisplayListCanvas::emitPath(const PathData& geometry, const Color& c, bool 
     cmd.p0 = at;
     cmd.rect = b;
     cmd.color = c;
+    cmd.fillRule = rule;
 }
 
-void DisplayListCanvas::emitPath(const PathData& geometry, const Brush& b, bool deviceCoords, const Point& at) {
+void DisplayListCanvas::emitPath(const PathData& geometry, const Brush& b, bool deviceCoords, const Point& at,
+                                 FillRule rule) {
     // 纯色：逐字节沿用老出口（C6 之前的所有调用点都必须保持原样）
     if (b.kind == BrushKind::Solid) {
-        emitPath(geometry, b.color, deviceCoords, at);
+        emitPath(geometry, b.color, deviceCoords, at, rule);
         return;
     }
     if (!b.valid()) return;
@@ -430,6 +437,7 @@ void DisplayListCanvas::emitPath(const PathData& geometry, const Brush& b, bool 
     // 但必须给中位色而不是留空：留空是默认的不透明黑，一旦哪条降级链读到它就整块涂黑。
     cmd.color = b.representativeColor();
     cmd.brush = b.toDevice(m_);
+    cmd.fillRule = rule;
 }
 
 void DisplayListCanvas::strokePath(const PathRef& path, const Point& at, const Color& c, int width) {
@@ -894,11 +902,12 @@ void DisplayListCanvas::fillPath(const PathRef& path, const Point& at, const Col
         cmd.p0 = Point(at.x + translationOf(m_).x, at.y + translationOf(m_).y);
         cmd.rect = b;     // 包围盒顺便记进 rect，命中裁剪与调试都方便
         cmd.color = c;
+        cmd.fillRule = fillRule_;
         return;
     }
     PathData moved = *path;
     moved.translate(static_cast<float>(at.x), static_cast<float>(at.y));
-    emitPath(moved, c, false, Point(0, 0));
+    emitPath(moved, c, false, Point(0, 0), fillRule_);
 }
 
 void DisplayListCanvas::fillPath(const PathRef& path, const Point& at, const Brush& b) {
@@ -916,11 +925,12 @@ void DisplayListCanvas::fillPath(const PathRef& path, const Point& at, const Bru
         cmd.rect = bd;
         cmd.color = b.representativeColor();
         cmd.brush = b.toDevice(m_);
+        cmd.fillRule = fillRule_;
         return;
     }
     PathData moved = *path;
     moved.translate(static_cast<float>(at.x), static_cast<float>(at.y));
-    emitPath(moved, b, false, Point(0, 0));
+    emitPath(moved, b, false, Point(0, 0), fillRule_);
 }
 
 void DisplayListCanvas::fillPath(const PathRef& path, const PointF& at, const Brush& b) {
@@ -937,7 +947,7 @@ void DisplayListCanvas::fillPath(const PathRef& path, const PointF& at, const Br
         PathData mapped;
         transformPath(*path, m_, mapped);
         mapped.translate(at.x, at.y);
-        emitPath(mapped, b, true, Point(0, 0));
+        emitPath(mapped, b, true, Point(0, 0), fillRule_);
         return;
     }
     const RectF d = RectF(static_cast<float>(path->bounds.x) + at.x, static_cast<float>(path->bounds.y) + at.y,
@@ -953,6 +963,7 @@ void DisplayListCanvas::fillPath(const PathRef& path, const PointF& at, const Br
     cmd.subpixel = true;
     cmd.color = b.representativeColor();
     cmd.brush = b.toDevice(m_);
+    cmd.fillRule = fillRule_;
 }
 
 void DisplayListCanvas::drawImage(const ImageRef& img, const Rect& src, const Rect& dst, float alpha,
@@ -1514,7 +1525,7 @@ void DisplayListCanvas::fillPath(const PathRef& path, const PointF& at, const Co
         PathData mapped;
         transformPath(*path, m_, mapped);
         mapped.translate(at.x, at.y);
-        emitPath(mapped, c, true, Point(0, 0));
+        emitPath(mapped, c, true, Point(0, 0), fillRule_);
         return;
     }
     const RectF d = RectF(static_cast<float>(path->bounds.x) + at.x, static_cast<float>(path->bounds.y) + at.y,
@@ -1529,6 +1540,7 @@ void DisplayListCanvas::fillPath(const PathRef& path, const PointF& at, const Co
     cmd.rect = coveringRect(d);
     cmd.subpixel = true;
     cmd.color = c;
+    cmd.fillRule = fillRule_;
 }
 
 void DisplayListCanvas::strokePath(const PathRef& path, const PointF& at, const Color& c, float width) {

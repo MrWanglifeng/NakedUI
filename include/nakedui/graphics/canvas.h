@@ -129,6 +129,7 @@ struct CanvasCaps {
     bool gradientStroke = false;   // 渐变描边
     bool richText = false;         // drawRichText 真排版（false: 退化成逐片段 drawText）
     bool rotatedText = false;      // drawTextRotated 真旋转（false: 退回 drawText）
+    bool fillRule = false;         // setFillRule(EvenOdd) 真生效（false: 一律按非零环绕）
     int maxGradientStops = 4;      // 渐变 stop 上限（超出截断，不会画错）
 };
 class Canvas {
@@ -193,6 +194,15 @@ public:
     // 默认空实现：后端不支持就按 SourceOver 画（颜色对、只是少一层压暗/提亮），不会画错结构。
     virtual void setBlendMode(BlendMode m) { (void)m; }
     virtual BlendMode blendMode() const { return BlendMode::SourceOver; }
+
+    // ---- 填充规则（G7）----
+    // 影响"之后录制的填充"（fillPath / fillRect 等走轮廓的填充）与"之后建立的路径裁剪"。
+    // save/restore 一起回滚 —— 它是绘制属性，不是几何属性（同 SVG fill-rule / clip-rule、
+    // PDF 的 f 与 f*）。描边**不受**它影响：描边轮廓必须按非零环绕填，
+    // 否则粗线在尖角自交处会被奇偶规则捅出一个洞（SVG 也是这个口径）。
+    // 默认空实现：后端不支持就一律按非零环绕画（简单形状全对，只有自交轮廓会多涂）。
+    virtual void setFillRule(FillRule r) { (void)r; }
+    virtual FillRule fillRule() const { return FillRule::NonZero; }
 
     // 任意几何描边（带当前描边样式）。默认实现什么都不画——
     // 只有真正实现了轮廓笔画的后端才该响应，静默退化成"少画一条线"比画错好。
@@ -500,6 +510,20 @@ public:
     // 任意多边形集合填充（非零环绕）。at 是几何原点的落点（当前局部坐标）。
     // 几何本身是共享的：图标这类"同一形状多处复用"的场景只付一次构造成本。
     virtual void fillPath(const PathRef& path, const Point& at, const Color& c) = 0;
+    // 一次性指定填充规则：内部改状态、画、改回来。给"就这一个星形要挖洞"的场合用，
+    // 免得调用方自己 save/setFillRule/restore 三行（那三行容易漏 restore）。
+    void fillPath(const PathRef& path, const Point& at, const Color& c, FillRule rule) {
+        const FillRule prev = fillRule();
+        setFillRule(rule);
+        fillPath(path, at, c);
+        setFillRule(prev);
+    }
+    void fillPath(const PathRef& path, const Point& at, const Brush& b, FillRule rule) {
+        const FillRule prev = fillRule();
+        setFillRule(rule);
+        fillPath(path, at, b);
+        setFillRule(prev);
+    }
     // 位图：src 是图片像素矩形（1:1 对应图片像素，不是逻辑像素），dst 是设备像素目标矩形。
     // quality 决定取源像素的方式：
     //   Nearest    最近邻（像素画、单像素线）

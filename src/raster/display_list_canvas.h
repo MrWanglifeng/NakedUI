@@ -23,6 +23,7 @@ public:
     // 这里把基类整组拉回来，调用方写 cv.strokeRoundRect(r, 8, c, 2, StrokeAlign::Inner) 才编得过。
     using Canvas::clipRoundRect;
     using Canvas::fillRoundRect;
+    using Canvas::fillPath;      // 带 FillRule 的一次性重载在基类里，别被下面的 override 藏掉
     using Canvas::strokeRect;
     using Canvas::strokeRoundRect;
     CanvasCaps caps() const override;
@@ -42,6 +43,9 @@ public:
     // 混合模式（C2）：只影响之后录制的指令，随 save/restore 回滚
     void setBlendMode(BlendMode m) override { blend_ = m; }
     BlendMode blendMode() const override { return blend_; }
+    // 填充规则（G7）：只影响之后录制的"用户几何填充"与路径裁剪，随 save/restore 回滚
+    void setFillRule(FillRule r) override { fillRule_ = r; }
+    FillRule fillRule() const override { return fillRule_; }
     void beginMask(const Rect& dst, const Brush& gradient) override;
     void beginMask(const ImageRef& alpha, const Rect& src, const Rect& dst) override;
     void endMask() override;
@@ -143,9 +147,13 @@ private:
     DrawCmd& push(CmdType t);
 
     // 把"填充/描边"烘成一条 FillPath（旋转后的矩形、虚线、任意角度圆角矩形都走这条）
-    void emitPath(const PathData& geometry, const Color& c, bool deviceCoords, const Point& at);
+    // rule 默认 NonZero：**内部生成的轮廓**（描边外扩、旋转矩形、环）吃非零环绕，
+    // 只有用户自己给的几何才可能按 fillRule_ 走奇偶。
+    void emitPath(const PathData& geometry, const Color& c, bool deviceCoords, const Point& at,
+                  FillRule rule = FillRule::NonZero);
     // 同上，但落一支渐变（C6）：渲染端的 FillPath 早就有渐变分支，缺的只是录制入口
-    void emitPath(const PathData& geometry, const Brush& b, bool deviceCoords, const Point& at);
+    void emitPath(const PathData& geometry, const Brush& b, bool deviceCoords, const Point& at,
+                  FillRule rule = FillRule::NonZero);
     void emitStroke(const PathData& outlineLocal, const Color& c, int width);
     // 本地坐标的轮廓整体过一遍当前变换，写进 out
     static void transformPath(const PathData& src, const Mat2x3& m, PathData& out);
@@ -159,6 +167,7 @@ private:
         MaskSpec mask;
         StrokeStyle stroke;
         BlendMode blend = BlendMode::SourceOver;
+        FillRule fillRule = FillRule::NonZero;
     };
 
     // 正在录制的图层帧：cur_ 指向它的子列表
@@ -189,6 +198,7 @@ private:
     FontSpec fontSpec_;
     StrokeStyle stroke_;
     BlendMode blend_ = BlendMode::SourceOver;
+    FillRule fillRule_ = FillRule::NonZero;
     std::vector<State> stack_;
 };
 
