@@ -206,6 +206,8 @@ private:
         // 落点已经包含了 spread/blur 的外扩和偏移，直接按遮罩尺寸 blit。
         const ShadowMask* shadow = nullptr;
         Point shadowAt;
+        // 背景模糊（type == BackdropBlur）：模糊量（设备像素，>0 才生效）+ 不透明度在 imageAlpha
+        float blurRadius = 0.f;
     };
 
     // 一层离屏位图 + 它自己的 Prim 序列（与子列表同索引）
@@ -240,6 +242,10 @@ private:
     // 阴影遮罩（按 尺寸/圆角/模糊/内阴影/偏移 缓存，跨帧复用；frame 用于剪枝）
     const ShadowMask* shadowMaskFor(int w, int h, float radius, float blur, int dx, int dy, bool inset);
     void drawTile(Surface& target, const Rect& tile, bool gamma) const;
+    // 只画 [begin,end) 这段指令（背景模糊的分段渲染用；段内像素仍互不重叠，可并行）
+    void drawTileRange(Surface& target, const Rect& tile, size_t begin, size_t end, bool gamma) const;
+    // 背景模糊：抓已画内容 -> 三次盒式模糊 -> 按圆角覆盖率合成回 target
+    void applyBackdrop(const Prim& p, Surface& target, bool gamma) const;
     void drawPrim(const Prim& p, Surface& target, bool gamma) const;
     // 一条指令在给定 tile 内的绘制（含图层降级的就地直绘）；组透明内部也复用它
     void drawPrimClipped(const Prim& p, Surface& dst, const Rect& tileClip, bool gamma) const;

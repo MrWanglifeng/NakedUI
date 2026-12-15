@@ -73,6 +73,8 @@ public:
     void strokeEllipse(const Rect& r, const Color& c, int width) override;
     void drawPolyline(const Point* pts, int count, const Color& c, int width) override;
     void drawShadow(const Rect& rect, int radius, const ShadowSpec& spec) override;
+    using Canvas::drawBackdropBlur;  // 单半径 / 单角的便捷重载不要被下面的 override 藏掉
+    void drawBackdropBlur(const Rect& rect, float blur, const Corners& corners, float alpha) override;
     void fillPath(const PathRef& path, const Point& at, const Color& c) override;
 
     // ---- 亚像素几何（G3）----

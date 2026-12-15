@@ -83,6 +83,7 @@ CanvasCaps DisplayListCanvas::caps() const {
     c.ninePatch = true;
     c.imageXform = true;
     c.imageQuality = true;
+    c.backdropBlur = true;    // S7 drawBackdropBlur（抓已画内容 -> 三次盒式模糊 -> 圆角合成）
     c.rotatedText = true;
     c.richText = true;        // S3b drawRichText（渲染端真排版：共享基线 + 跨片段换行）
     // 还没做的，一个都不许提前翻 true：
@@ -586,8 +587,27 @@ void DisplayListCanvas::drawShadow(const Rect& rect, int radius, const ShadowSpe
     cmd.shInset = spec.inset;
 }
 
-void DisplayListCanvas::fillEllipse(const Rect& r, const Color& c) {
+void DisplayListCanvas::drawBackdropBlur(const Rect& rect, float blur, const Corners& corners, float alpha) {
+    if (!(blur > 0.f) || alpha <= 0.f) return;
+    // 旋转/斜切下"抓一块矩形再做圆角合成"没有意义（模糊区会跟着转），
+    // 但也绝不能静默不画 —— 那样浮层会露出底下没糊的清晰内容。退化成一个半透明蒙层：
+    // 视觉意图（"这里和背景隔一层"）保住了，几何也不歪。
     if (m_.hasRotation()) {
+        fillRoundRect(rect, corners, Color(255, 255, 255, static_cast<uint8_t>(alpha * 24.f)));
+        return;
+    }
+    const Rect d = toDevice(rect);
+    if (!visible(d)) return;
+    const float s = m_.scaleAvg();
+    DrawCmd& cmd = push(CmdType::BackdropBlur);
+    cmd.rect = d;
+    cmd.shBlur = blur * s;            // 模糊量是设备像素：跟着当前变换走
+    cmd.radius = corners.tl * s;
+    cmd.corners = Corners(corners.tl * s, corners.tr * s, corners.br * s, corners.bl * s);
+    cmd.imageAlpha = alpha;
+}
+
+void DisplayListCanvas::fillEllipse(const Rect& r, const Color& c) {    if (m_.hasRotation()) {
         PathData el;
         fillEllipsePath(r, el);
         emitPath(el, c, false, Point(0, 0));

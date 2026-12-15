@@ -119,6 +119,7 @@ struct CanvasCaps {
     bool shadow = false;           // drawShadow（false: 空转，什么都不画）
     bool ninePatch = false;        // drawNinePatch 是原生单指令（false: 退化成 9 次 drawImage）
     bool imageXform = false;       // drawImage 的目标矩形可带旋转/斜切
+    bool backdropBlur = false;     // drawBackdropBlur 是原生指令（false: 空转）
     bool imageQuality = false;     // ImageQuality 的 Box / CatmullRom / Lanczos3（false: 只有 Nearest/Bilinear）
     bool mask = false;             // beginMask 软遮罩（图像 / 渐变）
     bool blendModes = false;       // 混合模式
@@ -414,10 +415,27 @@ public:
         (void)spec;
     }
 
+    // 背景模糊（磨砂玻璃）：把 rect 覆盖区域内**已经画好的内容**抓出来模糊，再按圆角
+    // （corners，或单半径 radius）与 alpha 合成回去。blur 是模糊量（设备像素，<=0 等于不画）。
+    //
+    // 使用注意（语义，不是限制）：它依赖"下面的内容已经落盘"，所以渲染端遇到它会把帧切成几段
+    // 依次光栅化 —— 含它的帧比纯叠加帧贵，且脏区渲染对它不生效。滚动/动画里只该给
+    // "位置稳定的浮层"用它，不要每帧给整屏用。
+    // 默认实现空转（不画），不重写的后端不会因此崩，也不会画出黑块。
+    virtual void drawBackdropBlur(const Rect& rect, float blur, const Corners& corners = Corners(),
+                                  float alpha = 1.f) {
+        (void)rect;
+        (void)blur;
+        (void)corners;
+        (void)alpha;
+    }
+    void drawBackdropBlur(const Rect& rect, float blur, float radius, float alpha = 1.f) {
+        drawBackdropBlur(rect, blur, Corners(radius), alpha);
+    }
+
     // 任意多边形集合填充（非零环绕）。at 是几何原点的落点（当前局部坐标）。
     // 几何本身是共享的：图标这类"同一形状多处复用"的场景只付一次构造成本。
     virtual void fillPath(const PathRef& path, const Point& at, const Color& c) = 0;
-
     // 位图：src 是图片像素矩形（1:1 对应图片像素，不是逻辑像素），dst 是设备像素目标矩形。
     // quality 决定取源像素的方式：
     //   Nearest    最近邻（像素画、单像素线）

@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "blur.h"         // S7 背景模糊：blurRadiusFor / blurPremul3
 
 #include "nakedui/core/clock.h"
 #include "nakedui/core/engine.h"
@@ -598,6 +599,20 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
         p.insets = cmd.insets;
         p.bounds = cmd.rect;
         break;
+
+    case CmdType::BackdropBlur: {
+        // 屏障型指令：几何就是这块矩形本身。圆角放在 rounds[0]（渲染端按它建覆盖率），
+        // 模糊量与不透明度单独记，避免和"卡片投影"那组字段混淆。
+        if (cmd.rect.w <= 0 || cmd.rect.h <= 0 || !(cmd.shBlur > 0.f)) break;
+        p.bounds = cmd.rect;
+        p.blurRadius = cmd.shBlur;
+        p.imageAlpha = cmd.imageAlpha;
+        p.roundCount = 1;
+        p.rounds[0].rect = cmd.rect;
+        p.rounds[0].radius = cmd.radius;
+        p.rounds[0].corners = cmd.corners;
+        break;
+    }
 
     case CmdType::Shadow: {
         // 形状 = 卡片矩形向外扩 spread（内阴影不扩），再模糊。遮罩按"形状尺寸+圆角+模糊"
@@ -1706,6 +1721,47 @@ void Renderer::render(Surface& target, const DisplayList& list, const std::vecto
 
     const std::vector<Rect>& tasks = bands_.empty() ? tiles_ : bands_;
     lastTasks_ = tasks.size();
+
+    // ---- S7 背景模糊：屏障型指令必须按段串行光栅化 ----
+    // 它读的是"已经落盘的内容"，所以前面的指令必须先画完；同一 tile 内的并行、tile 之间的
+    // 乱序都不成立。段内指令的像素仍然互不重叠，所以段内照旧多线程派发（收益不变）。
+    bool hasBackdrop = false;
+    for (const Prim& p : prims_) {
+        if (p.type == CmdType::BackdropBlur && p.ready) {
+            hasBackdrop = true;
+            break;
+        }
+    }
+
+    const bool canParallel = scheduler != nullptr && (tileCount >= parallelFloor || !bands_.empty());
+    if (hasBackdrop) {
+        // 段 = [开始, 下一条背景模糊)；每段画完立刻做一次模糊合成，再进下一段。
+        lastParallel_ = canParallel;
+        const int taskCount = static_cast<int>(tasks.size());
+        size_t begin = 0;
+        for (size_t i = 0; i < prims_.size(); ++i) {
+            if (prims_[i].type != CmdType::BackdropBlur || !prims_[i].ready) continue;
+            if (canParallel) {
+                scheduler->parallelFor(taskCount, [this, &target, gamma, &tasks, begin, i](int t) {
+                    drawTileRange(target, tasks[t], begin, i, gamma);
+                });
+            } else {
+                for (const Rect& t : tasks) drawTileRange(target, t, begin, i, gamma);
+            }
+            applyBackdrop(prims_[i], target, gamma);
+            begin = i + 1;
+        }
+        if (canParallel) {
+            scheduler->parallelFor(taskCount, [this, &target, gamma, &tasks, begin](int t) {
+                drawTileRange(target, tasks[t], begin, prims_.size(), gamma);
+            });
+        } else {
+            for (const Rect& t : tasks) drawTileRange(target, t, begin, prims_.size(), gamma);
+        }
+        lastRasterMs_ = nui::nowMs() - t0 - lastPrepareMs_ - lastLayerMs_;
+        return;
+    }
+
     // 只有 1 个 tile 时也要走并行：分片本身就是"把 1 个 tile 拆成 N 个任务"
     if (scheduler && (tileCount >= parallelFloor || !bands_.empty())) {
         lastParallel_ = true;
@@ -1720,10 +1776,15 @@ void Renderer::render(Surface& target, const DisplayList& list, const std::vecto
 }
 
 void Renderer::drawTile(Surface& target, const Rect& tile, bool gamma) const {
+    drawTileRange(target, tile, 0, prims_.size(), gamma);
+}
+
+void Renderer::drawTileRange(Surface& target, const Rect& tile, size_t begin, size_t end, bool gamma) const {
     const Rect tileClip = tile.intersected(target.clip);
     if (tileClip.isEmpty()) return;
+    if (end > prims_.size()) end = prims_.size();
 
-    for (size_t i = 0; i < prims_.size(); ++i) {
+    for (size_t i = begin; i < end; ++i) {
         const Prim& p = prims_[i];
         if (!p.ready) continue;
 
@@ -1741,12 +1802,65 @@ void Renderer::drawTile(Surface& target, const Rect& tile, bool gamma) const {
             continue;
         }
         if (p.type == CmdType::PopOpacity) continue;
+        // 背景模糊是"屏障型"指令，由 applyBackdrop 单独做（不放 tile 内，因为它要读已落盘的内容）
+        if (p.type == CmdType::BackdropBlur) continue;
 
         Surface s = target;
         s.clip = tileClip.intersected(p.clip);
         if (s.clip.isEmpty()) continue;
         if (p.bounds.intersected(s.clip).isEmpty() && !(p.type == CmdType::Layer && !p.layer)) continue;
         drawPrimClipped(p, s, tileClip, gamma);
+    }
+}
+
+void Renderer::applyBackdrop(const Prim& p, Surface& target, bool gamma) const {
+    const Rect surfaceRect(0, 0, target.width, target.height);
+    Rect r = p.rect.intersected(p.clip).intersected(target.clip).intersected(surfaceRect);
+    if (r.isEmpty()) return;
+    const int w = r.w;
+    const int h = r.h;
+    if (w <= 0 || h <= 0) return;
+
+    const int radius = blurRadiusFor(p.blurRadius);
+    if (radius <= 0) return;
+
+    // 抓取：按目标表面的 ox/oy 换算到缓冲坐标（离屏视图时不是从 0 开始）
+    std::vector<uint32_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+    std::vector<uint32_t> tmp(buf.size(), 0);
+    const size_t stride = static_cast<size_t>(target.stride);
+    for (int y = 0; y < h; ++y) {
+        const size_t src = static_cast<size_t>(r.y + y - target.oy) * stride + static_cast<size_t>(r.x - target.ox);
+        std::memcpy(buf.data() + static_cast<size_t>(y) * static_cast<size_t>(w), target.pixels + src,
+                    static_cast<size_t>(w) * sizeof(uint32_t));
+    }
+
+    blurPremul3(buf.data(), w, h, radius, tmp.data());
+
+    // 覆盖率：圆角矩形（四角独立）。没有圆角就整块 255，省一次遮罩。
+    std::vector<uint8_t> cov;
+    const Corners cs = p.roundCount > 0 ? p.rounds[0].rect.isEmpty() ? Corners(p.radius) : p.rounds[0].effectiveCorners()
+                                        : Corners(p.radius);
+    if (!cs.empty()) {
+        cov.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+        makeRoundRectMask(w, h, cs, cov);
+    }
+
+    const float alpha = p.imageAlpha <= 0.f ? 1.f : (p.imageAlpha > 1.f ? 1.f : p.imageAlpha);
+    for (int y = 0; y < h; ++y) {
+        const size_t srcRow = static_cast<size_t>(r.y + y - target.oy) * stride;
+        uint32_t* drow = target.pixels + srcRow + static_cast<size_t>(r.x - target.ox);
+        const uint32_t* brow = buf.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        const uint8_t* crow = cov.empty() ? nullptr : cov.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            uint32_t k = crow ? crow[x] : 255u;
+            if (k == 0) continue;
+            k = static_cast<uint32_t>(static_cast<float>(k) * alpha + 0.5f);
+            if (k >= 255u) {
+                drow[x] = brow[x];
+                continue;
+            }
+            drow[x] = gamma ? blendPremulLinear(drow[x], brow[x], k) : blendPremultiplied(drow[x], brow[x], k);
+        }
     }
 }
 
