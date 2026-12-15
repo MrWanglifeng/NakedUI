@@ -105,7 +105,7 @@
 | G3 子像素坐标 | 几何是整数 `Rect`，`display_list_canvas` 用 `lround` 取整（`RectF/PointF` 已有，Canvas API 不收） | 125%/150% 缩放下细线闪、1px 边框忽有忽无 | 2 | **已完成**（2026-12-15，见 §10.28） |
 | G8 浮点线宽 | `strokePath(..., int width)`、`drawLine(..., int width)` | 0.5px 分隔线画不出来，只能取整 | 1 | **已完成**（2026-12-15，见 §10.29） |
 | G9 dash offset | `StrokeStyle.dashes` 有、`offset` 无（`stroke.cpp::splitByDash` 从 0 相位起） | 虚线动画（跑马灯边框）、PDF/图表里的相位都丢了 | 0.5 | **已完成**（2026-12-15，见 §10.29） |
-| G7 even-odd 填充 | `fillPath` 只有非零环绕 | 自交轮廓（星形、齿轮、镂空图标）留洞留错 | 1 |
+| G7 even-odd 填充 | ~~`fillPath` 只有非零环绕~~ | ~~自交轮廓（星形、齿轮、镂空图标）留洞留错~~ | 1 | **已完成**（2026-12-15，见 §10.36） |
 | C4 渐变多 stop + midpoint | `brush.h:45 GradientStop stops[4]` 定长 | 现代渐变（分层阴影、金属、玻璃）4 个 stop 不够；无 midpoint 出现灰带 | 1.5 |
 | C2 混合模式 | ~~无 `BlendMode`，只有 source-over~~ | ~~高亮、荧光笔、正片叠底做不了~~ | 2 | **已完成**（2026-12-15，见 §10.34） |
 | C6 渐变描边 | ~~`strokePath` 只吃 `Color`~~ | ~~霓虹描边、渐变边框只能拿两个形状差集模拟~~ | 1.5 | **已完成**（2026-12-15，见 §10.35） |
@@ -159,7 +159,7 @@
 2. **M2 → M1**（先调度再分片）—— 9 天（M2 **已完成**，见 §10.26），决定大页面/大表格是否丝滑。
 3. **S5 + S6**（遮罩、caps）—— 2.5 天，把降级路径立规矩。
 4. **I1 + I3 + I4 / G3 + G8 + G9**（图像缩放、几何精度）—— 10 天。
-5. ~~**S7** 模糊~~、~~**C2** 混合模式~~、~~**C6** 渐变描边~~（已完成，见 §10.33 / §10.34 / §10.35），现代观感这条线到此闭环。
+5. ~~**S7** 模糊~~、~~**C2** 混合模式~~、~~**C6** 渐变描边~~、~~**G7** even-odd 填充~~（已完成，见 §10.33 / §10.34 / §10.35 / §10.36），现代观感这条线到此闭环。
 6. **S3b** 富文本 2 天（**已完成**，见 §10.25），然后 M4/M5/M6。
 
 **总计约 89 人日**（P0 17.5 / P1 26.5 / P2 38.5 / P3 6.5）。P0 做完，"能不能写出一个像样的现代 UI"就过了。
@@ -2033,3 +2033,106 @@ virtual void fillPath(const PathRef& path, const PointF& at, const Brush& b);   
   而不是给描边单开一条内核。
 - **不给 `drawShadow` 加渐变**：阴影是 alpha 遮罩 × 单色，渐变阴影在视觉上没有诉求。
 - **`maxGradientStops` 仍为 4**：多 stop 是 C4 的账（`stops[4]` 定长 + 无 midpoint）。
+
+---
+
+### 10.36 G7 填充规则（EvenOdd）：把"规则"变成数据，而不是给热循环加分支
+
+**问题真实形状**
+
+文档原写"`fillPath` 只有非零环绕"，代码里确认属实，而且**只有一处缺口**：
+
+- `Rasterizer::scanContours` 里 span 配对写死 `wind += dirs[i]`（绕组数），没有第二条路；
+- `PathData` 不带规则，`DrawCmd` 也没有这个字段，所以"录制端说了不算、渲染端压根没有"。
+
+对照 SVG（`fill-rule` / `clip-rule`）与 PDF（`f` 与 `f*`、`W n` 与 `W* n`），规则是**绘制属性**，
+不是几何属性：它随 Canvas 状态走、随 save/restore 回滚、跟着每条指令一起录进 DisplayList。
+
+**API**
+
+| 位置 | 新增 |
+|---|---|
+| `nakedui/graphics/path.h` | `enum class FillRule : uint8_t { NonZero = 0, EvenOdd = 1 }` + `fillRuleName()` |
+| `Canvas` | `setFillRule(FillRule)` / `fillRule() const`（默认 `NonZero`） |
+| `Canvas` | 便捷重载 `fillPath(path, at, Color, FillRule)` 与 `fillPath(path, at, Brush, FillRule)`：内部 set/画/复位，免得调用方漏 `restore` |
+| `CanvasCaps` | `fillRule`（能自报家门，降级路径才有依据） |
+| `DrawCmd` | `FillRule fillRule`；`PathClip` 加 `FillRule rule` |
+
+**关键取舍：内部生成的轮廓恒 NonZero**
+
+描边外扩轮廓、旋转矩形、`makeRing` 的环，都是"内部生成的几何"，**必须按非零环绕填**。
+所以 `emitPath` 的规则形参默认 `NonZero`，只有用户几何那条路（六个 `FillPath` 录制点）传 `fillRule_`。
+这也正是 SVG 的口径：`fill-rule` 不作用于 `stroke`。粗线尖角自交处若按奇偶填会被捅成洞。
+
+**实现：不写第二份配对循环**
+
+朴素做法是在 `scanContours` 的配对循环里加 `if (evenOdd)`。这层循环是"每条扫描行 × 每个子采样"
+都要跑的，实测让 **NonZero 默认路径慢 3.4%**（12 环场景，单线程）——多一个恒假分支挤掉了寄存器、
+改变了循环布局。默认路径不许让步，所以改成**把规则变成数据**：
+
+```
+奇偶 = 每穿过一个交点就翻转内外
+     ⇒ 让方向按 +1/-1 交替
+     ⇒ 同一个"绕组归零出、非零入"的配对逻辑自动退化成按交点个数的奇偶配对
+```
+
+排序之后一行预处理：`if (evenOdd) for (i) dirs[i] = (i & 1) ? -1 : 1;`，配对循环**一个字都没改**。
+代价是每子采样一次 O(m) 的 int 写（只在本就 O(m log m) 的排序之后），换来 NonZero 的指令流
+与 G7 之前逐字节相同。
+
+两条规则共享同一套**稳定**排序：相等 x 的边必须保持入表次序，否则配对出的 span 会抖（像素差）。
+
+**路径裁剪同样吃规则**
+
+`clipPath` 录制时把 `fillRule_` 写进 `PathClip::rule`，`maskForPath` 的缓存键**必须**带上它——
+NonZero 与 EvenOdd 对同一条自交路径给出完全不同的遮罩，漏掉这一位两种规则会互相命中。
+
+**实测**（`_ab/fr_probe.cpp`，3840×2160，best-of-30 × 10 轮取最小；对照 HEAD `8864735` 工作树）
+
+| 场景 | HEAD NonZero | 现在 NonZero | 现在 EvenOdd |
+|---|---|---|---|
+| 64 点自交星形 单线程 | 9.910 ms | 9.920 ms（+0.1%） | 10.26 ms |
+| 64 点自交星形 多线程 | 1.336 ms | 1.336 ms | 1.30 ms（**更快**：span 更少） |
+| 同心 12 环 单线程 | 15.78 ms | 15.45 ms（−2.1%） | 26.07 ms |
+| 40 个 24px 五角星图标 单线程 | 0.100 ms | 0.100 ms | 0.103 ms |
+| 40 个 24px 五角星图标 多线程 | 0.055 ms | 0.055 ms | 0.055 ms |
+
+**默认路径（NonZero）无回退**，差异在噪声内。EvenOdd 那两列慢的地方都不是实现问题：
+- 星形多线程反而更快，因为奇偶把"绕两圈的中心"变成洞，span 少了；
+- 同心 12 环 26.07 ms 看似 1.6×，其实是**语义**：非零把 12 层同向环填成一整块（1 个 span/行），
+  奇偶填出 6 个环（12 个 span/行），面积与跨度都更多。工作量本就不同。
+
+**验收**（`tests/raster/fill_rule_test.cpp`，28 项全 PASS，已入 CMake）
+
+```
+[1] 默认规则 == 显式 NonZero 逐位相同；caps().fillRule = true
+[2] 同心双轮廓：同向时 NonZero 填满、EvenOdd 挖洞（差异面积恰为洞面积 7000 px）；
+    内轮廓反向时两规则逐位相同
+[3] 自交五角星：NonZero 中心实（环绕数 2）、EvenOdd 中心空（与 SVG fill-rule=evenodd 一致）；
+    星尖两规则都实
+[4] 粗描边不吃规则：setFillRule(EvenOdd) 之后 strokeRoundRect + 星形粗线与非零**逐位相同**
+[5] save/restore 回滚；便捷重载不泄漏规则；fillRule() 读回一致
+[6] 路径裁剪吃规则：EvenOdd 裁出环、NonZero 裁出实心块；缓存不串味；反向几何两规则逐位相同
+[7] tile 64/128/256/512/1024 × 单线程/多线程 逐位相同
+```
+
+回归：golden `scene / scene-gamma / scene@2x(dpi2) / --tile 64|512|1024 / --mt 0 / --bands 1|2|4|64`
+全部 **0 px differ**、`--selfcheck` 23/23、`--verify` **0 / 8294400 px differ**（最大通道差 0）、
+组透明 `FF4B6BA7` 无二次衰减。ut 84 个只剩 `ribbon_test`（同事在改 Ribbon）。
+
+**踩到的坑**
+
+1. **A/B 基线选错会得出错误结论**：`NakedUI-base`（`0f1b594`）是"改造 Canvas 之前"，拿它比 NonZero
+   会看到 +7~12%，那里面混着 S1..C6 的全部历史。要比"这一项的开销"，必须另开 HEAD 工作树
+   （`git worktree add --detach ../NakedUI-head <parent>`）现场编一份。
+2. **拆成两份配对循环反而更糟**：以为"拆开就没有分支了"，实测 64 点星形 +2.5%（跑 10 轮稳定复现），
+   因为函数体变大后循环布局/对齐变了。最终方案（改数据不改代码）才把差异压回噪声。
+3. **`rasterizer.h` 漏 include**：`FillRule` 在 `path.h`，`rasterizer.h` 只 include 了 `brush/image/surface/transform`，
+   `shapes.cpp` 立刻报 "`FillRule` has not been declared"——加一行 include 即可，但报错点看起来像别处坏了。
+
+**刻意不做**
+
+- **不做"偶数子采样点数"的特殊处理**：G3 的亚像素子采样与规则正交，奇偶只是配对逻辑，不碰覆盖率。
+- **不在 `fillRect` / `fillRoundRect` 上加 `FillRule` 重载**：矩形/圆角矩形只有一个轮廓，两种规则结果恒等，
+  多一个重载只会让人以为"矩形也能自交"。
+- **不做"填充规则作用于描边"**：见上，SVG/PDF 都不这么做。
