@@ -49,78 +49,128 @@ struct RegFlat {
 };
 
 // 展平注册项的全部 path 并归一到 sizePx 方框。
-// fit 对应 Qt 那边的 fitGlyphPaths：越界或贴满网格时整体收 90%，再按包围盒中心对中。
-// 64 网格的字形普遍顶到边（见 FolderOpen 的 0..64），不收会在 16px 下糊成一团。
+// 归一规则照搬 PipeUI 的 GlyphFit.cpp（fitGlyphPaths）：留边 1 个网格单位、越界或
+// "两轴都贴满网格"时整体收 90%，再按包围盒中心对中、并用 safe/side 二次收边。
+// 64 网格的字形普遍顶到边（见 FolderOpen 的 0..64），不收会在 16px 下糊成一团；
+// 只贴满一轴时不收 —— 那多半是"一条贯穿的横线"，收进去反而比 H 版小一圈。
+namespace {
+
+// 统一正绕向：描边外扩出的四边形与圆都是正面积，同一 path 既填又描时，
+// 填充轮廓若反向就会在重叠处互相抵消（画出来是"实心块中间破一个洞"）。
+void forcePositive(std::vector<PointF>& poly) {
+    double area = 0.0;
+    for (size_t i = 0; i < poly.size(); ++i) {
+        const PointF& a = poly[i];
+        const PointF& b = poly[(i + 1) % poly.size()];
+        area += static_cast<double>(a.x) * b.y - static_cast<double>(b.x) * a.y;
+    }
+    if (area < 0.0) std::reverse(poly.begin(), poly.end());
+}
+
+void appendStroke(RegFlat& out, float widthPx, const std::vector<std::vector<PointF>>& polys) {
+    const int wq = static_cast<int>(std::lround(widthPx * 16.f));
+    std::vector<std::vector<PointF>>* bucket = nullptr;
+    for (auto& g : out.strokes) {
+        if (static_cast<int>(std::lround(g.first * 16.f)) == wq) { bucket = &g.second; break; }
+    }
+    if (!bucket) {
+        out.strokes.emplace_back(static_cast<float>(wq) / 16.f, std::vector<std::vector<PointF>>{});
+        bucket = &out.strokes.back().second;
+    }
+    for (const auto& pl : polys) bucket->push_back(pl);
+}
+
+} // namespace
+
 void flattenRegIcon(const RegIcon& ri, int sizePx, float fallbackStrokePx, RegFlat& out) {
     const float vb = ri.viewBox > 1.f ? ri.viewBox : 24.f;
     const float s = static_cast<float>(sizePx) / vb;
+
+    // 一个图元可以既填轮廓又描边：SVG 里 fill 与 stroke 是同一块漆，描边只是把轮廓
+    // 往外加宽一圈。以前一条 path 只能二选一，于是 fill=1 同时带 stroke-width 的笔画
+    // （对焊接头的横线、法兰连接的竖线…）被当成"填充开放折线"画 = 零面积，整根不见。
+    struct Piece {
+        std::vector<std::vector<PointF>> polys;  // 已缩放到设备像素
+        bool filled = false;
+        bool stroked = false;
+        float widthPx = 0.f;
+    };
+    std::vector<Piece> pieces;
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    bool hasBox = false;
+
     for (size_t i = 0; i < ri.paths.size(); ++i) {
         const std::string& d = ri.paths[i];
         if (d.empty()) continue;
         const bool filled = i < ri.filled.size() ? ri.filled[i] != 0 : ri.allFilled;
         const float units = i < ri.strokeUnits.size() ? ri.strokeUnits[i] : 0.f;
+        const bool stroked = !filled || units > 0.f;
         auto polys = svg::flatten(svg::parse(d));
-        std::vector<std::vector<PointF>>* sink = &out.fills;
-        if (!filled) {
-            // 原 SVG 的 stroke-width 是 viewBox 单位，跟着一起缩放到设备像素
-            const float w = units > 0.f ? units * s : fallbackStrokePx;
-            const int wq = static_cast<int>(std::lround(w * 16.f));
-            std::vector<std::vector<PointF>>* bucket = nullptr;
-            for (auto& g : out.strokes) {
-                if (static_cast<int>(std::lround(g.first * 16.f)) == wq) { bucket = &g.second; break; }
-            }
-            if (!bucket) {
-                out.strokes.emplace_back(static_cast<float>(wq) / 16.f,
-                                         std::vector<std::vector<PointF>>{});
-                bucket = &out.strokes.back().second;
-            }
-            sink = bucket;
-        }
+        Piece pc;
+        pc.filled = filled;
+        pc.stroked = stroked;
+        // 原 SVG 的 stroke-width 是 viewBox 单位，跟着一起缩放到设备像素
+        pc.widthPx = units > 0.f ? units * s : fallbackStrokePx;
+        // 填充要闭合轮廓（>=3 点）；描边只要两个点就是一条合法线段，
+        // 这里按 3 点过滤会把"十字、箭头、加号"这类开放线条整根丢掉 ——
+        // 屏幕上就是"图标只剩外框、里面的笔画不见了"。
+        // 既填又描时按描边的低门槛收，填充侧在下面再按点数过滤一次。
+        const size_t minPts = stroked ? 2u : 3u;
         for (auto& pl : polys) {
-            // 填充要闭合轮廓（>=3 点）；描边只要两个点就是一条合法线段，
-            // 这里按 3 点过滤会把"十字、箭头、加号"这类开放线条整根丢掉 ——
-            // 屏幕上就是"图标只剩外框、里面的笔画不见了"。
-            const size_t minPts = filled ? 3u : 2u;
             if (pl.size() < minPts) continue;
             for (PointF& pt : pl) {
                 pt.x *= s;
                 pt.y *= s;
-            }
-            sink->push_back(std::move(pl));
-        }
-    }
-    if (out.fills.empty() && out.strokes.empty()) return;
-
-    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
-    auto grow = [&](const std::vector<std::vector<PointF>>& lists) {
-        for (const auto& pl : lists) {
-            for (const PointF& pt : pl) {
                 x0 = std::min(x0, pt.x);
                 y0 = std::min(y0, pt.y);
                 x1 = std::max(x1, pt.x);
                 y1 = std::max(y1, pt.y);
+                hasBox = true;
             }
+            pc.polys.push_back(std::move(pl));
         }
-    };
-    grow(out.fills);
-    for (const auto& g : out.strokes) grow(g.second);
+        if (pc.polys.empty()) continue;
+        pieces.push_back(std::move(pc));
+    }
+    if (!hasBox) return;
+
     const float side = static_cast<float>(sizePx);
-    const float full = (x1 - x0 >= side * 0.985f || y1 - y0 >= side * 0.985f) ? 1.f : 0.f;
+    const float margin = 1.f * s;   // GlyphFit 默认 1 个网格单位留边
+    const float bw = x1 - x0;
+    const float bh = y1 - y0;
     const bool outside = x0 < -0.01f || y0 < -0.01f || x1 > side + 0.01f || y1 > side + 0.01f;
-    const float k = (full > 0.f || outside) ? 0.9f : 1.f;
+    // 两轴都贴满才算"满格"；只满一轴是贯穿线，不该再收
+    const bool fullSquare = bw >= side - 0.5f * s && bh >= side - 0.5f * s;
+    float k = (outside || fullSquare) ? 0.9f : 1.f;
+    const float safe = std::max(1.f, side - 2.f * margin);
+    if (bw > 0.01f) k = std::min(k, safe / bw);
+    if (bh > 0.01f) k = std::min(k, safe / bh);
     const float tx = side * 0.5f - (x0 + x1) * 0.5f * k;
     const float ty = side * 0.5f - (y0 + y1) * 0.5f * k;
-    if (k == 1.f && std::fabs(tx) < 0.01f && std::fabs(ty) < 0.01f) return;
-    auto shift = [&](std::vector<std::vector<PointF>>& lists) {
-        for (auto& pl : lists) {
-            for (PointF& pt : pl) {
-                pt.x = pt.x * k + tx;
-                pt.y = pt.y * k + ty;
+    const bool identity = (k == 1.f && std::fabs(tx) < 0.01f && std::fabs(ty) < 0.01f);
+
+    for (Piece& pc : pieces) {
+        if (!identity) {
+            for (auto& pl : pc.polys) {
+                for (PointF& pt : pl) {
+                    pt.x = pt.x * k + tx;
+                    pt.y = pt.y * k + ty;
+                }
             }
         }
-    };
-    shift(out.fills);
-    for (auto& g : out.strokes) shift(g.second);
+        if (pc.filled) {
+            for (const auto& pl : pc.polys) {
+                if (pl.size() < 3) continue;   // 开放折线填充 = 零面积
+                std::vector<PointF> poly = pl;
+                if (pc.stroked) forcePositive(poly);
+                out.fills.push_back(std::move(poly));
+            }
+        }
+        if (pc.stroked) {
+            // 线宽跟 fit 一起缩：PipeUI 是缩放 painter，pen 宽度自然同步缩
+            appendStroke(out, pc.widthPx * k, pc.polys);
+        }
+    }
 }
 
 struct Entry {
@@ -480,10 +530,12 @@ IconId registerIconPaths(const IconPathSpec* specs, int count, float viewBox) {
         if (!d || !d[0]) continue;
         ri.paths.emplace_back(d);
         ri.filled.push_back(specs[i].filled ? 1 : 0);
-        ri.strokeUnits.push_back(specs[i].filled ? 0.f : specs[i].strokeUnits);
-        if (!specs[i].filled) {
-            ri.allFilled = false;
+        // 填与描边不是互斥的：fill=1 且 stroke-width>0 的图元两条几何都要出。
+        // 以前这里按 filled 把线宽清成 0，于是"实心 + 粗描边"的笔画整根消失。
+        ri.strokeUnits.push_back(specs[i].strokeUnits > 0.f ? specs[i].strokeUnits : 0.f);
+        if (!specs[i].filled || specs[i].strokeUnits > 0.f) {
             ri.anyStroke = true;
+            ri.allFilled = false;
         }
     }
     if (ri.paths.empty()) return IconId::None;

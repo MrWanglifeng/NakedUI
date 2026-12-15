@@ -73,10 +73,8 @@ Size Layout::sizeHint() const {
         if (it.widget) {
             // 期望尺寸不能小于最小尺寸：否则 sizeHint 会算出一个"放不下"的高度，
             // 外层滚动视图据此定内容高度时就会把人挤爆（而不是给出可滚动的范围）。
-            s = it.widget->sizeHint();
-            const Size m = it.widget->minimumSize();
-            if (m.w > s.w) s.w = m.w;
-            if (m.h > s.h) s.h = m.h;
+            // 定死的固定尺寸优先 —— 口径统一收在 Widget::preferredSize()。
+            s = it.widget->preferredSize();
         } else if (horiz) {
             s = Size(it.fixedSize, 0);
         } else {
@@ -140,13 +138,14 @@ void Layout::apply(const Rect& widgetRect) {
         int s = 0;
         int m = 0;
         if (it.widget) {
-            const Size hint = it.widget->sizeHint();
+            const Size pref = it.widget->preferredSize();
             const Size minHint = it.widget->minimumSize();
-            s = horiz ? hint.w : hint.h;
+            s = horiz ? pref.w : pref.h;
             m = horiz ? minHint.w : minHint.h;
             // 竖向排布时高度按**真实可用宽度**量：换行文本在窄容器里会多出一行，
             // 用 sizeHint() 的 320dp 折算值会把块高算少，字就叠到下一块上。
-            if (!horiz) {
+            // 定死高度的控件不参与这条折算，否则 setFixedSize 的 height 会被覆盖。
+            if (!horiz && !it.widget->hasFixedSize()) {
                 const int hfw = it.widget->heightForWidth(content.w);
                 if (hfw >= 0) s = hfw;
             }
@@ -249,12 +248,8 @@ void Layout::apply(const Rect& widgetRect) {
 
 namespace {
 
-// 与盒式布局同一口径：explicit minimum 压过 sizeHint 时以 minimum 为准
-Size preferredSize(const Widget* w) {
-    const Size hint = w->sizeHint();
-    const Size minSize = w->minimumSize();
-    return Size(std::max(hint.w, minSize.w), std::max(hint.h, minSize.h));
-}
+// 与盒式布局同一口径：定死的固定尺寸优先，其次 explicit minimum 压过 sizeHint
+Size preferredSize(const Widget* w) { return w->preferredSize(); }
 
 } // namespace
 

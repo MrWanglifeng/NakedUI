@@ -248,8 +248,10 @@ void CommandButton::paint(Canvas& c) {
             top += m.iconPx + (tw > 0 ? m.gap : 0);
         }
         if (tw > 0) {
+            // 文字框必须占满内容宽再居中：宽度取 min(tw, avail) 时框只包住文字本身，
+            // AlignHCenter 在等宽框里等于左贴，视觉上就偏到左边去了。
             const int avail = std::max(0, r.w - m.padX * 2);
-            c.drawText(Rect(r.x + m.padX, top, std::min(tw, avail), lh), text_, fg,
+            c.drawText(Rect(r.x + m.padX, top, avail, lh), text_, fg,
                        AlignHCenter | AlignVCenter | TextEllipsis);
         }
     } else {

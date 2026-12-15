@@ -107,10 +107,17 @@ public:
     Size minimumSize() const;
     void setMinimumSize(const Size& s);
     void setFixedSize(const Size& s);
+    // 布局口径的期望尺寸：setFixedSize() 定死的尺寸压过一切；否则取
+    // max(sizeHint(), minimumSize())。容器（Layout / Ribbon 列宽）都该用它，
+    // 而不是自己手写 max(hint, min) —— 手写就会漏掉"显式定死"这一层。
+    Size preferredSize() const;
     // 调用方是否已明确指定过尺寸。子类覆盖 sizeHint() 时应该先看这个：
     // 显式尺寸压过内容尺寸，否则一张 400×240 的图会向布局要 240 高，把整行撑变形。
     bool hasExplicitSize() const { return hasExplicitMin_; }
     Size explicitSize() const { return explicitMin_; }
+    // 是否被 setFixedSize() 定死（宽度高度都不许再由内容撑开/压扁）
+    bool hasFixedSize() const { return hasFixed_; }
+    Size fixedSize() const { return fixed_; }
     void adjustSize();
     // 尺寸需求变了（如文字改变）：请父布局重新排一次
     void updateGeometry();
@@ -299,6 +306,8 @@ protected:
     mutable int layerId_ = 0;  // 首次用到时才分配，全局唯一
     Size explicitMin_;
     bool hasExplicitMin_ = false;
+    Size fixed_;
+    bool hasFixed_ = false;
     CursorShape cursor_ = CursorShape::Arrow;
     std::string toolTip_;
     std::unique_ptr<Layout> layout_;

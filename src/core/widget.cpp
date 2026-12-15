@@ -236,6 +236,13 @@ Size Widget::minimumSize() const {
     return minimumSizeHint();
 }
 
+Size Widget::preferredSize() const {
+    if (hasFixed_) return fixed_;
+    const Size h = sizeHint();
+    const Size m = minimumSize();
+    return Size(std::max(h.w, m.w), std::max(h.h, m.h));
+}
+
 void Widget::setMinimumSize(const Size& s) {
     hasExplicitMin_ = true;
     explicitMin_ = s;
@@ -245,6 +252,11 @@ void Widget::setMinimumSize(const Size& s) {
 void Widget::setFixedSize(const Size& s) {
     hasExplicitMin_ = true;
     explicitMin_ = s;
+    // 定死的尺寸同时是"布局要量到的期望尺寸"：只往最小尺寸里塞，
+    // 容器的 sizeHint 仍然按内容算（例如一行"标签 + 输入框"要 292 宽），
+    // 于是 110 宽的行容器被撑到 292 —— 这就是"设了 setFixedSize 却没效果"。
+    hasFixed_ = true;
+    fixed_ = s;
     setGeometry(Rect(geo_.x, geo_.y, s.w, s.h));
 }
 

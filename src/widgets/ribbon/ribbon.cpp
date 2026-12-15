@@ -2659,9 +2659,7 @@ int RibbonPage::groupWidthPx(int group) const {
             const int cap = slotKind == 4 ? m.mediumCapacity() : m.smallCapacity();
             const int cw = it.kind == Kind::Label
                                ? labelWidthPx(it)
-                               : (it.widget ? std::max(std::max(1, it.widget->sizeHint().w),
-                                                       it.widget->minimumSize().w)
-                                            : 0);
+                               : (it.widget ? std::max(1, it.widget->preferredSize().w) : 0);
             if (lastKind != slotKind || stackedRows[slotKind == 4 ? 1 : 0] >= cap) {
                 flush();
                 lastKind = slotKind;
@@ -2677,7 +2675,7 @@ int RibbonPage::groupWidthPx(int group) const {
             if (it.kind == Kind::Gallery) {
                 cw = galleryItemWidth(it);
             } else if (it.widget) {
-                cw = std::max(std::max(1, it.widget->sizeHint().w), it.widget->minimumSize().w);
+                cw = std::max(1, it.widget->preferredSize().w);
             }
             x += std::max(m.largeButtonWidth, cw) + sp;
             continue;
@@ -2992,9 +2990,7 @@ void RibbonPage::ensureLayout() const {
                 const int cap = kind == 4 ? m.mediumCapacity() : m.smallCapacity();
                 const int cw = it.kind == Kind::Label
                                    ? labelWidthPx(it)
-                                   : (it.widget ? std::max(std::max(1, it.widget->sizeHint().w),
-                                                           it.widget->minimumSize().w)
-                                                : 0);
+                                   : (it.widget ? std::max(1, it.widget->preferredSize().w) : 0);
                 if (cols.empty() || cols.back().kind != kind ||
                     static_cast<int>(cols.back().items.size()) >= cap) {
                     Col c;
@@ -3016,9 +3012,7 @@ void RibbonPage::ensureLayout() const {
                 if (it.kind == Kind::Gallery) {
                     c.width = galleryItemWidth(it);
                 } else if (it.widget) {
-                    c.width = std::max(m.largeButtonWidth,
-                                       std::max(std::max(1, it.widget->sizeHint().w),
-                                                it.widget->minimumSize().w));
+                    c.width = std::max(m.largeButtonWidth, std::max(1, it.widget->preferredSize().w));
                 }
                 cols.push_back(c);
                 stacked[0] = stacked[1] = 0;
@@ -3088,7 +3082,7 @@ void RibbonPage::ensureLayout() const {
                     // 然后在这一列里纵向居中 —— 命令组是一条"高 = 大按钮"的横带，
                     // 不能撑满内容区（撑满后按钮变高、图标跑位）。
                     const int minH = it.widget->minimumSize().h;
-                    const int hintH = it.widget->sizeHint().h;
+                    const int hintH = it.widget->preferredSize().h;
                     int wh = std::max(minH, hintH);
                     if (wh <= 0 || wh > contentH) wh = contentH;
                     rects_[static_cast<size_t>(c.single)] =
