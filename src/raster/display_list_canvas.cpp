@@ -97,7 +97,7 @@ CanvasCaps DisplayListCanvas::caps() const {
     c.subpixel = true;        // G3：RectF/PointF 几何真的不取整（fillRectSub + 浮点轮廓）
     c.gradientStroke = true;  // C6：四种描边形状 + 任意路径都能带 Brush，旋转也不再退化成中点色
     c.fillRule = true;        // G7：fillPath / 路径裁剪按 setFillRule 走奇偶（自交轮廓才看得出区别）
-    c.maxGradientStops = 4;   // brush.h 的 stops[4]
+    c.maxGradientStops = kMaxGradientStops;   // brush.h 的 kMaxGradientStops（C4 起 16）
     return c;
 }
 void DisplayListCanvas::scale(float sx, float sy) { m_ = m_ * Mat2x3::scaling(sx, sy); }

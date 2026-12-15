@@ -130,7 +130,7 @@ struct CanvasCaps {
     bool richText = false;         // drawRichText 真排版（false: 退化成逐片段 drawText）
     bool rotatedText = false;      // drawTextRotated 真旋转（false: 退回 drawText）
     bool fillRule = false;         // setFillRule(EvenOdd) 真生效（false: 一律按非零环绕）
-    int maxGradientStops = 4;      // 渐变 stop 上限（超出截断，不会画错）
+    int maxGradientStops = kMaxGradientStops;  // 渐变 stop 上限（超出截断，不会画错）
 };
 class Canvas {
 public:

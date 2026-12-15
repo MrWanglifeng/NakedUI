@@ -130,10 +130,13 @@ uint64_t hashCmd(const DrawCmd& c) {
         h.mixF32(c.brush.center.x);
         h.mixF32(c.brush.center.y);
         h.mixF32(c.brush.radius);
-        h.mixI32(c.brush.stopCount);
-        for (int i = 0; i < c.brush.stopCount && i < 4; ++i) {
-            h.mixF32(c.brush.stops[i].pos);
-            h.mixU32(c.brush.stops[i].color.argbValue());
+        h.mixI32(c.brush.stopCount());
+        for (int i = 0; i < c.brush.stopCount(); ++i) {
+            const GradientStop& st = c.brush.stopAt(i);
+            h.mixF32(st.pos);
+            h.mixU32(st.color.argbValue());
+            // midpoint（C4）：只调中点、颜色不动时像素会变，必须参与哈希
+            h.mixF32(st.mid);
         }
     }
     // 圆角裁剪与组透明同样影响像素
@@ -169,10 +172,12 @@ uint64_t hashCmd(const DrawCmd& c) {
             h.mixF32(c.mask.brush.startAngle);
             h.mixF32(c.mask.brush.endAngle);
             h.mixI32(static_cast<int>(c.mask.brush.kind));
-            h.mixI32(c.mask.brush.stopCount);
-            for (int i = 0; i < c.mask.brush.stopCount && i < 4; ++i) {
-                h.mixF32(c.mask.brush.stops[i].pos);
-                h.mixU32(c.mask.brush.stops[i].color.argbValue());
+            h.mixI32(c.mask.brush.stopCount());
+            for (int i = 0; i < c.mask.brush.stopCount(); ++i) {
+                const GradientStop& st = c.mask.brush.stopAt(i);
+                h.mixF32(st.pos);
+                h.mixU32(st.color.argbValue());
+                h.mixF32(st.mid);
             }
         }
     }
@@ -886,7 +891,7 @@ const Renderer::Mask* Renderer::maskForSpec(const MaskSpec& spec) {
         mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.h)));
     } else {
         mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.kind)));
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.stopCount)));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.stopCount())));
         mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.from.x * 16.f)));
         mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.from.y * 16.f)));
         mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.to.x * 16.f)));
@@ -894,9 +899,11 @@ const Renderer::Mask* Renderer::maskForSpec(const MaskSpec& spec) {
         mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.center.x * 16.f)));
         mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.center.y * 16.f)));
         mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.radius * 16.f)));
-        for (int i = 0; i < spec.brush.stopCount && i < 4; ++i) {
-            mix(static_cast<uint64_t>(spec.brush.stops[i].color.argbValue()));
-            mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.stops[i].pos * 255.f)));
+        for (int i = 0; i < spec.brush.stopCount(); ++i) {
+            const GradientStop& st = spec.brush.stopAt(i);
+            mix(static_cast<uint64_t>(st.color.argbValue()));
+            mix(static_cast<uint64_t>(static_cast<uint32_t>(st.pos * 255.f)));
+            mix(static_cast<uint64_t>(static_cast<uint32_t>(st.mid * 255.f)));
         }
     }
     auto it = specMasks_.find(key);

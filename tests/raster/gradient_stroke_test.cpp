@@ -318,7 +318,7 @@ void testCaps() {
     DisplayListCanvas cv(list, Rect(0, 0, kW, kH), 1.f);
     const CanvasCaps c = cv.caps();
     check(c.gradientStroke, "caps().gradientStroke 已翻 true");
-    check(c.maxGradientStops == 4, "caps().maxGradientStops == 4", num(c.maxGradientStops));
+    check(c.maxGradientStops == kMaxGradientStops, "caps().maxGradientStops == 16", num(c.maxGradientStops));
 }
 
 // ---------------------------------------------------------------- 9. 代表色

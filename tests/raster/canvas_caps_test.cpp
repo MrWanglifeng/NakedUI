@@ -89,7 +89,7 @@ int main() {
                               !c.ninePatch && !c.imageXform && !c.imageQuality && !c.mask && !c.blendModes &&
                               !c.mipmap && !c.subpixel && !c.gradientStroke && !c.rotatedText;
         check(allFalse, "[1] 最小后端的 caps 全为 false");
-        check(c.maxGradientStops == 4, "[1] 最小后端 maxGradientStops == 4");
+        check(c.maxGradientStops == nui::kMaxGradientStops, "[1] 最小后端 maxGradientStops == kMaxGradientStops");
     }
 
     // [2] false 项必须安全降级

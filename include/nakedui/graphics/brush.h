@@ -5,7 +5,7 @@
 //
 // 设计取舍：
 //   · 只做渐变，不做图片/图案填充——图片要先有解码器，那是另一件事；
-//   · 最多 4 个色标：UI 里 99% 是"两三个色标"，4 个够用且让 DrawCmd 保持可 memcpy；
+//   · 最多 kMaxGradientStops 个色标，但**不内联在 Brush 里**（见 GradientRamp）；
 //   · 渐变按 sRGB 直通色插值（和 Photoshop/Figma 默认一致），
 //     混合阶段仍走引擎统一的预乘 + 可选线性空间 over。
 #pragma once
@@ -14,18 +14,69 @@
 #include "geometry.h"
 #include "transform.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 
 namespace nui {
+
+// 色标上限。16 个够 COLR v1 字体渐变与"金属/玻璃/分层阴影"这类现代渐变；
+// 超出部分按老规矩丢弃（不会画错，只是看不到）。
+inline constexpr int kMaxGradientStops = 16;
 
 struct GradientStop {
     float pos = 0.f;  // 0..1
     Color color;
+    // 本段（到下一个色标）的 50% 混合点，0..1。0.5 = 线性插值，与 C4 之前逐位相同。
+    // 语义与 Photoshop / AGG 的 gradient midpoint 一致：色标归"它右边那一段"。
+    float mid = 0.5f;
 
     GradientStop() = default;
-    GradientStop(float p, const Color& c) : pos(p), color(c) {}
+    GradientStop(float p, const Color& c, float m = 0.5f) : pos(p), color(c), mid(m) {}
 };
+
+// mid 的幂曲线：把线性插值 f 弯成"f(mid) == 0.5"。
+//   左段 f < m : 0.5 · (f/m)^(ln0.5 / ln m)
+//   右段 f >= m: 1 − 0.5 · ((1−f)/(1−m))^(ln0.5 / ln(1−m))
+// m == 0.5 时两式在数学上恒等于 f，这里直接短路保证**逐位**相同（不进 pow）。
+inline float gradientMidCurve(float f, float m) {
+    if (!(m > 0.02f) || m > 0.98f) return f;  // 越界（含 NaN）按线性，别让 log 爆
+    if (m == 0.5f) return f;
+    if (f <= 0.f) return 0.f;
+    if (f >= 1.f) return 1.f;
+    if (f < m) return 0.5f * std::pow(f / m, std::log(0.5f) / std::log(m));
+    return 1.f - 0.5f * std::pow((1.f - f) / (1.f - m), std::log(0.5f) / std::log(1.f - m));
+}
+
+// 色标表本体：独立分配，Brush 只持有引用。
+// 为什么不内联：Brush 跟着**每一条** DrawCmd 一起被复制（还带一份在 MaskSpec 里），
+// 16 个色标 = 192 字节，内联会让每条指令都多背 192 B；而 UI 里 99% 的渐变只有 2~3 个色标。
+// 用"写时复制"之后：渐变画刷构造时一次分配，之后复制只加引用，DrawCmd 反而比 C4 之前小。
+struct GradientRamp {
+    GradientStop stops[kMaxGradientStops];
+    int count = 0;
+};
+
+// 按 t 取色（含 midpoint 弯曲）。t 由几何算出，这里只管"色标 → 颜色"。
+// 放在头文件是因为 Brush::representativeColor 与光栅器必须走**同一套**插值，
+// 一旦分成两份实现，"降级取的代表色"和"真画出来的色"就会不一致。
+inline Color gradientRampColor(const GradientRamp& r, float t) {
+    if (r.count <= 0) return Color(0, 0, 0, 0);
+    if (r.count == 1) return r.stops[0].color;
+    if (t <= r.stops[0].pos) return r.stops[0].color;
+    for (int i = 1; i < r.count; ++i) {
+        if (t <= r.stops[i].pos) {
+            const GradientStop& lo = r.stops[i - 1];
+            const float p0 = lo.pos;
+            const float p1 = r.stops[i].pos;
+            if ((p1 - p0) <= 1e-6f) return r.stops[i].color;
+            const float f = gradientMidCurve((t - p0) / (p1 - p0), lo.mid);
+            return Color::lerp(lo.color, r.stops[i].color, f);
+        }
+    }
+    return r.stops[r.count - 1].color;
+}
 
 enum class BrushKind : uint8_t {
     Solid = 0,
@@ -42,8 +93,12 @@ struct Brush {
     float radius = 1.f;        // RadialGradient：半径
     float startAngle = 0.f;    // SweepGradient：起始角（弧度，0 = +x 方向）
     float endAngle = 6.2831853f;  // SweepGradient：结束角；<= startAngle 时按整圈
-    GradientStop stops[4];
-    int stopCount = 0;
+    // 色标表：nullptr / count==0 表示"没有色标可用"（纯色或非法渐变）。
+    // 复制 Brush 只加一次引用；要改色标时 stop() 会做写时复制。
+    std::shared_ptr<GradientRamp> ramp;
+
+    int stopCount() const { return ramp ? ramp->count : 0; }
+    const GradientStop& stopAt(int i) const { return ramp->stops[i]; }
 
     bool isGradient() const { return kind != BrushKind::Solid; }
 
@@ -90,54 +145,55 @@ struct Brush {
         return br;
     }
 
-    // 加色标（最多 4 个，超出丢弃）；返回自身便于链式书写
-    Brush& stop(float pos, const Color& c) {
-        if (stopCount >= 4) return *this;
+    // 加色标（最多 kMaxGradientStops 个，超出丢弃）；返回自身便于链式书写。
+    // 写时复制的唯一入口：ramp 被别人共享时先克隆，绝不改动别人的表。
+    Brush& stop(float pos, const Color& c, float mid = 0.5f) {
+        if (!ramp) {
+            ramp = std::make_shared<GradientRamp>();
+        } else if (ramp.use_count() > 1) {
+            ramp = std::make_shared<GradientRamp>(*ramp);
+        }
+        GradientRamp& r = *ramp;
+        if (r.count >= kMaxGradientStops) return *this;
         // 按 pos 插入，保持有序（采样时只做一次线性扫描）
-        int at = stopCount;
-        while (at > 0 && stops[at - 1].pos > pos) {
-            stops[at] = stops[at - 1];
+        int at = r.count;
+        while (at > 0 && r.stops[at - 1].pos > pos) {
+            r.stops[at] = r.stops[at - 1];
             --at;
         }
-        stops[at].pos = pos < 0.f ? 0.f : (pos > 1.f ? 1.f : pos);
-        stops[at].color = c;
-        ++stopCount;
+        r.stops[at].pos = pos < 0.f ? 0.f : (pos > 1.f ? 1.f : pos);
+        r.stops[at].color = c;
+        r.stops[at].mid = mid < 0.02f ? 0.02f : (mid > 0.98f ? 0.98f : mid);
+        ++r.count;
         return *this;
     }
 
     // 单色标 / 空色标时的兜底：返回 false 表示这不是一个能采样的渐变
-    bool valid() const { return kind == BrushKind::Solid || stopCount > 0; }
+    bool valid() const { return kind == BrushKind::Solid || stopCount() > 0; }
 
-    // 代表色：纯色返回自身，渐变返回**跨越中点 t=0.5** 处的颜色（与 sampleGradient
-    // 同一套 sRGB 直通插值）。只有一个用途——后端不支持渐变时的降级落笔。
+    // 代表色：纯色返回自身，渐变返回**跨越中点 t=0.5** 处的颜色（与光栅器
+    // 同一套 sRGB 直通插值 + 同一套 midpoint 弯曲）。只有一个用途——后端不支持
+    // 渐变时的降级落笔。
     // 别拿 color 字段当代表色：渐变里它是未赋值的默认值（不透明黑），
     // 于是"降级"会变成"整块涂黑"，这在 C6 之前是旋转渐变填充的真实表现。
     Color representativeColor() const {
-        if (kind == BrushKind::Solid || stopCount == 0) return color;
-        if (stopCount == 1) return stops[0].color;
-        const float t = 0.5f;
-        if (t <= stops[0].pos) return stops[0].color;
-        for (int i = 1; i < stopCount; ++i) {
-            if (t <= stops[i].pos) {
-                const float p0 = stops[i - 1].pos;
-                const float p1 = stops[i].pos;
-                const float f = (p1 - p0) <= 1e-6f ? 0.f : (t - p0) / (p1 - p0);
-                return Color::lerp(stops[i - 1].color, stops[i].color, f);
-            }
-        }
-        return stops[stopCount - 1].color;
+        if (kind == BrushKind::Solid || !ramp) return color;
+        return gradientRampColor(*ramp, 0.5f);
     }
 
     // 值比较：Style 的 operator== 要靠它判断「画刷变了没」，进而决定是否重绘
     bool operator==(const Brush& o) const {
-        if (kind != o.kind || stopCount != o.stopCount || radius != o.radius) return false;
+        if (kind != o.kind || stopCount() != o.stopCount() || radius != o.radius) return false;
         if (startAngle != o.startAngle || endAngle != o.endAngle) return false;
         if (kind == BrushKind::Solid) return color == o.color;
         if (from.x != o.from.x || from.y != o.from.y) return false;
         if (to.x != o.to.x || to.y != o.to.y) return false;
         if (center.x != o.center.x || center.y != o.center.y) return false;
-        for (int i = 0; i < stopCount; ++i) {
-            if (stops[i].pos != o.stops[i].pos || stops[i].color != o.stops[i].color) return false;
+        if (ramp == o.ramp) return true;  // 同一张表（复制出来的 Brush 绝大多数走这里）
+        for (int i = 0; i < stopCount(); ++i) {
+            const GradientStop& a = stopAt(i);
+            const GradientStop& b = o.stopAt(i);
+            if (a.pos != b.pos || !(a.color == b.color) || a.mid != b.mid) return false;
         }
         return true;
     }

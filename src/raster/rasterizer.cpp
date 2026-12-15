@@ -412,18 +412,9 @@ static float gradientT(const Brush& g, float x, float y) {
 }
 
 static Color gradientAt(const Brush& g, float t) {
-    if (g.kind == BrushKind::Solid || g.stopCount == 0) return g.color;
-    if (g.stopCount == 1) return g.stops[0].color;
-    if (t <= g.stops[0].pos) return g.stops[0].color;
-    for (int i = 1; i < g.stopCount; ++i) {
-        if (t <= g.stops[i].pos) {
-            const float p0 = g.stops[i - 1].pos;
-            const float p1 = g.stops[i].pos;
-            const float f = (p1 - p0) <= 1e-6f ? 0.f : (t - p0) / (p1 - p0);
-            return Color::lerp(g.stops[i - 1].color, g.stops[i].color, f);
-        }
-    }
-    return g.stops[g.stopCount - 1].color;
+    if (g.kind == BrushKind::Solid) return g.color;
+    if (!g.ramp || g.ramp->count == 0) return g.color;
+    return gradientRampColor(*g.ramp, t);  // 与 Brush::representativeColor 同一套插值 + midpoint
 }
 
 Color sampleGradient(const Brush& g, float x, float y) { return gradientAt(g, gradientT(g, x, y)); }
@@ -475,13 +466,18 @@ inline uint64_t gradLutHash(const Brush& g, PixelFormat fmt) {
     uint64_t h = 1469598103934665603ull;
     gradLutHashMix(h, static_cast<uint32_t>(g.kind));
     gradLutHashMix(h, static_cast<uint32_t>(fmt));
-    gradLutHashMix(h, static_cast<uint32_t>(g.stopCount));
+    gradLutHashMix(h, static_cast<uint32_t>(g.stopCount()));
     gradLutHashMix(h, g.color.argbValue());
-    for (int i = 0; i < g.stopCount; ++i) {
+    for (int i = 0; i < g.stopCount(); ++i) {
+        const GradientStop& st = g.stopAt(i);
         uint32_t posBits = 0;
-        std::memcpy(&posBits, &g.stops[i].pos, sizeof posBits);  // 按位比较，-0.0 / NaN 也不会混
+        std::memcpy(&posBits, &st.pos, sizeof posBits);  // 按位比较，-0.0 / NaN 也不会混
         gradLutHashMix(h, posBits);
-        gradLutHashMix(h, g.stops[i].color.argbValue());
+        gradLutHashMix(h, st.color.argbValue());
+        // midpoint（C4）改的是 LUT 内容本身：只调中点、颜色不动时也必须换表
+        uint32_t midBits = 0;
+        std::memcpy(&midBits, &st.mid, sizeof midBits);
+        gradLutHashMix(h, midBits);
     }
     return h;
 }
