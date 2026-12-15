@@ -108,7 +108,7 @@
 | G7 even-odd 填充 | `fillPath` 只有非零环绕 | 自交轮廓（星形、齿轮、镂空图标）留洞留错 | 1 |
 | C4 渐变多 stop + midpoint | `brush.h:45 GradientStop stops[4]` 定长 | 现代渐变（分层阴影、金属、玻璃）4 个 stop 不够；无 midpoint 出现灰带 | 1.5 |
 | C2 混合模式 | ~~无 `BlendMode`，只有 source-over~~ | ~~高亮、荧光笔、正片叠底做不了~~ | 2 | **已完成**（2026-12-15，见 §10.34） |
-| C6 渐变描边 | `strokePath` 只吃 `Color`（`fillRect/fillRoundRect/fillEllipse` 才有 `Brush` 重载） | 霓虹描边、渐变边框只能拿两个形状差集模拟 | 1.5 |
+| C6 渐变描边 | ~~`strokePath` 只吃 `Color`~~ | ~~霓虹描边、渐变边框只能拿两个形状差集模拟~~ | 1.5 | **已完成**（2026-12-15，见 §10.35） |
 | I1 mipmap | `drawImage(smooth)` 只有双线性 | 缩略图、大图预览摩尔纹 | 3 | **已完成**（2026-12-15，见 §10.30） |
 | I3 `[多核]` 缩放可调度 | `Bitmap::scaled` 同步跑完 | UI 线程缩 4000×3000 掉 3 帧 | 2 | **已完成**（2026-12-15，见 §10.32） |
 | I4 采样档暴露 | `drawImage(..., bool smooth)` 只有两档；`Bitmap::Sampling{Nearest,Bilinear,Box}` 三档只在 `Bitmap::scaled` | `drawImage` 表达不了"图标锐、照片柔" | 0.5 | **已完成**（2026-12-15，见 §10.31） |
@@ -159,7 +159,7 @@
 2. **M2 → M1**（先调度再分片）—— 9 天（M2 **已完成**，见 §10.26），决定大页面/大表格是否丝滑。
 3. **S5 + S6**（遮罩、caps）—— 2.5 天，把降级路径立规矩。
 4. **I1 + I3 + I4 / G3 + G8 + G9**（图像缩放、几何精度）—— 10 天。
-5. ~~**S7** 模糊~~、~~**C2** 混合模式~~（已完成，见 §10.33 / §10.34）+ **C6** 渐变描边 —— 3.5 天，现代观感。
+5. ~~**S7** 模糊~~、~~**C2** 混合模式~~、~~**C6** 渐变描边~~（已完成，见 §10.33 / §10.34 / §10.35），现代观感这条线到此闭环。
 6. **S3b** 富文本 2 天（**已完成**，见 §10.25），然后 M4/M5/M6。
 
 **总计约 89 人日**（P0 17.5 / P1 26.5 / P2 38.5 / P3 6.5）。P0 做完，"能不能写出一个像样的现代 UI"就过了。
@@ -1127,9 +1127,12 @@ virtual CanvasCaps caps() const { return CanvasCaps(); }   // 基类默认：全
 - `false` = 基类默认实现会给出"不画错、只是不做"的降级，调用方要非它不可的效果就自己做替代。
 
 **`DisplayListCanvas::caps()`**：`clipPath / clipRoundCorners / corners / strokeAlign / shadow /
-ninePatch / imageXform / imageQuality / rotatedText / mask / subpixel` 全 `true`（每一项都对应一条
-能录下来的 `CmdType`），`blendModes / mipmap / gradientStroke` 里没做的保持 `false`（现只有 `gradientStroke` 还 false）——C6 还没做，
-**一个都不许提前翻 true**。（`subpixel` 原为 `false`，G3 落地后翻 `true`，见 §10.28。）
+ninePatch / imageXform / imageQuality / backdropBlur / rotatedText / richText / mask / blendModes /
+subpixel / gradientStroke` **全部 `true`**——到 C6 为止，只剩 `mipmap` 一个 `false`。
+`mipmap` 这个字段是个历史误登记：mip 链由 `Bitmap` + `EngineConfig::mipmapDownscale` 控制
+（§10.30），`drawImage` 没有"要不要 mip"这个语义开关，所以它不该靠 caps 表达；
+真要翻就得先给 `ImageQuality` 补一个"允许换级"的语义，不在 C6 的账上。
+新增字段仍然照老规矩：**先给 `false`，真实现 + 单测落地再翻 `true`**，反过来做就等于撒谎。
 
 **踩到的坑（写代码的人一定会踩）**：派生类重载了 `fillRoundRect(int, ...)` 会把基类的
 `fillRoundRect(Corners, ...)` **隐藏**（C++ 名字隐藏，不是重载失败）。所以 `DisplayListCanvas`
@@ -1146,7 +1149,7 @@ using Canvas::strokeRoundRect;`。自己写后端的人也得照抄这四行，�
 [3] true 项用录制结果验：shadow -> Shadow 1 条；corners -> 单条 FillRoundRect 且 corners 非 uniform；
     clipRoundCorners -> RoundClip.corners 非 uniform；strokeAlign(Outer) -> 轮廓 FillPath 1 条
     mask -> beginMask 之间的 fillRect 带上 mask，caps().mask 为 true
-[4] 未实现的 blendModes/mipmap/gradientStroke 仍为 false（subpixel 已随 G3 翻 true）
+[4] 未实现的 mipmap 保持 false（blendModes / gradientStroke 已随 C2 / C6 翻 true）
 ```
 
 回归：golden 三份基线 0 px differ、`--selfcheck` 23/23、`--verify` 0/8294400、
@@ -1914,3 +1917,119 @@ Co = as·B(Cb,Cs) + (1-as)·Cb       且 Cb 就是 dst 的直通值（不用反�
 
 - `Difference` 没进 SIMD（中间量 130050 超出魔数有效区间，要么上 64 位 lane，要么接受不一致）——用户量极少，先不做。
 - 混合模式与 `DrawCmd` 体积：新增 1 字节 `BlendMode` 字段，落在原有对齐填充里，结构体没变大。早前记录的"用 union 压掉 16 B（712→752 B）"仍未做，用户未表态。
+
+
+### 10.35 C6 渐变描边（顺带把"画刷进路径世界"补齐，已落地）
+
+**问题的真实形状**：P1 表里写的是"`strokePath` 只吃 `Color`"，听起来只是少一个重载。
+读代码才发现是三件事，前两件是**真 bug**，不是缺功能：
+
+1. 渲染端其实**早就支持**了。`drawPrim` 里 `FillPath / StrokeRoundRect / StrokeEllipse / StrokeRect`
+   都有 `if (grad) raster.fillGradient(...)` 分支，`buildPrim` 也无条件 `p.brush = cmd.brush`。
+   缺的**只是录制入口**：`DisplayListCanvas` 没有任何一条把 `Brush` 送进描边或 `FillPath` 的路。
+2. **整数版渐变填充在旋转下按 AABB 涂**：`fillRect(Rect, Brush)` / `fillRoundRect` / `fillEllipse`
+   三条重载都没有 `m_.hasRotation()` 分支，于是 `toDevice(r)` 给出的外接盒被当成矩形本身，
+   转 45° 的卡片会多出四块角。
+3. **浮点版渐变填充在旋转下直接涂黑**：那三条 `RectF` 重载的兜底写的是 `emitContoursTransformed(cs, b.color)`，
+   而渐变画刷的 `color` 字段**从未被赋值**——默认值是 `(0,0,0,255)`，不透明黑。
+
+所以 C6 的正确口径不是"加渐变描边"，而是"**让 `Brush` 能进路径世界**"：描边是路径的一种，
+旋转填充也是。三件事一次修完，`caps().gradientStroke` 才敢翻 `true`。
+
+**API（`canvas.h`）**
+
+```cpp
+virtual void strokeRect(const Rect& r, const Brush& b, int width = 1);
+virtual void strokeRoundRect(const Rect& r, int radius, const Brush& b, int width = 1);
+virtual void strokeRoundRect(const Rect& r, const Corners& corners, const Brush& b, int width = 1);
+virtual void strokeEllipse(const Rect& r, const Brush& b, int width = 1);
+virtual void drawLine(const Point& a, const Point& b, const Brush& b, int width = 1);
+virtual void drawPolyline(const Point* pts, int count, const Brush& b, int width = 1);
+virtual void strokePath(const PathRef& path, const Point& at, const Brush& b, int width);          // 整数落点
+virtual void strokePath(const PathRef& path, const PointF& at, const Brush& b, float width);        // 浮点落点
+virtual void fillPath(const PathRef& path, const Point& at, const Brush& b);                        // 新能力
+virtual void fillPath(const PathRef& path, const PointF& at, const Brush& b);                       // 新能力
+```
+
+画刷坐标与 `fillRect(r, Brush)` **完全同口径**（当前画布局部坐标，录制时过当前变换），
+所以同一块矩形上的渐变填充与渐变描边用的是同一个 `t`，接缝天然对齐，调用方不需要自己加偏移。
+`fillPath(brush)` 是这条线带来的额外收益：任意几何的渐变填充以前只能拆成矩形，现在一条指令。
+
+**默认实现一律退化成"代表色纯色"**，新增 `Brush::representativeColor()`：纯色返回自身，
+渐变返回**跨越 t=0.5** 那一点的颜色（与 `sampleGradient` 同一套 sRGB 直通插值）。
+这里刻意**不用 `b.color`** —— 那是上面第 3 条 bug 的根源；宁可少一层渐变，不要整块涂黑。
+
+**录制端（`display_list_canvas.cpp`）**，每个新接口都是同一套三段判定，和纯色版的形状分支一一对应：
+
+1. `b.kind == Solid` → **直接转调纯色重载**（逐位、逐字节不变，这是 0 px 的前提）；
+2. 旋转 / 虚线 / 线帽 / 拐角 → 先算轮廓，再落一条带 `brush` 的 `FillPath`（`emitPath(geometry, Brush, ...)`）；
+3. 都没有 → 录带 `brush` 的 `StrokeRect / StrokeRoundRect / StrokeEllipse / Line` 快路。
+
+`emitPath` 增加 `Brush` 重载，`emitContoursDevice/Transformed` 各加一个 `Brush` 版本；
+旋转下的三条整数填充重载改为走 `emitPath(..., brush)`，浮点版把 `b.color` 换成 `brush`。
+`cmd.color` 一律写 `b.representativeColor()`——纯色路径读不到它，但任何降级链一旦读到它，
+拿到的是中点色而不是黑。
+
+**渲染端**只补了一处：`CmdType::Line` 的渐变分支（轴向 → `fillRectGradient` 画带，斜线/浮点 → `fillGradient` 轮廓）。
+其余四种形状原本就有 `grad` 分支，一行没动。
+
+**实测**（`_ab/grad_probe.cpp`，单线程，描边面积约 0.15 Mpx）
+
+| 场景 | 纯色 | 渐变 | 增量 |
+|---|---|---|---|
+| 4K `strokeRect` w=40 | 0.066 ms | 0.073 ms | **+0.007 ms（1.11×）** |
+| 4K `strokeRoundRect` r=60 w=40 | 7.286 ms | 7.693 ms | +0.407 ms（1.06×） |
+| 4K `strokeEllipse` w=40 | 6.916 ms | 7.799 ms | +0.883 ms（1.13×） |
+| 4K 斜线 w=24 | 1.665 ms | 1.620 ms | −0.045 ms（噪声内） |
+| FHD `strokeRect` / `strokeRoundRect` | 0.019 / 1.765 ms | 0.024 / 2.239 ms | 1.27× / 1.27× |
+
+**典型的 UI 账**（200 个 110×60、w=2 的圆角边框，1200×800 一帧）：
+
+| 线程 | 纯色 | 渐变 | 增量 |
+|---|---|---|---|
+| 单线程 | 1.427 ms | 1.490 ms | **+0.063 ms（+0.315 µs/条）** |
+| 多线程 | 0.315 ms | 0.298 ms | −0.017 ms（噪声内） |
+
+也就是说"整屏控件边框全换成渐变"一帧多不到 0.1 ms —— 因为渐变采样本来就有 256 级 LUT 缓存
+（§10.12）和 SIMD 行内核，而描边覆盖的像素只有面积的百分之几。
+
+反过来看：`strokeRoundRect` 单条 4K 要 7.3 ms，这不是渐变的问题（纯色也一样），而是
+**环状轮廓在每块 tile 上都要重扫一遍轮廓点**——大圆角、粗描边的固有成本，已记在 §10.23
+的 `roundRectBodyContains` 快路里，但那条快路只对"填充"生效（描边是环，内部不是全覆盖）。
+真要优化得上"描边专用扫描线"或"环的 tile 内接判据"，属于 P2 的 M6 范畴。
+
+**验收**（`tests/raster/gradient_stroke_test.cpp`，9 组 32 项全 PASS，已入 CMake）
+
+```
+[1] 纯色经新接口与老接口逐位相同：strokeRect / strokeRoundRect / strokeEllipse /
+    drawLine / fillPath / strokePath —— 6 项全 0 px
+[2] 渐变矩形描边：左端偏红、右端偏蓝、上边中点 r≈b、内部是背景
+[3] 渐变圆角/椭圆描边：弧段被画到、内部是背景、两端颜色随 t 变
+[4] 渐变斜线 / 折线 / strokePath
+[5] fillPath(brush) 与同参数 fillRect(brush) **逐位相同**（0 px）—— 同一 t 口径的硬证据
+[6] 旋转：中心是中点色（不是黑）、AABB 角没被涂（填充与描边各一组）
+[7] tile 64/128/512/1024 与 256 逐位相同；多线程与单线程逐位相同
+[8] caps().gradientStroke == true、maxGradientStops == 4
+[9] representativeColor：两 stop 取中点、三 stop 落在中间色标、纯色返回自身
+```
+
+回归：golden `scene / scene-gamma / scene@2x(dpi2) / --tile 64|512|1024 / --mt 0 / --bands 1|2|4|64`
+全部 **0 px differ**、`--selfcheck` 23/23、`--verify` **0 / 8294400 px differ**（最大通道差 0）、
+组透明 `FF4B6BA7` 无二次衰减。
+
+**踩到的坑**
+
+1. **参数重名**：`drawLine(const Point& a, const Point& b, const Brush& b, int)` —— 第二个参数就叫 `b`，
+   于是 `Brush& b` 变成"conflicting declaration"，编译器还顺手报"不 override"，很容易误判成签名不匹配。
+2. **BGRA8 的解包序**：测试里 `v & 0xFF` 是 **B** 不是 R（Windows DIB 内存序 B,G,R,A）。首版测试
+   把左右两端的红蓝判反了，9 项假失败——错的是测试，不是代码。
+3. **`b.color` 是陷阱**：渐变画刷的 `color` 从未被赋值，任何"取个代表色凑合"的降级都会拿到不透明黑。
+   这是浮点旋转填充涂黑的真凶，也是 `representativeColor()` 存在的唯一理由。
+
+**刻意不做**
+
+- **不做"描边专用扫描线"**：现在所有描边都变成"轮廓填充"，语义统一、虚线/线帽/任意变换全免费；
+  代价是粗描边的轮廓重扫（见上面的 7.3 ms）。要提速应先把 `scanContours` 的 tile 内接判据做成通用快路，
+  而不是给描边单开一条内核。
+- **不给 `drawShadow` 加渐变**：阴影是 alpha 遮罩 × 单色，渐变阴影在视觉上没有诉求。
+- **`maxGradientStops` 仍为 4**：多 stop 是 C4 的账（`stops[4]` 定长 + 无 midpoint）。
