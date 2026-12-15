@@ -78,7 +78,7 @@
 **做什么**：`struct CanvasCaps { bool clipPath, mask, blendModes, imageXform, shadow, mipmap, subpixel; int maxGradientStops; }` + `virtual CanvasCaps caps() const`。
 **验收**：每个 `true` 都有对应单测能跑通；`false` 的降级路径也有测试。
 
-### M1 `[多核]` tile 内命令分片 —— 4 天
+### M1 `[多核]` tile 内命令分片 —— 4 天 —— **已完成**（2026-12-15，见 §10.27）
 
 **现状**：并行粒度 = 一个 tile（`renderer.cpp:997 parallelFor(tileCount, …)`）；一条 tile 内的上千条命令仍单线程顺序光栅化。
 **后果**：`nakedui_bench` 的 3840×2160 / 1041 cmd 看着很均匀，但真实场景（一张大图表、一个 2 万行的表）
@@ -1391,3 +1391,79 @@ auto all = g.addFor(64, [](int tile){ ... });      // 便捷式：64 个互不�
 5. **暂不替换 `ThreadPool::parallelFor`**：渲染路径现在仍是 `parallelFor`，golden 基线因此
    一个像素都没动。M1（tile 内命令分片）需要两级并发时才把渲染器迁过来 —— 那是 M1 的改动面，
    不是 M2 的。
+
+### 10.27 M1：tile 内命令分片（已落地）
+
+**问题**：并行粒度原来是"一个 tile = 一个任务"。1920×1080 / tile 256 有 35 个 tile，
+20 核能吃满；但真实帧的形状恰恰相反 —— 一张大图表、一个 2 万行的表、一页 PDF,
+整屏可能只有 1–4 个 tile，命令全塞在里面，20 核只有 1 个在干活。
+`nakedui_bench` 里那个 3840×2160 / 1041 cmd 的用例把每个 tile 都填满了，看着很均匀，
+所以这个问题在 bench 上一直是隐形的。
+
+**做法**：把一个 tile 按**行**切成若干条 band，每条 band 独立成一个任务。
+
+```cpp
+// include/nakedui/core/engine.h
+struct EngineConfig {
+    ...
+    int maxTileSplits = 8;   // 0/1 = 关；N = 一个 tile 最多切 N 条
+};
+```
+
+- **切不切由核数决定**：`splits = ceil(workers / tiles)`，再夹到 `maxTileSplits`。
+  35 个 tile / 20 核 → `splits = 1`，行为与改动前逐位相同（golden 一个像素没动）。
+  1 个 tile / 20 核 → `splits = 8`。
+- **最小 band 高度 32 行**（`kMinBandHeight`）：band 太薄时每条的固定开销（清遮罩、
+  建 brush、进函数）比干活还贵。200 行的 tile 因此最多切 6 条，不是 8 条。
+- **余数分给前几条**：`h = tileH / splits`、前 `tileH % splits` 条各多 1 行，
+  保证所有 band 高度差 ≤ 1，负载均衡不靠运气。
+- **并行门槛放宽**：原来是 `tileCount >= minTilesForParallel`，单 tile 永远走串行；
+  现在是 `tileCount >= minTilesForParallel || !bands_.empty()`。
+
+**为什么不需要重放裁剪栈** —— 这是这条改动能这么小的原因。裁剪在 `prepare` 阶段
+就已经烘进每条 `Prim::clip` 里了（`p.clip` 是这条图元自己的最终裁剪矩形），
+band 只是"更小的 tileClip"。所以 `drawTile(target, bandRect, gamma)` 原样可用，
+`drawGroup` 的离屏缓冲按 `tileClip` 求交、按 `ox/oy` 定位，band 化后自然变小、
+反而更省。整个改动没碰任何绘制内核。
+
+**逐位一致性的两个前提**（都成立，也都被测试钉住了）：
+
+1. band 之间**像素区间不重叠**（`[y0, y1)` 半开），没有任何跨 band 的累加/归约。
+2. 所有内部快路的判据（`roundRectBodyContains` / `ellipseBodyContains` 等）都是
+   "tile 整块落在形状内部"这种**单调**判据 —— band 变小只会让命中更容易，
+   而命中路径的输出本来就与慢路径逐位相同（覆盖率恒 255）。
+
+**验收数字**（本机 20 线程，仅作参考；用户已明确"不能以这台机器为基准"）：
+
+| 项 | 结果 |
+|---|---|
+| `golden --check scene.bin --bands 1/2/4/8/64` | 全部 0 px differ |
+| `--bands 8` + `--tile 64 / 256 / 512 / 1024` | 全部 0 px differ |
+| `scene-gamma.bin --gamma 1` / `scene@2x.bin --dpi 2` | 全部 0 px differ |
+| `--mt 0`（关多线程） | 0 px differ |
+| `--selfcheck` | 23/23 |
+| 1 tile / 8000 cmd，串行 → 6 band | 9.63 ms → 2.26 ms，**x4.15** |
+| 真实 golden 场景 `--bench` | `--bands 1` 3.06 ms vs `--bands 8` 2.97 ms（无回归） |
+| `nakedui_bench --verify` | `0 / 8294400 px differ`，gamma 对比 5.04% / 最大 56（与改动前一致） |
+
+**踩的坑：测试自己错了**。`tile_band_test` 的 [B1] 一开始报"splits=8 与串行差 368 个像素"，
+差异还都集中在 (0,0) 附近、最大通道差 105。查下来是计时循环里**没有复位缓冲区**：
+参考帧是"1 帧"，被测帧是"21 帧半透明内容叠加"，两者本来就不该相同。
+分片在这里是无辜的（splits=1 的并行跑也差同样的 368 个像素）。
+改成"单次渲染比对 + 每帧先 `fill` 再只计时 `render()`"之后 0 差异。
+教训：**凡是拿"跑了 N 次的结果"去比"跑 1 次的参考"，先看帧间状态干不干净**。
+
+**刻意不做**
+
+1. **不按列切**：tile 是行主序的连续内存，垂直切会让每条 band 的 stride 变复杂、
+   缓存局部性变差；而且真实帧里"命令集中在上半屏"的情况比"集中在左半屏"常见得多，
+   按行切正好对上。
+2. **不做"按命令数动态切"**：要判断一条 band 里有多少命令，就得先按 band 筛一遍命令，
+   那一遍本身是 O(命令数 × band 数)，反而把小帧拖慢。现在只按**几何**切，
+   筛命令这一步在 `drawTile` 里顺带做了（`p.bounds ∩ band` 空就跳过）。
+3. **不动 `parallelFor` 换 `TaskGraph`**：M2 的 `TaskGraph` 是为"页 → 瓦片 → 合成"
+   那种跨阶段依赖准备的。band 之间零依赖，`parallelFor` 一次 fork-join 就够，
+   换过去只会多一层调度开销。等 M4（PDF 流水）再迁。
+4. **不给 band 加重试/迁移**：一条 band 的耗时不均（比如某条正好压在一堆文字上）时，
+   由"余数分给前几条"和"最小 32 行"两条规则兜住，不做 work-stealing ——
+   那需要把 `parallelFor` 换成任务队列，属于另一个量级的改动，收益只在长尾帧上。
