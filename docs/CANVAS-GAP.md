@@ -136,6 +136,9 @@
 | R6 `[交互]` 缩放预览 + 精细化（替代 R5 的账） | 2.5 | 未开始（§10.49.5：手势中 mip+nearest 缩放位图，停止后全质量重绘一次） |
 | M8 `[多核]` tile 尺寸自适应 | 0.5 | **已评估：不做自适应**（§10.47，改为记录选型数据 + 上限护栏） |
 
+**每项的完整实施规格（现状 / 接口签名 / 算法 / 验收 / 风险 / 工作量拆分）见 §十二，
+动手前先读对应小节，不要只看这张表。**
+
 P2 已完成 6.5 / **31** 人日（M6 的 6 天 + M8 的 0.5 天评估），账面剩余 **24.5 人日 / 8 项**。
 R5 的 10 天已按 §10.49 的评估移出合计，替换成 R6（缩放预览 + 精细化，2.5 天）。T5 的阿拉伯文
 部分在 `nkfont` 里已落地，但尚未纳入主工程验收，账面仍按未完成计。2026-12-15 合入了同事的
@@ -3762,3 +3765,468 @@ $bad = ($o -match '(?m)^FAIL ') -or ($o -match 'fails=[1-9]') -or
 
 两个都要注意：`prepare()` 阶段已经把裁剪烘进 `p.clip`，改 `prims_` 的顺序或数量会影响
 T3 的指令哈希（`builds`/`hits` 计数），改完记得看 `Stats` 的那两个计数器是否仍符合预期。
+
+---
+
+## 十二、P2 剩余项的实施规格（2026-12-15 细化）
+
+这一节把 §四 表格里剩下的 8 项展开成"能直接照着做"的规格：现状（代码事实）、目标行为、
+接口签名、算法要点、验收、风险、工作量拆分。**每一项都必须满足 §11.6 的五条硬约束**，
+验收跑 §11.3 的完整清单。
+
+写规格的原则：只写已经在代码里确认过的接口（带文件:行号），没确认的一律标"待定"，
+不允许凭印象编 API。
+
+### 12.1 M5 `[多核]` tile→线程亲和（1d）
+
+**现状（代码事实）**
+
+- 任务派发走 `scheduler->submit(taskCount, fn)`（`src/raster/renderer.cpp:2083`）或
+  `scheduler->parallelFor(taskCount, ...)`（同文件 `2056` / `2066`）。
+- `TaskScheduler` 只有 `parallelFor(count, fn)` / `submit(count, fn)` / `wait()` /
+  `busy()` / `workerCount()`（`include/nakedui/core/engine.h:13~29`），**没有亲和概念**。
+- 内建线程池按原子计数器抢任务，于是**同一个 tile index 每帧可能落到不同线程**。
+- 后果：worker 的 L1/L2 里存的 tile 像素、图集页、路径轮廓，下一帧换个人就得重读。
+
+**目标**
+
+同一 tile 在连续帧里尽量落到同一线程。**像素归属与线程无关，所以验收仍是 0 像素差**。
+
+**两个方案，选 B**
+
+- **A（不改接口）**：Renderer 侧把任务按 owner 分组，提交 `workerCount` 个"组任务"，
+  组内串行。依赖"线程池会把 N 个任务分给 N 个线程"的弱保证 —— 不成立时就退化成串行。
+- **B（改内建池）**：`TaskScheduler` 新增
+  `virtual void parallelForChunked(int count, int chunks, const std::function<void(int)>& fn) { parallelFor(count, fn); }`
+  —— 默认实现退化成 `parallelFor`，**外部 scheduler 一行不改仍然正确**；内建池重写为
+  "把 [0,count) 切成 chunks 段，每段投到对应 worker 的私有队列"。选 B。
+
+**算法要点**
+
+1. `workers = scheduler->workerCount()`，`chunks = min(workers, taskCount)`。
+2. 切分用**连续块**而不是交错（`i % workers`）：tile 在内存里按行优先排，交错会让每个
+   worker 访问不连续的 tile，破坏预取；连续块让每个 worker 吃一条 tile 带。
+3. 内建池里每个 worker 从自己队列取，不跨队列偷（steal 会破坏亲和）。
+4. 任务数少于 worker 数时（小块重绘），直接退回 `parallelFor`，不必分组。
+
+**验收**
+
+- golden 三份 + 4 档 tile + `--mt 0` + `scalar` 全部 0 px differ。
+- `Stats` 新增一个 `ownerSpread`（本帧任务实际被几个不同线程执行过），理想值 == chunks，
+  用于证明亲和真的生效（不能只看耗时，耗时会骗人）。
+- bench 4K 场景对比改造前后 `ms/frame`，同时记录 `raster` 单独耗时。
+
+**风险**
+
+- 亲和在小场景（1~2 个 tile）下有害无益（分组开销），必须有"任务数 < workers 就不分组"的短路。
+- 若内建池改成私有队列，`submit()`/`wait()` 的语义要重新验一遍（M3 的两段式契约不能破）。
+
+**拆分**：设计 0.2d / 实现 0.4d / 实测对比 0.4d。
+
+---
+
+### 12.2 R4 命令层优化（2d）
+
+拆成两件独立的事，**分别评估、分别决定做不做**。
+
+**R4-a 裁剪剔除的索引化（1d）**
+
+现状：每个 tile 遍历全部 `prims_`，逐条做 `bounds ∩ tile` 测试。4K 场景 1041 prims ×
+135 tiles ≈ 14 万次测试（`nakedui_bench` 实测数据可反推）。
+
+目标：把"测试次数"从 `O(tiles × prims)` 降到接近 `O(可见 prims)`。
+
+推荐做法（三选一，选第 2 个）：
+
+1. 按 `bounds.y` 排序 + 二分 —— 只解决纵轴，横轴仍是全扫。
+2. **每 tile 行维护活跃表**：扫到下一行时，上一行可见的 prim 留着重测（大概率仍可见），
+   新进入的按 `bounds.y` 增量加入。改动局部、无额外常驻内存，对 UI 这种"大量小 prim"最合适。
+3. 把 PR 的 `pathBins_` 思路推广到全部 prim（预先把 prim 分到 tile）—— 内存开销大
+   （`tiles × prims` 位图），4K 下 135 × 1041 bit 还算可接受，但构建成本要计入。
+
+验收：
+
+- golden 全档 0 差。
+- 新增 `Stats::lastPrimTests`（本帧做了多少次 bounds 测试）：4K 场景应从 14 万级降到
+  2 万以内，且**可见 prim 数不变**（用 `lastTaskCount` / 各 prim 的绘制计数交叉验证）。
+- bench 不许退化；`prepare` 与 `raster` 分开看。
+
+**R4-b 同色矩形合并（1d，含数据统计）**
+
+现状：无。
+
+目标：**相邻、同色、同为轴对齐直角矩形、能拼成一个矩形**时合并。条件是硬性的：
+
+- 两条指令在指令流里必须相邻，中间夹任何别的绘制都不能合（Z 序会变）。
+- 两条的 `alpha` 必须都是 255：半透明重叠会叠加两次，像素就变了。
+- `clip` / `cm` / `blend` / `fillRule` 必须完全相同。
+- 合并后的矩形必须**恰好**等于两者的并集（只支持"等高等边"或"等宽相邻"两种形态，
+  不支持 L 形）。
+- `sub == true`（亚像素几何）的不要合 —— 浮点坐标拼起来容易差半个像素。
+
+必做的前置动作：**先在真实界面上统计可合并比例**。取 3~5 个典型界面，统计
+"满足上述条件的相邻矩形对 / 总矩形数"。低于 30% 就不做 —— 收益盖不过复杂度。
+
+验收：
+
+- golden 全档 0 差（这条最容易挂，合并逻辑错一个像素就现形）。
+- 构造"40 个同色小矩形并排"场景，`lastPrimitiveCount` 下降、`ms/frame` 下降。
+- 真实界面 bench 前后对比。
+
+**与 `pathBins_` 的关系**
+
+PR 带的 `pathBins_`（§10.48.5）默认关、只对纯填充路径生效。R4 应当**推广或替换**它，
+不要在库里留下两套并行索引。建议：先做 R4-a 的活跃表，如果效果覆盖了 `pathBins_` 的场景，
+就把 `pathBins_` 删掉；如果两者互补，明确写清各自适用条件。
+
+---
+
+### 12.3 R6 `[交互]` 缩放预览 + 精细化（2.5d）
+
+**现状（代码事实）**
+
+- `Bitmap::fromBuffer(w, h, strideBytes, pixels)` 可零拷贝包装外部缓冲
+  （`include/nakedui/graphics/image.h:160`）。
+- `ImageQuality` 已有多档（`image.h:129`）；`mipNext()` / `mipAt()` 提供 mip 链
+  （`image.h:115~118`）。
+- `Canvas::scale(sx, sy)`（`canvas.h:176`）是**绘制变换**，不是"缩放已有位图"。
+- 没有任何"用上一帧结果做预览"的机制。
+
+**目标**
+
+缩放手势期间不重建 DisplayList、不调 `Renderer`，只缩放上一帧位图；手势停止后 150 ms
+做一次全质量重绘。**预览是显式降档路径，不进 golden；全质量那一帧仍然 0 px differ。**
+
+**接口（新增，建议独立头 `include/nakedui/graphics/zoom_preview.h`）**
+
+```cpp
+struct ZoomPreview {
+    // 包装上一帧结果。零拷贝：调用方保证缓冲在 clear() 之前不被改写、不被 resize。
+    void setSource(int w, int h, int strideBytes, const void* pixels);
+    void clear();
+    bool active() const;
+
+    // 把源按 srcScale 视作"逻辑像素"，缩放到 dst（设备像素）。
+    // 缩小走 mip + Nearest（抽头数常量，最快）；放大走 Nearest（有块感但只持续几百毫秒）。
+    void draw(Canvas& c, const Rect& dst, float srcScale, float dstScale) const;
+};
+```
+
+**算法**
+
+1. 手势开始：`setSource(当前前台缓冲)`，记录 `srcScale`。
+2. 每帧：`draw(c, viewport, srcScale, 新 scale)` —— 一次 `drawImage`，不走 `DisplayListCanvas`。
+3. 手势结束 + 150 ms 空闲（用 `WM_TIMER` 或 `Engine` 的动画时钟）：`clear()`，触发一次
+   完整重绘。
+4. 重绘期间如果手势又开始：直接回到步骤 2，用**上一次全质量的位图**当源（不是半成品）。
+
+**必须处理的边界**
+
+- **源缓冲生命周期**：窗口 resize 会让前台缓冲失效。`setSource` 之后必须有一层保护
+  （双缓冲或拷贝），否则缩放中拖窗口边框会读到已释放内存。
+- **源的比例必须记对**：`srcScale` 记错会导致预览"跳一下"。约定用"设备像素 / 逻辑像素"。
+- **多显示器 DPI 切换**：`WM_DPICHANGED` 时应 `clear()` 预览，不要拿旧比例的图硬缩放。
+
+**验收**
+
+- 新增 bench 场景"连续 60 帧缩放 + 1 帧全质量"：预览帧应在 3~4 ms 量级
+  （按 §10.46 的 2.19 ns/px 外推），全质量帧不计入。
+- 全质量帧 golden 0 px differ。
+- 手工验证：拖拽缩放时画面跟手、松手后 150 ms 内变清晰、中途 resize 窗口不花屏。
+
+**风险**
+
+- `Nearest` 放大有块感。如果用户不接受，退到 `Bilinear` 会变成约 18 ms（不达标），
+  所以**不要把 bilinear 当默认**，而是"放大时如果 GPU/CPU 有余量再切"。
+- 150 ms 这个阈值要可配（`EngineConfig`），滚动条快速拖动时可能需要 300 ms。
+
+**拆分**：接口 + 实现 1d / 联调（resize / DPI 切换）1d / 验收 0.5d。
+
+---
+
+### 12.4 C5 图案填充 `PatternBrush`（2d）
+
+**现状（代码事实）**
+
+- `BrushKind` 只有 `Solid / LinearGradient / RadialGradient / SweepGradient`
+  （`include/nakedui/graphics/brush.h:81~86`）。
+- `Brush` 里没有图像字段；`brush.h:7` 的注释仍写着"只做渐变，不做图片/图案填充"。
+- `ImageRef` / `ImageData` 已有 uid + version + 内容指纹（I5，`image.h`）。
+- 光栅器已有逐行渐变内核 `gradRow` 可以照抄结构。
+
+**目标**
+
+```cpp
+enum class Tiling : uint8_t { Repeat, RepeatX, RepeatY, NoRepeat };
+enum class BrushKind : uint8_t { Solid, LinearGradient, RadialGradient, SweepGradient, Pattern };
+// Brush 新增（紧跟现有字段，保持聚合体）
+ImageRef pattern;                  // 平铺源，必须是预乘 BGRA8
+PointF patternOrigin;              // 平铺原点（设备坐标）
+Tiling tiling = Tiling::Repeat;
+```
+
+**约束（第一版刻意收紧）**
+
+- **只做设备坐标轴对齐平铺**：不旋转、不缩放图案。带变换的图案要走重采样，成本和语义都翻倍。
+- 图案源必须预乘；未预乘的由调用方先 `Bitmap::premultiplied()`。
+- `Pattern` 与 `GradientRamp` 互斥（不允许图案 + 渐变组合）。
+
+**算法（性能是关键，图案通常 8×8 ~ 64×64）**
+
+1. 每行先算 `phaseY = (y - originY) mod patternH`。
+2. 该行在横向按 `patternW` 重复 —— **能整段走 `memcpy` 就整段走**，不要逐像素。
+3. 行首/行尾不足整段的部分用 SIMD 逐像素，或者直接整行先按"够覆盖目标宽"拼一次。
+4. **行缓存是最优解**：把图案预平铺成"宽 = 目标宽、高 = patternH"的一条带（内存
+   `targetW × patternH × 4`，1920 宽 + 16 高 = 120 KB），之后逐行就是一次 `memcpy`。
+   这条带按 `(pattern.uid, patternW, patternH, targetW, tiling, originX)` 缓存。
+
+**SIMD 位置**：真正需要 SIMD 的只有"行首/行尾的碎段"和 `NoRepeat` 的边界处理，
+主体是 `memcpy`。**不要为了图案写一个大 SIMD 内核** —— 带宽本来就打满。
+
+**验收**
+
+- 新增 golden 场景：64×64 图案铺满 400×300，外加一次圆角裁剪。
+- 与"参考实现（逐像素取模）"逐位对拍，0 差。
+- bench：图案铺满 1920×1080 应在 **0.5 ms 内**（单色铺满是 0.224 ms，图案允许 2 倍以内）。
+- `NoRepeat` 的四条边界各一个用例。
+
+**风险**
+
+- `Brush` 会变大（加 `ImageRef` + `PointF` + 1 字节，约 +24 B）。`DrawCmd` 跟着变大，
+  影响 `prims_` 内存和哈希计算 —— 加之前先量一下 `sizeof(DrawCmd)`，如果涨得太狠，
+  把图案字段挪到一个 `shared_ptr<PatternData>` 里去（和 `ramp` 同样的做法）。
+- 图案 + 遮罩 + 圆角的组合路径要单独测（`blitCoverage` 那条路）。
+
+**拆分**：数据结构 + 录制换算 0.5d / 光栅内核（含行带缓存）1d / 测试 0.5d。
+
+---
+
+### 12.5 M4 `[多核]` 缓存并发（4d）—— **先测再定，可能该降级**
+
+**现状（代码事实，这条决定了 M4 值不值 4 天）**
+
+- 所有缓存构建都在 `prepare()` 里单线程做：`masks_` / `specMasks_` / `shadowMasks_` /
+  `rotBlocks_` / `atlas_` 插入（`renderer.h:367~399` 的成员，`renderer.cpp` 里
+  `maskForPath` / `maskForSpec` / `shadowMaskFor` 都在 prepare 阶段被调用）。
+- worker 线程**只读**这些缓存（PR 的注释也印证："复合遮罩只存最终交集，工作线程不再遍历裁剪链"）。
+- `nakedui_bench` 实测：4K 场景 `prepare` **0.123~0.160 ms**，`raster` 2.99 ms，
+  整帧 3.3 ms —— **prepare 只占 4%**。
+- T2 已把字形栅格化并行化（`prewarmGlyphs`）。
+
+**先验结论**
+
+M4 的收益上限就是 prepare 的那 4%。在普通 UI 场景下，4 天换 4% 不划算。
+
+**所以第一步不是写代码，是打点**：
+
+1. 在 `prepare()` 内按缓存类别分段计时（遮罩 / 阴影 / 旋转块 / 图集 / 轮廓展开），
+   输出到一个 `Stats` 扩展字段。
+2. 用 3 类真实界面跑：普通列表页、大表格（5000 行）、PDF 页面（含大量文字与路径）。
+3. **判据：某一类缓存的构建耗时 > 整帧 15%，才做该项的并发化**；否则把对应的子项砍掉。
+
+**如果做，怎么做**
+
+- 遮罩类（`masks_` / `specMasks_` / `shadowMasks_`）：改成"worker 缺什么自己建"，
+  用 `shared_mutex` 分段读 + 每 worker 私有待建队列 + 合并时去重。
+- `atlas_` **不能**挪到 worker：图集是全局紧凑分配（有 `GlyphAtlas` 自己的分配策略），
+  并发插入会破坏打包。这条要写进"刻意不做"。
+- 图层缓存（`layers_`）已经是"prepare 排队 + worker 并行光栅化"（`flushPendingLayers`），
+  不需要再改。
+
+**验收**
+
+- golden 全档 0 差。
+- 构造"500 个不同圆角遮罩 + 4K"的极端场景，prepare 明显下降。
+- **普通场景不许退化**（并发引入的锁开销必须被吃回来）。
+
+**建议**：先花 0.2 天打点。若判据不过，把 M4 从 P2 移出（省 4 天），并在这里留一条
+"什么条件下重新评估"。
+
+---
+
+### 12.6 G5 路径布尔（4d）
+
+**现状（代码事实，这条是 G5 能压到 4 天的根本原因）**
+
+- `PathData` 是**纯折线**：`std::vector<PointF> pts` + `std::vector<int> counts` + `Rect bounds`
+  （`include/nakedui/graphics/path.h:33~57`）。**没有贝塞尔、没有圆弧**。
+- 没有任何布尔 API。
+
+**关键简化**：折线求布尔只需要**线段求交**，不需要曲线细分、不需要曲线求交。
+这是 4 天能做完的前提。如果哪天 `PathData` 引入曲线，G5 要重估。
+
+**接口**
+
+```cpp
+enum class PathBoolOp : uint8_t { Union, Intersect, Difference, Xor };
+
+// 输入按 rule 解释填充区域，输出规范化的非零环绕轮廓：
+// 外轮廓顺时针、内轮廓逆时针，保证在 NonZero 下直接可用。
+PathData pathBoolean(const PathData& a, const PathData& b, PathBoolOp op,
+                     FillRule rule = FillRule::NonZero);
+```
+
+**算法：Martinez-Rueda 扫描线**（Bentley-Ottmann 的布尔扩展）
+
+1. 事件队列：A/B 的所有端点 + 交点，按 `(x, y)` 排序。
+2. 状态结构：扫描线当前穿过的边，按 `y` 排序（实现上可用跳表或 `std::set` + 比较器）。
+3. 交点生成新事件后**必须重扫**（分段处理，避免经典 GH 算法的"交点丢失"）。
+4. 每条边带 `inOut` / `otherInOut` 标记，据此判断哪一段属于结果集合。
+5. 结果按绕向规范化输出（外 CW、内 CCW）。
+
+**边界条件（这 5 条是 4 天里的 1 天）**
+
+- 共线重叠边：重叠段单独产出一段，不能产生零长度边。
+- 顶点重合：epsilon 判定，建议 **1/16 设备像素**（和阴影缓存量化同口径）。
+- 自交输入：先按 `rule` 解析成简单多边形集合，再求布尔。
+- 退化（面积为 0）：直接丢弃。
+- 输出去重：相邻重复点、零长度边要清掉，否则下游 `computeBounds` 和光栅化会出问题。
+
+**验收**
+
+- 单元测试：矩形 ∪/∩/−/⊕ 矩形，**6 种相对位置全覆盖**（分离、相切、相交、包含、
+  被包含、完全重合）。
+- 星形 ∩ 圆（多边形近似）、自交路径 ∪ 自身。
+- 面积恒等式：`area(A∪B) + area(A∩B) ≈ area(A) + area(B)`，浮点容差 1e-3。
+- 幂等：`pathBoolean(p, p, Union) == p`（面积与轮廓数一致）。
+- golden 新增一例"星形 ∩ 圆角矩形"填充。
+
+**风险**
+
+- 扫描线的退化情形是经典坑，**必须先把 6 种矩形相对位置写死成测试**再上手核心。
+- epsilon 选大会削掉 PDF 里的薄片，选小会出现一堆零长度边。做成可配参数，
+  默认 1/16 px。
+- 4 天是"能跑对"的估计，不是"性能优秀"的估计。性能优化（边索引、批量求交）另算。
+
+**拆分**：核心扫描线 2d / 退化处理 1d / 测试 1d。
+
+---
+
+### 12.7 C3 颜色管理 sRGB→ICC（4d）
+
+**现状（代码事实）**
+
+- 只有 `srgbToLinearChannel` 这种近似（gamma 分支用），**没有 ICC 解析、没有色彩空间对象**。
+
+**分两级交付，L1 就能产生价值**
+
+- **L1（2d）**：解析 ICC v2/v4 的**矩阵/TRC 类** profile（`rXYZ/gXYZ/bXYZ` + `rTRC/gTRC/bTRC`），
+  生成 3×3 矩阵 + 三条 1D LUT。覆盖绝大多数显示器 profile、sRGB、AdobeRGB、DisplayP3。
+- **L2（2d）**：解析 `A2B0/A2B1`（LUT 类，3D CLUT + 插值），覆盖 CMYK、打印机 profile。
+  如果短期没有 CMYK 需求，**L2 可以不做**。
+
+**明确不做**：B2A（反向）、渲染意图选择、黑点补偿、设备链接 profile、软打样。
+
+**接口**
+
+```cpp
+class ColorProfile {
+public:
+    static std::shared_ptr<const ColorProfile> fromIcc(const uint8_t* data, size_t size);
+    static std::shared_ptr<const ColorProfile> srgb();     // 内置，零成本
+    bool valid() const;
+    // 源空间 → sRGB，输入输出都是 0..1 非预乘
+    void toSrgb(const float in[3], float out[3]) const;
+};
+// Canvas 状态：影响后续 drawImage 的源解释
+void setColorSpace(const std::shared_ptr<const ColorProfile>& p);
+```
+
+**真实用途**
+
+- 嵌了 ICC 的 JPEG/PNG 正确显示（否则 AdobeRGB / DisplayP3 的图会明显偏色）。
+- PDF 的 ICCBased 色彩空间（OnePDF 会直接用到）。
+
+**算法（L1）**
+
+1. 源 → XYZ：3×3 矩阵。
+2. XYZ → sRGB 线性：预乘逆矩阵，合成成一个 3×3。
+3. sRGB 编码：标准分段函数（已有近似实现可复用）。
+4. 把 1~3 预烘成"每通道 4096 项直通表 + 三线性矩阵"，逐像素只需 3 次查表 + 一次矩阵乘。
+
+**SIMD 的取舍（重要）**
+
+- 3 次查表 + 矩阵乘，**AVX2 的 gather 延迟高，很可能不划算**。
+- 建议先写标量 + 直通表，实测；如果确实要 SIMD，改用"预烘 33³ 3D LUT + 三线性插值"
+  （插值本身可 SIMD，且对宽色域图质量够）。
+- 这一条**列入"刻意不做"候选**：颜色转换是低频操作（一张图转一次，可缓存），
+  不值得为它写复杂 SIMD。
+
+**验收**
+
+- 不设 ICC 时，逐像素与现在**完全相同**（0 差）。
+- 用标准测试图（sRGB / AdobeRGB / DisplayP3 三份）对比商业软件转换结果，色差 **ΔE < 2**。
+- 解析失败的 ICC 必须安全退化到 sRGB，不许崩。
+- 性能：1920×1080 图像转换应在 5 ms 内（一次性操作，不是每帧）。
+
+**拆分**：ICC 解析 1.5d / 转换内核 + 直通表 1d / 测试（含色差比对）1d / L2 另加 2d。
+
+---
+
+### 12.8 T5 复杂脚本整形：**只剩 Indic**（2d）
+
+**现状（代码事实，T5 的账面要重估）**
+
+- **阿拉伯文已完成**：`nkfont/src/bidi.cpp`（UAX#9 双向算法，含 isolate/embedding 栈）、
+  `nkfont/src/shape.cpp`（GSUB 解析 + `ContextRule` + `LookupTable`，`usedJoining` 标记）、
+  回归测试 `nkfont/tests/nfont_arabic.cpp`（用呈现形式码位 U+FE90/FE91/FE92 做真值）。
+- **Indic 完全没做**：`indic|devanagari|virama|reorder` 在 `nkfont/` 下零匹配。
+- 注意：nkfont 的测试**不在主工程构建里**（`CMakeLists.txt:16` 注释写明要单独
+  `cmake -S nkfont -B build-nfont`），所以阿拉伯文这条虽然代码在，**没进过 91 个 ut 的验收**。
+  这是 T5 账面不敢直接减到 0 的原因。
+
+**缺口：Indic 音节分析与视觉重排**
+
+**做法按复杂度递增，建议只做到第 2 步**
+
+1. **feature 驱动（0.5d）**：按脚本启用正确的 GSUB feature 序列
+   （`akhn / rphf / half / pstf / vatu / cjct` …）。现代 OpenType 字体（Noto 系列）把大部分
+   连写规则写在字体里，引擎只负责按顺序应用。
+2. **音节分析（1d）**：按 Unicode 规范把文本切成音节
+   （`[C] [N] [virama] [C] [N] ...` 的簇），音节内才应用 feature。
+   不做音节分割直接全局应用 feature 会连错。
+3. **视觉重排（+2d，可选）**：预基元（`i-matra` 等）移到基字左侧；`reph`（ra + virama）
+   移到目标位置。这一层在字体没写 `rphf` 规则时才需要。
+4. **位置调整（+1d，可选）**：GPOS 的 `abvm / blwm`（上下标记定位）。
+
+**建议**：先做 1+2（1.5d），用 Noto Sans Devanagari 验证。**如果只要求"能显示"，
+1+2 就够**；要"排版精确"再补 3+4。
+
+**验收**
+
+- 新增 `nkfont/tests/nfont_indic.cpp`：用 Noto Sans Devanagari，
+  验证 `कि`（ka + i-matra）的字形序列与 x 坐标 —— i-matra 必须排在 ka **左侧**。
+- 与 HarfBuzz 的输出离线比对（用 `hb-shape` 命令行生成真值，**结果不入库**，只入断言）。
+- 与阿拉伯文一样，这个测试要能在 `build-nfont` 里跑通过。
+
+**风险**
+
+- Indic 是 OpenType 里最复杂的部分，实际工作量**可能翻倍**。
+- 字体覆盖面差异大（Noto / Mangal / FreeSans 行为不同），验收要指定字体版本。
+
+**拆分**：feature 序列 0.5d / 音节分析 1d / 测试 0.5d；做到视觉重排再加 2d。
+
+---
+
+### 12.9 依赖、顺序与"先测再定"清单
+
+**依赖关系**
+
+| 项 | 硬依赖 | 冲突风险 |
+|---|---|---|
+| M5 | 无 | 与 R4 都改 tile 派发路径 → **串行做**，M5 先 |
+| R4 | M5（共用派发改造） | 同上 |
+| R6 | 无 | 与 C5 都碰 `Canvas::drawImage` 附近，注意别同时改 |
+| C5 | 无 | 改 `Brush` 结构 → 影响所有 `Brush` 拷贝点，单独一次提交 |
+| M4 | 先打点 | 与 R4 都动 `prepare`/tile 循环 → 串行 |
+| G5 | 无 | 纯 `path.h` 新功能，可完全并行 |
+| C3 | 无 | 与 C5 都碰 `Brush`/颜色 → 串行 |
+| T5 | 无 | 在 `nkfont`，与 Canvas 完全隔离，**可交给另一个人并行** |
+
+**"先测再定"两项（不要直接开工）**
+
+1. **M4**：先花 0.2 天给 `prepare()` 打点。缓存构建占整帧 < 15% 就砍掉，省 4 天。
+2. **R4-b**：先统计真实界面的可合并矩形比例。低于 30% 就不做，省 1 天。
+
+**建议顺序**：M5 → R4-a →（R4-b 看数据）→ R6 → C5 →（M4 看数据）→ G5 → C3 → T5。
+其中 G5 和 T5 可以随时插进来并行。
