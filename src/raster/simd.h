@@ -101,5 +101,17 @@ void blendMaskRow(uint32_t* dst, const uint8_t* cov, int n, uint32_t srgb);
 void blendMaskRowLayered(uint32_t* dst, const uint8_t* cov, const uint8_t* const* masks, int maskCount, int n,
                          uint32_t srgb);
 
+// 一行"预乘源 over 目标"：dst[i] = blendPremultiplied(dst[i], src[i], cov[i])。
+//
+// 源色逐像素不同（图层像素、图像像素），所以不能复用常量色的内核。
+// mask == nullptr 表示覆盖率恒为 255（等价于 overPremultiplied）。
+//
+// 这是图层缓存每帧的必经路径：blitPremul / blitPremulMasked 以前是纯标量，
+// 640x480 的图层实测 0.99 / 2.45 ns/px，一张界面五到十层就是 1~3 ms。
+//
+// 逐位等价于 surface.h::blendPremultiplied 的**两条分支**（sa==255 与 sa!=255）：
+// 两者在数学上差一次截断，不能合并成一条式子，SIMD 里按 lane 选出对应结果。
+void blendSrcRow(uint32_t* dst, const uint32_t* src, const uint8_t* mask, int n);
+
 } // namespace simd
 } // namespace nui

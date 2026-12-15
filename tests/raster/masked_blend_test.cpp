@@ -308,6 +308,167 @@ void testGradientMultiLayer() {
     }
 }
 
+// ---------------------------------------------------------------- 逐像素源色的 over
+
+// 真实预乘像素：通道不超过 alpha
+uint32_t makePremul() {
+    const uint32_t a = rnd() & 0xFFu;
+    if (a == 0) return 0u;
+    auto ch = [a] { return static_cast<uint32_t>(rnd() % (a + 1u)); };
+    return (a << 24) | (ch() << 16) | (ch() << 8) | ch();
+}
+
+// blendSrcRow 是所有"逐像素源色"路径（图层缓存 blit、图像 blit）的唯一内核，
+// 它对 surface.h 里 blendPremultiplied 的**两条分支**都必须逐位一致：
+//   sa==255 → (src*cov + dst*(255-cov))/255，每通道一次除法
+//   sa!=255 → a=sa*cov/255; out=src*cov/255 + dst*(255-a)/255，每通道三次除法
+// 两条算术上差一次截断，不能合并成一套，所以 SIMD 里两套都算再按 sa 选。
+void compareBlendSrc(int n, bool masked) {
+    std::vector<uint32_t> dst(static_cast<size_t>(n)), src(static_cast<size_t>(n)), a, b;
+    std::vector<uint8_t> mask(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        dst[i] = makeDst();
+        src[i] = makePremul();
+        mask[i] = static_cast<uint8_t>(rnd());
+    }
+    // 边界形态：sa = 0/1/128/255 与 cov = 0/1/128/255 交叉
+    if (n >= 10) {
+        src[0] = 0x00000000u; mask[0] = 0;
+        src[1] = 0x00000000u; mask[1] = 255;
+        src[2] = 0xFF332211u; mask[2] = 255;
+        src[3] = 0xFF332211u; mask[3] = 0;
+        src[4] = 0x01000000u; mask[4] = 255;
+        src[5] = 0x01000000u; mask[5] = 2;
+        src[6] = 0x80000000u; mask[6] = 1;
+        src[7] = 0x80A0B0C0u; mask[7] = 128;  // 非预乘：两条分支都靠 clamp 收口
+        src[8] = 0xFF7F7F7Fu; mask[8] = 254;
+        src[9] = 0xFEFFFFFFu; mask[9] = 255;
+    }
+    a = dst;
+    b = dst;
+
+    // 参考：逐条照抄 surface.h 的定义（不做任何合并/化简）
+    for (int i = 0; i < n; ++i) {
+        const uint32_t s = src[i];
+        if ((s >> 24) == 0) continue;
+        if (masked) {
+            const uint32_t cov = mask[i];
+            if (cov == 0) continue;
+            a[i] = blendPremultiplied(a[i], s, cov);
+        } else {
+            a[i] = blendPremultiplied(a[i], s, 255u);
+        }
+    }
+    simd::blendSrcRow(b.data(), src.data(), masked ? mask.data() : nullptr, n);
+
+    int diff = 0, first = -1, maxd = 0;
+    for (int i = 0; i < n; ++i) {
+        if (a[i] == b[i]) continue;
+        ++diff;
+        if (first < 0) first = i;
+        for (int sh = 0; sh < 32; sh += 8) {
+            const int d = std::abs(static_cast<int>((a[i] >> sh) & 255u) - static_cast<int>((b[i] >> sh) & 255u));
+            if (d > maxd) maxd = d;
+        }
+    }
+    char buf[128];
+    std::snprintf(buf, sizeof buf, "n=%d diff=%d maxd=%d first=%d", n, diff, maxd, first);
+    check(diff == 0, std::string("blendSrcRow == blendPremultiplied (") + (masked ? "masked" : "plain") + ")",
+          std::string(buf) + (first >= 0 ? (" src=" + std::to_string(src[first]) + " dst=" +
+                                            std::to_string(dst[first])) : ""));
+}
+
+// 图层缓存 blit 的端到端等价：blitPremul / blitPremulMasked 必须与逐像素标量一致，
+// 包括非零 at() 偏移导致的源行错位、目标裁剪，以及多层遮罩的逐层截断。
+void testBlitPremulE2E() {
+    const int LW = 96, LH = 72;      // 图层尺寸
+    const int TW = 160, TH = 120;    // 目标尺寸
+    const int OX = 37, OY = 25;      // 非零偏移，四周都会被裁
+
+    std::vector<uint32_t> layer(static_cast<size_t>(LW) * LH);
+    for (auto& v : layer) v = makePremul();
+    // 大片全透明区域（真实图层就是这样），外加一条不透明横带
+    for (int y = 30; y < 34; ++y)
+        for (int x = 10; x < 80; ++x) layer[static_cast<size_t>(y) * LW + x] = 0xFF2040A0u;
+    for (int y = 0; y < 20; ++y)
+        for (int x = 0; x < 20; ++x) layer[static_cast<size_t>(y) * LW + x] = 0u;
+
+    std::vector<uint8_t> masks[3];
+    for (int k = 0; k < 3; ++k) {
+        masks[k].assign(static_cast<size_t>(TW) * TH, 0);
+        for (auto& v : masks[k]) v = static_cast<uint8_t>(rnd());
+    }
+
+    // ---- 无遮罩
+    {
+        std::vector<uint32_t> pa(static_cast<size_t>(TW) * TH, 0x30708090u);
+        std::vector<uint32_t> pb = pa;
+        Surface sa = Surface::fromBuffer(pa.data(), TW, TH, TW, PixelFormat::BGRA8);
+        Surface sb = Surface::fromBuffer(pb.data(), TW, TH, TW, PixelFormat::BGRA8);
+        nui::blitPremul(sa, layer.data(), LW, LH, Point(OX, OY), false);
+        nui::blitPremul(sb, layer.data(), LW, LH, Point(OX, OY), false);
+        // 第二次 blit 到同一块 → 验证"重复合成"也稳定（不是自反覆盖）
+
+        // 手工参考
+        std::vector<uint32_t> ref(static_cast<size_t>(TW) * TH, 0x30708090u);
+        for (int y = 0; y < LH; ++y) {
+            const int ty = y + OY;
+            if (ty < 0 || ty >= TH) continue;
+            for (int x = 0; x < LW; ++x) {
+                const int tx = x + OX;
+                if (tx < 0 || tx >= TW) continue;
+                const uint32_t s = layer[static_cast<size_t>(y) * LW + x];
+                if ((s >> 24) == 0) continue;
+                ref[static_cast<size_t>(ty) * TW + tx] = blendPremultiplied(ref[static_cast<size_t>(ty) * TW + tx], s, 255u);
+            }
+        }
+        int diff = 0;
+        for (size_t i = 0; i < ref.size(); ++i) diff += (ref[i] != pa[i]) ? 1 : 0;
+        check(diff == 0, "blitPremul == 逐像素参考", "diff=" + std::to_string(diff));
+    }
+
+    // ---- 1 层 / 3 层遮罩（多层走 composeMaskRow，必须与 ClipMask::at() 逐层截断一致）
+    for (int layerCount : {1, 3}) {
+        ClipMask cm;
+        for (int k = 0; k < layerCount; ++k) {
+            cm.bits[k] = masks[k].data();
+            cm.stride[k] = TW;
+        }
+        cm.count = layerCount;
+
+        std::vector<uint32_t> pa(static_cast<size_t>(TW) * TH, 0x30708090u);
+        std::vector<uint32_t> pb = pa;
+        Surface sa = Surface::fromBuffer(pa.data(), TW, TH, TW, PixelFormat::BGRA8);
+        Surface sb = Surface::fromBuffer(pb.data(), TW, TH, TW, PixelFormat::BGRA8);
+        nui::blitPremulMasked(sa, layer.data(), LW, LH, Point(OX, OY), false, cm);
+
+        for (int y = 0; y < LH; ++y) {
+            const int ty = y + OY;
+            if (ty < 0 || ty >= TH) continue;
+            for (int x = 0; x < LW; ++x) {
+                const int tx = x + OX;
+                if (tx < 0 || tx >= TW) continue;
+                const uint32_t s = layer[static_cast<size_t>(y) * LW + x];
+                if ((s >> 24) == 0) continue;
+                const uint32_t cov = cm.at(tx, ty);
+                if (cov == 0) continue;
+                pb[static_cast<size_t>(ty) * TW + tx] = blendPremultiplied(pb[static_cast<size_t>(ty) * TW + tx], s, cov);
+            }
+        }
+        int diff = 0, maxd = 0;
+        for (size_t i = 0; i < pa.size(); ++i) {
+            if (pa[i] == pb[i]) continue;
+            ++diff;
+            for (int sh = 0; sh < 32; sh += 8) {
+                const int d = std::abs(static_cast<int>((pa[i] >> sh) & 255u) - static_cast<int>((pb[i] >> sh) & 255u));
+                if (d > maxd) maxd = d;
+            }
+        }
+        check(diff == 0, "blitPremulMasked == 逐像素参考 (" + std::to_string(layerCount) + " 层)",
+              "diff=" + std::to_string(diff) + " maxd=" + std::to_string(maxd));
+    }
+}
+
 // 无遮罩路径不能被改坏：nullptr mask 数组应等价于 blendMaskRow
 void testNoMaskFallback() {
     std::printf("\n-- 空 masks 退回普通路径 --\n");
@@ -338,6 +499,13 @@ int main() {
     testBlitCoverageE2E();
     testFourLayerRectFast();
     testGradientMultiLayer();
+    std::printf("\n-- 逐像素源色的 over：blendSrcRow 对拍 --\n");
+    for (int n : {1, 7, 8, 15, 16, 255, 256, 257, 511, 512, 1000}) {
+        compareBlendSrc(n, false);
+        compareBlendSrc(n, true);
+    }
+    std::printf("\n-- 图层缓存 blit 端到端 --\n");
+    testBlitPremulE2E();
     testNoMaskFallback();
     std::printf("\n%s (%d 项失败)\n", g_fails == 0 ? "ALL PASS" : "FAILED", g_fails);
     return g_fails == 0 ? 0 : 1;

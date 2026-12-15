@@ -678,6 +678,31 @@ void blendMaskLayeredScalar(uint32_t* dst, const uint8_t* cov, const uint8_t* co
     }
 }
 
+// ------------------------------------------------- 逐像素源色的 over（图层/图像 blit）
+
+// 标量参考：直接调 surface.h 的同一条式子，保证"参考"就是定义
+void blendSrcScalar(uint32_t* dst, const uint32_t* src, const uint8_t* mask, int n) {
+    if (!mask) {
+        // 覆盖率恒 255 时 blendPremultiplied 退化成 overPremultiplied。
+        // 必须显式分成两条：混在一起写会让 cov 变成运行期值，编译器再也没法把
+        // "cov==255" 常量传播掉 —— 实测由此从 0.30 ms 退化到 0.81 ms（640x480）。
+        // 源全透明的像素直接不写：图层缓存里大部分像素是空的，这个跳过很值钱。
+        for (int i = 0; i < n; ++i) {
+            const uint32_t s = src[i];
+            if ((s >> 24) == 0) continue;
+            dst[i] = overPremultiplied(dst[i], s);
+        }
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        const uint32_t s = src[i];
+        if ((s >> 24) == 0) continue;
+        const uint32_t cov = mask[i];
+        if (cov == 0) continue;
+        dst[i] = blendPremultiplied(dst[i], s, cov);
+    }
+}
+
 #if defined(NUI_USE_X86_SIMD)
 
 // 调制：out[i] = cov[i] * m0[i] * m1[i] * ... （逐层 /255 精确截断）
@@ -763,6 +788,134 @@ __attribute__((target("avx512f,avx512bw"))) void blendMaskLayeredAvx512(uint32_t
         modulateAvx512(tmp, cov + i, shifted, maskCount, cnt);
         blendMaskAvx512(dst + i, tmp, cnt, srgb);
     }
+}
+
+// ------------------------------------------------- 逐像素源色的 over（图层/图像 blit）
+//
+// 两条分支必须分开算再按 lane 选：
+//   sa == 255 : out = (src*cov + dst*(255-cov)) / 255               —— 每通道一次除法
+//   sa != 255 : a = sa*cov/255; out = src*cov/255 + dst*(255-a)/255 —— 每通道三次除法
+// 数学上不等价（截断次数不同），合并成一条会差 1，所以只能各算一遍再 blendv。
+// 两者共同点：cov==0 与 a==0 都自动退化成"保持 dst"，不需要额外特判。
+
+__attribute__((target("avx2"))) void blendSrcAvx2(uint32_t* dst, const uint32_t* src, const uint8_t* mask, int n) {
+#define NUI_BDIV256(v) _mm256_srli_epi32(_mm256_mullo_epi32((v), magic), 23)
+    const __m256i v255 = _mm256_set1_epi32(255);
+    const __m256i magic = _mm256_set1_epi32(0x8081);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+        const __m256i cov = mask ? _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(mask + i)))
+                                 : v255;
+        const __m256i sr = _mm256_and_si256(_mm256_srli_epi32(s, 16), v255);
+        const __m256i sg = _mm256_and_si256(_mm256_srli_epi32(s, 8), v255);
+        const __m256i sb = _mm256_and_si256(s, v255);
+        const __m256i sa = _mm256_srli_epi32(s, 24);
+
+        // 分支 A：sa == 255
+        const __m256i iaA = _mm256_sub_epi32(v255, cov);
+#define NUI_BSRA(srcch, dstch, resvar)                                                     \
+    const __m256i resvar =                                                                 \
+        NUI_BDIV256(_mm256_add_epi32(_mm256_mullo_epi32(srcch, cov), _mm256_mullo_epi32(dstch, iaA)))
+        NUI_BSRA(sr, _mm256_and_si256(_mm256_srli_epi32(d, 16), v255), ra);
+        NUI_BSRA(sg, _mm256_and_si256(_mm256_srli_epi32(d, 8), v255), ga);
+        NUI_BSRA(sb, _mm256_and_si256(d, v255), ba);
+        NUI_BSRA(v255, _mm256_srli_epi32(d, 24), aa);
+#undef NUI_BSRA
+
+        // 分支 B：sa != 255
+        const __m256i aB = NUI_BDIV256(_mm256_mullo_epi32(sa, cov));
+        const __m256i iaB = _mm256_sub_epi32(v255, aB);
+        const __m256i rb = _mm256_add_epi32(
+            NUI_BDIV256(_mm256_mullo_epi32(sr, cov)),
+            NUI_BDIV256(_mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(d, 16), v255), iaB)));
+        const __m256i gb = _mm256_add_epi32(
+            NUI_BDIV256(_mm256_mullo_epi32(sg, cov)),
+            NUI_BDIV256(_mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(d, 8), v255), iaB)));
+        const __m256i bb = _mm256_add_epi32(
+            NUI_BDIV256(_mm256_mullo_epi32(sb, cov)),
+            NUI_BDIV256(_mm256_mullo_epi32(_mm256_and_si256(d, v255), iaB)));
+        const __m256i ab =
+            _mm256_add_epi32(aB, NUI_BDIV256(_mm256_mullo_epi32(_mm256_srli_epi32(d, 24), iaB)));
+
+        const __m256i useA = _mm256_cmpeq_epi32(sa, v255);
+        // clamp 到 255：预乘输入下 src + dst*(255-a)/255 天然 ≤ 255，但 surface.h 对
+        // 非预乘输入有 min(255) 兜底，这里必须一致；否则 8 位拼包时溢出的高位会串进
+        // 相邻通道（实测非预乘源 maxd 达 244）。min 对合法预乘数据是零成本恒等。
+        const __m256i r = _mm256_min_epu32(_mm256_blendv_epi8(rb, ra, useA), v255);
+        const __m256i g = _mm256_min_epu32(_mm256_blendv_epi8(gb, ga, useA), v255);
+        const __m256i b = _mm256_min_epu32(_mm256_blendv_epi8(bb, ba, useA), v255);
+        const __m256i a = _mm256_min_epu32(_mm256_blendv_epi8(ab, aa, useA), v255);
+        const __m256i res = _mm256_or_si256(
+            _mm256_or_si256(_mm256_slli_epi32(a, 24), _mm256_slli_epi32(r, 16)),
+            _mm256_or_si256(_mm256_slli_epi32(g, 8), b));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), res);
+    }
+    for (; i < n; ++i) {
+        const uint32_t cov = mask ? mask[i] : 255u;
+        if (cov == 0) continue;
+        dst[i] = blendPremultiplied(dst[i], src[i], cov);
+    }
+#undef NUI_BDIV256
+}
+
+__attribute__((target("avx512f,avx512bw"))) void blendSrcAvx512(uint32_t* dst, const uint32_t* src,
+                                                               const uint8_t* mask, int n) {
+#define NUI_BDIV512(v) _mm512_srli_epi32(_mm512_mullo_epi32((v), magic), 23)
+    const __m512i v255 = _mm512_set1_epi32(255);
+    const __m512i magic = _mm512_set1_epi32(0x8081);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512i s = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+        const __m512i d = _mm512_loadu_si512(reinterpret_cast<const void*>(dst + i));
+        const __m512i cov =
+            mask ? _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mask + i))) : v255;
+        const __m512i sr = _mm512_and_si512(_mm512_srli_epi32(s, 16), v255);
+        const __m512i sg = _mm512_and_si512(_mm512_srli_epi32(s, 8), v255);
+        const __m512i sb = _mm512_and_si512(s, v255);
+        const __m512i sa = _mm512_srli_epi32(s, 24);
+
+        const __m512i iaA = _mm512_sub_epi32(v255, cov);
+#define NUI_BSRA16(srcch, dstch, resvar)                                                   \
+    const __m512i resvar =                                                                 \
+        NUI_BDIV512(_mm512_add_epi32(_mm512_mullo_epi32(srcch, cov), _mm512_mullo_epi32(dstch, iaA)))
+        NUI_BSRA16(sr, _mm512_and_si512(_mm512_srli_epi32(d, 16), v255), ra);
+        NUI_BSRA16(sg, _mm512_and_si512(_mm512_srli_epi32(d, 8), v255), ga);
+        NUI_BSRA16(sb, _mm512_and_si512(d, v255), ba);
+        NUI_BSRA16(v255, _mm512_srli_epi32(d, 24), aa);
+#undef NUI_BSRA16
+
+        const __m512i aB = NUI_BDIV512(_mm512_mullo_epi32(sa, cov));
+        const __m512i iaB = _mm512_sub_epi32(v255, aB);
+        const __m512i rb = _mm512_add_epi32(
+            NUI_BDIV512(_mm512_mullo_epi32(sr, cov)),
+            NUI_BDIV512(_mm512_mullo_epi32(_mm512_and_si512(_mm512_srli_epi32(d, 16), v255), iaB)));
+        const __m512i gb = _mm512_add_epi32(
+            NUI_BDIV512(_mm512_mullo_epi32(sg, cov)),
+            NUI_BDIV512(_mm512_mullo_epi32(_mm512_and_si512(_mm512_srli_epi32(d, 8), v255), iaB)));
+        const __m512i bb = _mm512_add_epi32(
+            NUI_BDIV512(_mm512_mullo_epi32(sb, cov)),
+            NUI_BDIV512(_mm512_mullo_epi32(_mm512_and_si512(d, v255), iaB)));
+        const __m512i ab =
+            _mm512_add_epi32(aB, NUI_BDIV512(_mm512_mullo_epi32(_mm512_srli_epi32(d, 24), iaB)));
+
+        const __mmask16 useA = _mm512_cmpeq_epi32_mask(sa, v255);
+        const __m512i r = _mm512_min_epu32(_mm512_mask_blend_epi32(useA, rb, ra), v255);
+        const __m512i g = _mm512_min_epu32(_mm512_mask_blend_epi32(useA, gb, ga), v255);
+        const __m512i b = _mm512_min_epu32(_mm512_mask_blend_epi32(useA, bb, ba), v255);
+        const __m512i a = _mm512_min_epu32(_mm512_mask_blend_epi32(useA, ab, aa), v255);
+        const __m512i res = _mm512_or_si512(
+            _mm512_or_si512(_mm512_slli_epi32(a, 24), _mm512_slli_epi32(r, 16)),
+            _mm512_or_si512(_mm512_slli_epi32(g, 8), b));
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), res);
+    }
+    for (; i < n; ++i) {
+        const uint32_t cov = mask ? mask[i] : 255u;
+        if (cov == 0) continue;
+        dst[i] = blendPremultiplied(dst[i], src[i], cov);
+    }
+#undef NUI_BDIV512
 }
 
 #endif // NUI_USE_X86_SIMD
@@ -987,6 +1140,18 @@ void blendMaskRowLayered(uint32_t* dst, const uint8_t* cov, const uint8_t* const
     default: break;
     }
     blendMaskLayeredScalar(dst, cov, masks, maskCount, n, srgb);
+}
+
+void blendSrcRow(uint32_t* dst, const uint32_t* src, const uint8_t* mask, int n) {
+    if (n <= 0 || !src) return;
+    switch (checkedLevel()) {
+    case Level::Avx512: blendSrcAvx512(dst, src, mask, n); return;
+    case Level::Avx2: blendSrcAvx2(dst, src, mask, n); return;
+    // SSE2 档没有 pmulld：这条算式每通道要 3~4 次 32 位乘法，16 位 lane 塞不下
+    // （通道间会进位），硬做反而更慢，留在标量。
+    default: break;
+    }
+    blendSrcScalar(dst, src, mask, n);
 }
 
 void gradRow(uint32_t* dst, int x0, int n, const GradRow& p, const uint32_t* lut, bool over) {

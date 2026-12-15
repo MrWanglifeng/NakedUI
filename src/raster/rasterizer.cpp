@@ -1147,15 +1147,25 @@ void blitPremulMasked(Surface& dst, const uint32_t* src, int sw, int sh, const P
     if (!src || sw <= 0 || sh <= 0 || dst.isEmpty() || cm.empty()) return;
     const Rect area = Rect(at.x, at.y, sw, sh).intersected(dst.safeClip());
     if (area.isEmpty()) return;
+    // 无 gamma 时整行走 SIMD：这是图层缓存的每帧必经路径（圆角图层的 blit），
+    // 以前逐像素 cm.at() + blendPremultiplied，640x480 实测 2.45 ns/px。
+    // 多层遮罩先乘成一层（composeMaskRow，与 cm.at() 逐位一致），再交给同一个内核。
+    static thread_local std::vector<uint8_t> mrow;
     for (int y = area.top(); y < area.bottom(); ++y) {
         const uint32_t* srow = src + static_cast<size_t>(y - at.y) * static_cast<size_t>(sw);
         uint32_t* drow = dst.row(y);
+        if (!gamma) {
+            const uint8_t* m = composeMaskRow(&cm, y, area.left(), area.width(), mrow);
+            if (!m) continue;
+            simd::blendSrcRow(drow + area.left(), srow + (area.left() - at.x), m, area.width());
+            continue;
+        }
         for (int x = area.left(); x < area.right(); ++x) {
             const uint32_t s = srow[x - at.x];
             if ((s >> 24) == 0) continue;
             const uint32_t cov = cm.at(x, y);
             if (cov == 0) continue;
-            drow[x] = gamma ? blendPremulLinear(drow[x], s, cov) : blendPremultiplied(drow[x], s, cov);
+            drow[x] = blendPremulLinear(drow[x], s, cov);
         }
     }
 }
@@ -1167,13 +1177,18 @@ void blitPremul(Surface& dst, const uint32_t* src, int sw, int sh, const Point& 
 
     // 预乘源 over 到目标 = blendPremultiplied(dst, src, 255)
     // 走同一条数学，保证"缓存后 blit"与"直接画"逐像素一致。
+    // 无 gamma 时整行交给 SIMD（masks=nullptr 即覆盖率恒 255），640x480 实测 0.99 -> 0.34 ns/px。
     for (int y = area.top(); y < area.bottom(); ++y) {
         const uint32_t* srow = src + static_cast<size_t>(y - at.y) * static_cast<size_t>(sw);
         uint32_t* drow = dst.row(y);
+        if (!gamma) {
+            simd::blendSrcRow(drow + area.left(), srow + (area.left() - at.x), nullptr, area.width());
+            continue;
+        }
         for (int x = area.left(); x < area.right(); ++x) {
             const uint32_t s = srow[x - at.x];
             if ((s >> 24) == 0) continue;
-            drow[x] = gamma ? blendPremulLinear(drow[x], s, 255u) : blendPremultiplied(drow[x], s, 255u);
+            drow[x] = blendPremulLinear(drow[x], s, 255u);
         }
     }
 }

@@ -124,7 +124,7 @@
 
 | 条目 | 天 |
 |---|---|
-| M6 `[多核]` SIMD 热点（blit/缩放/alpha/扫描线）—— 代码里**零** intrinsics | 6 |
+| M6 `[多核]` SIMD 热点（blit/缩放/alpha/扫描线）—— **已完成**（见 §10.43~10.45；剩 `blitImage` 双线性缩放的遮罩/gamma 分支、`blitCoverageRot90` 遮罩、`fill` 的 gamma 分支） | 6 |
 | T5 复杂脚本整形（阿拉伯/印度语系） | 5 |
 | G5 路径布尔运算（并/交/差）—— `path.h` 无任何 op | 4 |
 | C3 颜色管理 sRGB → ICC —— 只有 `srgbToLinearChannel` 近似 | 4 |
@@ -3124,3 +3124,101 @@ const uint8_t* b2 = c > 2 ? cm->rowBase(y, 2) + d.left() : nullptr;
 - 第一次只改了半透明那一处，另一处（不透明笔刷）仍然三层。测试里用不透明白色笔刷
   恰好走的就是没改的那条，`diff` 直接等于整块像素数 —— 这就是为什么测试要覆盖
   "不透明笔刷 + 遮罩"和"半透明笔刷 + 遮罩"两条分支，而不是挑一条测。
+### 10.45 M6-3：图层缓存每帧 blit 的 SIMD（`blitPremul` / `blitPremulMasked`）
+
+**问题**
+
+图层缓存（圆角卡片、带裁剪的字形/阴影、`pushLayer` 的内容）每帧都要整块合成回目标，
+走的是 `blitPremul` / `blitPremulMasked`，两条以前都是纯标量逐像素：
+
+```cpp
+for (int x = ...) {
+    const uint32_t s = srow[x - at.x];
+    if ((s >> 24) == 0) continue;
+    const uint32_t cov = cm.at(x, y);          // 逐像素算偏移 + 逐层整数除法
+    drow[x] = blendPremultiplied(drow[x], s, cov);
+}
+```
+
+640×480 图层实测：`blitPremul` **0.303 ms / 0.99 ns/px**，
+`blitPremulMasked`（1 层）**0.754 ms / 2.45 ns/px**。一张界面五到十层就是 1~3 ms。
+
+**设计**
+
+新增 `simd::blendSrcRow(dst, src, mask, n)`：`dst[i] = blendPremultiplied(dst[i], src[i], cov)`，
+源色**逐像素**（不像 `blendMaskRow` 那样一行一个常量色），mask 可为 `nullptr`（视作 255）。
+
+关键点是 `surface.h::blendPremultiplied` 有**两条数学上不同**的分支，不能合并：
+
+| 分支 | 算式 | 每通道除法次数 |
+|---|---|---|
+| `sa == 255` | `(src*cov + dst*(255-cov)) / 255` | 1 |
+| `sa != 255` | `a = sa*cov/255; out = src*cov/255 + dst*(255-a)/255` | 3 |
+
+两条差一次截断 ⇒ SIMD 里**两套都算**，再用 `sa == 255` 的掩码 blendv 选。
+共同点是 `cov == 0` 与 `a == 0` 都自动退化成保持 dst，不必特判。
+
+`blitPremulMasked` 接入时先 `composeMaskRow(&cm, y, left, w, buf)` 把 1~4 层乘成一层
+（与 `cm.at()` 逐位一致，见 10.44），再交给同一个内核 ⇒ 多层遮罩也是 SIMD。
+
+**实测**（640×480，`_ab/m6_layer_probe.cpp`，80 次均值）
+
+| 路径 | 改造前 | AVX2 | 提升 |
+|---|---|---|---|
+| `blitPremul` 无遮罩 | 0.303 ms / 0.99 ns/px | **0.229 ms / 0.75 ns/px** | 1.32x |
+| `blitPremulMasked` 1 层 | 0.754 ms / 2.45 ns/px | **0.367 ms / 1.19 ns/px** | 2.05x |
+
+无遮罩路径提升有限，原因是它已经撞到**内存带宽**：640×480×4 B 的读+写 = 2.4 MB，
+0.229 ms 对应约 5.4 GB/s 的有效吞吐，算术再快也没用。真正的收益在有遮罩那条
+（`cm.at()` 的逐层整数除法被 SIMD 调制彻底消掉）。
+
+**降档不能变慢（这条差点翻车）**
+
+第一版 `blendSrcScalar` 写成一条通用循环，`cov` 是运行期值：
+
+```cpp
+const uint32_t cov = mask ? mask[i] : 255u;   // 运行期才知道是 255
+dst[i] = blendPremultiplied(dst[i], src[i], cov);
+```
+
+结果 `NAKEDUI_SIMD=scalar` 下从 0.303 ms 退化到 **0.809 ms（2.7x 变慢）** ——
+原来的标量代码里 `cov` 是编译期常量 255，`sa == 255` 分支被常量传播成 `return src`，
+`sa != 255` 分支简化成 `src + dst*(255-sa)/255`，整个循环因此能自动向量化。
+所以标量参考必须**按 `mask == nullptr` 显式分岔**，分别写 `overPremultiplied` 与
+`blendPremultiplied` 两条。另外补回源全透明的跳过（`(s>>24)==0` 直接不写）：
+图层缓存里大部分像素是空的，这个跳过值 0.30 ms → 0.26 ms。
+
+**clamp 的坑**
+
+`blendPremultiplied` 在 `sa != 255` 分支结尾有 `r > 255 ? 255 : r` 兜底。预乘输入下
+`src + dst*(255-a)/255 ≤ a + (255-a) = 255`，这个兜底是死代码 —— 但**非预乘**输入
+（通道 > alpha）会溢出，而 SIMD 第一版没做 clamp，8 位拼包时高出的位**串进相邻通道**，
+单通道偏差达 244。修法是 blendv 之后、`or` 拼包之前对 32 位车道
+`_mm256_min_epu32` / `_mm512_min_epu32` 到 255 —— 对合法预乘数据是零成本恒等，
+对非预乘数据与标量逐位一致。
+
+这条是靠测试里**故意塞非预乘像素**（`0x80A0B0C0`）抓出来的。真实渲染路径不产生这种
+数据（golden 一直是 0 差），但"SIMD 与标量在定义域外也必须一致"是这次坚持的口径。
+
+**SSE2 档不做**
+
+这条算式每通道 3~4 次 32 位乘法，16 位 lane 塞不下（通道间会进位），
+`_mm_mullo_epi16` 加上位拆分的开销超过标量，直接落标量。
+
+**验收**
+
+- golden `scene` / `scene-gamma` / `scene@2x`：0 px differ
+- `--tile 64/256/512/1024`、`--mt 0`：0 px differ；`NAKEDUI_SIMD=scalar` 仍 0 px differ
+- `nakedui_bench --verify --gamma`：`0 / 8294400 px differ`
+- `masked_blend_test` 新增两段：
+  - `blendSrcRow` 对拍：11 种长度（1/7/8/15/16/255/256/257/511/512/1000）× 有无遮罩，
+    含 `sa = 0/1/128/255` 与 `cov = 0/1/128/254/255` 交叉、非预乘源
+    ⇒ 与 `blendPremultiplied` 逐位相同（参考实现逐条照抄定义，不做任何化简）
+  - `blitPremul` / `blitPremulMasked` 端到端：96×72 图层 blit 到 160×120 目标、
+    `at = (37, 25)`（四周都被裁剪）、1 层与 3 层遮罩 ⇒ 与逐像素标量参考 0 差
+
+**测试用的探针陷阱**
+
+- `blitPremul` / `blitPremulMasked` 是 `nui::` 命名空间的**自由函数**，不是 `Rasterizer` 成员
+- `ClipMask` 用**设备坐标**（`at(x, y)` 直接用目标表面坐标），探针里 mask 必须按**目标**
+  尺寸建，按图层尺寸建会越界崩溃（0xC0000005）
