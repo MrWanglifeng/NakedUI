@@ -106,7 +106,7 @@
 | G8 浮点线宽 | `strokePath(..., int width)`、`drawLine(..., int width)` | 0.5px 分隔线画不出来，只能取整 | 1 | **已完成**（2026-12-15，见 §10.29） |
 | G9 dash offset | `StrokeStyle.dashes` 有、`offset` 无（`stroke.cpp::splitByDash` 从 0 相位起） | 虚线动画（跑马灯边框）、PDF/图表里的相位都丢了 | 0.5 | **已完成**（2026-12-15，见 §10.29） |
 | G7 even-odd 填充 | ~~`fillPath` 只有非零环绕~~ | ~~自交轮廓（星形、齿轮、镂空图标）留洞留错~~ | 1 | **已完成**（2026-12-15，见 §10.36） |
-| C4 渐变多 stop + midpoint | `brush.h:45 GradientStop stops[4]` 定长 | 现代渐变（分层阴影、金属、玻璃）4 个 stop 不够；无 midpoint 出现灰带 | 1.5 |
+| C4 渐变多 stop + midpoint | ~~`brush.h:45 GradientStop stops[4]` 定长~~ | ~~现代渐变（分层阴影、金属、玻璃）4 个 stop 不够；无 midpoint 出现灰带~~ | 1.5 | **已完成**（2026-12-15，见 §10.37） |
 | C2 混合模式 | ~~无 `BlendMode`，只有 source-over~~ | ~~高亮、荧光笔、正片叠底做不了~~ | 2 | **已完成**（2026-12-15，见 §10.34） |
 | C6 渐变描边 | ~~`strokePath` 只吃 `Color`~~ | ~~霓虹描边、渐变边框只能拿两个形状差集模拟~~ | 1.5 | **已完成**（2026-12-15，见 §10.35） |
 | I1 mipmap | `drawImage(smooth)` 只有双线性 | 缩略图、大图预览摩尔纹 | 3 | **已完成**（2026-12-15，见 §10.30） |
@@ -159,7 +159,7 @@
 2. **M2 → M1**（先调度再分片）—— 9 天（M2 **已完成**，见 §10.26），决定大页面/大表格是否丝滑。
 3. **S5 + S6**（遮罩、caps）—— 2.5 天，把降级路径立规矩。
 4. **I1 + I3 + I4 / G3 + G8 + G9**（图像缩放、几何精度）—— 10 天。
-5. ~~**S7** 模糊~~、~~**C2** 混合模式~~、~~**C6** 渐变描边~~、~~**G7** even-odd 填充~~（已完成，见 §10.33 / §10.34 / §10.35 / §10.36），现代观感这条线到此闭环。
+5. ~~**S7** 模糊~~、~~**C2** 混合模式~~、~~**C6** 渐变描边~~、~~**G7** even-odd 填充~~、~~**C4** 渐变多色标~~（已完成，见 §10.33 / §10.34 / §10.35 / §10.36 / §10.37），现代观感这条线到此闭环。
 6. **S3b** 富文本 2 天（**已完成**，见 §10.25），然后 M4/M5/M6。
 
 **总计约 89 人日**（P0 17.5 / P1 26.5 / P2 38.5 / P3 6.5）。P0 做完，"能不能写出一个像样的现代 UI"就过了。
@@ -514,7 +514,7 @@ composite 在 SSE2→AVX2 之间只差 18%：这条路径已经不是乘法瓶�
   从 5x 慢拖回到 3x 慢。
 * **去掉横向渐变的 `t += dt` 增量快路**：它跟"每像素重算 t"的结果**不逐位相同**（增量会漂），
   而且已经打不过 SIMD 内核。删掉之后横向渐变既更快也更准（和通用式完全一致）。
-* **LUT 缓存**（`gradLutFor`，thread_local 4 条，键 = 色标位模式 + 像素格式的 FNV-1a）：
+* **LUT 缓存**（`gradLutFor`，thread_local 4 条，键 = 色标位模式 + midpoint + 像素格式的 FNV-1a，midpoint 是 C4 加的，见 §10.37）：
   256 项 LUT 只跟色标有关，而 UI 里同一支主题渐变会被成百个控件反复画。
   一张 120×40 的卡片逐像素成本约 1.4 us，重建 LUT 又是差不多的时间 —— 小渐变上等于翻倍。
 
@@ -1116,7 +1116,7 @@ ut: 全绿，仅 commandgroup_test / ribbon_test / sidebar_test 失败（同事�
 struct CanvasCaps {
     bool clipPath, clipRoundCorners, corners, strokeAlign, shadow, ninePatch;
     bool imageXform, imageQuality, mask, blendModes, mipmap, subpixel, gradientStroke, rotatedText;
-    int  maxGradientStops = 4;
+    int  maxGradientStops = kMaxGradientStops;   // 16（C4 之前是 4）
 };
 virtual CanvasCaps caps() const { return CanvasCaps(); }   // 基类默认：全部 false，最保守也最诚实
 ```
@@ -1143,7 +1143,7 @@ using Canvas::strokeRoundRect;`。自己写后端的人也得照抄这四行，�
 **验收**（`tests/raster/canvas_caps_test.cpp`，15 段全 PASS，已入 CMake）：
 
 ```
-[1] 最小后端（只实现纯虚）caps 全 false、maxGradientStops == 4
+[1] 最小后端（只实现纯虚）caps 全 false、maxGradientStops == kMaxGradientStops（C4 后为 16）
 [2] false 项的安全降级：drawShadow 不画任何东西 / drawTextRotated 退回 drawText /
     clipRoundRect(Corners) 不退化成轮廓路径 / 四角填充与落位描边退化成 fillPath
 [3] true 项用录制结果验：shadow -> Shadow 1 条；corners -> 单条 FillRoundRect 且 corners 非 uniform；
@@ -2009,7 +2009,7 @@ virtual void fillPath(const PathRef& path, const PointF& at, const Brush& b);   
 [5] fillPath(brush) 与同参数 fillRect(brush) **逐位相同**（0 px）—— 同一 t 口径的硬证据
 [6] 旋转：中心是中点色（不是黑）、AABB 角没被涂（填充与描边各一组）
 [7] tile 64/128/512/1024 与 256 逐位相同；多线程与单线程逐位相同
-[8] caps().gradientStroke == true、maxGradientStops == 4
+[8] caps().gradientStroke == true、maxGradientStops == kMaxGradientStops
 [9] representativeColor：两 stop 取中点、三 stop 落在中间色标、纯色返回自身
 ```
 
@@ -2032,7 +2032,8 @@ virtual void fillPath(const PathRef& path, const PointF& at, const Brush& b);   
   代价是粗描边的轮廓重扫（见上面的 7.3 ms）。要提速应先把 `scanContours` 的 tile 内接判据做成通用快路，
   而不是给描边单开一条内核。
 - **不给 `drawShadow` 加渐变**：阴影是 alpha 遮罩 × 单色，渐变阴影在视觉上没有诉求。
-- **`maxGradientStops` 仍为 4**：多 stop 是 C4 的账（`stops[4]` 定长 + 无 midpoint）。
+- **`maxGradientStops` 当时仍为 4**：多 stop 是 C4 的账（`stops[4]` 定长 + 无 midpoint），
+  已补，现为 16（见 §10.37）。
 
 ---
 
@@ -2136,3 +2137,168 @@ NonZero 与 EvenOdd 对同一条自交路径给出完全不同的遮罩，漏掉
 - **不在 `fillRect` / `fillRoundRect` 上加 `FillRule` 重载**：矩形/圆角矩形只有一个轮廓，两种规则结果恒等，
   多一个重载只会让人以为"矩形也能自交"。
 - **不做"填充规则作用于描边"**：见上，SVG/PDF 都不这么做。
+
+---
+
+### 10.37 C4 渐变多色标 + midpoint：把色标表搬出 `Brush`，让"多色标"在像素级免费
+
+**问题真实形状**
+
+文档写的是"`brush.h:45 GradientStop stops[4]` 定长"，代码确认，且 `Brush::stop()` 到第 5 个
+**静默丢弃**（不报错、不截断提示）。两件事都不能用：
+
+1. **4 个色标不够**。COLR v1 字体渐变常见 5~10 个；"金属/玻璃/分层阴影"这类现代渐变也是 6~8 段。
+   静默丢色的表现是"渐变画到一半变平"，很难归因。
+2. **没有 midpoint**。Photoshop/AGG/SVG2 都允许把某一段的 50% 混合点挪开，没有它做不出
+   "两头硬、中间软"的金属反光，只能用更多色标硬凑，凑出来是灰带（线性插值色相偏移）。
+
+而且这不是"加个字段"那么简单：`Brush` 跟着**每一条** `DrawCmd` 一起被复制（`MaskSpec` 里还带一份），
+内联 16 个色标 = 每条指令多背 192 B。所以真正的设计题是：**色标表放哪**。
+
+**设计：色标表挪出 `Brush`，写时复制**
+
+```
+C4 之前：Brush{kind,color,from,to,center,radius,startAngle,endAngle,GradientStop stops[4]}  = 80 B
+C4 之后：GradientStop{pos(4), color(4), mid(4)} = 12 B
+         GradientRamp{stops[16], count} 独立分配
+         Brush{..., std::shared_ptr<GradientRamp> ramp}  = 64 B
+```
+
+| 量 | 之前 | 之后 |
+|---|---|---|
+| `sizeof(GradientStop)` | 8 | **12**（+`mid`） |
+| `sizeof(Brush)` | 80 | **64**（−16） |
+| `sizeof(DrawCmd)` | 760 | **728**（−32，因为 `MaskSpec` 里也有一个 Brush） |
+| `kMaxGradientStops` | 4 | **16** |
+
+**`DrawCmd` 反而变小了 32 B** —— 这是"色标表搬出去"的直接红利：UI 里 99% 的渐变是 2~3 个色标，
+为它们预留 192 B 是纯浪费，而 DisplayList 是全帧复制、被 tile 渲染器反复扫的数组。
+代价是复制 `Brush` 多一次原子自增（十几周期），换来 `Brush` 少 16 B、`DrawCmd` 少 32 B ——
+录制侧实测是**净收益**（见下表 0.060 → 0.054 µs/条），因为 memcpy 的量正好卡在缓存行边界上。
+
+**API（`brush.h` / `canvas.h`）**
+
+```cpp
+inline constexpr int kMaxGradientStops = 16;
+
+struct GradientStop { float pos; Color color; float mid = 0.5f; };
+
+Brush& stop(float pos, const Color& c, float mid = 0.5f);   // 三参，老的两参调用逐字不变
+int  stopCount() const;                                     // 替代原来的 stops[] 数组访问
+const GradientStop& stopAt(int i) const;
+
+inline float gradientMidCurve(float f, float m);            // 只有这一处 pow
+inline Color gradientRampColor(const GradientRamp& r, float t);
+
+struct CanvasCaps { ... int maxGradientStops = kMaxGradientStops; };   // 自报上限 16
+```
+
+`stop()` 是唯一的写入点，也是写时复制的唯一入口：`ramp.use_count() > 1` 时先克隆再改，
+**绝不改动别人的表**（同屏几十个控件共享同一支主题渐变时，谁加一个色标都不能污染别人）。
+
+**midpoint 语义与数学**
+
+色标归"**它右边那一段**"（Photoshop/AGG 口径）：第 i 段的 mid 存在 `stops[i].mid`，作用于
+`[pos[i], pos[i+1]]`。这样"段"的唯一所有者是它的起点色标，增删色标不会让 mid 串段。
+
+```
+f < m :  0.5 · (f/m)^(ln0.5 / ln m)
+f >= m:  1 − 0.5 · ((1−f)/(1−m))^(ln0.5 / ln(1−m))
+```
+
+`m == 0.5` 时两式在数学上恒等于 `f`，**直接短路返回 f，不进 `pow`** —— 这条是"改造前后逐位相同"
+的硬保证（`pow(x, 1.0)` 不保证逐位等于 `x`）。越界（含 NaN）落在 `[0.02, 0.98]` 外按线性，
+`stop()` 写入时也夹在同一区间，避免 `log(0)` 与斜率爆掉。
+
+**为什么这条在像素级是免费的**
+
+渐变逐像素走的不是 `gradientRampColor`，而是 256 项 LUT（§10.12 的 `buildGradLut` →
+`gradLutFor` 的 thread_local 4 槽缓存），SIMD 行内核 `simd::gradRow(..., lut.px, ...)` 拿的也是同一张表。
+所以：
+
+```
+midpoint 只改 LUT 的内容，不改取色的算法 ⇒ 每帧 256 次 pow（且被缓存摊薄）⇒ 像素级零成本
+多色标同理：色标数只影响 LUT 的构建，不影响逐像素指令数
+```
+
+**代价只有一处必须同步**：LUT 缓存键要混进 `mid` 的位模式。否则"只拖中点、颜色不动"会命中旧表，
+画面纹丝不动——这类 bug 在 UI 里会被当成"手柄没反应"。`renderer.cpp` 的 `hashCmd` /
+`specMasks`（图层复用判定）同样要混 `mid`，否则改中点不触发重绘。
+
+**实测**（`_ab/c4_probe.cpp`、`_ab/c4_rec.cpp`，3840×2160，best-of-30，对照 `eea106b` 工作树现场编的 `libnakedui.a`）
+
+测量期间同事在并行编译，同一进程连跑三轮的单线程值波动到 ±30%，因此下表取 **min-of-3 × 30 次**
+（噪声只会抬高最小值，不会压低）。
+
+| 场景 | 之前 | 之后 |
+|---|---|---|
+| 4K 全屏 2 色标渐变填充 单线程 | 1.546 ms | 1.507 ms（−2.5%） |
+| 4K 全屏 3 色标渐变填充 单线程 | 1.550 ms | 1.518 ms |
+| 4K 全屏 **9 色标 + mid=0.3** 单线程 | —（不支持） | **1.488 ms** |
+| 200 卡片 380×120 渐变底（画刷复用）单线程 | 6.438 ms | 6.377 ms（−0.9%） |
+| 200 卡片 380×120 渐变底（画刷现造）单线程 | 6.497 ms | 6.385 ms |
+| 4K 全屏 9 色标 + mid 多线程 | — | 0.890 ms |
+
+**9 个色标 + midpoint 与 2 个色标同价**（1.488 vs 1.507，噪声内），这正是 LUT 设计的意义：
+色标数量只花在"每张表 256 次插值"上，一次性。
+
+录制侧（`c4_rec.cpp`，2000 条指令）：
+
+| 场景 | 之前 | 之后 |
+|---|---|---|
+| 画刷复用（推荐写法） | 0.060 µs/条 | **0.054 µs/条**（Brush 小了 16 B） |
+| 每帧现造画刷 | 0.072 µs/条 | 0.099 µs/条（**+27 ns**，一次 ~200 B 分配） |
+
+27 ns/条 × 同屏 200 个渐变控件 ≈ **5.4 µs/帧**（16.6 ms 预算的 0.03%）。顺带暴露一个**既有**结论：
+每个控件现造一支新渐变会让 4 槽 LUT 缓存全部失效，200 条要重建 200 次表（≈70 µs）——
+这条与 C4 无关，老版本同样如此，但值得写进编码规范：**主题渐变应当长期持有、反复复用**。
+
+**验收**（`tests/raster/gradient_stops_test.cpp`，28 项全 PASS，已入 CMake）
+
+首行打印 `sizeof(Brush)=64 sizeof(GradientStop)=12 sizeof(DrawCmd)=728 kMaxGradientStops=16`。
+
+```
+[1] 3 色标默认 mid：整条渐变与手算线性期望色逐段一致（≤1 级量化），左右端仍落在首末色标
+[2] 9 个色标全部生效：8 段中点都是 50% 混合、t≈0.5 处是第 5 个色标（不再被截断到 4 个）
+[3] mid 真的弯曲：mid=0.25 时 t=0.25 处是 50% 灰、mid=0.75 时 t=0.75 处是 50% 灰；
+    mid=0.25 在 t=0.9 处、mid=0.75 在 t=0.1 处与线性明显不同
+[4] mid 只作用于它右边那一段：改第 1 段 mid，第 3 段逐位不变；第 1 段确实变了
+[5] 同参数渐变复用同一张 LUT（上下两条逐位相同）；只改 mid 不改颜色必须换表（>kW/4 像素变化）
+[6] 写时复制：复制出去的画刷再加色标，原画刷仍是 2 个色标、末端色与原中点都没被改；副本独立
+[7] toDevice 保留色标并平移几何；无色标渐变的 stopCount()==0、representativeColor 回落到 color
+[8] tile 32/64/128/256 × 单线程/多线程 逐位相同
+```
+
+回归：golden `scene / scene-gamma / scene@2x(dpi2) / --tile 64|512|1024 / --mt 0 / --bands 1|2|4|64`
+全部 **0 px differ**、`--selfcheck` 23/23、`--verify` **0 / 8294400 px differ**（最大通道差 0）、
+组透明 `FF4B6BA7` 无二次衰减。ut 85 个只剩 `ribbon_test`（同事在改 Ribbon）。
+
+**踩到的坑**
+
+1. **拿色标位置本身当采样点会假失败**：第一版 9 色标测试在 `pos=5/8` 处取色比对第 5 个色标，
+   报 `[3]=5 [4]=4`——像素中心几乎不会正好落在色标上，落偏半个像素就残留上一段颜色。
+   改成"每段中点 = 两端色标 50% 混合"才是稳态口径。
+2. **256 级 LUT 在窄段里只有 32 级**：0.125 宽的段对应 32 个 LUT 项，最大色差档的量化误差 ±4，
+   容差要给到 6，否则一个"实现完全正确"的代码会被自己的测试判死。
+3. **忘记把 `mid` 混进哈希**：表现不是报错，而是"改了中点画面不动"。两处要混——
+   `gradLutHash`（渲染表）与 `renderer.cpp` 的 `hashCmd`/`specMasks`（图层/缓存判定）。
+
+**刻意不做**
+
+- **不把色标表内联进 `Brush`**：就是本节开头那道算术题，16 个色标 × 每条指令 × 两份 = 384 B/cmd。
+  真需要"录制期零分配"的场景（例如每帧现造几百支渐变）应该改成**复用画刷**，
+  而不是让所有指令为少数多色标渐变付账。
+- **不做 per-stop 的 interpolation mode（linear / constant / cubic-bezier）**：
+  `constant` 已经能用"两个同 pos 的色标"表达（`p1-p0 <= 1e-6` 时直接取右端色），
+  cubic 需要给每段配两个控制点，等于把 `GradientStop` 变成 20 B 并引入 CSS `color-stop` 之外的语义，
+  而 NakedUI 的调用方是 C++ 控件代码，不是 CSS 作者。
+- **不做椭圆径向渐变（径向非等比缩放）**：现在 `toDevice(Mat2x3)` 对径向按两轴几何平均取半径
+  （`sqrt(sx*sy)`），只为"转过去方向对"。真椭圆渐变要给 `Brush` 加 `Mat2x3` 变换 + 在
+  `gradientT` 里退化二次方程，是另一条独立能力（SVG `gradientTransform` / PDF Type 3 shading），
+  不与 C4 混做。
+- **不给 gamma 分支加 LUT**：`gammaCorrectBlend`（默认关）走的是"逐像素精确求色"，
+  量化成 256 级会移动 `scene-gamma.bin` 基线（不再 0 px）。所以 gamma 路径刻意保留
+  `gradientRampColor` 直算：`mid != 0.5` 时那里有一次 `pow`，但该档位是显式 opt-in、
+  且只影响半透明边缘像素，换"逐位不变"是划算的。
+- **不上调 `kMaxGradientStops` 到 32+**：16 已经覆盖 COLR v1 与所有现实渐变；
+  再翻倍要让 `GradientRamp` 变成 384 B 并让 LUT 构建的线性扫描变长，收益只在合成测试里。
