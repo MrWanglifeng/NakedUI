@@ -33,6 +33,7 @@ add_library(nakedui STATIC
     src/graphics/canvas.cpp
     src/core/placement.cpp
     src/concurrency/task_queue.cpp
+    src/concurrency/task_graph.cpp
     src/data/string.cpp
     src/theme/style.cpp
     src/model/filter_table_model.cpp
@@ -228,6 +229,7 @@ nui_unit_test(event_test            tests/core/event_test.cpp)
 nui_unit_test(screen_event_test     tests/core/screen_event_test.cpp)
 nui_unit_test(json_test             tests/core/json_test.cpp)
 nui_unit_test(task_queue_test       tests/core/task_queue_test.cpp)
+nui_unit_test(task_graph_test       tests/core/task_graph_test.cpp)
 nui_unit_test(table_model_test      tests/core/table_model_test.cpp)
 nui_unit_test(table_range_test      tests/core/table_range_test.cpp)
 
