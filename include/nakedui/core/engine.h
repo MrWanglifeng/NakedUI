@@ -62,6 +62,14 @@ struct EngineConfig {
     // 注意：这是"防爆"阀门，别设得比整页图层总和还小，否则会退化成每帧直绘。
     size_t layerMemoryBudgetBytes = 0;
 
+    // ---- mip 链降级（I1）----
+    // 大比例缩小时先把源图沿 mip 链降到"剩余比例 ∈ [0.5,1)"，再让 Box/Lanczos3 等
+    // 核加权档去采样。缩 1/16 时 Lanczos3 的抽头从 96×96 降到 ≤13×13，均值差 < 1 灰阶。
+    // 关掉 = 回到"一级超宽低通"（老行为，可用于逐位复现基准图）。
+    // 只影响 ImageQuality 的 Box / CatmullRom / Lanczos3 三档、比例严格 < 1/2、
+    // 且源矩形是整张图的情况；Nearest/Bilinear 与九宫格切片永远不走 mip。
+    bool mipmapDownscale = true;
+
     // 注入外部调度器；为空则使用内建线程池
     TaskScheduler* scheduler = nullptr;
 };

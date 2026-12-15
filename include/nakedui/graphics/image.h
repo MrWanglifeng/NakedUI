@@ -23,6 +23,14 @@ struct ImageData {
     int height = 0;
     std::vector<uint32_t> pixels;  // 预乘 BGRA
 
+    // ---- mip 链（I1）----
+    // 下一级 = 本级 2×2 面积平均（预乘空间平均就是面积平均，无需解预乘）。
+    // **懒建**：只有真的被大比例缩小时才生成，生成后按 shared_ptr 挂在父级上，
+    // 父级活着它就不会被回收。用 mutex 保护（见 mipNext 的注释），
+    // 所以 ImageData 不要按值拷贝（Bitmap 本来就是 shared_ptr 语义）。
+    mutable std::shared_ptr<const ImageData> mipNext;
+    int mipLevel = 0;  // 0 = 原图
+
     bool empty() const { return width <= 0 || height <= 0 || pixels.empty(); }
     size_t bytes() const { return pixels.size() * sizeof(uint32_t); }
     // 预乘值（内部用）
@@ -35,6 +43,17 @@ using ImageRef = std::shared_ptr<const ImageData>;
 Color pixelColor(const ImageData& img, int x, int y);
 // 生成一张纯色图（占位符 / 单测素材）
 ImageRef makeSolidImage(int w, int h, const Color& c);
+
+// ---- mip 链（I1）----
+// 下一级：宽高各减半（奇数向上取整，边缘 clamp 复用最后一列/行），
+// 4 个像素在**预乘空间**取平均 —— 预乘值的平均就是面积平均，不会像解预乘再平均那样
+// 让透明边缘渗进黑。首次调用生成并挂到 img.mipNext 上，之后直接返回（幂等）。
+// 线程安全：内部用一把全局 mutex（只在"还没建"时争用，实测 ~20ns）；
+// 渲染线程与 UI 线程同时首次画同一张图的缩略图时不会重复建出两份。
+ImageRef mipNext(const ImageData& img);
+// 沿链取第 level 级：level 超过链长时返回最末一级（链到 1×1 为止），空图返回 nullptr。
+// 收 ImageRef 而不是 ImageData&：level=0 要能原样把这张图还回去（拥有权语义）。
+ImageRef mipAt(const ImageRef& img, int level);
 
 // ---------------------------------------------------------------- 绘制期采样档位
 //

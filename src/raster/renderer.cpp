@@ -2176,7 +2176,9 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
         } else if (p.quality == ImageQuality::Box || p.quality == ImageQuality::CatmullRom ||
                    p.quality == ImageQuality::Lanczos3) {
             // 高质量档：核加权两遍可分离滤波（缩小时核自动加宽，真正抗锯齿）
-            resampleImage(s, *p.image, p.srcRect, p.rect, p.imageAlpha, cm, p.quality, gamma);
+            // 大比例缩小时先走 mip 链（I1），否则抽头数随缩放比平方增长
+            resampleImage(s, *p.image, p.srcRect, p.rect, p.imageAlpha, cm, p.quality, gamma,
+                          engineConfig().mipmapDownscale);
         } else {
             blitImage(s, *p.image, p.srcRect, p.rect, p.imageAlpha, cm,
                       p.quality != ImageQuality::Nearest, gamma);
@@ -2202,7 +2204,9 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
                 const Rect sdst(sl.dx[i], sl.dy[j], dw, dh);
                 if (p.quality == ImageQuality::Box || p.quality == ImageQuality::CatmullRom ||
                     p.quality == ImageQuality::Lanczos3) {
-                    resampleImage(s, *p.image, ssrc, sdst, p.imageAlpha, cm, p.quality, gamma);
+                    // 九宫格每块的源矩形都是整图子矩形，mip 的启用条件由 resampleImage 自己判
+                    resampleImage(s, *p.image, ssrc, sdst, p.imageAlpha, cm, p.quality, gamma,
+                                  engineConfig().mipmapDownscale);
                 } else {
                     blitImage(s, *p.image, ssrc, sdst, p.imageAlpha, cm, p.quality != ImageQuality::Nearest,
                               gamma);

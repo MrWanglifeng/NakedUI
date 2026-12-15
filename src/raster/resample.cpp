@@ -124,7 +124,7 @@ TapList buildTaps(int srcLen, int dstLen, ImageQuality q) {
 } // namespace
 
 void resampleImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect& dstIn, float alpha,
-                   const ClipMask* cm, ImageQuality quality, bool gamma) {
+                   const ClipMask* cm, ImageQuality quality, bool gamma, bool useMip) {
     if (img.empty() || srcIn.isEmpty() || dstIn.isEmpty() || dst.isEmpty()) return;
     if (quality != ImageQuality::Box && quality != ImageQuality::CatmullRom &&
         quality != ImageQuality::Lanczos3) {
@@ -133,7 +133,7 @@ void resampleImage(Surface& dst, const ImageData& img, const Rect& srcIn, const 
     const Rect area = dstIn.intersected(dst.safeClip());
     if (area.isEmpty()) return;
 
-    const Rect src = srcIn.intersected(Rect(0, 0, img.width, img.height));
+    Rect src = srcIn.intersected(Rect(0, 0, img.width, img.height));
     if (src.isEmpty()) return;
 
     const uint32_t a8 = static_cast<uint32_t>(std::min(std::max(alpha, 0.f), 1.f) * 255.f + 0.5f);
@@ -147,11 +147,38 @@ void resampleImage(Surface& dst, const ImageData& img, const Rect& srcIn, const 
         return;
     }
 
+    // ---- I1：mip 降级 ----
+    // 只在"源矩形就是整张图"时走（九宫格切片、图集子图这类 srcIn 是子矩形的情况
+    // 如果硬套 mip，边界要么落在半像素上要么要重算映射，收益不抵风险）。
+    // 阈值严格 < 0.5：比例正好 1/2 时宽核本身就是精确的面积平均，不必换级
+    // （resample_test 里"棋盘格缩一半"那条就是钉这个的）。
+    const ImageData* image = &img;
+    ImageRef mipRef;  // 持有选中那一级，保证 image 指针有效
+    if (useMip && src.x == 0 && src.y == 0 && src.w == img.width && src.h == img.height) {
+        const ImageData* lv = &img;
+        // 只沿"当前这一级还嫌太大（剩余比例 < 0.5）"的方向降，降完后剩余比例落到 [0.5,1)，
+        // 核只需加宽 ≤2 倍。降到比例 ≥0.5 就停 —— 再降就成了放大，等于丢细节。
+        const auto scaleOf = [dw, dh](const ImageData* d) {
+            return std::min(static_cast<float>(dw) / static_cast<float>(d->width),
+                            static_cast<float>(dh) / static_cast<float>(d->height));
+        };
+        while (scaleOf(lv) < 0.5f && (lv->width > 2 || lv->height > 2)) {
+            ImageRef nx = mipNext(*lv);
+            if (!nx) break;
+            mipRef = nx;
+            lv = nx.get();
+        }
+        if (mipRef) {
+            image = lv;
+            src = Rect(0, 0, image->width, image->height);
+        }
+    }
+
     const TapList tx = buildTaps(src.w, dw, quality);
     const TapList ty = buildTaps(src.h, dh, quality);
 
-    const uint32_t* base = img.pixels.data();
-    const size_t stride = static_cast<size_t>(img.width);
+    const uint32_t* base = image->pixels.data();
+    const size_t stride = static_cast<size_t>(image->width);
     const int sxMax = src.w - 1;
     const int syMax = src.h - 1;
 
