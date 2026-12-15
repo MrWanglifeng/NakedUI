@@ -246,32 +246,37 @@ bool DisplayListCanvas::visible(const Rect& deviceRect) const {
     return !deviceRect.isEmpty() && !deviceRect.intersected(clip_).isEmpty();
 }
 
-// 任意路径裁剪：几何整体过当前变换，求**变换后**的包围盒（旋转下也准），
-// 与 clip 求交得到有效区；路径本体与落点一起记进指令，渲染端按它开覆盖率遮罩。
-// 已有一层路径裁剪时，内层退化成"外层包围盒 ∩ 本层包围盒"（不多露内容，最多少切）。
+// 在调用 clipPath 时固定设备轮廓。后续 setTransform 不应改变已经建立的裁剪。
 void DisplayListCanvas::clipPath(const PathRef& path, const Point& at) {
-    if (!path || path->empty()) return;
+    if (!path || path->empty() || clip_.isEmpty()) return;
     const float ox = static_cast<float>(at.x);
     const float oy = static_cast<float>(at.y);
+    const auto mapped = m_.isIdentity() ? nullptr : std::make_shared<PathData>(*path);
     float minX = 3.4e38f, minY = 3.4e38f, maxX = -3.4e38f, maxY = -3.4e38f;
-    for (const PointF& p : path->pts) {
+    for (size_t i = 0; i < path->pts.size(); ++i) {
+        const PointF& p = path->pts[i];
         const PointF d = m_.apply(PointF{p.x + ox, p.y + oy});
+        if (mapped) mapped->pts[i] = d;
         if (d.x < minX) minX = d.x;
         if (d.y < minY) minY = d.y;
         if (d.x > maxX) maxX = d.x;
         if (d.y > maxY) maxY = d.y;
     }
     if (maxX < minX || maxY < minY) return;
-    const Rect box(static_cast<int>(std::floor(minX)), static_cast<int>(std::floor(minY)),
-                   std::max(1, static_cast<int>(std::ceil(maxX - minX))),
-                   std::max(1, static_cast<int>(std::ceil(maxY - minY))));
-    clip_ = clip_.intersected(box);
-    // 已经有路径裁剪 → 不再叠第三层（遮罩只有三层，够用且不爆缓存）
-    if (pathClip_.valid()) return;
-    pathClip_.path = path;
-    pathClip_.at = at;
-    pathClip_.bounds = box;
-    pathClip_.rule = fillRule_;  // 裁剪规则跟着当前填充规则走（SVG clip-rule 同口径）
+    clip_ = clip_.intersected(Rect::fromLTRB(static_cast<int>(std::floor(minX)),
+                                            static_cast<int>(std::floor(minY)),
+                                            static_cast<int>(std::ceil(maxX)),
+                                            static_cast<int>(std::ceil(maxY))));
+    if (clip_.isEmpty()) return;
+    if (mapped) mapped->computeBounds();
+    PathClip next;
+    next.path = mapped ? PathRef(mapped) : path;
+    next.at = mapped ? Point() : at;
+    next.bounds = clip_;
+    next.rule = fillRule_;
+    if (pathClip_.valid()) next.parent = std::make_shared<const PathClip>(pathClip_);
+    next.fingerprint = next.computeFingerprint();
+    pathClip_ = std::move(next);
 }
 
 DrawCmd& DisplayListCanvas::push(CmdType t) {
@@ -338,6 +343,7 @@ bool DisplayListCanvas::beginLayer(int layerId, const Rect& localRect) {
     f.deviceRect = toDevice(localRect);
     f.prevM = m_;
     f.prevClip = clip_;
+    f.prevPathClip = pathClip_;
     f.prevRoundCount = roundCount_;
     for (int i = 0; i < 2; ++i) f.prevRounds[i] = rounds_[i];
     f.owned = slot;
@@ -349,6 +355,8 @@ bool DisplayListCanvas::beginLayer(int layerId, const Rect& localRect) {
     // 层内不继承外部变换：图层缓存按"局部像素"哈希，带矩阵会让缓存永不命中。
     m_ = Mat2x3::translation(static_cast<float>(-localRect.x), static_cast<float>(-localRect.y));
     clip_ = Rect(0, 0, localRect.w, localRect.h);
+    // 父级裁剪使用设备坐标，只在整层合成时应用一次。
+    pathClip_ = {};
     roundCount_ = 0;
     return true;
 }
@@ -362,6 +370,7 @@ void DisplayListCanvas::endLayer() {
     cur_ = layerStack_.empty() ? &list_ : layerStack_.back().owned.get();
     m_ = f.prevM;
     clip_ = f.prevClip;
+    pathClip_ = f.prevPathClip;
     roundCount_ = f.prevRoundCount;
     for (int i = 0; i < 2; ++i) rounds_[i] = f.prevRounds[i];
 

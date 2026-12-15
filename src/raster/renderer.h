@@ -89,6 +89,10 @@ public:
     size_t lastTileCount() const { return lastTiles_; }
     // 实际派发的任务数（开了 tile 内分片时 = tile 数 x 每 tile 切出的 band 数）
     size_t lastTaskCount() const { return lastTasks_; }
+    // 评估用。仅对纯填充路径、单个重绘区域、多个任务启用，默认保持 UI 旧路径。
+    void setPathBinningEnabled(bool enabled) { pathBinningEnabled_ = enabled; }
+    bool lastPathBinning() const { return !pathBins_.empty(); }
+    size_t lastPathCandidates() const { return pathCandidates_; }
     bool lastParallel() const { return lastParallel_; }
     size_t lastReusedPrimitives() const { return lastReused_; }
     size_t lastRebuiltPrimitives() const { return lastRebuilt_; }
@@ -319,7 +323,9 @@ private:
     const Mask* maskForSpec(const MaskSpec& m);
     // 阴影遮罩（按 尺寸/圆角/模糊/内阴影/偏移 缓存，跨帧复用；frame 用于剪枝）
     const ShadowMask* shadowMaskFor(int w, int h, float radius, float blur, int dx, int dy, bool inset);
-    void drawTile(Surface& target, const Rect& tile, bool gamma) const;
+    void preparePathBins(const std::vector<Rect>& tasks, const Rect& region, int tileSize);
+    void clearPathBins();
+    void drawTask(Surface& target, const Rect& tile, size_t index, bool gamma) const;
     // 只画 [begin,end) 这段指令（背景模糊的分段渲染用；段内像素仍互不重叠，可并行）
     void drawTileRange(Surface& target, const Rect& tile, size_t begin, size_t end, bool gamma) const;
     // 背景模糊：抓已画内容 -> 三次盒式模糊 -> 按圆角覆盖率合成回 target
@@ -353,6 +359,11 @@ private:
     std::vector<Rect> tiles_;
     // M1：本帧实际派发的任务（tile，或 tile 内切出的水平 band）。tiles_ 只做计数/回归用。
     std::vector<Rect> bands_;
+    bool pathBinningEnabled_ = false;
+    size_t pathCandidates_ = 0;
+    size_t binnedPrimCount_ = 0;
+    std::vector<Rect> binnedTasks_;
+    std::vector<std::vector<uint32_t>> pathBins_;
     std::unordered_map<int, Layer> layers_;
     std::unordered_map<uint64_t, Mask> masks_;
     std::unordered_map<uint64_t, Mask> specMasks_;  // 软遮罩（S5）：按 spec 缓存

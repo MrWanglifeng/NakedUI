@@ -9,6 +9,7 @@
 #include "raster/display_list_canvas.h"
 #include "raster/renderer.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -63,6 +64,23 @@ PathRef makeTriangle() {
     return std::make_shared<const PathData>(std::move(pd));
 }
 
+PathRef makeRectPath(float x, float y, float w, float h) {
+    PathData pd;
+    pd.beginContour();
+    pd.addPoint(x, y); pd.addPoint(x + w, y);
+    pd.addPoint(x + w, y + h); pd.addPoint(x, y + h);
+    pd.computeBounds();
+    return std::make_shared<const PathData>(std::move(pd));
+}
+
+PathRef makeInnerTriangle() {
+    PathData pd;
+    pd.beginContour();
+    pd.addPoint(8.f, 8.f); pd.addPoint(56.f, 8.f); pd.addPoint(8.f, 56.f);
+    pd.computeBounds();
+    return std::make_shared<const PathData>(std::move(pd));
+}
+
 const Color kRed = Color::rgb(200, 30, 30);
 constexpr uint32_t kRedMask = 0x00101010u;  // 只是"非白"判定的辅助常量
 
@@ -113,8 +131,8 @@ void testPathClipRotated() {
           "inked=" + std::to_string(inked));
 }
 
-void testNestedPathClipFallsBackToRect() {
-    // 两层路径裁剪：第二层退化成包围盒矩形，结果必须 ⊇ 第一层，不能多露内容
+void testNestedSamePathClip() {
+    // 相同的轮廓重复裁剪，内外位置不变。
     Offscreen o(64, 64);
     DisplayListCanvas c(o.list, Rect(0, 0, 64, 64), 1.f);
     c.clipPath(makeTriangle(), Point(0, 0));
@@ -123,6 +141,84 @@ void testNestedPathClipFallsBackToRect() {
     o.render();
     check(o.isWhite(55, 55), "嵌套路径裁剪：形外仍是白");
     check(!o.isWhite(5, 5), "嵌套路径裁剪：形内有内容");
+}
+
+void testNestedDifferentContours() {
+    Offscreen o(64, 64);
+    DisplayListCanvas c(o.list, Rect(0, 0, 64, 64), 1.f);
+    c.clipPath(makeRectPath(8.f, 8.f, 48.f, 48.f), Point(0, 0));
+    c.clipPath(makeInnerTriangle(), Point(0, 0));
+    c.fillRect(Rect(0, 0, 64, 64), kRed);
+    o.render();
+    check(!o.isWhite(10, 10), "嵌套不同轮廓：三角形内有内容");
+    check(o.isWhite(50, 40), "嵌套不同轮廓：外矩形内但三角形外仍是白");
+}
+
+void testZeroCoverageClip() {
+    Offscreen o(64, 64);
+    DisplayListCanvas c(o.list, Rect(0, 0, 64, 64), 1.f);
+    // 两重相同轮廓按奇偶规则抵消，包围盒非空、覆盖率却处处为零。
+    auto path = std::make_shared<PathData>();
+    for (int i = 0; i < 2; ++i) {
+        path->beginContour();
+        path->addPoint(0, 0);
+        path->addPoint(60, 0);
+        path->addPoint(0, 60);
+    }
+    path->computeBounds();
+    c.setFillRule(FillRule::EvenOdd);
+    c.clipPath(path, Point());
+    c.fillRect(Rect(0, 0, 64, 64), kRed);
+    o.render();
+    check(o.inked() == 0, "全 0 遮罩：不可露出内容", "inked=" + std::to_string(o.inked()));
+}
+
+void testRendererCacheSeparatesSameBounds() {
+    std::vector<uint32_t> pixels(64u * 64u, 0xFFFFFFFFu);
+    Surface s = Surface::fromBuffer(pixels.data(), 64, 64, 64, PixelFormat::BGRA8);
+    s.clip = Rect(0, 0, 64, 64);
+    Renderer renderer;
+    DisplayList first;
+    DisplayListCanvas a(first, Rect(0, 0, 64, 64), 1.f);
+    a.clipPath(makeTriangle(), Point(0, 0));
+    a.fillRect(Rect(0, 0, 64, 64), kRed);
+    renderer.render(s, first);
+    std::fill(pixels.begin(), pixels.end(), 0xFFFFFFFFu);
+    DisplayList second;
+    DisplayListCanvas b(second, Rect(0, 0, 64, 64), 1.f);
+    b.clipPath(makeRectPath(0, 0, 60, 60), Point());
+    b.fillRect(Rect(0, 0, 64, 64), kRed);
+    renderer.render(s, second);
+    check(pixels[50 * 64 + 40] == kRed.argbValue(),
+          "同 bbox 不同裁剪：第二帧不误命中旧缓存");
+}
+
+void testClipUsesDevicePoints() {
+    Offscreen o(96, 96);
+    DisplayListCanvas c(o.list, Rect(0, 0, 96, 96), 1.f);
+    c.translate(80, 4);
+    c.rotate(90);
+    c.clipPath(makeTriangle(), Point());
+    c.setTransform(Mat2x3());
+    c.fillRect(Rect(0, 0, 96, 96), kRed);
+    o.render();
+    check(!o.isWhite(70, 10) && o.isWhite(25, 45), "旋转裁剪：点列和包围盒使用相同的变换");
+}
+
+void testLayerClipCoordinates() {
+    Offscreen o(128, 96);
+    DisplayListCanvas c(o.list, Rect(0, 0, 128, 96), 1.f);
+    c.clipPath(makeTriangle(), Point(64, 8));
+    const Rect layer(64, 8, 60, 60);
+    check(c.beginLayer(3, layer), "图层裁剪：创建离屏层");
+    c.clipPath(makeRectPath(64, 8, 38, 60), Point());
+    c.fillRect(layer, kRed);
+    c.endLayer();
+    c.fillRect(Rect(106, 10, 4, 4), kRed);
+    o.render();
+    check(!o.isWhite(70, 14) && o.isWhite(96, 50) && o.isWhite(108, 19),
+          "图层裁剪：层内局部轮廓与外部设备轮廓各自生效");
+    check(!o.isWhite(108, 12), "图层裁剪：合成后恢复父级裁剪");
 }
 
 void testClipSaveRestore() {
@@ -164,7 +260,12 @@ int main() {
     testRectClipBaseline();
     testPathClipTriangle();
     testPathClipRotated();
-    testNestedPathClipFallsBackToRect();
+    testNestedSamePathClip();
+    testNestedDifferentContours();
+    testZeroCoverageClip();
+    testClipUsesDevicePoints();
+    testRendererCacheSeparatesSameBounds();
+    testLayerClipCoordinates();
     testClipSaveRestore();
     testGradientFollowsTransform();
     std::printf("\n%s fails=%d\n", g_fails == 0 ? "ALL PASS" : "HAS FAILURES", g_fails);

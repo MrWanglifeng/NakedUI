@@ -78,6 +78,10 @@ struct PathClip {
     // 旧数据（默认 NonZero）与既有行为逐位相同，遮罩缓存键里带上它。
     FillRule rule = FillRule::NonZero;
 
+    // 同一裁剪状态下的指令共享祖先。轮廓哈希在录制时计算一次，避免逐指令重扫顶点。
+    std::shared_ptr<const PathClip> parent;
+    uint64_t fingerprint = 0;
+    uint64_t computeFingerprint() const;
     bool valid() const { return path && !path->empty() && !bounds.isEmpty(); }
 };
 

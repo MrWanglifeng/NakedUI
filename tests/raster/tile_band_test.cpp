@@ -194,6 +194,107 @@ void benchOneTile(int splits, bool mt, int iters, double& ms, size_t& tasks, lon
 }
 std::vector<uint32_t> g_oneTileRef;
 
+struct PathIndexFrame {
+    DisplayList list;
+    std::vector<uint32_t> pixels;
+};
+
+PathIndexFrame makePathIndexFrame(bool addNonPath = false, bool moveOne = false) {
+    constexpr int W = 512;
+    constexpr int H = 512;
+    PathIndexFrame f;
+    f.pixels.assign(static_cast<size_t>(W) * H, 0xFF202020u);
+    auto path = std::make_shared<PathData>();
+    path->beginContour();
+    path->addPoint(0.f, 0.f);
+    path->addPoint(9.f, 0.f);
+    path->addPoint(4.5f, 9.f);
+    path->computeBounds();
+    DisplayListCanvas cv(f.list, Rect(0, 0, W, H), 1.f);
+    for (int i = 0; i < 5000; ++i) {
+        const int x = (i * 37) % 508;
+        const int y = (i * 61) % 508;
+        cv.fillPath(path, Point(x + (moveOne && i == 0 ? 280 : 0), y),
+                    Color(static_cast<uint8_t>(i % 255), 0x70, 0x30, static_cast<uint8_t>(80 + (i % 90))));
+    }
+    if (addNonPath) cv.fillRect(Rect(0, 0, 2, 2), Color::fromHex(0xFFEEEEEE));
+    return f;
+}
+
+void testPathBinning() {
+    constexpr int W = 512;
+    constexpr int H = 512;
+    const EngineConfig saved = engineConfig();
+    EngineConfig cfg = saved;
+    cfg.multithreaded = true;
+    cfg.threadCount = 8;
+    cfg.tileSize = 256;
+    cfg.maxTileSplits = 8;
+    setEngineConfig(cfg);
+
+    PathIndexFrame indexed = makePathIndexFrame();
+    Surface si = Surface::fromBuffer(indexed.pixels.data(), W, H, W, PixelFormat::BGRA8);
+    si.clip = Rect(0, 0, W, H);
+    Renderer ri;
+    ri.setPathBinningEnabled(true);
+    ri.render(si, indexed.list);
+    const size_t indexedCandidates = ri.lastPathCandidates();
+    check(ri.lastPathBinning(), "[D1] 全 FillPath 场景实际启用路径索引");
+    check(indexedCandidates < ri.lastTaskCount() * indexed.list.cmds.size(),
+          "[D2] 路径索引候选数显著少于任务数×命令数",
+          std::to_string(indexedCandidates));
+
+    PathIndexFrame plain = makePathIndexFrame();
+    Surface sp = Surface::fromBuffer(plain.pixels.data(), W, H, W, PixelFormat::BGRA8);
+    sp.clip = Rect(0, 0, W, H);
+    Renderer rp;
+    rp.setPathBinningEnabled(false);
+    rp.render(sp, plain.list);
+    check(indexed.pixels == plain.pixels, "[D3] 路径索引与关闭索引逐像素一致");
+
+    // 变更一条命令并使其跨过瓦片。随后只改变任务矩形（非零原点、非整块边长）。
+    auto shifted = makePathIndexFrame(false, true);
+    for (const Rect& dirty : {Rect(0, 0, W, H), Rect(15, 3, 469, 337), Rect(5, 19, 491, 99)}) {
+        std::fill(indexed.pixels.begin(), indexed.pixels.end(), 0xFF202020u);
+        std::fill(plain.pixels.begin(), plain.pixels.end(), 0xFF202020u);
+        ri.render(si, shifted.list, {dirty});
+        rp.render(sp, shifted.list, {dirty});
+        check(ri.lastPathBinning() && indexed.pixels == plain.pixels,
+              "[D] 移动路径或改变区域后重新建立正确的索引");
+    }
+
+    // 同一 Renderer 改动命令并只提交局部区域；索引必须随新命令重新准备，不能复用旧桶。
+    auto moved = makePathIndexFrame(true, true);
+    std::fill(moved.pixels.begin(), moved.pixels.end(), 0xFF202020u);
+    Surface sm = Surface::fromBuffer(moved.pixels.data(), W, H, W, PixelFormat::BGRA8);
+    sm.clip = Rect(0, 0, W, H);
+    ri.render(sm, moved.list, std::vector<Rect>{Rect(0, 0, 256, 256)});
+    check(!ri.lastPathBinning(), "[D4] 混入非 FillPath 后不错误使用旧索引");
+    PathIndexFrame movedPlain = makePathIndexFrame(true, true);
+    Surface smp = Surface::fromBuffer(movedPlain.pixels.data(), W, H, W, PixelFormat::BGRA8);
+    smp.clip = Rect(0, 0, W, H);
+    rp.render(smp, movedPlain.list, std::vector<Rect>{Rect(0, 0, 256, 256)});
+    check(moved.pixels == movedPlain.pixels, "[D5] 变更命令+局部区域结果与关闭索引一致");
+    // 同一条路径横跨 16 块，超过每条 8 个下标的总预算时必须用原调度绘制完整画面。
+    cfg.tileSize = 128;
+    setEngineConfig(cfg);
+    DisplayList wide;
+    DisplayListCanvas cv(wide, Rect(0, 0, W, H), 1.f);
+    auto big = std::make_shared<PathData>();
+    big->addPoint(0, 0);
+    big->addPoint(W, 0);
+    big->addPoint(0, H);
+    big->computeBounds();
+    cv.fillPath(big, Point(), Color::rgb(10, 20, 30));
+    std::fill(indexed.pixels.begin(), indexed.pixels.end(), 0xFFFFFFFFu);
+    std::fill(plain.pixels.begin(), plain.pixels.end(), 0xFFFFFFFFu);
+    ri.render(si, wide);
+    rp.render(sp, wide);
+    check(!ri.lastPathBinning() && ri.lastPathCandidates() == 0 && indexed.pixels == plain.pixels &&
+          indexed.pixels[10 * W + 10] == 0xFF0A141Eu, "[D6] 索引超预算，保留完整绘制");
+    setEngineConfig(saved);
+}
+
 } // namespace
 
 int main() {
@@ -325,6 +426,9 @@ int main() {
             check(true, "[B3] 线程不足，跳过加速阈值（只打数字）");
         }
     }
+
+    // ---------------- [D] 大量 FillPath 的选择性路径索引
+    testPathBinning();
 
     std::printf("\n%s (%d 项失败)\n", g_fails == 0 ? "OK" : "FAILED", g_fails);
     return g_fails == 0 ? 0 : 1;

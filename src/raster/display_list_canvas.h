@@ -176,6 +176,7 @@ private:
         Rect deviceRect;
         Mat2x3 prevM;
         Rect prevClip;
+        PathClip prevPathClip;
         int prevRoundCount = 0;
         RoundClip prevRounds[2];
         std::shared_ptr<DisplayList> owned;

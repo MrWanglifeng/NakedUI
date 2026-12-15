@@ -59,6 +59,8 @@ uint64_t hashCmd(const DrawCmd& c) {
     h.mix(static_cast<uint64_t>(c.type));
     h.mixRect(c.rect);
     h.mixRect(c.clip);
+    if (c.pathClip.valid())
+        h.mix(c.pathClip.fingerprint ? c.pathClip.fingerprint : c.pathClip.computeFingerprint());
     // 亚像素几何必须进哈希：否则"只把 y 从 10.0 挪到 10.5"会命中上帧哈希、
     // 复用旧的整数像素（动画会卡住）。只在 subpixel 时才多混 10 个 float。
     if (c.subpixel) {
@@ -232,6 +234,24 @@ inline uint32_t scalePremul(uint32_t px, uint32_t a) {
 
 } // namespace
 
+uint64_t PathClip::computeFingerprint() const {
+    if (!valid()) return 0;
+    Hasher h;
+    h.mix(0x50415448434c4950ull);
+    if (parent) h.mix(parent->fingerprint ? parent->fingerprint : parent->computeFingerprint());
+    h.mixRect(bounds);
+    h.mixI32(at.x);
+    h.mixI32(at.y);
+    h.mixU32(static_cast<uint32_t>(rule));
+    h.mix(path->counts.size());
+    for (int n : path->counts) h.mixI32(n);
+    for (const auto& pt : path->pts) {
+        h.mixF32(pt.x);
+        h.mixF32(pt.y);
+    }
+    return h.h;
+}
+
 // ---------------------------------------------------------------- 准备阶段
 
 void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) {
@@ -338,7 +358,9 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
 
         Prim& p = prims_[i];
         if (p.ready && p.type != CmdType::Layer && i < prevHashes_.size() && prevHashes_[i] == h) {
-            ++lastReused_;  // 轮廓、字形、包围盒全部原样复用（遮罩指针也在上一帧解析好了）
+            // 命中也要更新遮罩的在用帧，防止本次剪枝释放工作线程即将读取的像素。
+            if (p.cm.count) resolveMasks(p);
+            ++lastReused_;
             continue;
         }
         buildPrim(cmd, p);
@@ -1166,58 +1188,47 @@ const Renderer::Mask* Renderer::maskForSpec(const MaskSpec& spec) {
     return &res.first->second;
 }
 
-// 路径裁剪遮罩：几何整体平移到包围盒原点后铺成 8 位覆盖率。
-// 缓存键 = 几何指针 + 落点 + 尺寸 —— 同一个几何在不同落点各一张，滚动时落点会变，
-// 但一个控件的裁剪路径通常只有几条，缓存量可控。
+// 将祖先轮廓在最终可见区域内分别光栅化，按覆盖率相乘后只用一个裁剪槽。
+// 复合遮罩只存最终交集，工作线程不再遍历裁剪链。
 const Renderer::Mask* Renderer::maskForPath(const PathClip& pc) {
     const Rect& b = pc.bounds;
     if (b.isEmpty()) return nullptr;
-    // 只遮可见区：bounds 已经与 clip 求过交，这里再按需截断（超大裁剪路径不必铺整屏）
-    const uint64_t key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pc.path.get()) >> 4) ^
-                         (static_cast<uint64_t>(static_cast<uint32_t>(b.x)) << 17) ^
-                         (static_cast<uint64_t>(static_cast<uint32_t>(b.y)) << 33) ^
-                         (static_cast<uint64_t>(static_cast<uint32_t>(b.w)) << 3) ^
-                         (static_cast<uint64_t>(static_cast<uint32_t>(b.h)) << 47) ^
-                         (static_cast<uint64_t>(static_cast<uint32_t>(pc.rule)) << 61);
+    const uint64_t key = pc.fingerprint ? pc.fingerprint : pc.computeFingerprint();
     auto it = masks_.find(key);
     if (it != masks_.end()) {
         it->second.frame = frameNo_;
         return &it->second;
     }
 
-    // 平移到 (0,0) 起的局部坐标再求覆盖率
-    Contours cs;
-    cs.resize(pc.path->counts.size());
-    const float ox = static_cast<float>(pc.at.x - b.x);
-    const float oy = static_cast<float>(pc.at.y - b.y);
-    size_t at = 0;
-    for (size_t i = 0; i < pc.path->counts.size(); ++i) {
-        const int n = pc.path->counts[i];
-        std::vector<PointF>& c = cs[i];
-        c.resize(static_cast<size_t>(n));
-        for (int k = 0; k < n; ++k) {
-            const PointF& s = pc.path->pts[at + static_cast<size_t>(k)];
-            c[static_cast<size_t>(k)] = PointF{s.x + ox, s.y + oy};
-        }
-        at += static_cast<size_t>(n);
-    }
-
     Mask m;
     m.w = b.w;
     m.h = b.h;
-    m.radius = -1.f;  // 标记：这是路径遮罩（不是圆角矩形），排障时一眼能分
+    m.radius = -1.f;
     m.frame = frameNo_;
-    Rasterizer::coverage(cs, b.w, b.h, m.bits, pc.rule);
-    // 覆盖率全 0 = 整块被裁掉，直接给空遮罩让调用方跳过（不留一整块 0）
-    bool any = false;
-    for (uint8_t v : m.bits)
-        if (v != 0) {
-            any = true;
-            break;
+    std::vector<uint8_t> tmp;
+    for (const PathClip* layer = &pc; layer; layer = layer->parent.get()) {
+        Contours cs(layer->path->counts.size());
+        const float ox = static_cast<float>(layer->at.x) - b.x;
+        const float oy = static_cast<float>(layer->at.y) - b.y;
+        size_t at = 0;
+        for (size_t i = 0; i < cs.size(); ++i) {
+            auto& contour = cs[i];
+            contour.resize(static_cast<size_t>(layer->path->counts[i]));
+            for (auto& pt : contour) {
+                const auto& src = layer->path->pts[at++];
+                pt = PointF{src.x + ox, src.y + oy};
+            }
         }
-    if (!any) return nullptr;
-    auto res = masks_.emplace(key, std::move(m));
-    return &res.first->second;
+        if (layer == &pc) {
+            Rasterizer::coverage(cs, b.w, b.h, m.bits, layer->rule);
+        } else {
+            Rasterizer::coverage(cs, b.w, b.h, tmp, layer->rule);
+            for (size_t i = 0; i < m.bits.size(); ++i)
+                m.bits[i] = static_cast<uint8_t>((m.bits[i] * tmp[i] + 127) / 255);
+        }
+    }
+    // 全零遮罩也要保留。nullptr 表示没有裁剪，会让整块内容漏出。
+    return &masks_.emplace(key, std::move(m)).first->second;
 }
 
 // 阴影遮罩缓存。键 = 尺寸 + 圆角 + 模糊 + 内阴影 + 偏移。
@@ -1964,6 +1975,7 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
     lastTasks_ = 0;
 
     if (tiles_.empty() || prims_.empty()) {
+        clearPathBins();
         lastParallel_ = false;
         lastRasterMs_ = nui::nowMs() - t0 - lastPrepareMs_ - lastLayerMs_;
         rendering_.store(false, std::memory_order_release);
@@ -2013,6 +2025,13 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
 
     const std::vector<Rect>& tasks = bands_.empty() ? tiles_ : bands_;
     lastTasks_ = tasks.size();
+    if (pathBinningEnabled_ && regions.size() == 1 && tasks.size() > 1) {
+        const double start = nui::nowMs();
+        preparePathBins(tasks, regions.front().intersected(targetRect), tileSize);
+        lastPrepareMs_ += nui::nowMs() - start;
+    } else {
+        clearPathBins();
+    }
 
     // ---- S7 背景模糊：屏障型指令必须按段串行光栅化 ----
     // 它读的是"已经落盘的内容"，所以前面的指令必须先画完；同一 tile 内的并行、tile 之间的
@@ -2062,18 +2081,19 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
         // 引用捕获的 target / tasks 必须活到 waitRender —— tasks 指向成员（安全），
         // target 是调用方的 Surface（契约第 2 条）。
         scheduler->submit(static_cast<int>(tasks.size()), [this, &target, gamma, &tasks](int i) {
-            drawTile(target, tasks[i], gamma);
+            drawTask(target, tasks[i], static_cast<size_t>(i), gamma);
         });
         submitted_ = true;
         return;
     }
 
     lastParallel_ = false;
-    for (const Rect& t : tasks) drawTile(target, t, gamma);
+    for (size_t i = 0; i < tasks.size(); ++i) drawTask(target, tasks[i], i, gamma);
     lastRasterMs_ = nui::nowMs() - t0 - lastPrepareMs_ - lastLayerMs_;
     rendering_.store(false, std::memory_order_release);
 
     } catch (...) {
+        clearPathBins();
         // prepare/派发途中抛了（bad_alloc 之类）：必须把门让出来，否则这个 Renderer
         // 永久卡在"渲染中"，之后每一帧都被当成重入丢掉 —— 那才是真·花屏。
         rendering_.store(false, std::memory_order_release);
@@ -2091,8 +2111,77 @@ void Renderer::waitRender() {
     rendering_.store(false, std::memory_order_release);
 }
 
-void Renderer::drawTile(Surface& target, const Rect& tile, bool gamma) const {
-    drawTileRange(target, tile, 0, prims_.size(), gamma);
+void Renderer::clearPathBins() {
+    binnedTasks_.clear();
+    pathBins_.clear();
+    pathCandidates_ = 0;
+    binnedPrimCount_ = 0;
+}
+
+void Renderer::preparePathBins(const std::vector<Rect>& tasks, const Rect& region, int tileSize) {
+    // 准备阶段已核对过每条指令，只有全部复用且任务矩形逐项相同时才能复用旧下标。
+    if (lastReused_ == prims_.size() && binnedPrimCount_ == prims_.size() && binnedTasks_ == tasks)
+        return;
+    clearPathBins();
+    // 对组、图层、屏障等指令保留原始调度。跨块的大路径限制候选总数，避免索引膨胀。
+    constexpr size_t maxEntries = 4u * 1024 * 1024;
+    if (prims_.size() > maxEntries || region.isEmpty() ||
+        std::any_of(prims_.begin(), prims_.end(), [](const Prim& p) {
+            return !p.ready || p.type != CmdType::FillPath;
+        })) return;
+    const size_t budget = std::min(maxEntries, prims_.size() * 8);
+    // 单个 region 的 tile 按行排列，同一块的水平分片在 tasks 中连续。
+    const size_t cols = 1 + (region.w - 1) / tileSize;
+    std::vector<size_t> first;
+    first.reserve(tiles_.size() + 1);
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        if (first.size() == tiles_.size()) break;
+        const Rect& next = tiles_[first.size()];
+        if (tasks[i].x == next.x && tasks[i].y == next.y) first.push_back(i);
+    }
+    if (first.size() != tiles_.size()) return;
+    first.push_back(tasks.size());
+    pathBins_.resize(tasks.size());
+    for (size_t i = 0; i < prims_.size(); ++i) {
+        const Prim& p = prims_[i];
+        const Rect b = p.bounds.intersected(p.clip).intersected(region);
+        if (b.isEmpty()) continue;
+        const int right = (b.right() - 1 - region.x) / tileSize;
+        const int bottom = (b.bottom() - 1 - region.y) / tileSize;
+        for (int y = (b.y - region.y) / tileSize; y <= bottom; ++y) {
+            for (int x = (b.x - region.x) / tileSize; x <= right; ++x) {
+                const size_t cell = static_cast<size_t>(y) * cols + x;
+                for (size_t t = first[cell]; t < first[cell + 1]; ++t) {
+                    if (tasks[t].intersected(b).isEmpty()) continue;
+                    if (pathCandidates_ == budget) {
+                        clearPathBins();
+                        return;
+                    }
+                    // 只写下标，跨任务共享 Prim。按源序追加，透明叠色次序不变。
+                    pathBins_[t].push_back(static_cast<uint32_t>(i));
+                    ++pathCandidates_;
+                }
+            }
+        }
+    }
+    binnedTasks_ = tasks;
+    binnedPrimCount_ = prims_.size();
+}
+
+void Renderer::drawTask(Surface& target, const Rect& tile, size_t index, bool gamma) const {
+    if (pathBins_.empty()) {
+        drawTileRange(target, tile, 0, prims_.size(), gamma);
+        return;
+    }
+    const Rect tileClip = tile.intersected(target.clip);
+    if (tileClip.isEmpty()) return;
+    for (uint32_t i : pathBins_[index]) {
+        const Prim& p = prims_[i];
+        Surface s = target;
+        s.clip = tileClip.intersected(p.clip);
+        if (s.clip.isEmpty() || p.bounds.intersected(s.clip).isEmpty()) continue;
+        drawPrimClipped(p, s, tileClip, gamma);
+    }
 }
 
 void Renderer::drawTileRange(Surface& target, const Rect& tile, size_t begin, size_t end, bool gamma) const {
