@@ -1,9 +1,47 @@
 #include "nakedui/graphics/image.h"
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 
 namespace nui {
+
+uint64_t nextImageUid() {
+    // 从 1 开始，0 保留给"没有图"。relaxed 够用：只需要"互不相同"，
+    // 不需要与别处的内存操作建立顺序。
+    static std::atomic<uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+// 内容指纹：FNV-1a 64 位，一次吃 8 字节（= 2 个预乘像素）。
+// 为什么不 SIMD：全库最小的图标 16×16 只有 256 像素，算一次约 0.1 µs，
+// 而且**一张图一辈子只算一次**（结果缓存在 contentTag 里）。给这条路铺 AVX-512
+// 换不回任何可观测量，只会多一份需要维护的分发代码。
+// 展开 4 路是为了打断 xor/mul 的串行依赖（FNV 的乘法链是延迟瓶颈）。
+uint64_t ImageData::computeContentTag() const {
+    const uint32_t* p = pixels.data();
+    const size_t n = pixels.size();
+    uint64_t h[4] = {1469598103934665603ull, 14695981039346656037ull, 0x9E3779B97F4A7C15ull,
+                     0xC2B2AE3D27D4EB4Full};
+    size_t i = 0;
+    const size_t n8 = n & ~size_t(3);
+    for (; i < n8; i += 4) {
+        for (int k = 0; k < 4; ++k) {
+            h[k] ^= p[i + k];
+            h[k] *= 1099511628211ull;
+        }
+    }
+    uint64_t t = h[0] ^ h[1] ^ h[2] ^ h[3];
+    for (; i < n; ++i) {
+        t ^= p[i];
+        t *= 1099511628211ull;
+    }
+    // 尺寸必须进来：不同尺寸的同像素序列采样结果不同
+    t ^= static_cast<uint64_t>(static_cast<uint32_t>(width)) << 32;
+    t ^= static_cast<uint64_t>(static_cast<uint32_t>(height)) * 0x9E3779B97F4A7C15ull;
+    t *= 1099511628211ull;
+    return t == 0 ? 1 : t;  // 0 是"未计算"哨兵
+}
 
 Color pixelColor(const ImageData& img, int x, int y) {
     if (x < 0 || y < 0 || x >= img.width || y >= img.height) return Color(0, 0, 0, 0);

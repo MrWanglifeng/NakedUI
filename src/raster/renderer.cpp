@@ -160,7 +160,7 @@ uint64_t hashCmd(const DrawCmd& c) {
         h.mixRect(c.mask.src);
         h.mix(static_cast<uint64_t>(c.mask.isImage ? 1u : 0u));
         if (c.mask.isImage) {
-            h.mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.mask.image.get())));
+            h.mix(c.mask.image ? c.mask.image->identity() : 0ull);
         } else {
             h.mixF32(c.mask.brush.from.x);
             h.mixF32(c.mask.brush.from.y);
@@ -188,11 +188,15 @@ uint64_t hashCmd(const DrawCmd& c) {
         // 填充规则决定"洞在哪"，同一份几何换个规则是另一张图（G7）
         h.mixU32(static_cast<uint32_t>(c.fillRule));
     }
-    // 位图：指针代表"哪张图"，源矩形/alpha/采样方式决定像素，三者都要参与。
+    // 位图：源矩形/alpha/采样方式决定像素，三者都要参与。
     // 任意变换的六个分量也必须是哈希的一部分：方形图转 90°/180° 时 AABB 不变，
     // 只比 rect 会把"转了"和"没转"判成同一条指令，命中旧 prim 后画面停在上一帧方向。
+    // "哪张图"**按 identity() 而不是裸指针**（I5）：指针有三个毛病——地址会复用
+    // （新图落到旧地址 ⇒ 缓存误命中）、表达不了"改过内容"、也表达不了"两张图内容一样"
+    // （重载同一张 PNG ⇒ 图层全废）。identity() 对小图给内容指纹、对大图给 (uid,version)，
+    // 两种都是 O(1) 读，热路径零新增开销。
     if (c.type == CmdType::Image || c.type == CmdType::NinePatch) {
-        h.mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.image.get())));
+        h.mix(c.image ? c.image->identity() : 0ull);
         h.mixRect(c.srcRect);
         h.mixU32(static_cast<uint32_t>(c.imageAlpha * 4096.f + 0.5f));
         h.mix(static_cast<uint64_t>(c.quality));
@@ -884,7 +888,10 @@ const Renderer::Mask* Renderer::maskForSpec(const MaskSpec& spec) {
     mix(static_cast<uint64_t>(static_cast<uint32_t>(r.h)));
     mix(spec.isImage ? 0x9E3779B9ull : 0ull);
     if (spec.isImage) {
-        mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(spec.image.get()) >> 4));
+        // 键里必须是 identity()：这张表只存 bits、**不持有 image 的强引用**，
+        // 所以一旦地址被复用（旧图释放、新图落到同一地址），旧键会喂出旧遮罩。
+        // 这里正是 I5 里"裸指针当身份"最真实的翻车点：画面出现幽灵内容，查一周。
+        mix(spec.image ? spec.image->identity() : 0ull);
         mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.x)) << 32);
         mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.y)));
         mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.w)) << 32);

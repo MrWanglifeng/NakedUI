@@ -10,6 +10,7 @@
 #include "nakedui/core/color.h"
 #include "geometry.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -18,10 +19,35 @@
 
 namespace nui {
 
+// 图像内容指纹的体积门槛（I5）。
+// 低于它的图（图标、九宫格底、头像、位图遮罩）**按内容**标识身份：同一张 PNG 重新解码、
+// 主题切换重载资源、cropped/scaled 出新对象，都还能命中图层与遮罩缓存。
+// 高于它的图（PDF 页面、照片、截图）只按 (uid,version) 标识：算指纹要扫全部像素，
+// 而那类图本来就按对象持有，没有"同内容多对象"的常态。
+inline constexpr size_t kIdentityByContentMaxBytes = 64 * 1024;
+
+// 进程内唯一图像号。0 保留给"没有图"。
+uint64_t nextImageUid();
+
 struct ImageData {
     int width = 0;
     int height = 0;
     std::vector<uint32_t> pixels;  // 预乘 BGRA
+
+    // ---- 身份（I5）----
+    // 为什么不能拿裸指针当身份：
+    //   1. 地址会复用。一张图释放后新图可能落在同一地址 —— 只存 bits 的缓存
+    //      （软遮罩 specMasks）就会把新图的遮罩认成旧图的，画面出现"幽灵内容"；
+    //   2. 指针不能表达"同一张图改过内容"，也不能表达"两张图内容一样"。
+    // uid 回答"是哪张图"，version 回答"第几版"，contentTag 回答"像素是什么"。
+    // 拷贝构造分配**新** uid：副本是另一张图（COW 之后两者会分叉）。
+    uint64_t uid = nextImageUid();
+    uint32_t version = 1;
+
+    // 内容指纹（懒算，0 = 还没算）。只对小图有意义，见 identity()。
+    // 用 atomic 是为了"渲染准备阶段单线程懒算、别的线程只读"这条路径上无 UB；
+    // x86-64 上 relaxed 读写就是一条 mov，代价为零。
+    mutable std::atomic<uint64_t> contentTag{0};
 
     // ---- mip 链（I1）----
     // 下一级 = 本级 2×2 面积平均（预乘空间平均就是面积平均，无需解预乘）。
@@ -31,10 +57,46 @@ struct ImageData {
     mutable std::shared_ptr<const ImageData> mipNext;
     int mipLevel = 0;  // 0 = 原图
 
+    ImageData() = default;
+    // 拷贝 = 造一张**新图**：新 uid、version 归 1、指纹重算、mip 链不继承
+    // （继承旧 mip 是错的：mip 里是旧像素，改内容后缩略图会显示上一版）。
+    ImageData(const ImageData& o)
+        : width(o.width), height(o.height), pixels(o.pixels), mipLevel(o.mipLevel) {}
+    ImageData& operator=(const ImageData& o) {
+        if (this == &o) return *this;
+        width = o.width;
+        height = o.height;
+        pixels = o.pixels;
+        mipLevel = o.mipLevel;
+        uid = nextImageUid();  // 内容换了就是另一张图
+        ++version;
+        contentTag.store(0, std::memory_order_relaxed);
+        mipNext.reset();
+        return *this;
+    }
+
     bool empty() const { return width <= 0 || height <= 0 || pixels.empty(); }
     size_t bytes() const { return pixels.size() * sizeof(uint32_t); }
     // 预乘值（内部用）
     uint32_t at(int x, int y) const { return pixels[static_cast<size_t>(y) * width + x]; }
+
+    // 哈希用的身份。**这是渲染器唯一该用的图像标识**，别再用 image.get()。
+    //   小图：内容指纹（同内容 ⇒ 同身份 ⇒ 缓存可命中）
+    //   大图：uid 与 version 的混合（O(1)，不扫像素）
+    // 尺寸永远参与：2×2 全红与 1×4 全红像素相同，但采样结果不同。
+    uint64_t identity() const {
+        if (bytes() <= kIdentityByContentMaxBytes) {
+            const uint64_t tag = contentTag.load(std::memory_order_relaxed);
+            if (tag != 0) return tag;
+            uint64_t t = computeContentTag();
+            contentTag.store(t, std::memory_order_relaxed);
+            return t;
+        }
+        return (uid * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(version) << 1);
+    }
+
+    // 强制算/重算内容指纹（大图也可以要，用于资源去重这类低频判断）
+    uint64_t computeContentTag() const;
 };
 
 using ImageRef = std::shared_ptr<const ImageData>;

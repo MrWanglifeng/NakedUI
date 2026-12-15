@@ -218,6 +218,14 @@ bool Bitmap::savePng(const std::string& path) const {
 uint32_t* Bitmap::mutablePixels() {
     if (!valid()) return nullptr;
     detach();
+    // I5：拿到写指针就意味着"内容即将改变"，必须让所有按内容做的缓存失效：
+    //   · version 参与 identity()，大图的身份立刻变；
+    //   · contentTag 清零，小图下次取身份时重算指纹；
+    //   · mip 链丢掉 —— 链里存的是**旧像素**，留着会让缩略图显示上一版。
+    // 即便调用方拿指针后什么都不改，代价也只是多一次缓存重建（宁失效，不误命中）。
+    ++data_->version;
+    data_->contentTag.store(0, std::memory_order_relaxed);
+    data_->mipNext.reset();
     return data_->pixels.data();
 }
 
