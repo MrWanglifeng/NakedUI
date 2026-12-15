@@ -162,10 +162,24 @@ void RibbonCommandRegistry::remove(int id) {
     }
 }
 
-// 按「分组 → 名称」排序的 id 列表。空分组（多数页签项没有分组）排在最后，
-// 相当于"其他"；同一分组内按名称的字节序（UTF-8 = Unicode 码点序）。
-// 这是一个视图，不改 items_ 的物理顺序 —— 入表顺序还用于同分命中的先后。
+// 按名称排序的 id 列表（视图，不改 items_ 物理顺序）。
 std::vector<int> RibbonCommandRegistry::sortedCommandIds() const {
+    std::vector<const RibbonCommand*> list;
+    list.reserve(items_.size());
+    for (const RibbonCommand& c : items_) list.push_back(&c);
+    std::stable_sort(list.begin(), list.end(),
+                     [](const RibbonCommand* a, const RibbonCommand* b) {
+                         return a->text < b->text;
+                     });
+    std::vector<int> ids;
+    ids.reserve(list.size());
+    for (const RibbonCommand* c : list) ids.push_back(c->id);
+    return ids;
+}
+
+// 按「分组 → 名称」排序：给需要成组展示的地方用（自定义对话框左树）。
+// 空分组（多数页签项可能没有）垫底，相当于"其他"。
+std::vector<int> RibbonCommandRegistry::groupedCommandIds() const {
     std::vector<const RibbonCommand*> list;
     list.reserve(items_.size());
     for (const RibbonCommand& c : items_) list.push_back(&c);
@@ -7410,22 +7424,19 @@ void RibbonBar::openQuickCustomizeAt(const Rect& anchorInWindow) {
             if (e.id == id) return;
         cands.push_back({id, label, icon});
     };
-    // 顺序跟命令表走：「分组 → 名称」。以前把"已在 QAT 里的条目"顶在最前，
-    // 结果清单是"我用过的 + 剩下的"两段拼接，勾选之后整条清单会跳位置；
-    // 现在按表排，勾选状态只由勾选框体现，行不动。
-    for (int id : registry_.sortedCommandIds()) {
-        const RibbonCommand* cmd = registry_.find(id);
-        if (!cmd || cmd->id == 0) continue;
-        if (!registry_.visibleForRole(*cmd)) continue;
-        addCand(cmd->id, cmd->text.empty() ? cmd->tooltip : cmd->text, cmd->icon);
-    }
-    // 兜底：QAT 里有、命令表里却没有的 id（宿主直接往 quickAccessBar 上 add 的）。
-    // 这些不是"回退数据源"，只是别让它们在清单里凭空消失。
+    // 「▾」清单的排法：**已经在 QAT 里的条目顶在最前**（按栏里的顺序，一眼看到勾着哪些、
+    // 想撤掉直接点），其余命令按名称排。勾选只改勾选框，行不跳位置。
     if (quick_) {
         for (int i = 0; i < quick_->count(); ++i) {
             const RibbonQuickAccessModel::Item& it = quick_->item(i);
             addCand(it.id, it.tooltip, it.icon);
         }
+    }
+    for (int id : registry_.sortedCommandIds()) {
+        const RibbonCommand* cmd = registry_.find(id);
+        if (!cmd || cmd->id == 0) continue;
+        if (!registry_.visibleForRole(*cmd)) continue;
+        addCand(cmd->id, cmd->text.empty() ? cmd->tooltip : cmd->text, cmd->icon);
     }
 
     std::vector<MenuItem> items;
@@ -8551,7 +8562,7 @@ private:
         const std::string needle = trimmed(search_->text());
         std::string cat;
         int catId = 0;
-        for (int cid : bar_->commands().sortedCommandIds()) {
+        for (int cid : bar_->commands().groupedCommandIds()) {
             const RibbonCommand* cp = bar_->commands().find(cid);
             if (!cp) continue;
             const RibbonCommand& c = *cp;
