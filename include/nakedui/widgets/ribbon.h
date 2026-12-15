@@ -77,6 +77,13 @@ public:
     void add(int id, const std::string& text, IconId icon = IconId::None,
              const std::string& tooltip = std::string(), const std::string& shortcut = std::string(),
              const std::string& keyTip = std::string());
+    // 幂等登记：id 已经有了就**原样不动**，返回 false。这是"任何一步加按钮都自动进命令工厂"
+    // 的底座 —— 宿主先显式 add() 写全元数据（快捷键 / 分组 / KeyTip），后面简写的
+    // addLargeButton(id, ...) 不会把那些元数据冲掉。静默（不发 changed）：
+    // 调用点自己就在往页里加项，再回头发一次整页刷新只会在加项过程中重入。
+    bool addIfAbsent(int id, const std::string& text, IconId icon = IconId::None,
+                     const std::string& tooltip = std::string(),
+                     RibbonCommandKind kind = RibbonCommandKind::Button);
     void remove(int id);
     void clear();
     int count() const { return static_cast<int>(items_.size()); }
@@ -112,6 +119,11 @@ public:
     // 从文本派生 KeyTip（ASCII 字母取大写首字母，汉字取整个字）
     static std::string deriveKeyTip(const std::string& text);
     const std::vector<RibbonCommand>& commands() const { return items_; }
+    // 按「分组 → 名称」排好序的 id 列表（空分组排在最后，当中"其他"）。
+    // 命令搜索、快速访问栏的「▾」清单都按它显示 —— 表是命令工厂，界面顺序就跟表走，
+    // 不再"谁先登记谁在前"（那个顺序是调用顺序，看着像随手排的）。
+    // 排序键是字符串字节序（UTF-8 = Unicode 码点序），库内没有 ICU，不做拼音排序。
+    std::vector<int> sortedCommandIds() const;
 
     // 任何一条命令的字段变了都会发（增删改、启停、勾选、改名、换图标、换分组）。
     // RibbonBar 订阅它刷新页与快速访问栏；画廊条目的 commandId 绑定也靠它复活。
@@ -263,6 +275,9 @@ public:
     // ---- 命令注册表（可选）----
     // 设了表以后用 addCommand：文本 / 图标 / 勾选 / 可用状态都从表里取，
     // 之后改表调 refreshCommands() 就能整页刷新（PipeUI 的"命令中心"）。
+    // 注册表是**唯一**的命令工厂：addLargeButton / addSmallToggle / addWidget(CommandGroup)
+    // 这些入口都会自动登记（见 registerCommandItem / CommandGroup::setCommandRegistry），
+    // 命令搜索与快速访问自定义清单只从表里取，所以"界面上有、搜不到"不再可能。
     void setCommandRegistry(RibbonCommandRegistry* reg) { registry_ = reg; }
     RibbonCommandRegistry* commandRegistry() const { return registry_; }
     int addCommand(int group, int id, ItemSize size, bool toggle = false);
@@ -538,6 +553,12 @@ private:
     std::vector<Item> detached_;   // C8：摘下来的项，等着放回
     int groupSerial_ = 0;
     void normalizeGroups();        // 把 items_ 按组序重排成连续区间
+    // 统一登记入口：所有"加命令型项"的方法（addLarge*/addMedium*/addSmall*/addXxxCheck）
+    // 都在 append 之前调它。表没绑（页独立使用时）就跳过，行为与以前一致。
+    // 新登记的条目会顺手把分组填成"它所在的 Ribbon 组标题"—— 命令搜索与 QAT 清单
+    // 按「分组 → 名称」排序，靠的就是这个字段。
+    void registerCommandItem(int group, int id, const std::string& text, IconId icon,
+                             const std::string& tooltip, RibbonCommandKind kind);
     RibbonCommandRegistry* registry_ = nullptr;
 
     RibbonDensity density_ = RibbonDensity::Loose;
@@ -946,6 +967,18 @@ public:
     // ---- 命令注册表：整条一份，页里的项只记 id ----
     RibbonCommandRegistry& commands() { return registry_; }
     const RibbonCommandRegistry& commands() const { return registry_; }
+    // 唯一命令注册入口（幂等：同一 id 只登一条，已登记的不覆盖）。
+    // 页签项 / 勾选项 / 命令组按钮的添加入口内部都走它，宿主也可以直接调它：
+    //   · 给已排进功能区或快速访问栏的命令补快捷键 / 分组（后面简写的 add 不会冲掉）；
+    //   · 登记一条只出现在命令搜索里的命令（不占页签位置）。
+    // 返回 true = 这次真的新增了一条。
+    bool registerCommand(int id, const std::string& text, IconId icon = IconId::None,
+                         const std::string& tooltip = std::string(),
+                         const std::string& shortcut = std::string(),
+                         const std::string& category = std::string());
+    // 从命令搜索里选中一条"页签上找不到"的命令（命令组按钮、纯注册命令）时发出。
+    // 页签上有的命令会被就地激活（跳页 + 点那一下），不走这个信号。
+    Signal<int> commandActivated;
     // 当前角色（空 = 不过滤）。影响命令搜索可见性与后续自定义对话框的分组；
     // 已排在功能区里的项不会因此消失——那是布局层面的事，留给布局覆盖去做。
     void setRole(const std::string& role) { registry_.setRole(role); }
@@ -1098,6 +1131,11 @@ private:
     void moveCurrent(int dir);
     void openCommandPalette();   // 页签行右端放大镜：带输入框的命令搜索
     void openCommandPaletteAt(const Rect& anchorInWindow);   // 锚点由宿主给（标题栏那一枚用）
+    // 命令搜索里选中一条命令：页签上摆着就跳页 + 激活那一项，摆不着的（命令组按钮 /
+    // 纯注册命令）转成 commandActivated 交给宿主。
+    void activateCommand(int id);
+    // 命令摆在哪一页上（搜索的"按页名匹配"要用）；命令组按钮这类不占页签项的返回空
+    std::string pageTitleOfCommand(int id) const;
     void openQuickCustomize();   // QAT 的「▾」：自定义快速访问栏
     void openQuickOverflow();    // QAT 的「⋯」：收进去的那几项
     int visibleQuickCount() const;

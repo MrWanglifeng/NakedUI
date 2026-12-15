@@ -136,6 +136,22 @@ void RibbonCommandRegistry::add(int id, const std::string& text, IconId icon, co
     add(std::move(c));
 }
 
+bool RibbonCommandRegistry::addIfAbsent(int id, const std::string& text, IconId icon,
+                                        const std::string& tooltip, RibbonCommandKind kind) {
+    if (id == 0) return false;
+    if (find(id)) return false;
+    RibbonCommand c;
+    c.id = id;
+    c.text = text;
+    c.icon = icon;
+    c.tooltip = tooltip;
+    c.kind = kind;
+    // 静默入表：调用点正处在"往页里加项"的中途，这里若发 changed，
+    // RibbonBar 的整页刷新会在半改状态上跑一遍。
+    items_.push_back(std::move(c));
+    return true;
+}
+
 void RibbonCommandRegistry::remove(int id) {
     for (size_t i = 0; i < items_.size(); ++i) {
         if (items_[i].id == id) {
@@ -144,6 +160,27 @@ void RibbonCommandRegistry::remove(int id) {
             return;
         }
     }
+}
+
+// 按「分组 → 名称」排序的 id 列表。空分组（多数页签项没有分组）排在最后，
+// 相当于"其他"；同一分组内按名称的字节序（UTF-8 = Unicode 码点序）。
+// 这是一个视图，不改 items_ 的物理顺序 —— 入表顺序还用于同分命中的先后。
+std::vector<int> RibbonCommandRegistry::sortedCommandIds() const {
+    std::vector<const RibbonCommand*> list;
+    list.reserve(items_.size());
+    for (const RibbonCommand& c : items_) list.push_back(&c);
+    std::stable_sort(list.begin(), list.end(),
+                     [](const RibbonCommand* a, const RibbonCommand* b) {
+                         const bool ae = a->category.empty();
+                         const bool be = b->category.empty();
+                         if (ae != be) return !ae;            // 有分组的在前，空分组垫底
+                         if (a->category != b->category) return a->category < b->category;
+                         return a->text < b->text;
+                     });
+    std::vector<int> ids;
+    ids.reserve(list.size());
+    for (const RibbonCommand* c : list) ids.push_back(c->id);
+    return ids;
 }
 
 void RibbonCommandRegistry::clear() {
@@ -1253,8 +1290,25 @@ int RibbonPage::append(int group, Item it) {
     return pos;
 }
 
+// 统一登记：所有"加命令型项"的入口都从这里过一遍。
+// 注册表是命令的唯一工厂 —— 命令搜索、快速访问自定义清单、KeyTip 分发全从表里取，
+// 所以只要走这些 addXxx 入口，就不存在"界面上有、搜不到"。
+// 幂等：宿主先 registerCommand 补过快捷键 / 分组的，这里不会覆盖。
+// 新条目顺手带上"所在 Ribbon 组"当分组，命令表按「分组 → 名称」排序才有依据；
+// 这里直接改字段而不走 setCategory，避免在"加项中途"发 changed 引起整页重入。
+void RibbonPage::registerCommandItem(int group, int id, const std::string& text, IconId icon,
+                                     const std::string& tooltip, RibbonCommandKind kind) {
+    if (!registry_ || id == 0) return;
+    if (!registry_->addIfAbsent(id, text, icon, tooltip, kind)) return;
+    RibbonCommand* cmd = registry_->find(id);
+    if (!cmd || !cmd->category.empty()) return;
+    const std::string title = groupTitle(group);
+    if (!title.empty()) cmd->category = title;
+}
+
 int RibbonPage::addLargeButton(int group, int id, const std::string& text, IconId icon,
                                const std::string& tooltip) {
+    registerCommandItem(group, id, text, icon, tooltip, RibbonCommandKind::Button);
     Item it;
     it.kind = Kind::LargeButton;
     it.id = id;
@@ -1266,6 +1320,7 @@ int RibbonPage::addLargeButton(int group, int id, const std::string& text, IconI
 
 int RibbonPage::addLargeToggle(int group, int id, const std::string& text, IconId icon,
                                const std::string& tooltip) {
+    registerCommandItem(group, id, text, icon, tooltip, RibbonCommandKind::Toggle);
     Item it;
     it.kind = Kind::LargeToggle;
     it.id = id;
@@ -1277,6 +1332,7 @@ int RibbonPage::addLargeToggle(int group, int id, const std::string& text, IconI
 
 int RibbonPage::addMediumButton(int group, int id, const std::string& text, IconId icon,
                                 const std::string& tooltip) {
+    registerCommandItem(group, id, text, icon, tooltip, RibbonCommandKind::Button);
     Item it;
     it.kind = Kind::MediumButton;
     it.id = id;
@@ -1288,6 +1344,7 @@ int RibbonPage::addMediumButton(int group, int id, const std::string& text, Icon
 
 int RibbonPage::addMediumToggle(int group, int id, const std::string& text, IconId icon,
                                 const std::string& tooltip) {
+    registerCommandItem(group, id, text, icon, tooltip, RibbonCommandKind::Toggle);
     Item it;
     it.kind = Kind::MediumToggle;
     it.id = id;
@@ -1299,6 +1356,7 @@ int RibbonPage::addMediumToggle(int group, int id, const std::string& text, Icon
 
 int RibbonPage::addSmallButton(int group, int id, const std::string& text, IconId icon,
                                const std::string& tooltip) {
+    registerCommandItem(group, id, text, icon, tooltip, RibbonCommandKind::Button);
     Item it;
     it.kind = Kind::SmallButton;
     it.id = id;
@@ -1310,6 +1368,7 @@ int RibbonPage::addSmallButton(int group, int id, const std::string& text, IconI
 
 int RibbonPage::addSmallToggle(int group, int id, const std::string& text, IconId icon,
                                const std::string& tooltip) {
+    registerCommandItem(group, id, text, icon, tooltip, RibbonCommandKind::Toggle);
     Item it;
     it.kind = Kind::SmallToggle;
     it.id = id;
@@ -1336,6 +1395,11 @@ int RibbonPage::addWidget(int group, Widget* w, ItemSize size) {
     // （Auto 时组自己从 Large 起按可用宽度试档）。
     if (auto* cg = dynamic_cast<CommandGroup*>(w)) {
         cg->setHost(CommandGroup::Host::Ribbon);
+        // 命令组的按钮也是命令：把本页的命令表递给它，之后 cg->addButton(id, …)
+        // 就会自动登记（命令搜索 / QAT 自定义清单 / KeyTip 都从表里取）。
+        cg->setCommandRegistry(registry_);
+        // 组内按钮登记时用"所在 Ribbon 组"当默认分组（命令表按「分组 → 名称」排序）
+        cg->setDefaultCategory(groupTitle(group));
         switch (size) {
             case ItemSize::Small: cg->setItemSize(CommandButtonSize::Small); break;
             case ItemSize::Medium: cg->setItemSize(CommandButtonSize::Medium); break;
@@ -6546,8 +6610,6 @@ class RibbonCommandPalette : public Widget {
 public:
     struct Row {
         int id = 0;
-        int page = 0;
-        int item = 0;
         std::string title;
         std::string pageTitle;
         std::string category;
@@ -6825,7 +6887,7 @@ public:
         return edit_ ? edit_->inputMethodRect() : Rect();
     }
 
-    Signal<int, int> chosen;   // (page, item)
+    Signal<int> chosen;   // 选中那条命令的 id
 
 private:
     int padX() const { return dp(8); }
@@ -6892,10 +6954,9 @@ private:
         const int i = std::max(0, std::min(static_cast<int>(matched_.size()) - 1, cursor_));
         const Row& r = rows_[static_cast<size_t>(matched_[static_cast<size_t>(i)])];
         if (!r.enabled) return;
-        const int page = r.page;
-        const int item = r.item;
+        const int id = r.id;
         if (Window* w = window()) w->closeOverlay(this);
-        chosen.emit(page, item);
+        chosen.emit(id);
     }
 
     void recompute() const {
@@ -6936,38 +6997,64 @@ void RibbonBar::openCommandPalette() {
 
 void RibbonBar::openCommandPaletteAt(const Rect& anchorInWindow) {
     std::vector<RibbonCommandPalette::Row> rows;
-    for (int i = 0; i < pageCount(); ++i) {
-        RibbonPage* pg = page(i);
-        if (!pg) continue;
-        for (int k = 0; k < pg->itemCount(); ++k) {
-            const std::string text = pg->itemTextByIndex(k);
-            if (text.empty()) continue;
-            RibbonCommandPalette::Row r;
-            r.id = pg->itemIdByIndex(k);
-            r.page = i;
-            r.item = k;
-            r.title = text;
-            r.pageTitle = pageTitle(i);
-            r.icon = pg->itemIcon(k);
-            r.enabled = r.id >= 0 ? pg->isItemEnabled(r.id) : true;
-            // 元数据（分组 / 快捷键）来自注册表；角色不可见的命令不进搜索结果
-            if (const RibbonCommand* cmd = registry_.find(r.id)) {
-                r.category = cmd->category;
-                r.shortcut = cmd->shortcut;
-                if (!registry_.visibleForRole(*cmd)) continue;
-            }
-            rows.push_back(std::move(r));
-        }
+    // 数据源只有一处：命令注册表（命令工厂）。页签按钮、勾选项、命令组按钮、快速访问栏
+    // 里的命令都在添加入口自动登记过，所以"功能区里有、搜索搜不到"这件事不会再发生；
+    // 顺序按「分组 → 名称」，和命令表一致（不是入表顺序）。
+    // 以前是"遍历页签项 + 找不到再退回遍历"，那只是把漏登记的症状藏起来了。
+    for (int id : registry_.sortedCommandIds()) {
+        const RibbonCommand* cmd = registry_.find(id);
+        if (!cmd || cmd->id == 0 || cmd->text.empty()) continue;
+        if (!registry_.visibleForRole(*cmd)) continue;
+        RibbonCommandPalette::Row r;
+        r.id = cmd->id;
+        r.title = cmd->text;
+        // 右端那列：页签上有的显示页签，没有的（命令组按钮）显示它所在的分组
+        const std::string pageName = pageTitleOfCommand(cmd->id);
+        r.pageTitle = pageName.empty() ? cmd->category : pageName;
+        r.category = cmd->category;
+        r.shortcut = cmd->shortcut;
+        r.icon = cmd->icon;
+        r.enabled = cmd->enabled;
+        rows.push_back(std::move(r));
     }
     if (rows.empty()) return;
     if (anchorInWindow.isEmpty()) return;
     RibbonCommandPalette* palette =
         RibbonCommandPalette::popupAt(this, anchorInWindow, std::move(rows));
     if (!palette) return;
-    palette->chosen.connect([this](int p, int item) {
-        setCurrentIndex(p);
-        if (RibbonPage* pg = page(p)) pg->activateIndex(item);
-    });
+    palette->chosen.connect([this](int id) { activateCommand(id); });
+}
+
+// 命令搜索里选中一条命令：页签上摆着就跳页 + 激活那一项；
+// 摆不着的（命令组按钮、纯注册进表里的命令）转成 commandActivated 交给宿主。
+void RibbonBar::activateCommand(int id) {
+    if (id == 0) return;
+    for (int i = 0; i < pageCount(); ++i) {
+        RibbonPage* pg = page(i);
+        if (!pg) continue;
+        for (int k = 0; k < pg->itemCount(); ++k) {
+            if (pg->itemIdByIndex(k) != id) continue;
+            if (pg->itemTextByIndex(k).empty()) continue;   // 标签/空档不算同一条命令
+            setCurrentIndex(i);
+            pg->activateIndex(k);
+            return;
+        }
+    }
+    commandActivated.emit(id);
+}
+
+std::string RibbonBar::pageTitleOfCommand(int id) const {
+    if (id == 0) return std::string();
+    for (int i = 0; i < pageCount(); ++i) {
+        RibbonPage* pg = page(i);
+        if (!pg) continue;
+        for (int k = 0; k < pg->itemCount(); ++k) {
+            if (pg->itemIdByIndex(k) != id) continue;
+            if (pg->itemTextByIndex(k).empty()) continue;
+            return pageTitle(i);
+        }
+    }
+    return std::string();
 }
 std::vector<int> RibbonBar::matchingCommandIds(const std::string& query) const {
     struct Hit {
@@ -6977,26 +7064,16 @@ std::vector<int> RibbonBar::matchingCommandIds(const std::string& query) const {
     };
     std::vector<Hit> hits;
     int order = 0;
-    for (int i = 0; i < pageCount(); ++i) {
-        RibbonPage* pg = page(i);
-        if (!pg) continue;
-        for (int k = 0; k < pg->itemCount(); ++k, ++order) {
-            const int id = pg->itemIdByIndex(k);
-            if (id < 0) continue;
-            const std::string text = pg->itemTextByIndex(k);
-            if (text.empty()) continue;
-            RibbonCommand probe;
-            probe.id = id;
-            probe.text = text;
-            if (const RibbonCommand* cmd = registry_.find(id)) {
-                probe.category = cmd->category;
-                probe.shortcut = cmd->shortcut;
-                if (!registry_.visibleForRole(*cmd)) continue;
-            }
-            const int score = RibbonCommandRegistry::searchScore(probe, pageTitle(i), query);
-            if (score <= 0) continue;
-            hits.push_back({score, id, order});
-        }
+    // 顺序与搜索面板、命令表一致：「分组 → 名称」。空查询（刚点开）看到的也是这个顺序，
+    // 不是入表顺序 —— 后者是调用顺序，看着像随手排的。
+    for (int id : registry_.sortedCommandIds()) {
+        const RibbonCommand* cmd = registry_.find(id);
+        if (!cmd || cmd->id == 0 || cmd->text.empty()) continue;
+        if (!registry_.visibleForRole(*cmd)) continue;
+        const int score =
+            RibbonCommandRegistry::searchScore(*cmd, pageTitleOfCommand(cmd->id), query);
+        if (score <= 0) continue;
+        hits.push_back({score, cmd->id, order++});
     }
     const bool empty = RibbonCommandRegistry::foldForSearch(query).empty();
     if (!empty) {
@@ -7254,6 +7331,50 @@ void RibbonBar::pushKeyTipState() {
     }
 }
 
+// 唯一命令注册入口。页签按钮 / 勾选项 / 命令组按钮的添加入口内部都落到
+// RibbonCommandRegistry::addIfAbsent，宿主调这里可以做两件事：
+//   · 给已经排进界面的命令补元数据（此时条目已存在，不覆盖 → 返回 false，
+//     用 commands().setShortcut / setCategory 之类改）；
+//   · 先登一条只有名字和图标的命令（快捷键、分组一起给），后面简写的 addXxx 不会冲掉它。
+bool RibbonBar::registerCommand(int id, const std::string& text, IconId icon,
+                                const std::string& tooltip, const std::string& shortcut,
+                                const std::string& category) {
+    if (id == 0 || text.empty()) return false;
+    if (!registry_.contains(id)) {
+        if (!registry_.addIfAbsent(id, text, icon, tooltip)) return false;
+        RibbonCommand* cmd = registry_.find(id);
+        if (cmd) {
+            cmd->shortcut = shortcut;
+            cmd->category = category;
+        }
+        registry_.changed.emit();   // 宿主显式登记：让页 / QAT / 搜索都看到它
+        return true;
+    }
+    // 已登记：只补"原来空着"的字段。用后到的补丁去覆盖已有元数据，
+    // 会把宿主写好的快捷键 / 分组冲掉 —— 那正是"注册不重复"要防的事。
+    RibbonCommand* cmd = registry_.find(id);
+    if (!cmd) return false;
+    bool touched = false;
+    if (cmd->shortcut.empty() && !shortcut.empty()) {
+        cmd->shortcut = shortcut;
+        touched = true;
+    }
+    if (cmd->category.empty() && !category.empty()) {
+        cmd->category = category;
+        touched = true;
+    }
+    if (cmd->icon == IconId::None && icon != IconId::None) {
+        cmd->icon = icon;
+        touched = true;
+    }
+    if (cmd->text.empty()) {
+        cmd->text = text;
+        touched = true;
+    }
+    if (touched) registry_.changed.emit();
+    return false;
+}
+
 void RibbonBar::refreshCommands() {
     for (int i = 0; i < pageCount(); ++i) {
         if (RibbonPage* pg = page(i)) pg->refreshCommands();
@@ -7275,11 +7396,9 @@ void RibbonBar::openQuickCustomize() {
 }
 
 void RibbonBar::openQuickCustomizeAt(const Rect& anchorInWindow) {
-    // 候选清单：注册表优先，注册表空就退回"页签里真实摆着的条目"。
-    // 为什么要有这个回退：宿主把按钮直接加到页签上、没走 registerCommand 时，
-    // 注册表是空的，▾ 就成了一个只有"（先往命令注册表里加命令）"的死菜单。
-    // 用户看到的按钮明明都在，菜单里却一条也没有 —— 这是最容易踩的一脚。
-    // 命令搜索面板本来就按页签遍历，两边取同一个数据源，清单自然一致。
+    // 候选清单只来自命令工厂（注册表）：页签按钮 / 勾选项 / 命令组按钮 / 快速访问栏
+    // 的命令在各自的添加入口都已登记，所以这里不需要（也不该有）"退回遍历页签"。
+    // 回退会把漏登记的症状藏起来，等换一份布局又在别处冒出来。
     struct Cand {
         int id = 0;
         std::string label;
@@ -7291,28 +7410,21 @@ void RibbonBar::openQuickCustomizeAt(const Rect& anchorInWindow) {
             if (e.id == id) return;
         cands.push_back({id, label, icon});
     };
-    // 已经躺在 QAT 里的条目放在最前面：▾ 是"自定义快速访问工具栏"，一眼先看到
-    // 当前这条栏里有什么、勾着哪些，想撤掉直接点。它们里面有几条不在页签上
-    //（打开 / 保存 / 打印 …），只遍历页签会漏掉，所以必须从 QAT 自己取一遍。
+    // 顺序跟命令表走：「分组 → 名称」。以前把"已在 QAT 里的条目"顶在最前，
+    // 结果清单是"我用过的 + 剩下的"两段拼接，勾选之后整条清单会跳位置；
+    // 现在按表排，勾选状态只由勾选框体现，行不动。
+    for (int id : registry_.sortedCommandIds()) {
+        const RibbonCommand* cmd = registry_.find(id);
+        if (!cmd || cmd->id == 0) continue;
+        if (!registry_.visibleForRole(*cmd)) continue;
+        addCand(cmd->id, cmd->text.empty() ? cmd->tooltip : cmd->text, cmd->icon);
+    }
+    // 兜底：QAT 里有、命令表里却没有的 id（宿主直接往 quickAccessBar 上 add 的）。
+    // 这些不是"回退数据源"，只是别让它们在清单里凭空消失。
     if (quick_) {
         for (int i = 0; i < quick_->count(); ++i) {
             const RibbonQuickAccessModel::Item& it = quick_->item(i);
             addCand(it.id, it.tooltip, it.icon);
-        }
-    }
-    for (const RibbonCommand& c : registry_.commands())
-        addCand(c.id, c.text.empty() ? c.tooltip : c.text, c.icon);
-    if (registry_.commands().empty()) {
-        for (int i = 0; i < pageCount(); ++i) {
-            RibbonPage* pg = page(i);
-            if (!pg) continue;
-            for (int k = 0; k < pg->itemCount(); ++k) {
-                const int id = pg->itemIdByIndex(k);
-                if (id < 0) continue;
-                const std::string text = pg->itemTextByIndex(k);
-                if (text.empty()) continue;
-                addCand(id, text, pg->itemIcon(k));
-            }
         }
     }
 
@@ -7738,10 +7850,11 @@ bool RibbonBar::applyLayout(const RibbonLayout& layout) {
             for (int k = 0; k < pg->itemCount(); ++k) present.insert(pg->itemIdByIndex(k));
         }
         std::vector<int> fresh;
-        for (const RibbonCommand& c : registry_.commands()) {
-            if (present.count(c.id)) continue;
-            if (!registry_.visibleForRole(c)) continue;
-            fresh.push_back(c.id);
+        for (int id : registry_.sortedCommandIds()) {
+            const RibbonCommand* c = registry_.find(id);
+            if (!c || present.count(c->id)) continue;
+            if (!registry_.visibleForRole(*c)) continue;
+            fresh.push_back(c->id);
         }
         if (!fresh.empty()) {
             RibbonPage* host = page(pageCount() - 1);
@@ -8438,7 +8551,10 @@ private:
         const std::string needle = trimmed(search_->text());
         std::string cat;
         int catId = 0;
-        for (const RibbonCommand& c : bar_->commands().commands()) {
+        for (int cid : bar_->commands().sortedCommandIds()) {
+            const RibbonCommand* cp = bar_->commands().find(cid);
+            if (!cp) continue;
+            const RibbonCommand& c = *cp;
             const bool catMatch = !needle.empty() && containsFold(c.category, needle);
             if (!needle.empty() && !catMatch && !containsFold(c.text, needle) &&
                 !containsFold(std::to_string(c.id), needle)) {

@@ -1,6 +1,7 @@
 #include "nakedui/widgets/commandgroup.h"
 
 #include "nakedui/widgets/commandbutton.h"
+#include "nakedui/widgets/ribbon.h"   // RibbonCommandRegistry（命令 id 版 addButton 用）
 
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/anim/anim.h"
@@ -160,6 +161,34 @@ CommandButton* CommandGroup::addButton(std::string text, IconId icon) {
     return b;
 }
 
+// 带命令 id：登记进命令表（幂等），并把 id 记在项上，改文字/图标时同步过去。
+CommandButton* CommandGroup::addButton(int commandId, std::string text, IconId icon) {
+    const std::string label = text;
+    CommandButton* b = addButton(std::move(text), icon);
+    if (!b) return nullptr;
+    items_.back().commandId = commandId;
+    if (registry_ && commandId != 0 && registry_->addIfAbsent(commandId, label, icon)) {
+        // 新登记的（不是宿主事先写全元数据的那条）顺手带上本组的分组名，
+        // 命令表按「分组 → 名称」排序时它才和自己所在的 Ribbon 组排在一起。
+        if (RibbonCommand* c = registry_->find(commandId))
+            if (c->category.empty()) c->category = defaultCategory_;
+    }
+    return b;
+}
+
+void CommandGroup::setCommandRegistry(RibbonCommandRegistry* reg) {
+    registry_ = reg;
+    if (!registry_) return;
+    // 组可能"先 addButton 后挂进页"（OnePDF 的焊缝标注组就是这样）：这里把已经带着
+    // 命令 id 的按钮补登记一遍。顺序无关 —— 谁先谁后，按钮都进命令工厂。
+    for (const Item& it : items_) {
+        if (!it.button || it.commandId == 0) continue;
+        if (!registry_->addIfAbsent(it.commandId, it.button->text(), it.button->icon())) continue;
+        if (RibbonCommand* c = registry_->find(it.commandId))
+            if (c->category.empty()) c->category = defaultCategory_;
+    }
+}
+
 void CommandGroup::addSeparator() {
     items_.push_back(Item{});
     relayout();
@@ -226,7 +255,15 @@ IconId CommandGroup::buttonIcon(int index) const {
 
 void CommandGroup::setButtonText(int index, std::string text) {
     if (CommandButton* b = button(index)) {
+        const std::string label = text;
         b->setText(std::move(text));
+        // 有命令 id 的按钮：名字改了，命令表跟着改（搜索里看到的也得是新名字）
+        for (const Item& it : items_) {
+            if (it.button != b || it.commandId == 0) continue;
+            if (registry_) registry_->addIfAbsent(it.commandId, label, b->icon());
+            if (registry_) registry_->setText(it.commandId, label);
+            break;
+        }
         relayout();
         update();
     }
@@ -235,6 +272,12 @@ void CommandGroup::setButtonText(int index, std::string text) {
 void CommandGroup::setButtonIcon(int index, IconId icon) {
     if (CommandButton* b = button(index)) {
         b->setIcon(icon);
+        for (const Item& it : items_) {
+            if (it.button != b || it.commandId == 0) continue;
+            if (registry_) registry_->addIfAbsent(it.commandId, b->text(), icon);
+            if (registry_) registry_->setIcon(it.commandId, icon);
+            break;
+        }
         relayout();
         update();
     }

@@ -30,6 +30,7 @@
 namespace nui {
 
 class CommandButton;
+class RibbonCommandRegistry;
 
 class CommandGroup : public Widget {
 public:
@@ -48,6 +49,18 @@ public:
 
     // ---- 内容 ----
     CommandButton* addButton(std::string text, IconId icon = IconId::None);
+    // 带命令 id 的版本：一并登记到命令注册表（已绑定、且该 id 还没有登记时）。
+    // 命令组按钮要能被命令搜索 / 快速访问自定义清单认到，就必须有 id 并进表 ——
+    // 只给文字和图标的话，它在界面上有、在"命令工厂"里没有，搜索永远搜不到。
+    CommandButton* addButton(int commandId, std::string text, IconId icon = IconId::None);
+    // 命令注册表（RibbonPage::addWidget 会把功能区那一份自动递过来）。
+    // 绑定后 addButton(commandId, …) 自动登记，setButtonText / setButtonIcon 同步过去。
+    void setCommandRegistry(RibbonCommandRegistry* reg);
+    RibbonCommandRegistry* commandRegistry() const { return registry_; }
+    // 登记命令时的默认分组（功能区里 = 组标题）。命令表按「分组 → 名称」排序，
+    // 组内按钮没有这个字段就会全掉进"其他"，和页签项混在一起。
+    void setDefaultCategory(std::string category) { defaultCategory_ = std::move(category); }
+    const std::string& defaultCategory() const { return defaultCategory_; }
     void addSeparator();
     void clearItems();
     int count() const;              // 按钮数（分割线不算）
@@ -179,6 +192,7 @@ private:
     struct Item {
         CommandButton* button = nullptr;   // nullptr = 分割线
         std::string keyTip;                // 显式 KeyTip（空 = 派生）
+        int commandId = 0;                 // 登记进命令表用的 id（0 = 没登记）
     };
 
     void ensureStyle() const;
@@ -211,6 +225,8 @@ private:
     void animateArrowFade();                            // 按 hoverArrow_ 把两头底片渐变到位
 
     std::vector<Item> items_;
+    RibbonCommandRegistry* registry_ = nullptr;
+    std::string defaultCategory_;      // 登记命令时的默认分组（功能区里 = 组标题）
     int current_ = -1;
     bool keyTipBadges_ = false;
     std::string keyTipFilter_;
