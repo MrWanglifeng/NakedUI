@@ -1078,6 +1078,11 @@ void Toolbar::activate(int index) {
     if (it.kind == Kind::Toggle) {
         it.checked = !it.checked;
         update();
+        // 两个信号都发（与 QAbstractButton 一致：clicked 之后跟 toggled）。
+        // 以前 Toggle 只发 toggled —— 宿主把 toggle 当按钮连 clicked 就"点了没反应"，
+        // 状态栏那颗侧栏开关就是这么静默失效的。只关心"点了一下"的宿主连 clicked，
+        // 关心新状态的连 toggled，两拨人都不必知道对方存在。
+        clicked.emit(it.id);
         toggled.emit(it.id, it.checked);
         return;
     }

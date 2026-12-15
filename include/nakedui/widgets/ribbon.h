@@ -202,6 +202,17 @@ public:
     int addLabel(int group, const std::string& text, ItemSize size = ItemSize::Large);
     int addSpacer(int group, int widthPx);
 
+    // ---- E：「标签 + 控件」一行（Small 槽位）----
+    // 组里那种"全局编号 [开关]"、"当前编号 [输入框]"的格子。以前宿主得
+    //   new Widget → new Layout(Horizontal, Margins(6,0,6,0), 6) → new Label
+    //   → 放控件 → setFixedSize(dp(132), dp(22))  → addWidget(..., Small)
+    // 五六行，宽度还是硬编码（换 DPI/换字号就错）。
+    // 这里：宽度默认不写死（= 标签 + 间距 + 控件，随字号自适应），
+    // 只有需要"两行等宽对齐"时才显式给 widthDp（0 = 自适应）。
+    // 返回这个槽位控件本身，方便宿主再改（setMaximumWidth 之类）。
+    Widget* addLabeledSlot(int group, const std::string& label, Widget* control,
+                           int widthDp = 0, bool mutedLabel = true);
+
     // ---- C1：组图标 ----
     // 折叠成组名按钮时画在文字上方；组面板标题左侧也会用。
     void setGroupIcon(int group, IconId icon);
@@ -289,6 +300,7 @@ public:
 
     // ---- KeyTip ----
     std::string keyTipOfItem(int index) const;              // 空 = 这项没有 KeyTip
+    void paintKeyTipOverlay(Canvas& c);                     // 浮层：所有徽标最后画一遍
     int itemByKeyTipSequence(const std::string& seq) const;  // -1 = 没匹配
     // ---- 键盘光标（PipeUI RibbonPage::keyboardTargets 的项级等价物）----
     // 项是画出来的，不是控件，所以光标用"项下标 / 折叠组下标"表示：
@@ -389,6 +401,11 @@ public:
     const RibbonMetrics& metrics() const;
 
     void paint(Canvas& c) override;
+    // 浮层：本页的条目、以及各命令组里的真按钮，KeyTip 徽标都在这里**最后**画一遍。
+    // 组的绘制有自己的裁剪区，画在组里就浮不到组上方；页面这一层不受那个裁剪。
+    // 注意：子控件是被父级用 paintTreeCulled 递归画的（paintTree 只在自己是根时走），
+    // 所以浮层挂在 paintTreeCulled 末尾，而不是 paintTree。
+    void paintTreeCulled(Canvas& c, const Rect& cull) override;
     void resizeEvent(const Size& oldSize) override;   // 尺寸变了要重新摆"组里的真控件"
     bool mouseMoveEvent(MouseEvent& e) override;
     bool mousePressEvent(MouseEvent& e) override;

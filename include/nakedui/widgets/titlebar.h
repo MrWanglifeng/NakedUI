@@ -3,11 +3,14 @@
 
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
+#include "nakedui/graphics/icon.h"
 
 #include <string>
 #include <vector>
 
 namespace nui {
+
+class TitleBarButton;
 
 // 标题栏：左边标题文字，右边 最小化 / 最大化 / 关闭 三个按钮。
 //
@@ -43,6 +46,12 @@ public:
     void setButtonWidth(int logicalPx);  // 单个窗口按钮宽度，默认 38dp
     void setGlyphSize(int logicalPx);    // 图标格子边长，默认 16dp（内部对齐到偶数设备像素）
     void setGlyphStroke(float px);       // 图标线宽（设备像素），0 = 按格子的 1/10 自动
+    // 标题对齐：默认靠左（贴着 leading 插槽）。
+    // 置 true 时以**整条标题栏**为参考水平居中 —— 左上角有 QAT、右侧有系统按钮时，
+    // 靠左的标题会整块偏到 QAT 右边去，看起来像"标题没归位"。
+    // 居中后若与插槽相撞，自动夹回插槽之间的空档里，不会压到按钮。
+    void setTitleCentered(bool on);
+    bool isTitleCentered() const { return titleCentered_; }
     void resetMetrics();                 // 回到全部默认
 
     // ---- 插槽：标题栏里放自己的控件 ----
@@ -66,6 +75,16 @@ public:
     void removeSlotWidget(Widget* w);
     const std::vector<Widget*>& leadingWidgets() const { return leading_; }
     const std::vector<Widget*>& trailingWidgets() const { return trailing_; }
+
+    // ---- "图标 + 文字"按钮（标题栏里最常加的那件东西）----
+    // 一枚 TitleBarButton，高度自动取主题的 26dp 档（与快速访问栏齐平），
+    // 宿主不用再 new Toolbar / setButtonStyle / setItemHeight / setOverflowEnabled。
+    // leading = 排在标题左边；trailing = 排在窗口按钮左边。
+    TitleBarButton* addTextButton(IconId icon, const std::string& text,
+                                  const std::string& tip = std::string(), bool leading = false);
+    // 只要图标的方按钮（设置、帮助、搜索那一类）
+    TitleBarButton* addIconButton(IconId icon, const std::string& tip = std::string(),
+                                  bool leading = false);
 
     int barHeight() const;
     int buttonWidth() const;
@@ -119,6 +138,7 @@ private:
     int buttonWidthDp_ = 0;
     int glyphSizeDp_ = 0;
     float glyphStrokePx_ = 0.f;
+    bool titleCentered_ = false;
 
     mutable TitleBarStyle style_;
     mutable bool styleDirty_ = true;

@@ -60,6 +60,7 @@ public:
     void focusOutEvent() override { update(); }
 
     Signal<bool> toggled;
+    Signal<> clicked;   // 用户点出来的每次都发（与 QAbstractButton 一致），程序 setChecked 不发
 
 protected:
     // 盒形（方框 / 正圆）。外观本体在 paintCheckVisual（visual.h），

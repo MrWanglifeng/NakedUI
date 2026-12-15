@@ -26,6 +26,7 @@
 #include "nakedui/widgets/menu.h"
 #include "nakedui/widgets/treeview.h"
 #include "nakedui/widgets/commandgroup.h"
+#include "nakedui/widgets/chiprow.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1372,6 +1373,17 @@ int RibbonPage::addSpacer(int group, int widthPx) {
     it.spacerW = std::max(0, widthPx);
     it.id = nextLightId();
     return append(group, std::move(it));
+}
+
+Widget* RibbonPage::addLabeledSlot(int group, const std::string& label, Widget* control,
+                                   int widthDp, bool mutedLabel) {
+    auto* row = new ChipRow(6, 6, 6, this);
+    row->addLabel(label, mutedLabel);
+    if (control) row->addWidget(control);
+    if (widthDp > 0) row->setFixedSize(Size(dp(widthDp), row->sizeHint().h));
+    // Small 档：跟「全局编号 / 当前编号」一样落进小项列，上下两行各占一格
+    addWidget(group, row, ItemSize::Small);
+    return row;
 }
 
 void RibbonPage::setGroupIcon(int group, IconId icon) {
@@ -3350,6 +3362,76 @@ Size RibbonPage::minimumSizeHint() const {
 
 // ------------------------------------------------------------------ 绘制
 
+// KeyTip 浮层：**子控件画完之后**再画一遍，所以能盖住命令组、也能浮到组矩形外面。
+//
+// 为什么要这一层：徽标画在各自的控件里，就必然被那个控件的裁剪区切掉 ——
+// 想让它"浮在按钮上方、跨过组的边界"，只能有一个比它们更晚、更大的绘制时机。
+// 数据有两个来源：
+//   · 本页的条目（items_，页自己画的按钮）
+//   · 各命令组里的真 CommandButton（组把几何交出来，见 CommandGroup::keyTipBadges）
+// 落位统一成"贴着按钮上沿往上浮 1dp"，再夹进整页矩形。
+void RibbonPage::paintTreeCulled(Canvas& c, const Rect& cull) {
+    if (!isVisible()) return;
+    if (!cull.isEmpty() && rect().intersected(cull).isEmpty()) return;
+    Widget::paintTreeCulled(c, cull);
+    paintKeyTipOverlay(c);
+}
+
+void RibbonPage::paintKeyTipOverlay(Canvas& c) {
+    if (!keyTipBadges_) return;
+    const RibbonStyle& s = style();
+    FontSpec kf;
+    kf.family = theme().fontFamily;
+    kf.pointSize = std::max(8, static_cast<int>(std::lround(static_cast<double>(s.fontPt) * 0.85)));
+    kf.bold = true;
+    const Color bg = theme().accent;
+    const Color fg = theme().textOnAccent;
+    const int badgeH = std::max(dp(14), measureTextStandalone("A", kf, scaleFactor()).h + dp(4));
+    const int badgeR = dp(3);
+    const int pageW = width();
+    const int pageH = height();
+    if (pageW <= 0 || pageH <= 0) return;
+
+    auto stamp = [&](int x, int y, int w, const std::string& text) {
+        const int bx = std::max(0, std::min(x, std::max(0, pageW - w)));
+        const int by = std::max(0, std::min(y, std::max(0, pageH - badgeH)));
+        const Rect badge(bx, by, w, badgeH);
+        c.fillRoundRect(badge, badgeR, bg);
+        c.setFont(kf);
+        c.drawText(badge, text, fg, AlignHCenter | AlignVCenter | TextClip);
+    };
+
+    // 1) 本页条目
+    for (int i = 0; i < itemCount(); ++i) {
+        const Rect ir = rects_[static_cast<size_t>(i)];
+        if (ir.isEmpty() || hiddenGroup_[items_[static_cast<size_t>(i)].group]) continue;
+        if (items_[static_cast<size_t>(i)].kind == Kind::Separator) continue;
+        const std::string kt = keyTipOfItem(i);
+        if (kt.empty()) continue;
+        if (!keyTipFilter_.empty() &&
+            (kt.size() < keyTipFilter_.size() || kt.compare(0, keyTipFilter_.size(), keyTipFilter_) != 0))
+            continue;
+        const int badgeW = std::max(dp(14), measureTextStandalone(kt, kf, scaleFactor()).w + dp(8));
+        int x = ir.x + ir.w / 2 - badgeW / 2;
+        int y = ir.y - badgeH - dp(1);
+        if (ir.h < badgeH + dp(10)) {   // 一行高的小项：右上角内侧（同 PipeUI），不压上一行
+            x = ir.right() - badgeW - dp(1);
+            y = ir.y + dp(1);
+        }
+        stamp(x, y, badgeW, kt);
+    }
+
+    // 2) 命令组里的真按钮：几何是组内坐标，这里平移成页坐标
+    std::vector<CommandGroup::KeyTipBadge> badges;
+    for (Widget* child : children()) {
+        auto* g = dynamic_cast<CommandGroup*>(child);
+        if (!g || !g->isVisible()) continue;
+        g->keyTipBadges(badges);
+        const Rect gr = g->geometry();
+        for (const CommandGroup::KeyTipBadge& b : badges) stamp(gr.x + b.rect.x, gr.y + b.rect.y, b.rect.w, b.text);
+    }
+}
+
 void RibbonPage::paint(Canvas& c) {
     ensureLayout();
     const RibbonStyle& s = style();
@@ -4030,50 +4112,10 @@ void RibbonPage::paint(Canvas& c) {
     if (scrollLeftShown()) paintArrow(leftArrowRect_, true);
     if (scrollRightShown()) paintArrow(rightArrowRect_, false);
 
-    // KeyTip 徽标：必须画在页面自己的 paint 里。
-    // 以前放在 RibbonBar::paint 末尾，而 RibbonPage 是子控件 —— 子控件永远后画，
-    // 徽标刚画完就被页面整块盖掉了，看起来"按了 Alt 什么也没有"。
-    if (keyTipBadges_) {
-        // 逐条照 PipeUI RibbonBar::showKeyTips + RibbonKeyTipOverlay::paintEvent：
-        //   字体 = 本控件字体加粗、字号 max(7.5, base*0.85)；徽标高 = 行高 + 4；
-        //   落位 = 按钮"底部居中"；按钮高 < 徽标高 + 10（一行高的小按钮放不下）时，
-        //          改成"右上角内缩 1px"，别压住图标；
-        //   画法 = primaryColor 填充 + 圆角固定 3 的圆角矩形 + 居中画字。
-        FontSpec kf;
-        kf.family = theme().fontFamily;
-        kf.pointSize = std::max(8, static_cast<int>(std::lround(static_cast<double>(s.fontPt) * 0.85)));
-        kf.bold = true;
-        const Color bg = theme().accent;
-        const Color fg = theme().textOnAccent;
-        const int badgeH = std::max(dp(14), measureTextStandalone("A", kf, scaleFactor()).h + dp(4));
-        const int badgeR = dp(3);
-        const int pageW = width();
-        const int pageH = height();
-        for (int i = 0; i < itemCount(); ++i) {
-            const Rect ir = rects_[static_cast<size_t>(i)];
-            if (ir.isEmpty() || hiddenGroup_[items_[static_cast<size_t>(i)].group]) continue;
-            const Kind k = items_[static_cast<size_t>(i)].kind;
-            if (k == Kind::Separator) continue;
-            std::string kt = keyTipOfItem(i);
-            if (kt.empty()) continue;
-            if (!keyTipFilter_.empty() &&
-                (kt.size() < keyTipFilter_.size() || kt.compare(0, keyTipFilter_.size(), keyTipFilter_) != 0))
-                continue;
-            const int badgeW = std::max(dp(14), measureTextStandalone(kt, kf, scaleFactor()).w + dp(8));
-            int bx = ir.x + ir.w / 2 - badgeW / 2;
-            int by = ir.y + ir.h - badgeH - dp(1);
-            if (ir.h < badgeH + dp(10)) {
-                bx = ir.right() - badgeW + 1;
-                by = ir.y + 1;
-            }
-            bx = std::max(0, std::min(bx, std::max(0, pageW - badgeW)));
-            by = std::max(0, std::min(by, std::max(0, pageH - badgeH)));
-            const Rect badge(bx, by, badgeW, badgeH);
-            c.fillRoundRect(badge, badgeR, bg);
-            c.setFont(kf);
-            c.drawText(badge, kt, fg, AlignHCenter | AlignVCenter | TextClip);
-        }
-    }
+    // KeyTip 徽标不在这里画：它得"浮"到按钮上方、并且能压过相邻组，
+    // 画在页面自己的 paint 里会被随后的子控件（命令组）盖掉。
+    // 见 RibbonPage::paintTree() 的浮层。
+
     // ---- 自定义模式（B18）：虚线外框 + 组把手 ----
     // Canvas 没有 dash，虚线用一段段短线拼；只画视觉、不接拖拽。
     if (customizeMode_) {

@@ -57,10 +57,13 @@ struct Theme {
     Color overlay = Color::rgba(0x00, 0x00, 0x00, 0xB0);
 
     // ---- 字体（字号单位 pt，绘制时按 DPI 缩放）----
+    // 与 PipeUI 对齐：那一侧用的是 **像素**（fontSize 12px 正文 / fontSizeS1 10px 小字），
+    // 96dpi 下 12px = 9pt、10px = 7.5pt。这里以前按 10pt / 9pt 配，等于整体大半档
+    // （125% 下 10pt ≈ 16.7px，而 H 版是 15px），"界面文本看着偏大"就是这么来的。
     std::string fontFamily = "Microsoft YaHei UI";
     std::string fontMono = "Consolas";
-    int fontSmall = 9;
-    int fontNormal = 10;
+    int fontSmall = 8;   // ≈ 10.7px，对 H 版 fontSizeS1(10px)
+    int fontNormal = 9;  // ≈ 12px，对 H 版 fontSize(12px)
     int fontHeading = 13;
     int fontTitle = 22;
 

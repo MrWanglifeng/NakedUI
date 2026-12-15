@@ -59,14 +59,25 @@ public:
     void setCollapsed(bool collapsed);
     void toggleCollapsed() { setCollapsed(!collapsed_); }
 
-    // 展开时给内容区的宽度（不含窄条与外框留白）
+    // 展开时给内容区的宽度。**单位历史遗留：设备像素**（与 sizeHint().w 同一坐标系），
+    // 所以宿主以前要自己算 chrome = sizeHint().w - expandedWidth() 再减。
+    // 新代码请用 setExpandedWidthDp / setExpandedTotalWidth，口径统一为 dp。
     int expandedWidth() const { return expandedWidth_; }
     void setExpandedWidth(int px);
+    // 内容区宽（dp，库内乘一次缩放）
+    void setExpandedWidthDp(int dp);
+    // 展开时的**总宽**（dp，含窄条、抓手、外框留白）—— 宿主对齐版面时想说的是这个。
+    // 以前只能自己算 chrome = sizeHint().w - expandedWidth() 再减，换个外框留白就错。
+    void setExpandedTotalWidth(int totalDp);
+    int expandedTotalWidth() const { return totalWidthFor(expandedWidth_); }
     void setWidthLimits(int minPx, int maxPx);
 
     int stripThickness() const;
+    // 单位历史遗留：设备像素（窄条命令组的图标尺寸）。新代码用 setIconSizeDp。
     int iconSize() const { return iconSize_; }
     void setIconSize(int px);
+    // 窄条图标边长（dp）
+    void setIconSizeDp(int dp);
 
     // 窄条上的那一条命令组：切页按钮就是它的按钮（竖向、互斥、可滚动）。
     // 宿主可以直接拿它加自定义按钮 / 改间距，但它维护的是"页面按钮"这一组，

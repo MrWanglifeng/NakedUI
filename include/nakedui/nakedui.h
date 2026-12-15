@@ -114,6 +114,8 @@
 #include "widgets/tableview.h"
 #include "widgets/tabwidget.h"
 #include "widgets/titlebar.h"
+#include "widgets/titlebarbutton.h"
+#include "widgets/chiprow.h"
 #include "widgets/toast.h"
 #include "widgets/toolbar.h"
 #include "widgets/treeview.h"

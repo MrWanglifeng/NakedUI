@@ -481,6 +481,18 @@ Size Sidebar::sizeHint() const {
 
 Size Sidebar::minimumSizeHint() const { return Size(totalWidthFor(0), dp(120)); }
 
+void Sidebar::setExpandedWidthDp(int dpValue) { setExpandedWidth(dp(dpValue)); }
+
+void Sidebar::setIconSizeDp(int dpValue) { setIconSize(dp(dpValue)); }
+
+void Sidebar::setExpandedTotalWidth(int totalDp) {
+    // 总宽（dp）→ 内容宽（设备像素，setExpandedWidth 的坐标系）：
+    // 减掉外框留白、窄条、展开态的抓手带。
+    // 宿主想"和 Dock 一样宽 / 对齐 H 版 268dp"时直接给总宽，不必自己反推 chrome。
+    const int chrome = totalWidthFor(0) + (resizable_ ? dp(gripWidth_) : 0);
+    setExpandedWidth(std::max(0, dp(totalDp) - chrome));
+}
+
 int Sidebar::totalWidthFor(int contentWidth) const {
     const int m = dp(frameL_) + dp(frameR_);
     const int strip = stripWidthPx();

@@ -865,12 +865,18 @@ struct StatusBarStyle {
     int gap = 10;
     int fontPt = 9;
     int borderWidth = 1;
+    // 图标簇（H 版 StatusBarButton）：方块边长 / 图标边长 / 四边留白，全 dp。
+    // 收紧前这三项是宿主自己算的（28 见方 + 16 图标 + 上下各 3），
+    // 每个簇写一遍，还容易把 dp 乘两次。放这里之后 addIconCluster() 直接用。
+    int buttonSide = 28;
+    int buttonIcon = 16;
     VisualPaint shape;
 
     bool operator==(const StatusBarStyle& o) const {
         return background == o.background && border == o.border && text == o.text &&
                textDisabled == o.textDisabled && height == o.height && padX == o.padX && gap == o.gap &&
-               fontPt == o.fontPt && borderWidth == o.borderWidth && shape == o.shape;
+               fontPt == o.fontPt && borderWidth == o.borderWidth && buttonSide == o.buttonSide &&
+               buttonIcon == o.buttonIcon && shape == o.shape;
     }
     bool operator!=(const StatusBarStyle& o) const { return !(*this == o); }
 };

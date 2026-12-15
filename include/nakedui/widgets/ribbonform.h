@@ -20,6 +20,8 @@
 #include "nakedui/widgets/button.h"
 #include "nakedui/widgets/ribbon.h"
 #include "nakedui/widgets/titlebar.h"
+#include "nakedui/widgets/titlebarbutton.h"
+#include "nakedui/widgets/chiprow.h"
 
 #include <string>
 #include <vector>
@@ -61,6 +63,18 @@ public:
     // 标题栏左侧（QAT 之后）插一个宿主部件；标题栏右侧（系统按钮左边）插一个
     void addTitleBarLeadingWidget(Widget* w);
     void addTitleBarWidget(Widget* w);
+
+    // ---- 标题栏按钮与标签（宿主最常加的三类东西，这里一步到位）----
+    // "图标 + 文字"按钮（联系我们 / 关于 / 帮助），靠系统按钮一侧
+    TitleBarButton* addTitleBarTextButton(IconId icon, const std::string& text,
+                                          const std::string& tip = std::string());
+    // 只有图标的方按钮，靠系统按钮一侧
+    TitleBarButton* addTitleBarIconButton(IconId icon, const std::string& tip = std::string());
+    // 左侧（标题前面）的一枚"图标 + 文字"按钮，如"自动保存"这类开关的标签
+    TitleBarButton* addTitleBarLeadingTextButton(IconId icon, const std::string& text,
+                                                 const std::string& tip = std::string());
+    // 左侧的"标签 + 控件"一行（自动保存 = 标签 + Switch）
+    ChipRow* addTitleBarLeadingChip(const std::string& label, Widget* control);
 
     // 正文：Ribbon 下面那块空间。不删除旧控件，只摘下来
     void setWorkspaceWidget(Widget* w);

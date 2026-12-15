@@ -69,6 +69,8 @@ void CheckBox::activate() {
         animateCheckTo(checked_ ? 1.f : 0.f);
     }
     update();
+    // 顺序照 QAbstractButton：状态已落定 → clicked → toggled
+    clicked.emit();
     toggled.emit(checked_);
 }
 

@@ -2,6 +2,8 @@
 
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/graphics/font.h"
+#include "nakedui/widgets/toolbar.h"
+#include "nakedui/theme/style.h"
 
 #include <algorithm>
 #include <utility>
@@ -41,6 +43,63 @@ void StatusBar::removeWidget(Widget* w) {
     }
 }
 
+// 状态栏图标簇：把"六步样板"收进库里。
+// 口径与 H 版 StatusBarButton 一致：方块 buttonSide、图标 buttonIcon、四边各让
+// (side-icon)/2，图标因此严格居中。
+//
+// 关键坑（以前应用侧踩过）：方块边长必须**逐像素等于** Toolbar 自己算的条目宽
+//   itemW = dp(icon) + 2*dp((side - icon) / 2)
+// 直接 setFixedSize(dp(28), dp(28)) 在 125% 下会差 1px，条目落出条外被裁掉，
+// 看着就是"按钮少了一枚"。所以这里一律按工具条自己的公式算，并且跟着样式重算
+// （syncClusterGeometry 在 setStyle / notifyStyleChanged 里都会再跑一次）。
+Toolbar* StatusBar::addIconCluster(bool leading) {
+    auto* t = new Toolbar(Toolbar::Orientation::Horizontal, this);
+    t->setButtonStyle(Toolbar::ButtonStyle::IconOnly);
+    t->setOverflowEnabled(false);
+    clusters_.emplace_back(t, 1);
+    if (leading) addWidget(t, 0);   // 左侧常驻（侧栏开关那一类）
+    else addPermanentWidget(t);     // 右侧常驻
+    syncClusterGeometry();
+    return t;
+}
+
+Toolbar* StatusBar::addIconButton(IconId icon, const std::string& tip) {
+    Toolbar* t = addIconCluster();
+    t->addToggle(1, std::string(), icon, tip);
+    return t;
+}
+
+// 簇内格子数变了（宿主又 addButton 一枚）时，宽度也要跟着变：这里按最后一次
+// 看到的内容宽重新对一遍，避免"加了第二枚按钮却还只有一个方块宽"。
+void StatusBar::syncClusterGeometry() {
+    const StatusBarStyle& s = style();
+    const int sideDp = std::max(16, s.buttonSide);
+    const int iconDp = std::max(8, s.buttonIcon);
+    const int padDp = std::max(0, (sideDp - iconDp) / 2);
+    const int sidePx = dp(iconDp) + 2 * dp(padDp);
+
+    ToolbarStyle ts = resolveToolbar(theme());
+    ts.bg = Color(0, 0, 0, 0);
+    ts.border = Color(0, 0, 0, 0);
+    ts.borderWidth = 0;
+    ts.padX = 0;
+    ts.gap = 0;
+    ts.btnPadX = padDp;
+    ts.height = sideDp;
+    ts.iconSize = iconDp;
+
+    for (auto& [bar, items] : clusters_) {
+        if (!bar) continue;
+        int n = items;
+        // 宿主后来加的条目也算进来（宽 = 边长 × 枚数）
+        if (bar->count() > n) n = bar->count();
+        bar->setIconSize(iconDp);
+        bar->setItemHeight(sideDp);
+        bar->setStyle(ts);
+        bar->setFixedSize(Size(sidePx * std::max(1, n), sidePx));
+    }
+}
+
 void StatusBar::showMessage(std::string text) {
     if (message_ == text) return;
     message_ = std::move(text);
@@ -76,6 +135,7 @@ void StatusBar::setStyle(const StatusBarStyle& s) {
     style_ = s;
     styleDirty_ = false;
     hasStyle_ = true;
+    syncClusterGeometry();   // 方块边长/图标跟着样式走（换主题、改档位都要重算）
     relayoutSlots();
     update();
 }
@@ -90,6 +150,7 @@ void StatusBar::clearStyle() {
 
 void StatusBar::notifyStyleChanged() {
     if (!hasStyle_) styleDirty_ = true;
+    syncClusterGeometry();
     relayoutSlots();
     update();
 }

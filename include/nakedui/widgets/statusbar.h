@@ -13,11 +13,15 @@
 
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
+#include "nakedui/graphics/icon.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nui {
+
+class Toolbar;
 
 class StatusBar : public Widget {
 public:
@@ -28,6 +32,19 @@ public:
     // 右侧常驻槽：从右往左排，永远可见
     void addPermanentWidget(Widget* w, int stretch = 0);
     void removeWidget(Widget* w);   // 只摘不删（所有权仍归本控件）
+
+    // ---- 状态栏图标簇（H 版 StatusBarButton 那一套）----
+    // 一簇 = 一枚 28dp 见方的小方块（图标 16dp、四边留 3dp、不溢出、不换行），
+    // 交给 addPermanentWidget 摆到右侧。以前宿主每簇都要写
+    //   new Toolbar → IconOnly → setIconSize(16) → setItemHeight(28)
+    //   → setOverflowEnabled(false) → setFixedSize(28dp²)
+    // 六步，且 setIconSize/setItemHeight 收逻辑值、setFixedSize 收设备像素，
+    // 单位混着传就会踩"条目被裁掉"的坑。这里一次收口。
+    // 返回的 Toolbar 仍是普通工具条（addButton/addToggle/clicked 都可用），
+    // 只是几何和样式已经按状态栏语义配好。
+    Toolbar* addIconCluster(bool leading = false);
+    // 单图标快捷版：等于 addIconCluster() + addToggle(1, ...)，返回簇本身
+    Toolbar* addIconButton(IconId icon, const std::string& tip);
 
     void showMessage(std::string text);
     void clearMessage();
@@ -57,6 +74,11 @@ public:
     const StatusBarStyle& style() const;
     void notifyStyleChanged() override;
 
+    // 宿主在自己簇里 addButton/addToggle 之后叫一次：按当前样式把方块边长、
+    // 条目高、宽度（边长 × 枚数）重算一遍。样式变（setStyle / 换主题）时
+    // StatusBar 内部会自己跑，不用宿主管。
+    void syncClusterGeometry();
+
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
 
@@ -70,9 +92,12 @@ private:
     int fontPt() const;
     int gripExtent() const;
     void relayoutSlots();
+    // （syncClusterGeometry 的声明已移到 public 段）
 
     std::vector<Widget*> left_;
     std::vector<Widget*> right_;
+    // 图标簇：Toolbar* + 里面几枚图标（决定宽 = 边长 × N）
+    std::vector<std::pair<Toolbar*, int>> clusters_;
     std::string message_;
     int fontSize_ = 0;
     int rightStart_ = 0;

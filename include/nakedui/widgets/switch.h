@@ -55,6 +55,9 @@ public:
     void focusOutEvent() override { update(); }
 
     Signal<bool> toggled;
+    // 与 QAbstractButton 一致：用户点出来的每次都发 clicked（不论开还是关），
+    // 程序 setChecked 不发。宿主想"点一下干件事、不关心状态"时连这条就行。
+    Signal<> clicked;
 
     // ---- 几何（本地坐标）----
     Rect trackRect() const;   // 胶囊轨道

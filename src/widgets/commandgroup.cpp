@@ -542,6 +542,47 @@ std::string CommandGroup::keyTip(int index) const {
     return std::string();
 }
 
+// 徽标几何：组内坐标，**可以落在组矩形之外**（负 y 也行）——
+// 页面浮层拿到后自己平移、自己夹进页卡片，所以"浮在按钮上方"才画得出来。
+void CommandGroup::keyTipBadges(std::vector<KeyTipBadge>& out) const {
+    out.clear();
+    if (!keyTipBadges_) return;
+    FontSpec kf;
+    kf.family = theme().fontFamily;
+    // 字号跟着当前档位的按钮走（徽标比按钮文字小 0.85）
+    const CommandButtonMetrics& bm = metricsOf(resolvedSize_);
+    kf.pointSize = std::max(8, static_cast<int>(std::lround(static_cast<double>(bm.fontPt) * 0.85)));
+    kf.bold = true;
+    const int badgeH = std::max(dp(14), measureTextStandalone("A", kf, scaleFactor()).h + dp(4));
+    int n = 0;
+    for (int i = 0; i < itemCount(); ++i) {
+        if (!items_[static_cast<size_t>(i)].button) continue;
+        const int index = n++;
+        const std::string kt = keyTip(index);
+        if (kt.empty()) continue;
+        if (!keyTipFilter_.empty() &&
+            (kt.size() < keyTipFilter_.size() || kt.compare(0, keyTipFilter_.size(), keyTipFilter_) != 0))
+            continue;
+        const Rect b = itemRectAt(i);
+        if (b.isEmpty()) continue;
+        const int badgeW = std::max(dp(14), measureTextStandalone(kt, kf, scaleFactor()).w + dp(8));
+        // 落位：贴着按钮**上沿**往上浮 1dp。矮按钮（一行高的小项）改成右上角**内侧**，
+        // 与 PipeUI RibbonBar::showKeyTips 的小档规则一致（那一档本来就是 right/top+1）——
+        // 往上一格会压住上一行按钮的文字，内侧那点右留白是唯一干净的地方。
+        // 这里不做任何"夹进本组"的动作 —— 那是页面的活。
+        int bx = b.x + b.w / 2 - badgeW / 2;
+        int by = b.y - badgeH - dp(1);
+        if (b.h < badgeH + dp(10)) {
+            bx = b.right() - badgeW - dp(1);
+            by = b.y + dp(1);
+        }
+        KeyTipBadge badge;
+        badge.rect = Rect(bx, by, badgeW, badgeH);
+        badge.text = kt;
+        out.push_back(badge);
+    }
+}
+
 int CommandGroup::hitArrow(const Point& local) const {
     if (!hasOverflow()) return 0;
     const Rect r = rect();
@@ -828,51 +869,9 @@ void CommandGroup::paint(Canvas& c) {
     }
 
     // ---- 6. KeyTip 徽标 ----
-    // 画法与 RibbonPage 的徽标统一：0.85 字号加粗、accent 底、textOnAccent 字，
-    // 落位优先"按钮底部居中"，按钮矮到放不下时改成右上角内缩 1px。
-    // filter 非空时只亮出以它开头的徽标（Alt → 字母 → 回车那套逐级收敛）。
-    if (keyTipBadges_) {
-        FontSpec kf;
-        kf.family = theme().fontFamily;
-        // 字号跟着当前档位的按钮走（徽标比按钮文字小 0.85）
-        const CommandButtonMetrics& bm = metricsOf(resolvedSize_);
-        kf.pointSize = std::max(8, static_cast<int>(std::lround(static_cast<double>(bm.fontPt) * 0.85)));
-        kf.bold = true;
-        const Color bg = theme().accent;
-        const Color fg = theme().textOnAccent;
-        const int badgeH = std::max(dp(14), measureTextStandalone("A", kf, scaleFactor()).h + dp(4));
-        const int badgeR = dp(3);
-        int n = 0;
-        for (int i = 0; i < itemCount(); ++i) {
-            if (!items_[static_cast<size_t>(i)].button) continue;
-            const int index = n++;
-            const std::string kt = keyTip(index);
-            if (kt.empty()) continue;
-            if (!keyTipFilter_.empty() &&
-                (kt.size() < keyTipFilter_.size() || kt.compare(0, keyTipFilter_.size(), keyTipFilter_) != 0))
-                continue;
-            const Rect b = itemRectAt(i);
-            if (b.isEmpty()) continue;
-            const int badgeW = std::max(dp(14), measureTextStandalone(kt, kf, scaleFactor()).w + dp(8));
-            int bx = b.x + b.w / 2 - badgeW / 2;
-            // 落位：挡住文字上沿 2dp（用户口径"快捷键提示在按钮文本上方"）。
-            // 以前压在按钮底边 —— 大字按钮的文字贴底，徽标就整个掉到文字下面去，
-            // 看起来像多出来一行。文字框由 CommandButton::labelRect() 给，
-            // 别在这里重算"图标在上还是左"。
-            const Rect lr = items_[static_cast<size_t>(i)].button->labelRect();
-            int by = lr.isEmpty() ? (b.y + b.h - badgeH - dp(1)) : (b.y + lr.y + dp(2) - badgeH);
-            if (b.h < badgeH + dp(10)) {
-                bx = b.right() - badgeW + 1;
-                by = b.y + 1;
-            }
-            bx = std::max(0, std::min(bx, std::max(0, r.w - badgeW)));
-            by = std::max(0, std::min(by, std::max(0, r.h - badgeH)));
-            const Rect badge(bx, by, badgeW, badgeH);
-            c.fillRoundRect(badge, badgeR, bg);
-            c.setFont(kf);
-            c.drawText(badge, kt, fg, AlignHCenter | AlignVCenter | TextClip);
-        }
-    }
+    // 本组**不再自己画**徽标：几何交给 RibbonPage 的浮层统一画。
+    // 画在组自己的 paint 里，徽标一定被组矩形裁掉 —— 想让它"浮在按钮上方"就做不到。
+    // 见 CommandGroup::keyTipBadges()。
 }
 
 void CommandGroup::animateArrowFade() {

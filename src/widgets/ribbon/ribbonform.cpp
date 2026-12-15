@@ -21,6 +21,8 @@ RibbonForm::RibbonForm(Widget* parent) : Widget(parent) {
     setFocusVisible(false);
 
     title_ = new TitleBar(std::string(), this);
+    // 窗口标题在整条 chrome 上居中（左上角有 QAT，靠左会让标题偏到 QAT 右边去）
+    title_->setTitleCentered(true);
     ribbon_ = new RibbonBar(this);
     // 内建那排 QAT 让位给本壳统一持有的独立栏（数据仍是一份，见 qat_）
     ribbon_->setQuickAccessVisible(false);
@@ -189,6 +191,36 @@ void RibbonForm::addTitleBarWidget(Widget* w) {
     if (!w || !title_) return;
     titleWidgets_.push_back(w);
     title_->addTrailingWidget(w);
+}
+
+TitleBarButton* RibbonForm::addTitleBarTextButton(IconId icon, const std::string& text,
+                                                  const std::string& tip) {
+    if (!title_) return nullptr;
+    TitleBarButton* b = title_->addTextButton(icon, text, tip, /*leading=*/false);
+    titleWidgets_.push_back(b);
+    return b;
+}
+
+TitleBarButton* RibbonForm::addTitleBarIconButton(IconId icon, const std::string& tip) {
+    if (!title_) return nullptr;
+    TitleBarButton* b = title_->addIconButton(icon, tip, /*leading=*/false);
+    titleWidgets_.push_back(b);
+    return b;
+}
+
+TitleBarButton* RibbonForm::addTitleBarLeadingTextButton(IconId icon, const std::string& text,
+                                                         const std::string& tip) {
+    if (!title_) return nullptr;
+    return title_->addTextButton(icon, text, tip, /*leading=*/true);
+}
+
+ChipRow* RibbonForm::addTitleBarLeadingChip(const std::string& label, Widget* control) {
+    if (!title_) return nullptr;
+    auto* chip = new ChipRow(8, 6, 4, title_);
+    chip->addLabel(label, /*muted=*/true);
+    if (control) chip->addWidget(control);
+    title_->addLeadingWidget(chip);
+    return chip;
 }
 
 void RibbonForm::setWorkspaceWidget(Widget* w) {

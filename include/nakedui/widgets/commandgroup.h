@@ -98,6 +98,15 @@ public:
     void setKeyTip(int index, const std::string& tip);   // 空串 = 回到派生值
     std::string keyTip(int index) const;
 
+    // 徽标几何（**组内坐标**，可以落在组矩形之外——正是"浮在组上方"那个意思）。
+    // 组自己不再画徽标：RibbonPage 的浮层统一画一遍，才能跨过组的裁剪区、
+    // 压在相邻组或页卡片上不被切掉。宿主一般不用调它。
+    struct KeyTipBadge {
+        Rect rect;
+        std::string text;
+    };
+    void keyTipBadges(std::vector<KeyTipBadge>& out) const;
+
     // ---- 度量：宿主（Ribbon）灌功能区度量，组换算三档再灌给按钮 ----
     void setRibbonMetrics(const RibbonMetrics& m);
     void clearRibbonMetrics();

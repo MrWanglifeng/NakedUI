@@ -30,9 +30,12 @@ void Switch::setChecked(bool on) {
 
 void Switch::toggle() {
     if (!isEnabled()) return;
+    // 顺序照 QAbstractButton：先 clicked（此时状态已落定），再 toggled。
+    // 之前只有 toggled，应用侧连 clicked 就会"点了没反应"。
     checked_ = !checked_;
     animateKnobTo(checked_ ? 1.f : 0.f);
     update();
+    clicked.emit();
     toggled.emit(checked_);
 }
 

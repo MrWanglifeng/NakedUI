@@ -1,6 +1,7 @@
 // NakedUI - 自绘标题栏
 #include <cmath>
 #include "nakedui/widgets/titlebar.h"
+#include "nakedui/widgets/titlebarbutton.h"
 
 #include "nakedui/graphics/icon.h"
 #include "nakedui/core/window.h"
@@ -51,7 +52,10 @@ void TitleBar::setCloseVisible(bool on) {
     // 再高就逼近正文控件高度（controlHeight 也是 34dp 量级），失去标题栏的层次。
 int TitleBar::barHeight() const { return dp(barHeightDp_ > 0 ? barHeightDp_ : 34); }
 
-int TitleBar::buttonWidth() const { return dp(buttonWidthDp_ > 0 ? buttonWidthDp_ : 38); }
+// 窗口按钮：宽比高**明显大**一档（46dp 宽 / 标题带 34~44dp 高）。
+// 早期 38dp 配 34dp 的带子，两者几乎正方 —— 三颗并排看着像三个方格子，
+// 和 Windows / Office 那种"宽扁按钮"不是一回事。
+int TitleBar::buttonWidth() const { return dp(buttonWidthDp_ > 0 ? buttonWidthDp_ : 46); }
 
 void TitleBar::setBarHeight(int logicalPx) {
     if (barHeightDp_ == logicalPx) return;
@@ -79,6 +83,12 @@ void TitleBar::setGlyphSize(int logicalPx) {
 void TitleBar::setGlyphStroke(float px) {
     if (glyphStrokePx_ == px) return;
     glyphStrokePx_ = px;
+    update();
+}
+
+void TitleBar::setTitleCentered(bool on) {
+    if (titleCentered_ == on) return;
+    titleCentered_ = on;
     update();
 }
 
@@ -230,6 +240,24 @@ void TitleBar::removeSlotWidget(Widget* w) {
     layoutSlots();
     updateGeometry();
     update();
+}
+
+TitleBarButton* TitleBar::addTextButton(IconId icon, const std::string& text,
+                                       const std::string& tip, bool leading) {
+    auto* b = new TitleBarButton(icon, text, tip, this);
+    b->setHeight(26);
+    if (leading) addLeadingWidget(b);
+    else addTrailingWidget(b);
+    return b;
+}
+
+TitleBarButton* TitleBar::addIconButton(IconId icon, const std::string& tip, bool leading) {
+    auto* b = new TitleBarButton(icon, std::string(), tip, this);
+    b->setHeight(26);
+    b->setTextVisible(false);
+    if (leading) addLeadingWidget(b);
+    else addTrailingWidget(b);
+    return b;
 }
 
 Rect TitleBar::buttonRect(Btn b) const {
@@ -541,6 +569,17 @@ void TitleBar::paint(Canvas& c) {
     f.pointSize = s.fontPt;
     f.bold = true;
     c.setFont(f);
+    if (titleCentered_) {
+        // 以整条标题栏居中：先量出文字宽，再算"若整条居中该落在哪"，最后夹回插槽空档。
+        // 夹回来这一步是必须的 —— 左上角 QAT 宽、右侧系统部件也宽时，纯居中会撞上它们。
+        const int tw = measureTextStandalone(title_, f, scaleFactor()).w;
+        int x = (width() - tw) / 2;
+        x = std::max(x, tr.x);
+        x = std::min(x, std::max(tr.x, tr.right() - tw));
+        c.drawText(Rect(x, 0, std::max(0, std::min(tw, tr.right() - x)), height()), title_, s.title,
+                   AlignLeft | AlignVCenter | TextEllipsis);
+        return;
+    }
     c.drawText(Rect(tr.x, 0, std::max(0, tr.w - c.dp(4)), height()), title_, s.title,
                AlignLeft | AlignVCenter | TextEllipsis);
 }

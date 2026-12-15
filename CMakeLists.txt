@@ -117,6 +117,8 @@ add_library(nakedui STATIC
     src/widgets/table/tableview.cpp
     src/widgets/tabwidget.cpp
     src/widgets/titlebar.cpp
+    src/widgets/titlebarbutton.cpp
+    src/widgets/chiprow.cpp
     src/widgets/toast.cpp
     src/widgets/toolbar.cpp
     src/widgets/tree/treeview.cpp
@@ -273,8 +275,8 @@ nui_unit_test(image_id_test          tests/raster/image_id_test.cpp)
 nui_unit_test(aniso_test             tests/raster/aniso_test.cpp)
 nui_unit_test(glyph_prewarm_test     tests/raster/glyph_prewarm_test.cpp)
 nui_unit_test(rotated_text_test      tests/raster/rotated_text_test.cpp)
-nui_unit_test(masked_blend_test      tests/raster/masked_blend_test.cpp)
 nui_unit_test(async_render_test      tests/raster/async_render_test.cpp)
+nui_unit_test(masked_blend_test      tests/raster/masked_blend_test.cpp)
 nui_unit_test(subpixel_test         tests/raster/subpixel_test.cpp)
 nui_unit_test(subpixel_geom_test    tests/raster/subpixel_geom_test.cpp)
 nui_unit_test(dash_width_test       tests/raster/dash_width_test.cpp)
