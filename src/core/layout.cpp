@@ -11,6 +11,10 @@ namespace nui {
 Layout::Layout(Direction dir, const Margins& margins, int spacing)
     : dir_(dir), margins_(margins), spacing_(spacing) {}
 
+void Layout::touchPxScale() {
+    if (owner_) pxScale_ = owner_->scaleFactor();
+}
+
 void Layout::addWidget(Widget* w, int stretch) {
     if (!w) return;
     // 与 Qt 一致：加入布局即挂到宿主控件下
@@ -21,6 +25,7 @@ void Layout::addWidget(Widget* w, int stretch) {
 
 void Layout::addSpacing(int amount) {
     items_.push_back(Item{nullptr, 0, amount, true});
+    touchPxScale();
     if (owner_) owner_->relayout();
 }
 
@@ -36,6 +41,9 @@ void Layout::rebaseForScale(float factor) {
     for (Item& it : items_) {
         if (it.isSpacer) it.fixedSize = rr(it.fixedSize);
     }
+    // 记下"重算到哪个比例了"：Widget::rebaseForScale 会直接调到这里，
+    // 不记的话下一次 apply() 会以为还差一次、再折一遍。
+    if (owner_) pxScale_ = owner_->scaleFactor();
     if (owner_) owner_->relayout();
 }
 
@@ -135,6 +143,20 @@ Size Layout::minimumSize() const {
 }
 
 void Layout::apply(const Rect& widgetRect) {
+    // 自查一遍比例：外边距 / 间距是建布局时 dp() 出来的设备像素，换屏后不会自己变。
+    // 放在 apply() 门口而不是只靠 Widget::notifyStyleChanged 通知，是因为"控件在第一次
+    // 换屏之前还没被通知过"这种情况一定存在，靠通知会整整漏掉一次。
+    if (owner_) {
+        const float sc = owner_->scaleFactor();
+        if (pxScale_ <= 0.f) {
+            pxScale_ = sc;
+        } else if (std::fabs(sc - pxScale_) > 0.001f) {
+            const float factor = sc / pxScale_;
+            pxScale_ = sc;
+            rebaseForScale(factor);
+            // rebaseForScale 里会 relayout()；这一帧的口径已经是最新的，继续往下摆即可。
+        }
+    }
     Rect content = widgetRect.adjusted(margins_.left, margins_.top, margins_.right, margins_.bottom);
     if (content.isEmpty() || items_.empty()) return;
 

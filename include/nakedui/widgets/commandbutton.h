@@ -91,6 +91,11 @@ public:
     Signal<> clicked;    // 鼠标点中
     Signal<> activated;  // 键盘激活（空格 / 回车）
 
+    // 文字框（控件坐标）。快捷键徽标要落在文字上方，调用方不该自己去重算
+    // "图标在上还是左、gap 多大、行高多少"这套几何 —— 那套口径只属于本控件。
+    // 无文字时返回空矩形。
+    Rect labelRect() const;
+
 private:
     void animateHoverTo(float target);
     void ensureStyle() const;

@@ -382,7 +382,10 @@ CommandButtonStyle resolveCommandButton(const Theme& t, float scale, const Ribbo
     s.bgChecked = mixColor(t.surface, t.accent, 0.22f);
     s.bgDisabled = Color(0, 0, 0, 0);
     s.border = Color(0, 0, 0, 0);
-    s.fg = t.textSecondary;
+    // 常态就用正文色：H 版命令按钮的标签一律 textPrimary，只有禁用态才降灰。
+    // 以前常态取 textSecondary，于是"选中那枚是白的、其余全是灰的"，
+    // 一排命令按钮看着像一半是禁用的。
+    s.fg = t.textPrimary;
     s.fgHover = t.textPrimary;
     s.fgChecked = t.textPrimary;
     s.fgDisabled = t.textDisabled;

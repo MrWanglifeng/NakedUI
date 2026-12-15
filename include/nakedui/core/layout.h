@@ -23,10 +23,10 @@ public:
     void setDirection(Direction d) { dir_ = d; }
 
     const Margins& margins() const { return margins_; }
-    void setMargins(const Margins& m) { margins_ = m; }
+    void setMargins(const Margins& m) { margins_ = m; touchPxScale(); }
 
     int spacing() const { return spacing_; }
-    void setSpacing(int s) { spacing_ = s; }
+    void setSpacing(int s) { spacing_ = s; touchPxScale(); }
 
     void addWidget(Widget* w, int stretch = 0);
     void addSpacing(int amount);
@@ -65,6 +65,8 @@ public:
     virtual Size minimumSize() const;
 
 private:
+    // 又写进了一批设备像素（外边距 / 间距）：它们是按当前缩放比算的，记一下。
+    void touchPxScale();
     struct Item {
         Widget* widget = nullptr;
         int stretch = 0;
@@ -76,6 +78,11 @@ private:
     Margins margins_;
     int spacing_ = 8;
     Widget* owner_ = nullptr;
+    // 外边距 / 间距 / addSpacing() 的定值都是**设备像素**（构建时 dp() 换算过）。
+    // 记下它们是按哪个缩放比算出来的：换屏后 apply() 一进门就自查一次，
+    // 比例对不上先按比例重算，再摆子项。这样即使控件一次通知都没收到
+    // （先换屏、后被通知到），缝也不会停在旧比例上。
+    float pxScale_ = 0.f;
     std::vector<Item> items_;
 };
 

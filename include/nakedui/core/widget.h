@@ -282,8 +282,12 @@ public:
     // 缩放比变了，按比例重算"已经落成设备像素"的量（固定/最小尺寸 + 布局外边距间距）。
     // setFixedSize 之类收的是设备像素，换屏后不会自己变，这里统一补一刀。
     void rebaseForScale(float factor);
-    // 最近一次见到的缩放比（notifyStyleChanged 里用来判定"比例是不是换了"）
-    float lastScaleForRebase() const { return lastScale_; }
+    // 这批设备像素是**按哪个缩放比**算出来的。setFixedSize / setMinimumSize 落值时记下，
+    // 换屏后拿它和新比例比 —— 不能像以前那样"等第一次 notifyStyleChanged 才记"：
+    // 控件在第一次换屏之前根本没被通知过，比例一记就成了新值，这次换屏整个漏掉，
+    // 再换回来时又按"新比例"折一次，于是越折越小、回不到原样。
+    float pxScale() const { return pxScale_; }
+    void setPxScale(float s) { pxScale_ = s; }
 
 protected:
     void scheduleLayout() { layoutDirty_ = true; }
@@ -314,7 +318,7 @@ protected:
     bool hasExplicitMin_ = false;
     Size fixed_;
     bool hasFixed_ = false;
-    float lastScale_ = 0.f;   // 上次 notifyStyleChanged 见到的缩放比（0 = 还没记过）
+    float pxScale_ = 0.f;   // 上面那批设备像素按哪个缩放比算的（0 = 还没有设备像素量）
     CursorShape cursor_ = CursorShape::Arrow;
     std::string toolTip_;
     std::unique_ptr<Layout> layout_;

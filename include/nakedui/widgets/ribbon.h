@@ -710,6 +710,43 @@ private:
     int hoveredOverflow_ = -1;
 };
 
+// 命令搜索按钮（PipeUI 的 RibbonCommandSearchButton）：一个放大镜方按钮。
+// 它不依赖 RibbonBar —— 点击只发 clicked，宿主自己接 openCommandSearch()，
+// 于是同一枚按钮既能待在页签行右端（RibbonBar 自己画的那一格），
+// 也能被标题栏收养（RibbonForm 的 ChromePlacement::TitleBar 就是这么摆的：
+// 放大镜排在"联系我们"左侧，和 H 版一致）。
+class RibbonCommandSearchButton : public Widget {
+public:
+    RibbonCommandSearchButton();
+    // 0 = 跟主题 quickAccessButton / quickAccessIcon；都收**逻辑像素**
+    void setButtonSize(int logicalPx);
+    int buttonSize() const;
+    void setIconExtent(int logicalPx);
+    int iconExtent() const;
+    void setTooltip(const std::string& text) { tooltip_ = text; }
+    const std::string& tooltip() const { return tooltip_; }
+
+    Size sizeHint() const override;
+    Size minimumSizeHint() const override { return sizeHint(); }
+    void paint(Canvas& c) override;
+    void notifyStyleChanged() override;
+
+    bool mousePressEvent(MouseEvent& e) override;
+    bool mouseReleaseEvent(MouseEvent& e) override;
+    bool mouseMoveEvent(MouseEvent& e) override;
+    void enterEvent() override;
+    void leaveEvent() override;
+
+    Signal<> clicked;
+
+private:
+    int sizeDp_ = 0;
+    int iconDp_ = 0;
+    bool hovered_ = false;
+    bool pressed_ = false;
+    std::string tooltip_ = "搜索命令";
+};
+
 // 整条功能区：顶部页签条（+ 右端 Quick Access）+ 下方当前页
 class RibbonBar : public Widget {
 public:

@@ -60,7 +60,9 @@ public:
     //
     // 所有权：addChild 接管，removeSlotWidget 释放（调用方自己 delete）。
     void addLeadingWidget(Widget* w);
-    void addTrailingWidget(Widget* w);
+    // index = -1 追加在末尾；给 0 就插到最左边（trailing 的顺序是"先加的在左"，
+    // 与窗口按钮那一侧相反，库侧统一按这个口径排）
+    void addTrailingWidget(Widget* w, int index = -1);
     void removeSlotWidget(Widget* w);
     const std::vector<Widget*>& leadingWidgets() const { return leading_; }
     const std::vector<Widget*>& trailingWidgets() const { return trailing_; }

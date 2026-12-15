@@ -9152,6 +9152,112 @@ void RibbonQuickAccessBar::notifyStyleChanged() {
     update();
 }
 
+// ------------------------------------------------------------------ 命令搜索按钮
+//
+// 放大镜的比例来自 RibbonGlyphPainter::paintSearch（PipeUI）：镜圈半径 0.30*side、
+// 镜心左上偏 0.06*side、柄从圆的 45° 点接出、长 0.34*side。
+// 0.60（镜圈）+ 0.24（45° 手柄的横竖投影）= 0.84，所以 side = footprint / 0.84，
+// 这样"镜圈+手柄"的总占位正好等于 QAT 图标那一档，不和它错一圈。
+RibbonCommandSearchButton::RibbonCommandSearchButton() {
+    setCursor(CursorShape::Hand);
+}
+
+int RibbonCommandSearchButton::buttonSize() const {
+    const RibbonStyle s = resolveRibbon(theme(), RibbonDensity::Normal);
+    const int v = sizeDp_ > 0 ? sizeDp_ : s.quickAccessButton;
+    return std::max(dp(20), dp(std::max(20, v)));
+}
+
+int RibbonCommandSearchButton::iconExtent() const {
+    const RibbonStyle s = resolveRibbon(theme(), RibbonDensity::Normal);
+    const int v = iconDp_ > 0 ? iconDp_ : s.quickAccessIcon;
+    return std::max(1, std::min(buttonSize() - dp(2), dp(std::max(12, v))));
+}
+
+void RibbonCommandSearchButton::setButtonSize(int logicalPx) {
+    if (sizeDp_ == logicalPx) return;
+    sizeDp_ = std::max(0, logicalPx);
+    updateGeometry();
+    update();
+}
+
+void RibbonCommandSearchButton::setIconExtent(int logicalPx) {
+    if (iconDp_ == logicalPx) return;
+    iconDp_ = std::max(0, logicalPx);
+    update();
+}
+
+Size RibbonCommandSearchButton::sizeHint() const {
+    const int sd = buttonSize();
+    return Size(sd, sd);
+}
+
+void RibbonCommandSearchButton::notifyStyleChanged() {
+    updateGeometry();
+    update();
+}
+
+void RibbonCommandSearchButton::paint(Canvas& c) {
+    const Rect r = rect();
+    if (r.isEmpty()) return;
+    const RibbonStyle& s = resolveRibbon(theme(), RibbonDensity::Normal);
+    const int radius = std::max(dp(2), std::min(r.w, r.h) * 14 / 100);
+    if (pressed_) c.fillRoundRect(r, radius, s.btnBgPressed);
+    else if (hovered_) c.fillRoundRect(r, radius, s.btnBgHover);
+
+    const Color fg = hovered_ ? s.text : s.tabText;
+    const int lw = std::max(dp(2), visualStroke(c, 2));
+    const int footprint = std::max(dp(12), iconExtent());
+    const float side = static_cast<float>(footprint) / 0.84f;
+    const float radiusLens = side * 0.30f;
+    const float cx = static_cast<float>(r.x) + static_cast<float>(r.w) * 0.5f - side * 0.06f;
+    const float cy = static_cast<float>(r.y) + static_cast<float>(r.h) * 0.5f - side * 0.06f;
+    const int lensD = std::max(2, static_cast<int>(radiusLens * 2.f));
+    const Rect lens(static_cast<int>(cx - radiusLens), static_cast<int>(cy - radiusLens), lensD, lensD);
+    c.strokeEllipse(lens, fg, lw);
+    const float k = radiusLens * 0.7071f;
+    const Point from(cx + k, cy + k);
+    c.drawLine(from, Point(from.x + side * 0.34f, from.y + side * 0.34f), fg, lw);
+}
+
+bool RibbonCommandSearchButton::mousePressEvent(MouseEvent& e) {
+    if (e.button() != MouseButton::Left || !rect().contains(e.pos())) return false;
+    pressed_ = true;
+    update();
+    e.accept();
+    return true;
+}
+
+bool RibbonCommandSearchButton::mouseReleaseEvent(MouseEvent& e) {
+    if (!pressed_) return false;
+    pressed_ = false;
+    update();
+    const bool inside = rect().contains(e.pos());
+    e.accept();
+    if (inside) clicked.emit();
+    return true;
+}
+
+bool RibbonCommandSearchButton::mouseMoveEvent(MouseEvent& e) {
+    const bool on = rect().contains(e.pos());
+    if (on != hovered_) {
+        hovered_ = on;
+        update();
+    }
+    return true;
+}
+
+void RibbonCommandSearchButton::enterEvent() {
+    hovered_ = true;
+    update();
+}
+
+void RibbonCommandSearchButton::leaveEvent() {
+    hovered_ = false;
+    pressed_ = false;
+    update();
+}
+
 void RibbonQuickAccessBar::paint(Canvas& c) {
     const RibbonStyle& s = resolveRibbon(theme(), RibbonDensity::Normal);
     // 图标一档固定（PipeUI _iconExtent），不再按按钮边长折比例

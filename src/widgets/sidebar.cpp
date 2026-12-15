@@ -484,8 +484,11 @@ Size Sidebar::minimumSizeHint() const { return Size(totalWidthFor(0), dp(120)); 
 int Sidebar::totalWidthFor(int contentWidth) const {
     const int m = dp(frameL_) + dp(frameR_);
     const int strip = stripWidthPx();
-    const int grip = resizable_ ? dp(gripWidth_) : 0;
-    if (contentWidth <= 0) return m + strip + grip;
+    // 收起态不占抓手带：那时整条侧栏就只剩窄条本身，右边那一格留给"缝"。
+    // 以前收起也照算抓手的宽，多出来的那一条既没有绘制内容、又撑着外框，
+    // 看上去就是"侧栏收不干净，边上还留着一块带圆弧的区域"。
+    const int grip = (resizable_ && !collapsed_) ? dp(gripWidth_) : 0;
+    if (contentWidth <= 0) return m + strip;
     return m + strip + contentWidth + grip;
 }
 
@@ -730,15 +733,26 @@ void Sidebar::buildShapes() const {
     // 会判定缓存失效并重建出真正的标题带。
     headerPath_ = makePath(h, static_cast<float>(h.w), static_cast<float>(h.h), innerRight ? 0.f : r,
                            innerRight ? r : 0.f, 0.f, 0.f, true);
+
+    // 收起态那块"窄条面板"：外框已经缩到只够窄条，两块圆角长在靠工作区那一侧。
+    // 单独一条路径（H 版就是让窄条自己画圆角），不和展开面板共用。
+    const Rect sr = stripRect();
+    if (!sr.isEmpty() && f.w <= stripWidthPx() + dp(1)) {
+        stripPanelPath_ = makePath(sr, static_cast<float>(sr.w), static_cast<float>(sr.h),
+                                   innerRight ? 0.f : r, innerRight ? r : 0.f,
+                                   innerRight ? r : 0.f, innerRight ? 0.f : r, true);
+    } else {
+        stripPanelPath_.reset();
+    }
 }
 
 // ------------------------------------------------------------------ 绘制
 
 void Sidebar::paintFrameBorder(Canvas& c) {
     if (!borderVisible_) return;
-    // 收起态不描外框：那圈边框是"展开的面板"的轮廓，收起后只剩窄条，
-    // 再描一圈就把圆角重新勾出来了（用户说的"边上还有一块带圆弧的区域"）。
-    if (collapsed_) return;
+    // 收起态**也要**描外框：那时外框正好缩到窄条那一块，描出来的就是窄条自己的
+    // 一圈边框（用户口径："竖条的边框单独绘制，不要和展开面板混到一起"）。
+    // 以前这里直接 return，收起后上下两道边就整条消失了。
     const Rect f = frameRect();
     if (f.isEmpty()) return;
     buildShapes();
@@ -761,15 +775,19 @@ void Sidebar::paint(Canvas& c) {
         st.shape.call(c, Rect(0, 0, width(), height()), vs);
     } else if (!collapsed_) {
         // ---- 1. 内容区底色（只圆贴工作区那两侧的角）----
-        // 收起态**整块不画**：那时只剩一条窄条，再铺一块带圆角的面板底、描一圈边框，
-        // 视觉上就是"侧栏没收干净、边上还留着一块圆弧"。H 版收起后就是一条干净窄条。
+        // 展开态：整块面板底。收起态走下面的"窄条面板"，不再铺这块大底 ——
+        // 铺了就会在窄条边上留一块圆弧，看着像没收干净。
         if (framePath_) c.fillPath(framePath_, Point(0, 0), st.frameBg);
     }
 
     // ---- 2. 窄条 ----
     const Rect s = stripRect();
+    const bool flush = !s.isEmpty() && f.w <= stripWidthPx() + dp(1);
     if (!s.isEmpty()) {
-        c.fillRect(s, st.stripBg);
+        // 收起态（外框已缩到只够窄条）：窄条自己就是面板，走带圆角的路径；
+        // 展开态它只是面板左侧的一条，长方形铺满即可。
+        if (!st.shape && flush && stripPanelPath_) c.fillPath(stripPanelPath_, Point(0, 0), st.stripBg);
+        else if (!flush) c.fillRect(s, st.stripBg);
         // 窄条靠内容那一条分隔线：掺一点主色，别用纯 border（两块不同中性的底会糊成一片）
         const int lw = std::max(1, dp(st.dividerWidth));
         const int x = side_ == Side::Left ? s.right() - lw : s.x;

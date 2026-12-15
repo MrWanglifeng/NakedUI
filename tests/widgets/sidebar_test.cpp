@@ -101,9 +101,9 @@ void testDefaults() {
     check(s.currentPage() == nullptr, "没有当前页");
     checkInt("默认内容宽 240dp", s.expandedWidth(), 240);
     check(s.stripThickness() >= s.dp(30), "窄条至少 30dp");
-    // 抓手画在外框之外，收起态 = 窄条 + 抓手那道缝
-    checkInt("收起宽度 = 窄条 + 抓手", s.minimumSizeHint().w,
-             s.stripThickness() + s.dp(s.gripWidth()));
+    // 收起态只剩窄条本身：抓手带那一格收起时不占位（否则外框会把那块"空区"圈出来，
+// 看着就是"侧栏收不干净"）。展开时宽度照旧含抓手。
+    checkInt("收起宽度 = 窄条", s.minimumSizeHint().w, s.stripThickness());
 }
 
 // ---------------------------------------------------------------- 2. 页面
@@ -192,8 +192,8 @@ void testCollapse() {
     auto* page = new Label("A");
     s.addPage(IconId::Layers, "图层", page);
     s.setExpandedWidth(200);
-    // 总宽 = 外框外边距 + 窄条 + 内容 + 抓手
-    s.setGeometry(Rect(0, 0, s.minimumSizeHint().w + 200, 300));
+    // 总宽 = 外框外边距 + 窄条 + 内容 + 抓手（minimumSizeHint 只有收起态那一段，不含抓手）
+    s.setGeometry(Rect(0, 0, s.minimumSizeHint().w + s.dp(s.gripWidth()) + 200, 300));
     const int expandedW = s.width();
 
     bool collapsedSignal = false;

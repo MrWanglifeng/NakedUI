@@ -202,10 +202,12 @@ void TitleBar::addLeadingWidget(Widget* w) {
     update();
 }
 
-void TitleBar::addTrailingWidget(Widget* w) {
+void TitleBar::addTrailingWidget(Widget* w, int index) {
     if (!w) return;
     if (w->parent() != this) addChild(w);
-    trailing_.push_back(w);
+    const int n = static_cast<int>(trailing_.size());
+    if (index < 0 || index > n) trailing_.push_back(w);
+    else trailing_.insert(trailing_.begin() + index, w);
     layoutSlots();
     updateGeometry();
     update();

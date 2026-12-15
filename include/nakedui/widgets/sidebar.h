@@ -220,6 +220,9 @@ private:
     // （典型是 setCollapsed 改了 collapsed_ 却没作废）靠这一层兜住。
     mutable PathRef framePath_;
     mutable PathRef ringPath_;
+    // 收起态：窄条自己就是那块面板，圆角长在靠工作区那一侧的两个角上。
+    // 和展开面板的路径分开存 —— 两块几何本来就不是一回事，混用会画出"收不干净"的弧。
+    mutable PathRef stripPanelPath_;
     mutable PathRef headerPath_;
     mutable int shapeVersion_ = 1;
     mutable int builtVersion_ = 0;

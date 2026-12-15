@@ -258,10 +258,13 @@ void CommandGroup::syncChecked() {
 
 void CommandGroup::onButtonClicked(int buttonIndex) {
     cursor_ = buttonIndex;
-    buttonClicked.emit(buttonIndex);
+    // 先落状态、再发信号（与 Qt 的 QAbstractButton/triggered 同序）。
+    // 反过来的话，监听方在信号里改状态（典型：侧栏窄条点当前页 = 收起，
+    // 收起时组被要求"取消选中"）会被这一行随后覆盖，按钮就一直是选中/按下态。
     if (exclusive_) setCurrentIndex(buttonIndex);
     else setCurrentIndex(buttonIndex == current_ ? -1 : buttonIndex);
     update();   // 游标环可能换位
+    buttonClicked.emit(buttonIndex);
 }
 
 // ------------------------------------------------------------------ 档位
@@ -852,7 +855,12 @@ void CommandGroup::paint(Canvas& c) {
             if (b.isEmpty()) continue;
             const int badgeW = std::max(dp(14), measureTextStandalone(kt, kf, scaleFactor()).w + dp(8));
             int bx = b.x + b.w / 2 - badgeW / 2;
-            int by = b.y + b.h - badgeH - dp(1);
+            // 落位：挡住文字上沿 2dp（用户口径"快捷键提示在按钮文本上方"）。
+            // 以前压在按钮底边 —— 大字按钮的文字贴底，徽标就整个掉到文字下面去，
+            // 看起来像多出来一行。文字框由 CommandButton::labelRect() 给，
+            // 别在这里重算"图标在上还是左"。
+            const Rect lr = items_[static_cast<size_t>(i)].button->labelRect();
+            int by = lr.isEmpty() ? (b.y + b.h - badgeH - dp(1)) : (b.y + lr.y + dp(2) - badgeH);
             if (b.h < badgeH + dp(10)) {
                 bx = b.right() - badgeW + 1;
                 by = b.y + 1;

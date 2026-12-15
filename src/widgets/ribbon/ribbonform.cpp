@@ -29,7 +29,8 @@ RibbonForm::RibbonForm(Widget* parent) : Widget(parent) {
     quick_ = new RibbonQuickAccessBar();
     quick_->setModel(&qat_);
 
-    search_ = new Button("搜索", nullptr);
+    search_ = new RibbonCommandSearchButton();
+    search_->setTooltip("搜索命令");
     search_->clicked.connect([this] { ribbon_->openCommandSearch(); });
 
     syncChromeMetrics();
@@ -84,18 +85,20 @@ void RibbonForm::applyChromePlacement() {
         title_->addLeadingWidget(quick_);
         quick_->setVisible(quickVisible_);
 
-        // 搜索入口留在 ribbon 页签行右端 —— 那是 PipeUI 的 RibbonCommandSearchButton
-        // （放大镜 + 命令面板）。标题栏里那枚文字按钮只是它的替身，两者不能同时出现，
-        // 否则右上角会并排一个"搜索"和一把放大镜。
+        // 搜索入口跟系统按钮一起走标题栏，并**排在宿主后加的部件左边**
+        // （用户口径：放大镜在"联系我们"左侧）。trailing 的顺序是"先加的在左"，
+        // 这里用 index 0 保证重复 apply 也不会漂到最右端。
+        ribbon_->setCommandSearchVisible(false);
+        title_->removeSlotWidget(search_);
+        title_->addTrailingWidget(search_, 0);
+        search_->setVisible(searchVisible_);
     } else {
         title_->removeSlotWidget(quick_);
+        title_->removeSlotWidget(search_);
         ribbon_->addTabRowWidget(quick_);
         quick_->setVisible(quickVisible_);
+        ribbon_->setCommandSearchVisible(searchVisible_);
     }
-    // 两种摆法下搜索入口都用 ribbon 自己那一枚（见上）
-    title_->removeSlotWidget(search_);
-    search_->setVisible(false);
-    ribbon_->setCommandSearchVisible(searchVisible_);
     layoutChildren();
     updateGeometry();
     update();

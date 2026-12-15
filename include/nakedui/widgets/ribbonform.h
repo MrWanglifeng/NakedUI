@@ -85,7 +85,7 @@ private:
     TitleBar* title_ = nullptr;
     RibbonBar* ribbon_ = nullptr;
     RibbonQuickAccessBar* quick_ = nullptr;
-    Button* search_ = nullptr;          // 标题栏摆放时的搜索按钮（页签行摆放时收起）
+    RibbonCommandSearchButton* search_ = nullptr;  // 标题栏摆放时的放大镜（页签行摆放时收起）
     Widget* workspace_ = nullptr;
     RibbonQuickAccessModel qat_;
     std::vector<Widget*> titleWidgets_;   // 宿主加在系统按钮左边的

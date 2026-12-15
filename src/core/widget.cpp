@@ -247,6 +247,8 @@ Size Widget::preferredSize() const {
 void Widget::setMinimumSize(const Size& s) {
     hasExplicitMin_ = true;
     explicitMin_ = s;
+    // 这一笔是按"当前缩放比"换算出来的设备像素：记下来，换屏后才知道该按几比几折。
+    pxScale_ = scaleFactor();
     updateGeometry();
     update();
 }
@@ -259,6 +261,7 @@ void Widget::setFixedSize(const Size& s) {
     // 于是 110 宽的行容器被撑到 292 —— 这就是"设了 setFixedSize 却没效果"。
     hasFixed_ = true;
     fixed_ = s;
+    pxScale_ = scaleFactor();   // 同上：这批设备像素是按当前比例算的
     setGeometry(Rect(geo_.x, geo_.y, s.w, s.h));
     updateGeometry();
 }
@@ -416,13 +419,15 @@ void Widget::notifyStyleChanged() {
     // setMinimumSize 存的是**当时的设备像素**、Layout 存的外边距与间距也是。换屏之后
     // 前者不跟着变，就出现"一行固定 132dp 的容器在 200% 屏上还是 165px（= 132×1.25）"，
     // 组宽算窄了、文字按新比例画，于是被裁、整体变小、右边空一大片。
+    // 比对的基准是 pxScale_（setFixedSize / setMinimumSize 落值那一刻记下的比例），
+    // 不是"上一次通知时见到的比例" —— 后者在"控件还没被通知过就先换屏"时会被初始化成
+    // 新比例，这一次换屏整个漏掉；等再换回来时又按新比例折一次，越折越小、回不去。
     const float sc = scaleFactor();
-    if (lastScale_ <= 0.f) {
-        lastScale_ = sc;
-    } else if (std::fabs(sc - lastScale_) > 0.001f) {
-        const float factor = sc / lastScale_;
-        lastScale_ = sc;
-        rebaseForScale(factor);
+    if (pxScale_ <= 0.f) {
+        pxScale_ = sc;
+    } else if (std::fabs(sc - pxScale_) > 0.001f) {
+        rebaseForScale(sc / pxScale_);
+        pxScale_ = sc;
     }
 
     for (Widget* c : children_) c->notifyStyleChanged();

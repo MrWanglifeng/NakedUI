@@ -172,6 +172,31 @@ Size CommandButton::sizeForMetrics(const CommandButtonMetrics& m) const {
 
 Size CommandButton::sizeHint() const { return sizeForMetrics(metrics()); }
 
+// 与 paint 里"2. 图标 + 文字"那一段**同一套**算法，改一处必须改两处。
+// 单独提出来是为了让 KeyTip 徽标能贴着文字上沿落位。
+Rect CommandButton::labelRect() const {
+    const Rect r = rect();
+    if (r.isEmpty()) return Rect();
+    const CommandButtonMetrics &m = metrics();
+    const bool hasIcon = (icon_ != IconId::None) && m.iconPx > 0;
+    const int tw = showText_ ? textWidthPx() : 0;
+    if (tw <= 0) return Rect();
+    const int lh = lineHeightPx();
+    if (m.iconAboveText) {
+        const int contentH = (hasIcon ? m.iconPx : 0) + (hasIcon ? m.gap : 0) + lh;
+        const int top = r.y + std::max(0, (r.h - contentH) / 2) + (hasIcon ? m.iconPx + m.gap : 0);
+        const int avail = std::max(0, r.w - m.padX * 2);
+        return Rect(r.x + m.padX, top, avail, lh);
+    }
+    const int gap = hasIcon ? m.gap : 0;
+    const int avail = std::max(0, r.w - m.padX * 2);
+    const int shownTw = std::min(tw, std::max(0, avail - (hasIcon ? m.iconPx + gap : 0)));
+    if (shownTw <= 0) return Rect();
+    const int contentW = (hasIcon ? m.iconPx : 0) + gap + shownTw;
+    const int x = r.x + std::max(0, (r.w - contentW) / 2) + (hasIcon ? m.iconPx + gap : 0);
+    return Rect(x, r.y, shownTw, r.h);
+}
+
 Size CommandButton::minimumSizeHint() const {
     const CommandButtonMetrics& m = metrics();
     const int h = m.height > 0 ? m.height : std::max(m.iconPx, lineHeightPx()) + m.padY * 2;
