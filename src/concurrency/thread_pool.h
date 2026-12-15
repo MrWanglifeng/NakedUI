@@ -22,11 +22,23 @@ public:
 
     int workerCount() const override { return static_cast<int>(workers_.size()); }
     void parallelFor(int count, const std::function<void(int)>& fn) override;
+    // M3：派发与等待分开。submit() 只把活推给 worker 立刻返回，
+    // 调用线程不参与领活；wait() 里调用线程才下场帮忙，并等最后一项做完。
+    void submit(int count, const std::function<void(int)>& fn) override;
+    void wait() override;
+    bool busy() const override { return running_.test(std::memory_order_acquire); }
 
 private:
     void workerLoop();
     void runJob(const std::function<void(int)>& job, int count);
     void finishItem();
+    // 已有任务在跑时不能再覆盖 job_：把这一批记成"内联队列"，由 wait() 串行做完。
+    // 用 vector 而不是单个 std::function，因为 submit 期间可能被再次调用（重入降级）。
+    struct InlineJob {
+        std::function<void(int)> fn;
+        int count = 0;
+    };
+    std::vector<InlineJob> inline_;
 
     std::vector<std::thread> workers_;
     std::mutex mutex_;

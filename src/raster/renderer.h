@@ -62,6 +62,28 @@ public:
     // 局部重绘：只光栅化 regions 覆盖的 tile（矩形应是 tile 对齐的，可来自 TileGrid）
     void render(Surface& target, const DisplayList& list, const std::vector<Rect>& regions);
 
+    // ---- M3：派发与等待两段式 ----
+    // render() == submit() + waitRender()，行为完全不变。
+    // 拆开的意义：submit() 做完 prepare 与派发就返回，调用方可以在这段时间里
+    // 泵一次 Windows 消息（PeekMessage）、开始录下一帧，而不是在 WM_PAINT 里干等
+    // 光栅化结束 —— 高刷屏（144/240Hz）每帧只有 4~7 ms 预算，干等就是掉输入响应。
+    //
+    // 契约（违反会得到错误结果，不会崩）：
+    //   1. submit() 与 waitRender() 必须**同一线程**配对；未配对就再次 submit()
+    //      会先内部 waitRender() 收尾，代价是这一帧没有并行收益但结果正确。
+    //   2. submit() 之后、waitRender() 之前，target 必须存活且不得被外部改写像素
+    //      —— tile worker 正在往里写。
+    //   3. 同一个 Renderer 被**两个线程**同时 submit() 是非法用法：第二次直接丢掉
+    //      并计入 droppedFrames()（旧实现是一个裸 bool，那是数据竞争）。
+    void submit(Surface& target, const DisplayList& list);
+    void submit(Surface& target, const DisplayList& list, const std::vector<Rect>& regions);
+    void waitRender();
+    // 有没有"派发了还没等"的帧
+    bool isRendering() const { return rendering_.load(std::memory_order_acquire); }
+    // 累计因重入/跨线程并发被丢掉的帧数。以前这一帧是静默消失的，
+    // "偶尔画面不刷新"根本无从定位；现在它是个能读的数字。
+    size_t droppedFrames() const { return droppedFrames_.load(std::memory_order_relaxed); }
+
     GlyphAtlas& atlas() { return atlas_; }
     size_t lastPrimitiveCount() const { return prims_.size(); }
     size_t lastTileCount() const { return lastTiles_; }
@@ -115,6 +137,7 @@ public:
         size_t rotBuilds = 0;    // 本帧新建块的字形数
         size_t rotBlocks = 0;    // 缓存里现有块数
         size_t rotBytes = 0;     // 缓存占用（字节）
+        size_t dropped = 0;      // 累计因重入/跨线程并发被丢掉的帧（M3）
     };
     Stats stats() const {
         Stats s;
@@ -140,6 +163,7 @@ public:
         s.rotBuilds = lastRotBuilds_;
         s.rotBlocks = rotBlocks_.size();
         s.rotBytes = lastRotBytes_;
+        s.dropped = droppedFrames();
         return s;
     }
 
@@ -372,7 +396,17 @@ private:
     // 重入保护：render() 会 prepare 进 prims_ 再派发 tile 任务。若绘制过程中又被
     // 同步触发一次 render（同一窗口的第二条 paint 路径），后一次会就地清掉 prims_，
     // 而 worker 正在读它 —— 直接跳过后一次，等这一帧画完。
-    bool rendering_ = false;
+    //
+    // M3 起：这是**原子**。以前是裸 bool，而 paint 路径（win32_backend）与 docking
+    // 路径（dockmanager）可能落在不同线程上 —— 对同一窗口并发 paint 时那是未定义行为，
+    // 表面上"偶尔花屏"，实际是编译器有权把 flag 读到寄存器里而永远看不到变化。
+    // 现在改成 compare_exchange，抢不到的那一方明确丢帧并计数。
+    std::atomic<bool> rendering_{false};
+    // 已 submit 但还没 waitRender（同一线程语义，不需要原子）
+    bool submitted_ = false;
+    // submit() 的起点，用来在 waitRender() 里算出包含等待的真实耗时
+    double frameT0_ = 0.0;
+    std::atomic<size_t> droppedFrames_{0};
 };
 
 } // namespace nui

@@ -116,7 +116,7 @@
 | I5 图像版本标识 | ~~`ImageData` 无 id/version（只有 `ImageRef` 指针比较）~~ | ~~换内容后图层哈希/缓存无法判定可复用~~ | 1 | **已完成**（2026-12-15，见 §10.38） |
 | T2 `[多核]` 字形缓存预热 | ~~首绘时同步栅格化（无预热路径）~~ | ~~新字号首次显示卡一下~~ | 2 | **已完成**（2026-12-15，见 §10.40） |
 | T3 旋转文字缓存 | ~~`drawTextRotated` 非 90° 每帧取轮廓→旋转→填充（`canvas.h:198` 注释已声明）~~ | ~~旋转标题多时 CPU 明显~~ | 1.5 | **已完成**（2026-12-15，见 §10.41） |
-| M3 `[多核]` 录制/渲染无锁交接 | `Renderer::rendering_` 重入保护 + 调用方 `wait()` 靠同步 | 高刷屏偶发 UI 被渲染拖住 | 2 |
+| M3 `[多核]` 录制/渲染无锁交接 | ~~`Renderer::rendering_` 重入保护 + 调用方 `wait()` 靠同步~~ | ~~高刷屏偶发 UI 被渲染拖住~~ | 2 | **已完成**（2026-12-15，见 §10.42） |
 
 ---
 
@@ -164,7 +164,8 @@
    现代观感这条线到此闭环。
 6. **S3b** 富文本 2 天（**已完成**，见 §10.25），然后 M4/M5/M6。
 7. ~~**I2** 各向异性~~（**已完成**，见 §10.39）、~~**T2** 字形缓存预热~~（**已完成**，见 §10.40）、
-   ~~**T3** 旋转文字缓存~~（**已完成**，见 §10.41），P1 只剩 **M3** 录制/渲染无锁交接（2d）。
+   ~~**T3** 旋转文字缓存~~（**已完成**，见 §10.41）、~~**M3** 录制/渲染两段式交接~~
+   （**已完成**，见 §10.42）。**P1 至此全部完成**，下一档是 P2。
 
 **总计约 89 人日**（P0 17.5 / P1 26.5 / P2 38.5 / P3 6.5）。P0 做完，"能不能写出一个像样的现代 UI"就过了。
 
@@ -2890,3 +2891,99 @@ mt=1 2.11 → 4.36 ms——**建块在 prepare 里串行，这是唯一变慢的
 
 `NAKEDUI_ROTATED_TEXT_CACHE=0` 退回改造前路径（每 tile 每帧重建扫描线），像素不变，
 仅用于 A/B 与线上兜底。
+---
+
+### 10.42 M3：录制/渲染两段式交接（2026-12-15）
+
+**问题真实形状**
+
+`render()` 一直是"prepare → 派发 → 阻塞等到剩 0"。整条链在 `WM_PAINT` 里跑完：
+`list_.clear()` → `framePaint` → `render` → `present`。UI 线程就停在
+`ThreadPool::parallelFor` 的 `done_.wait()` 上干等。144Hz 屏每帧只有 6.9 ms，
+光栅化花 3 ms 就是 43% 的帧预算被白白烧掉，输入消息排在它后面。
+
+更麻烦的是"重入保护"是一个**裸 bool**。`win32_backend` 的 paint 与 `dockmanager`
+的 render 可能落在不同线程上，对同一个 `Renderer` 并发调用就是数据竞争（编译器
+有权把 `rendering_` 读进寄存器，永远看不到另一线程的写入）。表现是"偶尔花屏、
+偶尔不刷新"，而且丢帧完全静默 —— 出了问题无从定位。
+
+**做了什么**
+
+自下而上三层：
+
+1. `TaskScheduler` 新增 `submit()/wait()/busy()`，**都带默认实现**
+   （`submit` 直接调 `parallelFor`、`wait` 空、`busy` 恒 false）。任何外部
+   scheduler 不改一行代码仍然正确。
+2. `ThreadPool` 实现真正分离：`submit()` 只写 `job_` + `notify_all` 就返回，
+   **调用线程不下场领活**；`wait()` 里调用线程才领活并等 `remaining_==0`。
+   `parallelFor` 退化成 `submit(); wait();`。
+   未 wait 就再次 submit 时不覆盖 `job_`（那会让旧批 worker 按新 count 领活），
+   而是把这批压进 `inline_`，由 `wait()` 按提交顺序串行做完。
+3. `Renderer::submit()/waitRender()`，`render()` = 两者连续调用。
+   `rendering_` 改 `std::atomic<bool>` + `compare_exchange`，抢不到就丢帧并
+   `droppedFrames_++`，通过 `Stats.dropped` 暴露。`isRendering()` 可查。
+
+**UI 线程占用实测**
+
+1920×1080，600 个圆角卡 + 1200 行文本 + 40 行 27° 斜排，tile=256，40 帧均值
+（`_ab/m3_probe.cpp`）：
+
+| 配置 | tiles | submit（UI 占用） | 整帧 | 等待 | UI 占比 |
+|---|---|---|---|---|---|
+| mt=0 | 40 | 13.98 ms | 13.98 ms | 0.00 ms | 100% |
+| mt=1 | 40 | **0.60 ms** | 2.64 ms | 2.03 ms | **23%** |
+
+多线程下 UI 线程被占用的时间从 2.64 ms 降到 0.60 ms（**−77%**）。单线程没有
+"等待段"可以挪出去，两段式对它没有收益 —— 这是预期而不是缺陷。
+
+**关键取舍**
+
+- **不做真异步（UI 线程完全不碰光栅化）**：那需要 Surface 双缓冲 + present 时机
+  重构 + 脏区协议改写，牵动 `Window`/`win32_backend`/`dockmanager`，是架构级改动，
+  不是 2d 项。当前这一步拿到的是"UI 线程能把 2 ms 用来泵消息"，已经对症
+  （M3 的原话就是"高刷屏偶发 UI 被渲染拖住"）。
+- **`wait()` 里调用线程仍然领活**：不领就是 N 个 worker 加一个闲着的调用方，
+  整帧更慢。代价是 `wait()` 不纯是等待，但这正是 fork-join 的本意。
+- **`parallelFor` 保持同步语义**：P1 之前所有调用点（`prewarmGlyphs`、
+  backdrop 分段、层构建）都依赖"返回即完成"，一概不改。
+- **`hasBackdrop` 分支整段同步**：背景模糊是屏障型指令，"前段画完 → 模糊 → 后段"
+  不存在可以挪到 wait 之后的工作。
+
+**验收**
+
+- golden `scene.bin` / `scene-gamma.bin` / `scene@2x.bin`：0 px differ
+- `--tile 64 / 256 / 512 / 1024`、`--mt 0`：0 px differ
+- `nakedui_bench --verify --gamma`：`0 / 8294400 px differ`
+- 新增 `tests/raster/async_render_test.cpp`，15 条断言全 PASS：
+  `submit+wait` 与 `parallelFor` 结果逐项相同；`wait()` 幂等；连发两批时第二批
+  走内联降级但两批都完成；`submit+waitRender` 与 `render` 像素逐字节相同
+  （mt × gamma 四种组合）；`isRendering()` 状态正确且 `waitRender()` 幂等；
+  正常路径 `dropped==0`；连 submit 两帧不 wait 时最终像素 = 第二帧。
+
+**契约（写进 `renderer.h` 注释）**
+
+1. `submit()` 与 `waitRender()` 必须**同一线程**配对；未配对就再次 `submit()`
+   会先内部收尾，结果正确但这一帧没有并行收益。
+2. `submit()` 之后、`waitRender()` 之前，`target` 必须存活且不得被外部改写像素。
+3. 同一 `Renderer` 被两个线程同时 `submit()` 是非法用法：第二次直接丢掉并计数。
+
+**踩到的坑**
+
+- **`submit()` 不能"顺便把活干完"**：第一版在没有 worker 或 `count==1` 时直接
+  串行做掉，结果两段式退化成 `parallelFor`、`wait()` 永远空转、`isRendering()`
+  永远 false —— 测试才发现。改成压进 `inline_` 交给 `wait()`。
+- **`job_` 的清理必须在锁里**：worker 是在锁里读 `job_` 的，裸着写就是数据竞争。
+  这条原实现就是对的，重构时不能丢。
+- **`lastRasterMs_` 要在 `waitRender()` 里算**：留在 `submit()` 末尾测到的是
+  "派发耗时"而不是"光栅化耗时"，历史性能数据立刻失去可比性。
+- **异常必须让门**：`prepare` 抛 `bad_alloc` 时若不复位 `rendering_`，这个
+  `Renderer` 会永久卡在"渲染中"，之后每帧都被当重入丢掉 —— 那才是真花屏。
+
+**刻意不做**
+
+- **不做 lock-free 队列**：`job_` 一帧只进出一次，在 2 ms 帧预算里连噪声都算不上；
+  换无锁队列只是增加正确性风险。
+- **丢帧不补画**：丢帧说明这帧没画，下一帧 `WM_PAINT` 会因为脏区还在而自然重来，
+  强行补画只会多渲染一次。
+- **不给 `Renderer` 加内部渲染线程**：线程池已经是按 tile 并行，再加一层只多一次
+  线程切换和一次 Surface 拷贝。

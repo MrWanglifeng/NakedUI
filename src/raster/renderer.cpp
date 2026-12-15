@@ -253,6 +253,14 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
     pendingLayers_.clear();
     ++frameNo_;
     // 本帧的旋转文字缓存计数（stats 里暴露，也用来判断改造是否有收益）
+    //
+    // 调试陷阱（读这个计数前务必先看这条）：
+    //   1. 这两个计数**必须每帧清零**。忘了清会让第二帧读到第一帧残留的
+    //      builds=6，看起来像"缓存没生效"，实际是计数器没归零。
+    //   2. 内容完全不变的第二帧，rotHits 与 rotBuilds **同时为 0** 是正常的，
+    //      不是缓存坏了：指令哈希命中 ⇒ buildPrim 整段跳过 ⇒ emitText 根本没跑。
+    //      想看命中率，必须让指令哈希发生变化（最省事的是只改颜色 —— T3 的键里
+    //      不含颜色，所以几何块会全部命中）。
     lastRotHits_ = 0;
     lastRotBuilds_ = 0;
 
@@ -1554,7 +1562,11 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
                     nb->w = bw;
                     nb->h = bh;
                     nb->frame = frameNo_;
-                    // 轮廓保持世界坐标、area 也用世界坐标：与 fill 的浮点运算序列完全一致
+                    // 轮廓保持世界坐标、area 也用世界坐标：与 fill 的浮点运算序列完全一致。
+                    // 绝不能改成"把轮廓平移到块坐标再栅格化"—— 105.00001 减 105 得
+                    // 1.00001，尾数与原来的 1 不是同一个 float，扫描线交点差末位，
+                    // 边缘像素就差 1（第一版就是这么错的，golden 报 1 px / 2x 报 17 px）。
+                    // fillToCoverage 内部只在写缓冲区索引时减 area.x/area.y，就是为了保住这一点。
                     rast.fillToCoverage(go.contours, Rect(bx, by, bw, bh), nb->cov, FillRule::NonZero);
                     rotBlocks_.emplace(hk.h, nb);
                     blk = std::move(nb);
@@ -1889,24 +1901,41 @@ void Renderer::emitRichText(const DrawCmd& cmd, Prim& p) {
 // ---------------------------------------------------------------- 光栅阶段
 
 void Renderer::render(Surface& target, const DisplayList& list) {
-    std::vector<Rect> all;
-    all.reserve(1);
-    all.push_back(Rect(0, 0, target.width, target.height));
-    render(target, list, all);
+    submit(target, list);
+    waitRender();
 }
 
 void Renderer::render(Surface& target, const DisplayList& list, const std::vector<Rect>& regions) {
-    // 重入：同一窗口的 paint 被同步再触发一次时，后一次会就地清 prims_，
+    submit(target, list, regions);
+    waitRender();
+}
+
+void Renderer::submit(Surface& target, const DisplayList& list) {
+    std::vector<Rect> all;
+    all.reserve(1);
+    all.push_back(Rect(0, 0, target.width, target.height));
+    submit(target, list, all);
+}
+
+// M3：prepare + 派发，不等待。返回时 tile 可能还在 worker 手里跑。
+// 调用方必须在同一线程调 waitRender() 才能拿 target 的像素。
+void Renderer::submit(Surface& target, const DisplayList& list, const std::vector<Rect>& regions) {
+    // 上一次 submit 没等就来了第二次：先收尾。合法用法（render）永远走不到这里，
+    // 只有"连 submit 两帧"才会，代价是这一帧串行，但像素结果仍然正确。
+    if (submitted_) waitRender();
+
+    // 重入/跨线程：同一窗口的 paint 被同步再触发一次时，后一次会就地清 prims_，
     // 而 tile worker 正在读它。宁可少画一帧，也不要把半个序列交给线程池。
-    struct ReentryGuard {
-        bool& flag;
-        explicit ReentryGuard(bool& f) : flag(f) { flag = true; }
-        ~ReentryGuard() { flag = false; }
-    };
-    if (rendering_) return;
-    ReentryGuard reentry{rendering_};
+    // 用 compare_exchange 而不是读-改-写：两个线程同时进来只有一个能拿到。
+    bool expected = false;
+    if (!rendering_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        droppedFrames_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
 
     const double t0 = nui::nowMs();
+    frameT0_ = t0;
+    try {
 
     const EngineConfig& cfg = engineConfig();
     const bool gamma = cfg.gammaCorrectBlend;
@@ -1937,6 +1966,7 @@ void Renderer::render(Surface& target, const DisplayList& list, const std::vecto
     if (tiles_.empty() || prims_.empty()) {
         lastParallel_ = false;
         lastRasterMs_ = nui::nowMs() - t0 - lastPrepareMs_ - lastLayerMs_;
+        rendering_.store(false, std::memory_order_release);
         return;
     }
 
@@ -2021,20 +2051,44 @@ void Renderer::render(Surface& target, const DisplayList& list, const std::vecto
             for (const Rect& t : tasks) drawTileRange(target, t, begin, prims_.size(), gamma);
         }
         lastRasterMs_ = nui::nowMs() - t0 - lastPrepareMs_ - lastLayerMs_;
+        rendering_.store(false, std::memory_order_release);
         return;
     }
 
     // 只有 1 个 tile 时也要走并行：分片本身就是"把 1 个 tile 拆成 N 个任务"
     if (scheduler && (tileCount >= parallelFloor || !bands_.empty())) {
         lastParallel_ = true;
-        scheduler->parallelFor(static_cast<int>(tasks.size()), [this, &target, gamma, &tasks](int i) {
+        // 交给线程池就返回：真正的等待在 waitRender() 里。
+        // 引用捕获的 target / tasks 必须活到 waitRender —— tasks 指向成员（安全），
+        // target 是调用方的 Surface（契约第 2 条）。
+        scheduler->submit(static_cast<int>(tasks.size()), [this, &target, gamma, &tasks](int i) {
             drawTile(target, tasks[i], gamma);
         });
-    } else {
-        lastParallel_ = false;
-        for (const Rect& t : tasks) drawTile(target, t, gamma);
+        submitted_ = true;
+        return;
     }
+
+    lastParallel_ = false;
+    for (const Rect& t : tasks) drawTile(target, t, gamma);
     lastRasterMs_ = nui::nowMs() - t0 - lastPrepareMs_ - lastLayerMs_;
+    rendering_.store(false, std::memory_order_release);
+
+    } catch (...) {
+        // prepare/派发途中抛了（bad_alloc 之类）：必须把门让出来，否则这个 Renderer
+        // 永久卡在"渲染中"，之后每一帧都被当成重入丢掉 —— 那才是真·花屏。
+        rendering_.store(false, std::memory_order_release);
+        throw;
+    }
+}
+
+void Renderer::waitRender() {
+    if (!submitted_) return;
+    if (TaskScheduler* scheduler = effectiveScheduler()) scheduler->wait();
+    submitted_ = false;
+    // 含等待的真实耗时：submit 与 wait 之间的时间也算进 raster，
+    // 这样 lastRasterMs() 仍然等于"这一帧光栅化花了多久"
+    lastRasterMs_ = nui::nowMs() - frameT0_ - lastPrepareMs_ - lastLayerMs_;
+    rendering_.store(false, std::memory_order_release);
 }
 
 void Renderer::drawTile(Surface& target, const Rect& tile, bool gamma) const {

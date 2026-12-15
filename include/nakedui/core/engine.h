@@ -13,6 +13,20 @@ public:
     virtual int workerCount() const = 0;
     // 把 [0, count) 分派给多个线程；fn 必须线程安全
     virtual void parallelFor(int count, const std::function<void(int)>& fn) = 0;
+
+    // ---- M3：派发与等待两段式 ----
+    // 默认实现 = 立刻做完，这样任何外部 scheduler 不改一行代码也仍然正确。
+    // 真分离的意义在于：调用方在 submit() 之后、wait() 之前可以去做别的事
+    // （窗口消息泵、开始录下一帧），UI 线程不必被光栅化堵死。
+    //
+    // 契约（Renderer::submit/waitRender 与这里一致）：
+    //   1. submit() 与 wait() 必须**同一个线程**配对调用；
+    //   2. submit() 之后、wait() 之前，fn 捕获的任何引用都必须保持有效；
+    //   3. 未 wait() 就再次 submit() 是非法用法（会退化为串行，结果仍正确）。
+    virtual void submit(int count, const std::function<void(int)>& fn) { parallelFor(count, fn); }
+    virtual void wait() {}
+    // 有没有 submit 了还没 wait 的活（默认实现永远 false：它已经同步做完了）
+    virtual bool busy() const { return false; }
 };
 
 struct EngineConfig {
