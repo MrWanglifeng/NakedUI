@@ -73,6 +73,21 @@ public:
     void fill(Surface& s, const Contours& contours, const Rect& boundsHint, const RasterBrush& brush,
               const ClipMask* cm = nullptr, FillRule rule = FillRule::NonZero) const;
 
+    // 轮廓 → 8 位覆盖率块（T3 旋转文字缓存用）。
+    //
+    // 与 fill 的关系是"同一趟扫描、少一步合成"：同样的 area、同样的 shapeSubSamples +
+    // allowInterior，内部整段写 255，边缘写 round(v*255)，与 fill 的 sink 一一对应。
+    // 之后调用方拿这张图走 blitCoverage，合成落到 blendPremultiplied(dst, src, a) ——
+    // 正是 fill 内部用的那个函数（sa==255 且 a==255 时它就是 `return src`，与 fill 的
+    // 整段覆写逐位相同）。所以"缓存覆盖率 + blit"与"每次都 fill"的输出逐字节相同。
+    //
+    // area 用**世界坐标**，和 fill 的 boundsHint 完全一致；out 里按 (x-area.x, y-area.y)
+    // 落位。之所以不先平移轮廓再栅格化：把 105.00001 变成 1.00001 会改变 float 的舍入，
+    // 扫描线算出的交点 x 会有末位差，边缘覆盖率就差 1（pt=28 的斜排实测 4 个像素 ±1）。
+    // 世界坐标入、索引偏移出，浮点运算序列与 fill 逐条相同。
+    void fillToCoverage(const Contours& contours, const Rect& area, std::vector<uint8_t>& out,
+                        FillRule rule = FillRule::NonZero) const;
+
     // 轴对齐矩形快速路径
     void fillRectFast(Surface& s, const Rect& r, const RasterBrush& brush, const ClipMask* cm = nullptr) const;
 

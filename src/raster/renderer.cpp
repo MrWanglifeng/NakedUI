@@ -252,6 +252,9 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
     fallbackPrims_.clear();
     pendingLayers_.clear();
     ++frameNo_;
+    // 本帧的旋转文字缓存计数（stats 里暴露，也用来判断改造是否有收益）
+    lastRotHits_ = 0;
+    lastRotBuilds_ = 0;
 
     // T2：先把本帧要重建的文字字形并行栅格化进图集，下面这个循环里就是纯命中查表。
     prewarmGlyphs(list);
@@ -344,6 +347,7 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
 
     pruneMasks();
     pruneLayers();
+    pruneRotBlocks();
 }
 
 // ---- T2：字形缓存预热 ----
@@ -674,6 +678,38 @@ void Renderer::pruneLayers() {
     lastLayerBytes_ = bytes;
 }
 
+void Renderer::pruneRotBlocks() {
+    // 旋转字形缓存（T3）的剪枝。两条规则，都是"只删确实没人用的"：
+    //   1) 本帧没有任何 Prim 引用（use_count == 1 说明只有缓存表持有）
+    //   2) 总量超预算时，按 frame 从旧到新删同一条件下最久没用的
+    // 因为 Prim 里存的是 shared_ptr，即便这里判断有偏差也不会出现悬垂指针，
+    // 最多是一块内存晚一帧回收。
+    size_t bytes = 0;
+    for (const auto& kv : rotBlocks_) {
+        bytes += static_cast<size_t>(kv.second->w) * static_cast<size_t>(kv.second->h);
+    }
+    // 预算按"块像素数 × 1 字节"算（8 位覆盖率）。32 MB 够放三万个 32×32 字形块。
+    static constexpr size_t kBudget = 32u << 20;
+    if (bytes <= kBudget && rotBlocks_.size() <= 4096) {
+        // 快路径：不超预算就只做"帧淘汰"，但每帧全表扫一遍不划算，隔帧再扫。
+        if ((frameNo_ & 1u) != 0u) {
+            lastRotBytes_ = bytes;
+            return;
+        }
+    }
+    for (auto it = rotBlocks_.begin(); it != rotBlocks_.end();) {
+        const RotBlock& b = *it->second;
+        const bool dead = it->second.use_count() == 1 && b.frame < frameNo_;
+        if (dead && (bytes > kBudget || b.frame + 2 < frameNo_)) {
+            bytes -= static_cast<size_t>(b.w) * static_cast<size_t>(b.h);
+            it = rotBlocks_.erase(it);
+            continue;
+        }
+        ++it;
+    }
+    lastRotBytes_ = bytes;
+}
+
 void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
     p.type = cmd.type;
     p.rect = cmd.rect;
@@ -694,6 +730,7 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
     p.glyphs.clear();
     p.glyphImages.clear();
     p.colorLayers.clear();
+    p.covBlocks.clear();
     // 亚像素几何：精确几何与覆盖盒一起带过来。覆盖盒（p.rect/p.bounds）参与剔除，
     // 精确几何（p.rf/p0f/p1f）参与建轮廓 —— 两者分工，谁也不替谁兜底。
     p.sub = cmd.subpixel;
@@ -1287,6 +1324,7 @@ void Renderer::uniteGlyphInk(Prim& p) {
     for (const GlyphPlacement& g : p.glyphs) add(Rect(g.x, g.y, g.w, g.h));
     for (const GlyphImagePlacement& gi : p.glyphImages) add(gi.dst);
     for (const ColorLayerPlacement& cl : p.colorLayers) add(cl.bounds);
+    for (const Prim::CovBlock& cb : p.covBlocks) add(cb.dst);
     for (const DecorPlacement& d : p.decor) add(d.r);
     if (box.isEmpty()) return;
     p.bounds = p.bounds.isEmpty() ? box : p.bounds.united(box);
@@ -1427,6 +1465,11 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
         const float pivotX = layout.lines.empty() ? static_cast<float>(cmd.rect.x)
                                                   : static_cast<float>(lineStartX(layout.lines.front()));
         const float pivotY = static_cast<float>(baseline);
+        // T3：缓存开关。关掉就退回老路径（每个 tile 每帧重建边表 + 扫描线），
+        // 用于 A/B 对比与真出问题时的兜底。
+        static const bool rotCacheOn = std::getenv("NAKEDUI_ROTATED_TEXT_CACHE") == nullptr;
+        const uint32_t angleBits = std::bit_cast<uint32_t>(cmd.angle);
+        Rasterizer rast;  // 无状态，栈上临时用
         // 旋转后字形会跑出原矩形：必须把图元包围盒扩到旋转后的范围，
         // 否则 tile 级裁剪会把这整条指令当成"不在可视区"直接跳过。
         float gMinX = 1e9f, gMinY = 1e9f, gMaxX = -1e9f, gMaxY = -1e9f;
@@ -1439,11 +1482,8 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
                 if (!fe->outline(font.id(), g.glyph, go) || go.contours.empty()) continue;
                 const float penX = static_cast<float>(x + g.x);
                 const float penY = static_cast<float>(lineTop + font.ascent() + g.y);
-                ColorLayerPlacement cl;
-                cl.contours = std::move(go.contours);
-                cl.brush = Brush::solid(cmd.color);
                 float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
-                for (std::vector<PointF>& c : cl.contours) {
+                for (std::vector<PointF>& c : go.contours) {
                     for (PointF& pt : c) {
                         const float dx = penX + pt.x - pivotX;
                         const float dy = penY + pt.y - pivotY;
@@ -1456,14 +1496,75 @@ void Renderer::emitText(const DrawCmd& cmd, Prim& p) {
                     }
                 }
                 if (maxX <= minX || maxY <= minY) continue;
-                cl.bounds = Rect(static_cast<int>(std::floor(minX)), static_cast<int>(std::floor(minY)),
-                                 static_cast<int>(std::ceil(maxX - minX)) + 1,
-                                 static_cast<int>(std::ceil(maxY - minY)) + 1);
+                const int bx = static_cast<int>(std::floor(minX));
+                const int by = static_cast<int>(std::floor(minY));
+                const int bw = static_cast<int>(std::ceil(maxX - minX)) + 1;
+                const int bh = static_cast<int>(std::ceil(maxY - minY)) + 1;
                 gMinX = std::min(gMinX, minX);
                 gMinY = std::min(gMinY, minY);
                 gMaxX = std::max(gMaxX, maxX);
                 gMaxY = std::max(gMaxY, maxY);
-                p.colorLayers.push_back(std::move(cl));
+
+                if (!rotCacheOn) {
+                    ColorLayerPlacement cl;
+                    cl.contours = std::move(go.contours);
+                    cl.brush = Brush::solid(cmd.color);
+                    cl.bounds = Rect(bx, by, bw, bh);
+                    p.colorLayers.push_back(std::move(cl));
+                    continue;
+                }
+                // 块尺寸兜底：字形块正常在 8..96 px，超大就退回直绘而不是把内存吃光
+                if (bw <= 0 || bh <= 0 || bw > 512 || bh > 512) {
+                    ColorLayerPlacement cl;
+                    cl.contours = std::move(go.contours);
+                    cl.brush = Brush::solid(cmd.color);
+                    cl.bounds = Rect(bx, by, bw, bh);
+                    p.colorLayers.push_back(std::move(cl));
+                    continue;
+                }
+
+                // 缓存键：块内容只由"这一块落在哪 + 字形 + 角度"决定。
+                //
+                // 位置必须进键。看起来"块内像素与绝对位置无关"，但栅格化是在世界坐标里做的
+                // （只有这样才与直绘逐字节相同），而 minX + n 在 float 下并不保证相位不变：
+                // 15.33 + 7 得到的尾数与 22.33 不一定同一位模式，键一样就会用旧相位画新位置，
+                // 边缘差 1。所以键里放 bx/by，不接受跨位置复用 —— 滚动时每帧重建，
+                // 但重建的是一块（每字形一次 fillToCoverage），仍然比改造前每 tile 一次 fill 快。
+                const float fx = minX - static_cast<float>(bx);
+                const float fy = minY - static_cast<float>(by);
+                Hasher hk;
+                hk.mixU32(static_cast<uint32_t>(font.id()));
+                hk.mixU32(static_cast<uint32_t>(g.glyph));
+                hk.mixU32(angleBits);
+                hk.mixI32(bx);
+                hk.mixI32(by);
+                hk.mixF32(fx);
+                hk.mixF32(fy);
+                hk.mixI32(bw);
+                hk.mixI32(bh);
+
+                std::shared_ptr<RotBlock> blk;
+                auto it = rotBlocks_.find(hk.h);
+                if (it != rotBlocks_.end()) {
+                    blk = it->second;
+                    blk->frame = frameNo_;
+                    ++lastRotHits_;
+                } else {
+                    auto nb = std::make_shared<RotBlock>();
+                    nb->w = bw;
+                    nb->h = bh;
+                    nb->frame = frameNo_;
+                    // 轮廓保持世界坐标、area 也用世界坐标：与 fill 的浮点运算序列完全一致
+                    rast.fillToCoverage(go.contours, Rect(bx, by, bw, bh), nb->cov, FillRule::NonZero);
+                    rotBlocks_.emplace(hk.h, nb);
+                    blk = std::move(nb);
+                    ++lastRotBuilds_;
+                }
+                Prim::CovBlock cb;
+                cb.dst = Rect(bx, by, bw, bh);
+                cb.brush = Brush::solid(cmd.color);
+                cb.block = std::move(blk);
+                p.covBlocks.push_back(std::move(cb));
             }
         }
         if (gMaxX > gMinX && gMaxY > gMinY) {
@@ -2490,6 +2591,18 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
             } else {
                 raster.fill(s, cl.contours, cl.bounds, makeBrush(cl.brush.color, s.format, gamma), cm);
             }
+        }
+        // T3：斜排文字的预栅格化覆盖率块。这里只做一次 blit，不再重建边表。
+        // 先和本 tile 求交，把 cov 指针偏移到可见区域，避免整块遍历后在 blitCoverage
+        // 里再逐行丢弃（字形跨 tile 时能省掉大部分行）。
+        for (const Prim::CovBlock& cb : p.covBlocks) {
+            if (!cb.block || cb.block->cov.empty() || cb.dst.isEmpty()) continue;
+            const Rect vis = cb.dst.intersected(s.safeClip());
+            if (vis.isEmpty()) continue;
+            const uint8_t* cptr = cb.block->cov.data() + static_cast<size_t>(vis.y - cb.dst.y) * cb.dst.w +
+                                  static_cast<size_t>(vis.x - cb.dst.x);
+            const RasterBrush rbr = makeBrush(cb.brush.color, s.format, gamma);
+            raster.blitCoverage(s, vis.x, vis.y, cptr, vis.w, vis.h, cb.dst.w, rbr, cm);
         }
         // 位图字形（emoji）：像素已是预乘 BGRA，直接 over 上去
         for (const GlyphImagePlacement& gi : p.glyphImages) {

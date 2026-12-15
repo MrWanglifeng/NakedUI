@@ -803,6 +803,44 @@ void Rasterizer::fill(Surface& s, const Contours& cs, const Rect& boundsHint, co
     });
 }
 
+void Rasterizer::fillToCoverage(const Contours& cs, const Rect& area, std::vector<uint8_t>& out,
+                                FillRule rule) const {
+    if (area.w <= 0 || area.h <= 0) {
+        out.clear();
+        return;
+    }
+    out.assign(static_cast<size_t>(area.w) * static_cast<size_t>(area.h), 0);
+    if (cs.empty()) return;
+
+    // 轮廓与 area 都用世界坐标，scanContours 的输入与 fill 逐条相同 —— 这是"逐字节一致"
+    // 的前提。area 只在这里当"输出窗口"，索引时才减 area.x/area.y。
+    // scanContours 的 uniform / maxStart / minEnd / spans 只由边表和 y 行决定，area 只夹
+    // base/endX 与 iStart/iEnd，所以窗口比块更大或更小，都不会改变窗口内像素的取值。
+    const int ax = area.x;
+    static thread_local std::vector<float> cov;
+    scanContours(cs, area, cov, true, shapeSubSamples(), rule,
+                 [&](int y, int base, const float* c, int width, int iStart, int iEnd) {
+                     uint8_t* dst = out.data() + static_cast<size_t>(y - area.y) * area.w;
+                     // 内部整段：fill 那边是"alpha 255 的整段覆写/常量混合"，这里直接记 255
+                     if (iEnd > iStart) std::fill(dst + (iStart - ax), dst + (iEnd - ax), 255);
+                     // 两侧残边：与 fill 的 for (pass) 循环逐字对应（含 <=0.002 的丢弃阈值）
+                     const int leftTo = std::max(0, iStart - base);
+                     const int rightFrom = std::max(0, iEnd - base);
+                     for (int pass = 0; pass < 2; ++pass) {
+                         const int from = (pass == 0) ? 0 : rightFrom;
+                         const int to = (pass == 0) ? leftTo : width;
+                         for (int i = from; i < to; ++i) {
+                             const float v = c[i];
+                             if (v <= 0.002f) continue;
+                             int a = static_cast<int>(v * 255.f + 0.5f);
+                             if (a > 255) a = 255;
+                             if (a == 0) continue;
+                             dst[base + i - ax] = static_cast<uint8_t>(a);
+                         }
+                     }
+                 });
+}
+
 void Rasterizer::fillGradient(Surface& s, const Contours& cs, const Rect& boundsHint, const Brush& g, PixelFormat fmt,
                               bool gamma, const ClipMask* cm, FillRule rule) const {
     if (s.isEmpty() || cs.empty() || !g.valid()) return;

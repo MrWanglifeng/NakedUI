@@ -14,6 +14,7 @@
 #include "text/glyph_atlas.h"
 
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -109,6 +110,11 @@ public:
         double rasterMs = 0.0;   // tile 光栅化
         double layerMs = 0.0;    // 建层累计
         bool parallel = false;   // 本次是否走了多线程 tile
+        // T3：旋转文字覆盖率缓存
+        size_t rotHits = 0;      // 本帧复用已有块的字形数
+        size_t rotBuilds = 0;    // 本帧新建块的字形数
+        size_t rotBlocks = 0;    // 缓存里现有块数
+        size_t rotBytes = 0;     // 缓存占用（字节）
     };
     Stats stats() const {
         Stats s;
@@ -130,6 +136,10 @@ public:
         s.rasterMs = lastRasterMs_;
         s.layerMs = lastLayerMs_;
         s.parallel = lastParallel_;
+        s.rotHits = lastRotHits_;
+        s.rotBuilds = lastRotBuilds_;
+        s.rotBlocks = rotBlocks_.size();
+        s.rotBytes = lastRotBytes_;
         return s;
     }
 
@@ -143,6 +153,17 @@ private:
         float radius = 0.f;
         uint64_t frame = 0;
         std::vector<uint8_t> bits;
+    };
+
+    // T3：旋转字形的 8 位覆盖率块。轮廓在入缓存前已平移到"块左上角为原点"，
+    // 于是块内容只由（字形, 角度, 亚像素相位）决定，与文字落在屏幕何处无关 ——
+    // 平移、滚动、换位置都不会失效。用 shared_ptr 让 Prim 与缓存表共享生命周期：
+    // 缓存剪枝只删"引用计数 == 1（仅缓存表持有）"的块，不会把正在用的块抽走。
+    struct RotBlock {
+        int w = 0;
+        int h = 0;
+        std::vector<uint8_t> cov;
+        uint64_t frame = 0;
     };
 
     struct Prim {
@@ -194,6 +215,14 @@ private:
         // 文字里的彩色字形：位图（emoji 位图字体）与矢量图层（COLR）分开存
         std::vector<GlyphImagePlacement> glyphImages;
         std::vector<ColorLayerPlacement> colorLayers;
+        // T3：任意角度文字。每个字形一块预栅格化的 8 位覆盖率 + 落点，
+        // 每个 tile 只做一次 blitCoverage，不再重建边表/排序/扫描线。
+        struct CovBlock {
+            Rect dst;
+            Brush brush;
+            std::shared_ptr<const RotBlock> block;
+        };
+        std::vector<CovBlock> covBlocks;
         // 文本装饰线（下划线/删除线）：设备像素矩形；colored 为假时用本条指令的颜色画
         std::vector<DecorPlacement> decor;
         // 图层（type == Layer）：指向缓存的离屏位图
@@ -303,6 +332,12 @@ private:
     std::unordered_map<int, Layer> layers_;
     std::unordered_map<uint64_t, Mask> masks_;
     std::unordered_map<uint64_t, Mask> specMasks_;  // 软遮罩（S5）：按 spec 缓存
+    // T3：旋转字形覆盖率缓存。键 = 字形 + 角度位模式 + 亚像素相位（不含位置）
+    std::unordered_map<uint64_t, std::shared_ptr<RotBlock>> rotBlocks_;
+    size_t lastRotBytes_ = 0;
+    size_t lastRotHits_ = 0;
+    size_t lastRotBuilds_ = 0;
+    void pruneRotBlocks();
     // 阴影遮罩：值里带 std::vector，unordered_map 的节点地址稳定，
     // 所以 Prim 里存裸指针是安全的（rehash 只重链，不搬元素）
     struct ShadowEntry {
