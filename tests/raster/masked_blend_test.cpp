@@ -469,6 +469,70 @@ void testBlitPremulE2E() {
     }
 }
 
+// 带遮罩的双线性图片缩放。这条路径以前整段退回标量（"圆角图片"是 UI 里最常见的
+// 图片用法）。现在改成"bilinearRowPremul 写进一块零缓冲 + blendSrcRow 施加遮罩"，
+// 成立的前提是 over(0, s) 在三条分支上都恰好等于 s —— 这个测试就是守这个前提：
+// 一旦前提破了，SIMD 与标量会在"源 alpha 恰好 0/255"和"缩放落点"处开始分叉。
+void testBlitImageMasked() {
+    const int IW = 40, IH = 30;
+    const int TW = 140, TH = 100;
+
+    ImageData img;
+    img.width = IW;
+    img.height = IH;
+    img.pixels.resize(static_cast<size_t>(IW) * IH);
+    for (auto& v : img.pixels) v = makePremul();
+    // 三段刻意造出的 alpha 形态：整块不透明 / 整块透明 / 半透明（其余随机）
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < IW; ++x) img.pixels[static_cast<size_t>(y) * IW + x] = 0xFF3366CCu;
+    for (int y = 8; y < 14; ++y)
+        for (int x = 0; x < IW; ++x) img.pixels[static_cast<size_t>(y) * IW + x] = 0u;
+
+    std::vector<uint8_t> masks[2];
+    for (int k = 0; k < 2; ++k) {
+        masks[k].assign(static_cast<size_t>(TW) * TH, 0);
+        for (auto& v : masks[k]) v = static_cast<uint8_t>(rnd());
+    }
+    ClipMask cm;
+    cm.bits[0] = masks[0].data();
+    cm.stride[0] = TW;
+    cm.bits[1] = masks[1].data();
+    cm.stride[1] = TW;
+    cm.count = 2;
+
+    // 放大（双线性）、缩小、1:1（走 exact 取样分支）
+    const Rect cases[3] = {Rect(20, 15, 96, 72), Rect(30, 20, 20, 15), Rect(25, 18, IW, IH)};
+    int idx = 0;
+    for (const Rect& dr : cases) {
+        std::vector<uint32_t> pa(static_cast<size_t>(TW) * TH, 0x40506070u);
+        std::vector<uint32_t> pb = pa;
+        Surface sa = Surface::fromBuffer(pa.data(), TW, TH, TW, PixelFormat::BGRA8);
+        Surface sb = Surface::fromBuffer(pb.data(), TW, TH, TW, PixelFormat::BGRA8);
+
+        simd::setLevelOverride(simd::Level::Scalar);
+        nui::blitImage(sa, img, Rect(0, 0, IW, IH), dr, 1.f, &cm, true, false);
+        simd::setLevelOverride(simd::cpuLevel());
+        nui::blitImage(sb, img, Rect(0, 0, IW, IH), dr, 1.f, &cm, true, false);
+
+        int diff = 0, maxd = 0;
+        for (size_t i = 0; i < pa.size(); ++i) {
+            if (pa[i] == pb[i]) continue;
+            ++diff;
+            for (int sh = 0; sh < 32; sh += 8) {
+                const int d = std::abs(static_cast<int>((pa[i] >> sh) & 255u) - static_cast<int>((pb[i] >> sh) & 255u));
+                if (d > maxd) maxd = d;
+            }
+        }
+        char buf[112];
+        std::snprintf(buf, sizeof buf, "diff=%d maxd=%d level=%s", diff, maxd,
+                      simd::levelName(simd::activeLevel()));
+        check(diff == 0,
+              "blitImage + 2 层遮罩 SIMD == 标量 (case " + std::to_string(idx++) + " " +
+                  std::to_string(dr.w) + "x" + std::to_string(dr.h) + ")",
+              buf);
+    }
+}
+
 // 无遮罩路径不能被改坏：nullptr mask 数组应等价于 blendMaskRow
 void testNoMaskFallback() {
     std::printf("\n-- 空 masks 退回普通路径 --\n");
@@ -506,6 +570,8 @@ int main() {
     }
     std::printf("\n-- 图层缓存 blit 端到端 --\n");
     testBlitPremulE2E();
+    std::printf("\n-- 带遮罩的双线性图片缩放 --\n");
+    testBlitImageMasked();
     testNoMaskFallback();
     std::printf("\n%s (%d 项失败)\n", g_fails == 0 ? "ALL PASS" : "FAILED", g_fails);
     return g_fails == 0 ? 0 : 1;

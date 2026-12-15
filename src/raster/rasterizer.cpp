@@ -1281,9 +1281,19 @@ void blitImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect
         return;
     }
 
-    // 双线性缩放：无遮罩 / gamma off / 整体 alpha 满档时整行走 SIMD（4 点 gather）。
+    // 双线性缩放：gamma off / 整体 alpha 满档时整行走 SIMD（4 点 gather）。
     // 逐位等价由 simd_blend_test 的 [5] 段验证；不满足条件仍走下面的标量循环。
-    const bool simdRow = !cm && !gamma && a8 == 255u;
+    //
+    // 带遮罩时不再整段退回标量（"圆角图片"是 UI 里最常见的图片用法）：把 bilinearRowPremul
+    // 的目标指到一块零缓冲，它内部的 over(0, s) 在三条分支上都恰好等于 s，于是这块缓冲
+    // 就是纯插值结果（ca==0 的像素被 keep 逻辑留在 0，blendSrcRow 对 sa==0 也保持 dst，
+    // 两边一致）。再整行 blendSrcRow 施加遮罩 —— 省掉了一个和现有内核重复的"纯插值"版本。
+    //
+    // a8 != 255 仍留标量：把整体 alpha 折进遮罩（cov*a8/255）与折进源色（sa*a8/255）
+    // 多一次截断的位置不同，会差 1，破坏 0 像素差。
+    const bool simdRow = !gamma && a8 == 255u;
+    static thread_local std::vector<uint32_t> tmpRow;
+    static thread_local std::vector<uint8_t> mrowBuf;
     const int64_t sx16First64 = (static_cast<int64_t>(src.x) << 16) +
                                 static_cast<int64_t>(area.left() - dstIn.x) * stepX + (stepX - (1 << 16)) / 2;
     const int64_t sx16Last64 = sx16First64 + static_cast<int64_t>(area.width() - 1) * stepX;
@@ -1305,8 +1315,18 @@ void blitImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect
         const uint32_t* r1 = base + static_cast<size_t>(iy1) * static_cast<size_t>(img.width);
         uint32_t* drow = dst.row(y);
         if (simdRow && simdSafe) {
-            simd::bilinearRowPremul(drow + area.left(), r0, r1, static_cast<int32_t>(sx16First64), stepX, src.x,
-                                    xMax, static_cast<uint32_t>(fy), area.width());
+            const int n = area.width();
+            if (!cm) {
+                simd::bilinearRowPremul(drow + area.left(), r0, r1, static_cast<int32_t>(sx16First64), stepX, src.x,
+                                        xMax, static_cast<uint32_t>(fy), n);
+                continue;
+            }
+            if (static_cast<int>(tmpRow.size()) < n) tmpRow.resize(static_cast<size_t>(n), 0u);
+            std::fill(tmpRow.begin(), tmpRow.begin() + n, 0u);
+            simd::bilinearRowPremul(tmpRow.data(), r0, r1, static_cast<int32_t>(sx16First64), stepX, src.x, xMax,
+                                    static_cast<uint32_t>(fy), n);
+            const uint8_t* m = composeMaskRow(cm, y, area.left(), n, mrowBuf);
+            if (m) simd::blendSrcRow(drow + area.left(), tmpRow.data(), m, n);
             continue;
         }
         for (int x = area.left(); x < area.right(); ++x) {

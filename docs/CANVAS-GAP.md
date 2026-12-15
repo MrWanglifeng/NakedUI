@@ -124,7 +124,7 @@
 
 | 条目 | 天 |
 |---|---|
-| M6 `[多核]` SIMD 热点（blit/缩放/alpha/扫描线）—— **已完成**（见 §10.43~10.45；剩 `blitImage` 双线性缩放的遮罩/gamma 分支、`blitCoverageRot90` 遮罩、`fill` 的 gamma 分支） | 6 |
+| M6 `[多核]` SIMD 热点（blit/缩放/alpha/扫描线）—— **已完成**（见 §10.43~10.46，五条主路径全覆盖） | 6 |
 | T5 复杂脚本整形（阿拉伯/印度语系） | 5 |
 | G5 路径布尔运算（并/交/差）—— `path.h` 无任何 op | 4 |
 | C3 颜色管理 sRGB → ICC —— 只有 `srgbToLinearChannel` 近似 | 4 |
@@ -3222,3 +3222,70 @@ dst[i] = blendPremultiplied(dst[i], src[i], cov);
 - `blitPremul` / `blitPremulMasked` 是 `nui::` 命名空间的**自由函数**，不是 `Rasterizer` 成员
 - `ClipMask` 用**设备坐标**（`at(x, y)` 直接用目标表面坐标），探针里 mask 必须按**目标**
   尺寸建，按图层尺寸建会越界崩溃（0xC0000005）
+### 10.46 M6-4：带遮罩的双线性图片缩放（`blitImage` 的 smooth 分支）
+
+**问题**
+
+`blitImage` 的双线性缩放只有 `!cm && !gamma && a8 == 255` 一条 SIMD 快路，带遮罩就整段
+退回逐像素标量 —— 而"圆角图片"是 UI 里最常见的图片用法（圆角头像、圆形图标、卡片头图），
+`renderer.cpp` 的两个 `blitImage` 调用点都传了 `cm`，`resample.cpp` 的高质量缩放也传。
+
+**做法：不新增内核，用零缓冲把"纯插值"从"插值+over"里劈出来**
+
+`bilinearRowPremul` 内部是"4 点插值 + over"一步完成（`bilinearRowAvx2` 里插值走
+`NUI_BILERP_CH`、合成走 `NUI_INV`），没法直接拿它产一行纯插值。另写一个纯插值内核要复制
+六十行 SIMD 和整套 clamp/夹边逻辑，是纯粹的重复。
+
+关键观察：`over(0, s)` 在 `blendPremultiplied` 的**三条分支**上都恰好等于 `s` ——
+
+| 情形 | over(0, s) |
+|---|---|
+| `sa == 255` | `cov>=255` 直接 `return src` ⇒ `s` |
+| `sa == 0` | `return dst` = 0 = `s`（`s` 的 alpha 就是 0） |
+| `0 < sa < 255` | `sr + 0*ia/255 = sr`，alpha 同理 ⇒ `s` |
+
+所以把 `bilinearRowPremul` 的目标指到一块清零的临时行，出来的就是纯插值结果。再整行
+`blendSrcRow` 施加遮罩（10.45 的那个内核，源色逐像素，正是这里要的语义）。
+
+还有个细节要一致：`bilinearRowAvx2` 里有 `keep`（`ca == 0` 时不写目标，防止非预乘源插值
+出的"alpha=0 但通道非 0"污染画面）。零缓冲下 `keep` 会让这些像素留在 0，而 `blendSrcRow`
+对 `sa == 0` 也是保持 `dst` —— 两边都是"不写"，结果一致。
+
+`a8 != 255`（整体 alpha 不满档）仍留标量：把 alpha 折进遮罩（`cov*a8/255`）和折进源色
+（`sa*a8/255`）截断发生的位置不同，会差 1，破坏 0 像素差。
+
+**实测**（`_ab/m6_image_probe.cpp`，200×150 源图 → 650×480 目标，40 次均值）
+
+| 档位 | 遮罩 | 耗时 | 每像素 |
+|---|---|---|---|
+| simd | 无 | 0.685 ms | 2.19 ns/px |
+| simd | 2 层 | **1.222 ms** | **3.92 ns/px** |
+| scalar | 无 | 2.534 ms | 8.12 ns/px |
+| scalar | 2 层 | 3.852 ms | 12.35 ns/px |
+
+- 带 2 层遮罩：**3.15x**（3.852 → 1.222 ms）
+- 遮罩本身的边际成本也从 1.318 ms 降到 0.537 ms（调制+合成一起 SIMD 化）
+
+提升比 `blitPremul` 大得多，因为这条路径既省了逐像素 `cm.at()`，也省了 `bilerp` 的
+四次通道加权（改成 gather + 32 位车道乘加）。
+
+**刻意不做**
+
+- `blitImage` 的 `exact`（1:1）分支：1:1 时 `composite` 就是一次 over，跳过全透明像素的
+  分支预测命中率极高，SIMD 化后内存往返反而更贵（P1 阶段已实测无收益）
+- `blitCoverageRot90` 的遮罩分支：目标行对应源列，访问完全不连续，gather 也救不了
+- `fill` / `fillGradient` 的 gamma 分支：浮点 + 三次查表，默认关，优先级低
+
+**验收**
+
+- golden `scene` / `scene-gamma` / `scene@2x`：0 px differ
+- `--tile 64/256/512/1024`、`--mt 0`：0 px differ；`NAKEDUI_SIMD=scalar` 仍 0 px differ
+- `nakedui_bench --verify --gamma`：`0 / 8294400 px differ`
+- `masked_blend_test` 新增 `testBlitImageMasked`：`setLevelOverride(Scalar)` 与
+  `cpuLevel()` 各渲染一遍再逐字节比较，三种目标矩形（放大 96×72 / 缩小 20×15 / 1:1 40×30）
+  × 2 层随机遮罩 × 源图内含"整块不透明 / 整块透明 / 半透明"三种 alpha 形态 ⇒ 全 0 差
+
+**M6 收口**
+
+M6（SIMD 热点）到此完成：覆盖率合成、渐变合成、多层遮罩调制、图层 blit、双线性图片缩放
+五条主路径全部 SIMD 化，SSE2 档只在能真正省时间的地方实现（其余落标量参考）。
