@@ -732,7 +732,7 @@ void Toolbar::paint(Canvas& c) {
     }
     const int bw = visualStroke(c, s.borderWidth);
     if (s.border.a > 0 && bw > 0) {
-        c.strokeRoundRect(r.adjusted(0, 0, -bw, -bw), dp(std::max(0, s.radius)), s.border, bw);
+        c.strokeRoundRect(r.adjusted(0, 0, bw, bw), dp(std::max(0, s.radius)), s.border, bw);
     }
 
     const int radius = dp(std::max(0, s.radius));
@@ -785,7 +785,9 @@ void Toolbar::paint(Canvas& c) {
 
         const Color fg = !en ? s.fgDisabled : (it.checked ? s.fgChecked : s.fg);
         const bool hasIcon = it.icon != IconId::None;
-        Rect content = ir.adjusted(padX, 0, -padX, 0);
+        // 注意 Rect::adjusted(l,t,r,b) 的 r/b 是"从右边/下边减掉多少"，收边要传正数；
+        // 传 -padX 会把右边撑出去 padX，内容区等于没缩，图标于是整体右偏一个 padX。
+        Rect content = ir.adjusted(padX, 0, padX, 0);
         if (it.kind == Kind::DropDown) {
             // 箭头单独占一条：横向永远从右边抠、竖向从下边抠，
             // 这样 TextUnderIcon 也不会被箭头挤成"图标+文字+箭头"三层

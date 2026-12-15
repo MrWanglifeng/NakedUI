@@ -8,6 +8,7 @@
 //   * saveState/restoreState 往返保住 index / collapsed / width 三项。
 #include "platform/win32/win32_font_catalog.h"
 #include "nakedui/core/application.h"
+#include "nakedui/core/layout.h"
 #include "nakedui/graphics/display_list.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/theme/theme.h"
@@ -288,6 +289,43 @@ void testPaint() {
     check(collapsed < expanded, "收起态比展开态少画（内容不画了）");
 }
 
+// ---------------------------------------------------------------- 8. 宿主布局联动
+
+void testHostLinkage() {
+    std::printf("\n[8] 宿主布局联动（拖宽自动让位）\n");
+    // 宿主：一个 800 宽的 HBox，侧栏 stretch=0（按期望宽度占位），右侧邻居 stretch=1（吃剩余）
+    Widget host;
+    Sidebar s;
+    s.addPage(IconId::Layers, "图层", new Label("A"));
+    s.setGeometry(Rect(0, 0, 300, 400));
+    Widget neighbour;
+    auto box = std::make_unique<Layout>(Layout::Horizontal, Margins(0), 0);
+    box->addWidget(&s, 0);
+    box->addWidget(&neighbour, 1);
+    host.setLayout(std::move(box));
+    host.setGeometry(Rect(0, 0, 800, 400));
+    host.relayout();
+
+    const int w0 = s.width();
+    const int n0 = neighbour.width();
+    check(w0 == s.sizeHint().w, "侧栏按期望宽度落位");
+    check(n0 == 800 - w0, "邻居吃掉剩余宽度");
+
+    // 拖宽 120：侧栏只报"我更宽了"，重排由宿主布局完成（不需要任何手工搬邻居的代码）
+    s.setExpandedWidth(s.expandedWidth() + 120);
+    host.relayout();
+    check(s.width() == w0 + 120, "拖宽后侧栏变宽");
+    check(neighbour.width() == n0 - 120, "邻居同步让位");
+    check(s.width() + neighbour.width() == 800, "两者宽度之和守恒");
+
+    // 收起：侧栏期望宽度塌到只剩窄条，邻居把空间收回
+    s.setCollapsed(true);
+    s.animate(1000.0);
+    host.relayout();
+    check(s.width() < w0, "收起后侧栏变窄");
+    check(neighbour.width() > n0 - 120, "收起后邻居收回空间");
+}
+
 }  // namespace
 
 int main() {
@@ -302,6 +340,7 @@ int main() {
     testInteraction();
     testState();
     testPaint();
+    testHostLinkage();
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     std::printf("fails=%d\n", g_fail);

@@ -246,6 +246,7 @@ Size Widget::preferredSize() const {
 void Widget::setMinimumSize(const Size& s) {
     hasExplicitMin_ = true;
     explicitMin_ = s;
+    updateGeometry();
     update();
 }
 
@@ -258,12 +259,16 @@ void Widget::setFixedSize(const Size& s) {
     hasFixed_ = true;
     fixed_ = s;
     setGeometry(Rect(geo_.x, geo_.y, s.w, s.h));
+    updateGeometry();
 }
 
 void Widget::updateGeometry() {
-    if (Widget* p = parent_) {
-        p->layoutDirty_ = true;  // 下次绘制树时父布局按新 sizeHint 重算
-        p->update();
+    // 期望尺寸变了：沿父链一路标脏。只标直接父级不够——中间几层可能是"没有布局的
+    // 纯容器"（例如 WorkArea 里的包一层壳），真正排布的是更上面的布局；漏标就会
+    // 出现"侧栏拖宽了，可停靠宿主不动"这种不动症。
+    for (Widget* p = parent_; p; p = p->parent_) {
+        p->layoutDirty_ = true;
+        if (p->layout_) p->update();
     }
 }
 

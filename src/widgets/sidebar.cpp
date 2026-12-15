@@ -275,6 +275,9 @@ void Sidebar::setExpandedWidth(int px) {
     expandedWidth_ = v;
     if (!collapsed_ && !animating_) applyWidthNow(totalWidthFor(v));
     updateChildGeometry();
+    // 期望宽度变了：让宿主布局（nui::Layout 的 HBox）重排，右侧邻居自动让位。
+    // 宿主是手写布局时这条不起作用，但也不会有副作用（只标脏 + 重绘）。
+    updateGeometry();
     update();
     expandedWidthChanged.emit(expandedWidth_);
 }
@@ -646,6 +649,8 @@ void Sidebar::applyWidthNow(int totalWidth) {
     applyingGeometry_ = true;
     setGeometry(Rect(x(), y(), totalWidth, height()));
     applyingGeometry_ = false;
+    // 拖动 / 收起动画的每一帧都走这里：宽度一改就让宿主布局重新分配剩余空间
+    updateGeometry();
 }
 
 bool Sidebar::animate(double dtMs) {
