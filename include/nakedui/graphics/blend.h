@@ -28,6 +28,14 @@ enum class BlendMode : uint8_t {
     Lighten,         // 变亮：取每通道较大值
     Add,             // 相加（线性减淡）：发光、高亮
     Difference,      // 差值：反色高亮、选中对比
+    ColorDodge,
+    ColorBurn,
+    SoftLight,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 };
 
 // 名称（日志/调试用；未知值返回 "?"）
@@ -42,6 +50,14 @@ inline const char* blendModeName(BlendMode m) {
         case BlendMode::Lighten: return "Lighten";
         case BlendMode::Add: return "Add";
         case BlendMode::Difference: return "Difference";
+        case BlendMode::ColorDodge: return "ColorDodge";
+        case BlendMode::ColorBurn: return "ColorBurn";
+        case BlendMode::SoftLight: return "SoftLight";
+        case BlendMode::Exclusion: return "Exclusion";
+        case BlendMode::Hue: return "Hue";
+        case BlendMode::Saturation: return "Saturation";
+        case BlendMode::Color: return "Color";
+        case BlendMode::Luminosity: return "Luminosity";
     }
     return "?";
 }

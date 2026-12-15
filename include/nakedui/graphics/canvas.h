@@ -3,11 +3,13 @@
 #pragma once
 
 #include "blend.h"
+#include "curve_path.h"
 #include "brush.h"
 #include "nakedui/core/color.h"
 #include "geometry.h"
 #include "image.h"
 #include "mask.h"
+#include "mask8.h"
 #include "path.h"
 #include "stroke.h"
 #include "transform.h"
@@ -131,10 +133,27 @@ struct CanvasCaps {
     bool richText = false;         // drawRichText 真排版（false: 退化成逐片段 drawText）
     bool rotatedText = false;      // drawTextRotated 真旋转（false: 退回 drawText）
     bool fillRule = false;         // setFillRule(EvenOdd) 真生效（false: 一律按非零环绕）
+    bool curvePath = false;        // CurvePath 原生/适配绘制
+    bool strokeClip = false;       // 描边路径裁剪
+    bool nestedMask = false;       // 嵌套软遮罩
+    bool pdfBlendModes = false;    // PDF 混合模式语义
+    bool areaCoverage = false;     // AGG 风格面积覆盖率
     int maxGradientStops = kMaxGradientStops;  // 渐变 stop 上限（超出截断，不会画错）
 };
 class Canvas {
 public:
+    void fillPath(const CurvePath&, const Brush&);
+    void fillPath(const CurvePath& p, const Color& c) { fillPath(p, Brush::solid(c)); }
+    void strokePath(const CurvePath&, const Brush&, const StrokeStyle&, float width = 1.f);
+    void strokePath(const CurvePath& p, const Color& c, const StrokeStyle& s, float width = 1.f) {
+        strokePath(p, Brush::solid(c), s, width);
+    }
+    // Same-colour paths in paint order. A zero count separates paints.
+    // All contours within a paint share one nonzero winding accumulator.
+    virtual void fillStrokeBatch(const PathRef& path, const Color& color);
+    void clipPath(const CurvePath&);
+    void clipStrokePath(const CurvePath&, const StrokeStyle&, float width = 1.f);
+
     // 阴影参数（设备无关：所有长度都是逻辑像素，录制时按 DPI 缩放成设备像素）。
     //   dx/dy    投影方向（正 = 右下），默认"往下 2px"
     //   blur     高斯模糊半径（sigma）。0 = 硬阴影；内部用三次盒式模糊逼近
@@ -470,6 +489,7 @@ public:
     //   * 图像遮罩：覆盖率 = 图片 alpha 通道（圆形头像、镂空图标、噪声边缘）
     // 与裁剪的分工：裁剪是硬边（0/255），遮罩是软边；两者可叠加（先裁后遮）。
     // 默认实现什么都不做 —— 上层用 caps().mask 判断要不要自己做降级，别靠猜。
+    void beginMask(const Mask8& alpha, const Rect& src, const Rect& dst);
     virtual void beginMask(const Rect& dst, const Brush& gradient) {
         (void)dst;
         (void)gradient;

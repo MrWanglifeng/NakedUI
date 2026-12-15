@@ -80,6 +80,7 @@ bool blendModeRowSupported(Level lv, BlendMode m) {
         case BlendMode::HardLight: return true;
         case BlendMode::SourceOver:
         case BlendMode::Difference: break;
+        default: return false; // New PDF modes use the reference kernel.
     }
     return false;
 }

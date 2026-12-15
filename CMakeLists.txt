@@ -54,12 +54,18 @@ add_library(nakedui STATIC
     src/image/png.cpp
     src/raster/display_list_canvas.cpp
     src/raster/rasterizer.cpp
+    src/raster/area_coverage.cpp
     src/raster/resample.cpp
     src/raster/aniso.cpp
     src/raster/aniso_simd.cpp
     src/raster/simd.cpp
     src/raster/blend_simd.cpp
     src/graphics/stroke.cpp
+    src/graphics/curve_path.cpp
+    third_party/agg23/agg_curves.cpp
+    third_party/agg23/agg_vcgen_stroke.cpp
+    src/raster/knockout.cpp
+    src/graphics/mask8.cpp
     src/raster/text_tuning.cpp
     src/raster/renderer.cpp
     src/raster/shadow.cpp
@@ -245,6 +251,11 @@ nui_unit_test(table_range_test      tests/core/table_range_test.cpp)
 # ---- raster：画布变换 / 裁剪 / 位图 / 亚像素 ----
 nui_unit_test(canvas_xform_test     tests/raster/canvas_xform_test.cpp)
 nui_unit_test(clip_path_test        tests/raster/clip_path_test.cpp)
+nui_unit_test(curve_path_test       tests/raster/curve_path_test.cpp)
+nui_unit_test(area_coverage_test    tests/raster/area_coverage_test.cpp)
+nui_unit_test(pdf_blend_test        tests/raster/pdf_blend_test.cpp)
+nui_unit_test(mask8_test            tests/raster/mask8_test.cpp)
+nui_unit_test(nested_mask_test      tests/raster/nested_mask_test.cpp)
 nui_unit_test(image_test            tests/raster/image_test.cpp)
 nui_unit_test(resample_test         tests/raster/resample_test.cpp)
 nui_unit_test(icon_dpi_test         tests/raster/icon_dpi_test.cpp)

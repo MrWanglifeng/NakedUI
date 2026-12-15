@@ -7,6 +7,7 @@
 #include "brush.h"
 #include "geometry.h"
 #include "image.h"
+#include <memory>
 
 namespace nui {
 
@@ -21,6 +22,9 @@ struct MaskSpec {
     ImageRef image;          // 图像遮罩
     Rect src;                // 图像遮罩的源矩形（图片像素坐标）
     bool isImage = false;
+    // Immutable ancestor chain.  A nested mask captures the previous state;
+    // commands can therefore retain the complete mask intersection safely.
+    std::shared_ptr<const MaskSpec> parent;
 
     // ImageRef 就是 shared_ptr<const ImageData>，判空和取数据都直接走指针
     bool valid() const { return !rect.isEmpty() && (isImage ? static_cast<bool>(image) : brush.isGradient()); }
@@ -29,9 +33,13 @@ struct MaskSpec {
         if (isImage) {
             if (image.get() != o.image.get() || !(src == o.src)) return false;
             if (!image) return true;
-            return image->width == o.image->width && image->height == o.image->height;
+            if (image->width != o.image->width || image->height != o.image->height) return false;
+        } else if (!(brush == o.brush)) {
+            return false;
         }
-        return brush == o.brush;
+        if (parent.get() == o.parent.get()) return true;
+        if (!parent || !o.parent) return false;
+        return parent->sameAs(*o.parent);
     }
 };
 

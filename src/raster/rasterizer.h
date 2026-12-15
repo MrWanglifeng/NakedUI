@@ -1,5 +1,6 @@
 // NakedUI 内核：软件光栅器（与平台无关、无状态、可多线程并发调用）
 #pragma once
+#include <span>
 
 #include "nakedui/graphics/brush.h"
 #include "nakedui/graphics/image.h"
@@ -67,6 +68,7 @@ class Rasterizer {
 public:
     // 填充多边形（可含多个子路径）。rule 决定内外（G7）：
     //   NonZero 默认，与历史行为逐位相同；EvenOdd 用于自交轮廓（星形/镂空图标/PDF 的 f*）。
+    void fillBatch(Surface& s, const Contours& cs, const RasterBrush& brush, const ClipMask* cm) const;
     void fill(Surface& s, const Contours& contours, const RasterBrush& brush, const ClipMask* cm = nullptr,
               FillRule rule = FillRule::NonZero) const;
     // 同一填充，但外部已知轮廓包围盒：免去每 tile 重算包围盒（O(点数) × tile 数）
@@ -118,6 +120,11 @@ public:
     static void coverage(const Contours& contours, int w, int h, std::vector<uint8_t>& out,
                          FillRule rule = FillRule::NonZero);
 };
+
+// Deterministic fixed-point area coverage used by PDF evaluation. Coordinates
+// remain in world space so tile and band rendering produce identical edges.
+void areaCoverage(std::span<const std::vector<PointF>> contours, const Rect& area,
+                  std::vector<uint8_t>& out, FillRule rule);
 
 // 采样渐变在设备坐标 (x,y) 处的直通色（sRGB）
 Color sampleGradient(const Brush& g, float x, float y);

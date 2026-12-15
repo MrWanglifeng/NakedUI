@@ -6,6 +6,7 @@
 //   于是"整棵控件树重录一遍指令"变得很便宜：paint() 只写指令，
 //   真正的排版/建轮廓/查图集只在内容真的变了时才做。
 #pragma once
+#include "nakedui/core/engine.h"
 
 #include "nakedui/graphics/display_list.h"
 #include "nakedui/graphics/surface.h"
@@ -89,7 +90,7 @@ public:
     size_t lastTileCount() const { return lastTiles_; }
     // 实际派发的任务数（开了 tile 内分片时 = tile 数 x 每 tile 切出的 band 数）
     size_t lastTaskCount() const { return lastTasks_; }
-    // 评估用。仅对纯填充路径、单个重绘区域、多个任务启用，默认保持 UI 旧路径。
+    // 评估用。仅对路径、图像及字形混合命令、单个重绘区域、多个任务启用，默认保持 UI 旧路径。
     void setPathBinningEnabled(bool enabled) { pathBinningEnabled_ = enabled; }
     bool lastPathBinning() const { return !pathBins_.empty(); }
     size_t lastPathCandidates() const { return pathCandidates_; }
@@ -97,6 +98,7 @@ public:
     size_t lastReusedPrimitives() const { return lastReused_; }
     size_t lastRebuiltPrimitives() const { return lastRebuilt_; }
     // 帧内耗时拆解（毫秒）：prepare 是单线程排版/图集，raster 是 tile 光栅化
+    double lastIndexMs() const { return lastIndexMs_; }
     double lastPrepareMs() const { return lastPrepareMs_; }
     double lastRasterMs() const { return lastRasterMs_; }
     // 图层缓存：本帧有几层是"重新光栅化"、几层是"直接 blit 命中"
@@ -269,6 +271,7 @@ private:
         BlendMode blend = BlendMode::SourceOver;
         // 填充规则（G7）：只有 FillPath 读它（内部生成的轮廓恒 NonZero）
         FillRule fillRule = FillRule::NonZero;
+        bool independentPaths = false;
     };
 
     // 一层离屏位图 + 它自己的 Prim 序列（与子列表同索引）
@@ -359,6 +362,7 @@ private:
     std::vector<Rect> tiles_;
     // M1：本帧实际派发的任务（tile，或 tile 内切出的水平 band）。tiles_ 只做计数/回归用。
     std::vector<Rect> bands_;
+    RasterAlgorithm lastAA_ = RasterAlgorithm::NativeScanline;
     bool pathBinningEnabled_ = false;
     size_t pathCandidates_ = 0;
     size_t binnedPrimCount_ = 0;
@@ -402,6 +406,7 @@ private:
     size_t lastReused_ = 0;
     size_t lastRebuilt_ = 0;
     bool lastParallel_ = false;
+    double lastIndexMs_ = 0.0;
     double lastPrepareMs_ = 0.0;
     double lastRasterMs_ = 0.0;
     // 重入保护：render() 会 prepare 进 prims_ 再派发 tile 任务。若绘制过程中又被
