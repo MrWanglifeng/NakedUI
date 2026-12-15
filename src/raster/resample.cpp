@@ -16,6 +16,8 @@
 //     所以"高质量档"和"双线性档"在同尺寸时输出逐位一致。
 #include "resample.h"
 
+#include "nakedui/core/engine.h"  // effectiveScheduler / engineConfig（I3 行分带并行）
+
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -124,7 +126,7 @@ TapList buildTaps(int srcLen, int dstLen, ImageQuality q) {
 } // namespace
 
 void resampleImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect& dstIn, float alpha,
-                   const ClipMask* cm, ImageQuality quality, bool gamma, bool useMip) {
+                   const ClipMask* cm, ImageQuality quality, bool gamma, bool useMip, bool parallel) {
     if (img.empty() || srcIn.isEmpty() || dstIn.isEmpty() || dst.isEmpty()) return;
     if (quality != ImageQuality::Box && quality != ImageQuality::CatmullRom &&
         quality != ImageQuality::Lanczos3) {
@@ -182,51 +184,75 @@ void resampleImage(Surface& dst, const ImageData& img, const Rect& srcIn, const 
     const int sxMax = src.w - 1;
     const int syMax = src.h - 1;
 
-    for (int y = area.top(); y < area.bottom(); ++y) {
-        const int tyi = y - dstIn.y;
-        const int ny = ty.tapsAt(tyi);
-        const int ys0 = ty.lo[static_cast<size_t>(tyi)];   // 抽头从 ys0 开始，逐个 +1
-        const float* yw = ty.weightsAt(tyi);
-        uint32_t* drow = dst.row(y);
+    // 逐行独立：分带并行时各 band 只碰自己的目标行，结果与单线程逐位相同
+    const auto doRows = [&](int yBegin, int yEnd) {
+        for (int y = yBegin; y < yEnd; ++y) {
+            const int tyi = y - dstIn.y;
+            const int ny = ty.tapsAt(tyi);
+            const int ys0 = ty.lo[static_cast<size_t>(tyi)];  // 抽头从 ys0 开始，逐个 +1
+            const float* yw = ty.weightsAt(tyi);
+            uint32_t* drow = dst.row(y);
 
-        for (int x = area.left(); x < area.right(); ++x) {
-            const int txi = x - dstIn.x;
-            const int nx = tx.tapsAt(txi);
-            const int xs0 = tx.lo[static_cast<size_t>(txi)];
-            const float* xw = tx.weightsAt(txi);
+            for (int x = area.left(); x < area.right(); ++x) {
+                const int txi = x - dstIn.x;
+                const int nx = tx.tapsAt(txi);
+                const int xs0 = tx.lo[static_cast<size_t>(txi)];
+                const float* xw = tx.weightsAt(txi);
 
-            float accA = 0.f, accR = 0.f, accG = 0.f, accB = 0.f;
-            for (int j = 0; j < ny; ++j) {
-                const int sy = src.y + clampInt(ys0 + j, 0, syMax);
-                const uint32_t* srow = base + static_cast<size_t>(sy) * stride;
-                const float wy = yw[j];
-                for (int i = 0; i < nx; ++i) {
-                    const int sx = src.x + clampInt(xs0 + i, 0, sxMax);
-                    const uint32_t p = srow[sx];
-                    const float wgt = xw[i] * wy;
-                    accA += static_cast<float>((p >> 24) & 0xFFu) * wgt;
-                    accR += static_cast<float>((p >> 16) & 0xFFu) * wgt;
-                    accG += static_cast<float>((p >> 8) & 0xFFu) * wgt;
-                    accB += static_cast<float>(p & 0xFFu) * wgt;
+                float accA = 0.f, accR = 0.f, accG = 0.f, accB = 0.f;
+                for (int j = 0; j < ny; ++j) {
+                    const int sy = src.y + clampInt(ys0 + j, 0, syMax);
+                    const uint32_t* srow = base + static_cast<size_t>(sy) * stride;
+                    const float wy = yw[j];
+                    for (int i = 0; i < nx; ++i) {
+                        const int sx = src.x + clampInt(xs0 + i, 0, sxMax);
+                        const uint32_t p = srow[sx];
+                        const float wgt = xw[i] * wy;
+                        accA += static_cast<float>((p >> 24) & 0xFFu) * wgt;
+                        accR += static_cast<float>((p >> 16) & 0xFFu) * wgt;
+                        accG += static_cast<float>((p >> 8) & 0xFFu) * wgt;
+                        accB += static_cast<float>(p & 0xFFu) * wgt;
+                    }
                 }
+
+                // 负瓣（CatmullRom/Lanczos）会算出 <0 或 >255 的值：先 clamp，再把 RGB 压到 A 以内，
+                // 否则预乘空间里 R>A 会在合成时冒出白色/彩色光晕。
+                const int a = clampInt(static_cast<int>(std::lround(accA)), 0, 255);
+                if (a == 0) continue;
+                int r = clampInt(static_cast<int>(std::lround(accR)), 0, a);
+                int g = clampInt(static_cast<int>(std::lround(accG)), 0, a);
+                int b = clampInt(static_cast<int>(std::lround(accB)), 0, a);
+
+                const uint32_t c = (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) |
+                                   (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+                uint32_t cov = cm ? cm->at(x, y) : 255u;
+                if (a8 != 255u) cov = cov * a8 / 255u;
+                if (cov == 0) continue;
+                drow[x] = gamma ? blendPremulLinear(drow[x], c, cov) : blendPremultiplied(drow[x], c, cov);
             }
+        }
+    };
 
-            // 负瓣（CatmullRom/Lanczos）会算出 <0 或 >255 的值：先 clamp，再把 RGB 压到 A 以内，
-            // 否则预乘空间里 R>A 会在合成时冒出白色/彩色光晕。
-            const int a = clampInt(static_cast<int>(std::lround(accA)), 0, 255);
-            if (a == 0) continue;
-            int r = clampInt(static_cast<int>(std::lround(accR)), 0, a);
-            int g = clampInt(static_cast<int>(std::lround(accG)), 0, a);
-            int b = clampInt(static_cast<int>(std::lround(accB)), 0, a);
-
-            const uint32_t c = (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) |
-                               (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
-            uint32_t cov = cm ? cm->at(x, y) : 255u;
-            if (a8 != 255u) cov = cov * a8 / 255u;
-            if (cov == 0) continue;
-            drow[x] = gamma ? blendPremulLinear(drow[x], c, cov) : blendPremultiplied(drow[x], c, cov);
+    // ---- I3：按目标行分带并行 ----
+    // 一条 band 至少 8 行才值得开线程：调度本身（含线程池唤醒）比几行滤波贵。
+    const int totalRows = area.h;
+    if (parallel && totalRows >= 32) {
+        TaskScheduler* sched = effectiveScheduler();
+        if (sched && engineConfig().multithreaded) {
+            const int workers = sched->workerCount();
+            int bands = std::min(workers, totalRows / 8);
+            if (bands >= 2) {
+                const int yTop = area.top();
+                sched->parallelFor(bands, [&doRows, bands, totalRows, yTop](int i) {
+                    const int b = yTop + totalRows * i / bands;
+                    const int e = yTop + totalRows * (i + 1) / bands;
+                    doRows(b, e);
+                });
+                return;
+            }
         }
     }
+    doRows(area.top(), area.bottom());
 }
 
 } // namespace nui

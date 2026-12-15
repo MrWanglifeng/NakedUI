@@ -248,8 +248,9 @@ Bitmap Bitmap::scaled(int w, int h, ImageQuality q) const {
     // 目标缓冲包成 Surface（行紧凑 BGRA），1:1 已在上面的早退里处理
     Surface dst = Surface::fromBuffer(out.data_->pixels.data(), w, h, w, PixelFormat::BGRA8);
     dst.clip = Rect(0, 0, w, h);
+    // parallel=true：调用方（UI 线程造缩略图/缩放大图）不在并行上下文里，按行分带给线程池
     resampleImage(dst, *data_, Rect(0, 0, data_->width, data_->height), Rect(0, 0, w, h), 1.f, nullptr, q,
-                  false, engineConfig().mipmapDownscale);
+                  false, engineConfig().mipmapDownscale, true);
     return out;
 }
 

@@ -110,7 +110,7 @@
 | C2 混合模式 | 无 `BlendMode`，只有 source-over | 高亮、荧光笔、正片叠底做不了 | 2 |
 | C6 渐变描边 | `strokePath` 只吃 `Color`（`fillRect/fillRoundRect/fillEllipse` 才有 `Brush` 重载） | 霓虹描边、渐变边框只能拿两个形状差集模拟 | 1.5 |
 | I1 mipmap | `drawImage(smooth)` 只有双线性 | 缩略图、大图预览摩尔纹 | 3 | **已完成**（2026-12-15，见 §10.30） |
-| I3 `[多核]` 缩放可调度 | `Bitmap::scaled` 同步跑完 | UI 线程缩 4000×3000 掉 3 帧 | 2 |
+| I3 `[多核]` 缩放可调度 | `Bitmap::scaled` 同步跑完 | UI 线程缩 4000×3000 掉 3 帧 | 2 | **已完成**（2026-12-15，见 §10.32） |
 | I4 采样档暴露 | `drawImage(..., bool smooth)` 只有两档；`Bitmap::Sampling{Nearest,Bilinear,Box}` 三档只在 `Bitmap::scaled` | `drawImage` 表达不了"图标锐、照片柔" | 0.5 | **已完成**（2026-12-15，见 §10.31） |
 | I2 各向异性 | 无 | 斜看的表格线/图纸糊成一片 | 2 |
 | I5 图像版本标识 | `ImageData` 无 id/version（只有 `ImageRef` 指针比较） | 换内容后图层哈希/缓存无法判定可复用 | 1 |
@@ -1741,3 +1741,42 @@ Lanczos3 缩 8× 后 1px 棋盘格处处同灰（min=max=128）→ 确实建了 
 
 回归：golden 12 种组合 0 px differ、`--selfcheck` 23/23、`--verify` `0 / 8294400 px differ`；
 `image_test` 全 PASS（其余段未改）。
+
+### 10.32 I3 重采样分带并行：缩大图不再独占 UI 线程（已落地）
+
+**问题**：`Bitmap::scaled` 是同步单线程跑完的。4000×3000 缩到缩略图，即使有 mip 降级，
+也还是几十毫秒量级 —— UI 线程上一按就掉 3 帧。而缩图这件事**天然可并行**：
+`resampleImage` 每个目标像素独立算、只写自己的目标行，行与行无依赖、无累加。
+
+**做法：目标行分带，交给引擎线程池。**
+
+```cpp
+void resampleImage(..., bool useMip = true, bool parallel = false);
+```
+
+- 只在 `parallel == true` 且 `EngineConfig::multithreaded` 且拿到调度器时才并行；
+- **一条 band 至少 8 行**、目标少于 32 行直接单线程（线程池唤醒比几行滤波贵）；
+- band 边界按 `yTop + totalRows*i/bands` 整数切，首尾行都归自己的 band，不重不漏；
+- `Bitmap::scaled(…, ImageQuality)` 传 `parallel = true`（它在 UI 线程调用，外面没有并行上下文）；
+- **渲染器那两处 `resampleImage` 传 `parallel = false`**：那里已经在 tile 级并行，
+  再嵌套一层会把线程池压满、反而变慢（线程池不是可重入的抢占式调度）。
+
+正确性要点（都已被测试钉住）：分带结果**与单线程逐位相同**；被裁剪的目标矩形
+（`area.top() != dstIn.y`，比如图被画到画布外）也一致；抽头越界 clamp 会读到邻居 band
+的源行，但那是**只读**，不影响写。
+
+**验收**（`tests/raster/resample_mt_test.cpp`，8 段全 PASS）：
+
+```
+[1] 512→128 Lanczos3 / CatmullRom、512→300 Box 非整数比、
+    目标矩形左上越界(-40,-40)、右下越界：并行 vs 串行 全部 0 px differ
+[2] 6 次并行结果与串行基线一致（无数据竞争残留）
+[3] 16×20 目标（< 32 行阈值）退回单线程，结果仍一致
+[4] 2048×2048 → 256×256 Lanczos3：串行 20.61 ms / 并行 3.39 ms（6.1×，20 线程机器）
+```
+
+`[4]` 只打印不作门槛 —— 机器差异太大，组内以"并行 == 串行逐位相同"为硬指标，
+吞吐看 `nakedui_bench` 的 `scale:` 段。
+
+回归：golden `scene / scene-gamma / scene@2x(dpi2) / --tile 64 / --bands 1 / --mt 0` 全 0 px、
+`--verify` `0 / 8294400 px differ`；`ut` 79 个可执行只剩 `ribbon_test`(6) / `sidebar_test`(4)。
