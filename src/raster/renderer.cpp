@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "blend_mode.h"  // C2：blendRowMode
 #include "blur.h"         // S7 背景模糊：blurRadiusFor / blurPremul3
 
 #include "nakedui/core/clock.h"
@@ -73,6 +74,8 @@ uint64_t hashCmd(const DrawCmd& c) {
         h.mix(0u);
     }
     h.mixU32(c.color.argbValue());
+    // 混合模式（C2）：同一块几何换 mode 就是另一张图，必须进哈希（高亮切换动画靠它）
+    h.mixU32(static_cast<uint32_t>(c.blend));
     h.mixF32(c.radius);
     h.mixF32(c.thickness);
     h.mixI32(c.p0.x);
@@ -535,6 +538,7 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
     for (int i = 0; i < 2; ++i) p.rounds[i] = cmd.rounds[i];
     p.pathClip = cmd.pathClip;
     p.mask = cmd.mask;
+    p.blend = cmd.blend;
     p.contours.clear();
     p.glyphs.clear();
     p.glyphImages.clear();
@@ -1865,6 +1869,17 @@ void Renderer::applyBackdrop(const Prim& p, Surface& target, bool gamma) const {
 }
 
 void Renderer::drawPrimClipped(const Prim& p, Surface& dst, const Rect& tileClip, bool gamma) const {
+    // 混合模式（C2）：非 SourceOver 先隔离画到一张透明缓冲，再整片合成。
+    // 这一步必须在"图层降级"之前：降级画的是同一批子指令，它们也得整片混一次。
+    if (p.blend != BlendMode::SourceOver) {
+        if (p.bounds.isEmpty()) return;
+        drawPrimBlended(p, dst, tileClip, gamma);
+        return;
+    }
+    drawPrimInner(p, dst, tileClip, gamma);
+}
+
+void Renderer::drawPrimInner(const Prim& p, Surface& dst, const Rect& tileClip, bool gamma) const {
     // 图层降级：本帧这层没建成，把层内子指令就地画。
     // 子指令是"层内局部坐标"，所以做一份把原点搬到 (rect.x, rect.y) 的表面视图，
     // 而不是给每条指令的轮廓/字形做平移（那样等于每帧重建全部几何）。
@@ -1898,6 +1913,38 @@ void Renderer::drawPrimClipped(const Prim& p, Surface& dst, const Rect& tileClip
     }
 
     drawPrim(p, dst, gamma);
+}
+
+void Renderer::drawPrimBlended(const Prim& p, Surface& dst, const Rect& tileClip, bool gamma) const {
+    // 隔离缓冲只覆盖"这条指令在本 tile 里画得到的像素"，所以它一定 ≤ tile 尺寸
+    // （tile 默认 256×256 = 256 KB），一条全屏高亮也不会按整幅屏幕去分配。
+    // 线程局部复用：稳态下一帧只做一次 assign(清零)，没有 new/delete。
+    const Rect area = p.bounds.intersected(tileClip).intersected(dst.clip).intersected(dst.safeClip());
+    if (area.isEmpty()) return;
+
+    thread_local std::vector<uint32_t> scratch;
+    const size_t need = static_cast<size_t>(area.w) * static_cast<size_t>(area.h);
+    scratch.assign(need, 0u);
+
+    Surface off;
+    off.width = area.w;
+    off.height = area.h;
+    off.stride = area.w;
+    off.format = dst.format;
+    off.pixels = scratch.data();
+    off.ox = area.x;
+    off.oy = area.y;
+    off.clip = area;
+
+    // 隔离画：内部照常走 SourceOver（抗锯齿、渐变、字形都不受影响）
+    drawPrimInner(p, off, area, gamma);
+
+    // 整片合成：alpha 已经在 off 的每个像素里（含边缘覆盖率），这里 cov 恒为 255
+    for (int y = 0; y < area.h; ++y) {
+        uint32_t* drow = dst.row(area.y + y) + area.x;
+        const uint32_t* srow = scratch.data() + static_cast<size_t>(y) * static_cast<size_t>(area.w);
+        blendRowMode(p.blend, drow, srow, area.w);
+    }
 }
 
 void Renderer::drawGroup(Surface& target, const Rect& tileClip, size_t begin, size_t end, float alpha, bool gamma,

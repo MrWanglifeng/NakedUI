@@ -172,13 +172,14 @@ int main() {
               "[3] strokeAlign=true(Outer) -> 轮廓 FillPath");
     }
 
-    // [4] false 项不许偷偷变 true（subpixel 已随 G3 落地转 true，见 subpixel_geom_test）
+    // [4] false 项不许偷偷变 true（subpixel 随 G3 转 true，blendModes 随 C2 转 true，
+    //     见 subpixel_geom_test / blend_mode_test）
     {
         DisplayList list;
         DisplayListCanvas cv(list, Rect(0, 0, 400, 300), 1.f);
         const CanvasCaps c = cv.caps();
-        check(!c.blendModes && !c.mipmap && !c.gradientStroke && c.subpixel,
-              "[4] 未实现的能力仍为 false（subpixel 已实现）");
+        check(c.blendModes && !c.mipmap && !c.gradientStroke && c.subpixel,
+              "[4] 未实现的能力仍为 false（subpixel / blendModes 已实现）");
     }
 
     std::printf(g_fails == 0 ? "\n全部通过\n" : "\n%d 段失败\n", g_fails);

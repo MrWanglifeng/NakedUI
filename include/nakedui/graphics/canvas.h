@@ -2,6 +2,7 @@
 // 后端实现：GDI（当前）/ Direct2D / DirectWrite / CoreGraphics ...
 #pragma once
 
+#include "blend.h"
 #include "brush.h"
 #include "nakedui/core/color.h"
 #include "geometry.h"
@@ -184,6 +185,14 @@ public:
     // 默认空实现：后端不支持就按实线平头画，不会画错结构。
     virtual void setStrokeStyle(const StrokeStyle& s) { (void)s; }
     virtual StrokeStyle strokeStyle() const { return StrokeStyle(); }
+
+    // ---- 混合模式（C2）----
+    // 设置后对**之后**录制的每条指令生效（save/restore 一起回滚），语义是"图层隔离"：
+    // 该指令先在自己的透明缓冲里照常画完（抗锯齿、渐变、字形全部走 SourceOver），
+    // 画完再整片按 B(Cb,Cs) 合到背景上 —— 边缘不会出现"半覆盖像素被混两次"的暗边。
+    // 默认空实现：后端不支持就按 SourceOver 画（颜色对、只是少一层压暗/提亮），不会画错结构。
+    virtual void setBlendMode(BlendMode m) { (void)m; }
+    virtual BlendMode blendMode() const { return BlendMode::SourceOver; }
 
     // 任意几何描边（带当前描边样式）。默认实现什么都不画——
     // 只有真正实现了轮廓笔画的后端才该响应，静默退化成"少画一条线"比画错好。

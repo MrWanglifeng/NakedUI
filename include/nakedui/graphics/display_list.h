@@ -3,6 +3,7 @@
 // 坐标一律是设备像素，已展开 translate，裁剪区随命令携带。
 #pragma once
 
+#include "blend.h"
 #include "brush.h"
 #include "canvas.h"
 #include "nakedui/core/color.h"
@@ -146,6 +147,9 @@ struct DrawCmd {
     MaskSpec mask;
     // 组透明（type == PushOpacity）
     float opacity = 1.f;
+    // 混合模式（C2）：这条指令画完后按 BlendMode 合到背景上（SourceOver = 常规覆盖）。
+    // 渲染端对非 SourceOver 的指令走"离屏隔离 + 整片合成"，不改变指令内部任何像素算法。
+    BlendMode blend = BlendMode::SourceOver;
     // 阴影（type == Shadow）：投影方向 / 模糊 / 外扩 / 内阴影。全部是设备像素
     float shDx = 0.f;
     float shDy = 0.f;

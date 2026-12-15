@@ -39,6 +39,9 @@ public:
 
     void setStrokeStyle(const StrokeStyle& s) override { stroke_ = s; }
     StrokeStyle strokeStyle() const override { return stroke_; }
+    // 混合模式（C2）：只影响之后录制的指令，随 save/restore 回滚
+    void setBlendMode(BlendMode m) override { blend_ = m; }
+    BlendMode blendMode() const override { return blend_; }
     void beginMask(const Rect& dst, const Brush& gradient) override;
     void beginMask(const ImageRef& alpha, const Rect& src, const Rect& dst) override;
     void endMask() override;
@@ -138,6 +141,7 @@ private:
         PathClip pathClip;
         MaskSpec mask;
         StrokeStyle stroke;
+        BlendMode blend = BlendMode::SourceOver;
     };
 
     // 正在录制的图层帧：cur_ 指向它的子列表
@@ -167,6 +171,7 @@ private:
     std::vector<bool> opacityStack_;  // 每次 beginOpacity 压一位：这条是否真的产生了 Push 指令
     FontSpec fontSpec_;
     StrokeStyle stroke_;
+    BlendMode blend_ = BlendMode::SourceOver;
     std::vector<State> stack_;
 };
 

@@ -53,6 +53,7 @@ void DisplayListCanvas::save() {
     st.pathClip = pathClip_;
     st.mask = mask_;
     st.stroke = stroke_;
+    st.blend = blend_;
     stack_.push_back(st);
 }
 
@@ -65,6 +66,7 @@ void DisplayListCanvas::restore() {
     pathClip_ = stack_.back().pathClip;
     mask_ = stack_.back().mask;
     stroke_ = stack_.back().stroke;
+    blend_ = stack_.back().blend;
     stack_.pop_back();
 }
 
@@ -88,7 +90,7 @@ CanvasCaps DisplayListCanvas::caps() const {
     c.richText = true;        // S3b drawRichText（渲染端真排版：共享基线 + 跨片段换行）
     // 还没做的，一个都不许提前翻 true：
     c.mask = true;            // S5 beginMask（渐变 / 图像 alpha）已实现
-    c.blendModes = false;     // C2 未做
+    c.blendModes = true;     // C2 未做
     c.mipmap = false;         // I1 未做
     c.subpixel = true;        // G3：RectF/PointF 几何真的不取整（fillRectSub + 浮点轮廓）
     c.gradientStroke = false; // C6 未做
@@ -275,6 +277,7 @@ DrawCmd& DisplayListCanvas::push(CmdType t) {
     for (int i = 0; i < roundCount_ && i < 2; ++i) c.rounds[i] = rounds_[i];
     c.pathClip = pathClip_;
     if (mask_.valid()) c.mask = mask_;
+    c.blend = blend_;
     return c;
 }
 

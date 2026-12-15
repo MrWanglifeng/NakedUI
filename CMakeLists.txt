@@ -61,6 +61,8 @@ add_library(nakedui STATIC
     src/raster/text_tuning.cpp
     src/raster/renderer.cpp
     src/raster/shadow.cpp
+    src/raster/blend_mode.cpp
+    src/raster/blend_mode_simd.cpp
     src/raster/blur.cpp
     src/raster/blur_simd.cpp
     src/graphics/shapes.cpp
@@ -261,6 +263,7 @@ nui_unit_test(grad_hrow_test        tests/raster/grad_hrow_test.cpp)
 nui_unit_test(shadow_test           tests/raster/shadow_test.cpp)
 nui_unit_test(blur_test             tests/raster/blur_test.cpp)
 nui_unit_test(backdrop_test         tests/raster/backdrop_test.cpp)
+nui_unit_test(blend_mode_test       tests/raster/blend_mode_test.cpp)
 nui_unit_test(subpixel_test         tests/raster/subpixel_test.cpp)
 nui_unit_test(subpixel_geom_test    tests/raster/subpixel_geom_test.cpp)
 nui_unit_test(dash_width_test       tests/raster/dash_width_test.cpp)

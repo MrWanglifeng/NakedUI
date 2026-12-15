@@ -208,6 +208,8 @@ private:
         Point shadowAt;
         // 背景模糊（type == BackdropBlur）：模糊量（设备像素，>0 才生效）+ 不透明度在 imageAlpha
         float blurRadius = 0.f;
+        // 混合模式（C2）：非 SourceOver 时这条指令先画进 tile 级离屏缓冲，再整片合成
+        BlendMode blend = BlendMode::SourceOver;
     };
 
     // 一层离屏位图 + 它自己的 Prim 序列（与子列表同索引）
@@ -249,6 +251,10 @@ private:
     void drawPrim(const Prim& p, Surface& target, bool gamma) const;
     // 一条指令在给定 tile 内的绘制（含图层降级的就地直绘）；组透明内部也复用它
     void drawPrimClipped(const Prim& p, Surface& dst, const Rect& tileClip, bool gamma) const;
+    // 混合模式（C2）：把 p 画进 tile 级透明缓冲，再按 p.blend 整片合成到 dst
+    void drawPrimBlended(const Prim& p, Surface& dst, const Rect& tileClip, bool gamma) const;
+    // 不含 blend 分派的实际绘制（图层降级 + drawPrim）。隔离缓冲里复用同一套逻辑。
+    void drawPrimInner(const Prim& p, Surface& dst, const Rect& tileClip, bool gamma) const;
     // 组透明：把 [begin,end) 这段指令画进离屏缓冲，再整块乘 alpha 叠上去
     void drawGroup(Surface& target, const Rect& tileClip, size_t begin, size_t end, float alpha, bool gamma,
                    int depth) const;
