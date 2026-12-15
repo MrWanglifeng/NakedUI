@@ -273,12 +273,12 @@ public:
             fillRoundRect(r, static_cast<int>(std::lround(corners.tl)), b);
             return;
         }
-        // 退化路径：本层没有"渐变填任意路径"的入口，只能取画刷的代表色。
+        // 退化路径：走"渐变填任意路径"的默认实现（代表色单色），形状对、渐变换成中点色。
         // DisplayListCanvas 重写了这个重载（录成一条 FillRoundRect + brush），不受影响。
         PathData path;
         fillRoundRectPath(r, corners, path);
         path.computeBounds(1);
-        fillPath(PathRef(new PathData(path)), Point(0, 0), b.color);
+        fillPath(PathRef(new PathData(path)), Point(0, 0), b);
     }
     virtual void strokeRoundRect(const Rect& r, const Corners& corners, const Color& c, int width = 1) {
         if (corners.uniform()) {
@@ -295,6 +295,53 @@ public:
     virtual void fillEllipse(const Rect& r, const Brush& b) = 0;
     virtual void strokeEllipse(const Rect& r, const Color& c, int width = 1) = 0;
     virtual void drawPolyline(const Point* pts, int count, const Color& c, int width = 1) = 0;
+
+    // ---- 渐变描边（C6）+ 渐变填任意路径 ----
+    //
+    // 画刷坐标和 fillRect/fillRoundRect 的 Brush 重载完全同口径（当前画布局部坐标），
+    // 录制时按当前变换烘成设备坐标 —— 于是"同一块矩形上的渐变填充和渐变描边"
+    // 用的是同一个 t，接缝处颜色天然连着，不需要调用方自己算偏移。
+    //
+    // 默认实现一律退化成"代表色纯色"（Brush::representativeColor()，即渐变中点色）：
+    // 形状、线宽、虚线、圆角全对，只是少一层渐变。**不用 b.color** ——
+    // 渐变里那是未赋值的默认值（不透明黑），降级会变成整块涂黑。
+    virtual void strokeRect(const Rect& r, const Brush& b, int width = 1) {
+        strokeRect(r, b.representativeColor(), width);
+    }
+    virtual void strokeRoundRect(const Rect& r, int radius, const Brush& b, int width = 1) {
+        strokeRoundRect(r, radius, b.representativeColor(), width);
+    }
+    virtual void strokeRoundRect(const Rect& r, const Corners& corners, const Brush& b, int width = 1) {
+        if (corners.uniform()) {
+            strokeRoundRect(r, static_cast<int>(std::lround(corners.tl)), b, width);
+            return;
+        }
+        PathData path;
+        strokeRoundRectPath(r, corners, static_cast<float>(std::max(1, width)) * scaleFactor(), strokeStyle(), path);
+        path.computeBounds(1);
+        fillPath(PathRef(new PathData(path)), Point(0, 0), b);
+    }
+    virtual void strokeEllipse(const Rect& r, const Brush& b, int width = 1) {
+        strokeEllipse(r, b.representativeColor(), width);
+    }
+    virtual void drawLine(const Point& a, const Point& b, const Brush& br, int width = 1) {
+        drawLine(a, b, br.representativeColor(), width);
+    }
+    virtual void drawPolyline(const Point* pts, int count, const Brush& b, int width = 1) {
+        for (int i = 1; i < count; ++i) drawLine(pts[i - 1], pts[i], b, width);
+    }
+    // 任意几何的渐变描边（半宽 = width/2，中心线口径同 SVG/PDF）
+    virtual void strokePath(const PathRef& path, const Point& at, const Brush& b, int width) {
+        (void)path;
+        (void)at;
+        (void)b;
+        (void)width;
+    }
+    // 任意几何的渐变填充（非零环绕）。图标多色渐变、PDF 的 sh 着色都走这条。
+    // 默认实现退化成代表色单色填充。
+    virtual void fillPath(const PathRef& path, const Point& at, const Brush& b) {
+        fillPath(path, at, b.representativeColor());
+    }
 
     // ---- 亚像素几何（G3）----
     //
@@ -358,6 +405,14 @@ public:
     }
     virtual void strokePath(const PathRef& path, const PointF& at, const Color& c, float width) {
         strokePath(path, Point(static_cast<int>(std::lround(at.x)), static_cast<int>(std::lround(at.y))), c,
+                   std::max(1, static_cast<int>(std::lround(width))));
+    }
+    // 浮点落点 + 渐变（C6）：PDF 的着色路径（带小数 CTM）走这条，落点不取整、线宽不取整。
+    virtual void fillPath(const PathRef& path, const PointF& at, const Brush& b) {
+        fillPath(path, Point(static_cast<int>(std::lround(at.x)), static_cast<int>(std::lround(at.y))), b);
+    }
+    virtual void strokePath(const PathRef& path, const PointF& at, const Brush& b, float width) {
+        strokePath(path, Point(static_cast<int>(std::lround(at.x)), static_cast<int>(std::lround(at.y))), b,
                    std::max(1, static_cast<int>(std::lround(width))));
     }
 

@@ -2271,20 +2271,37 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
         if (p.sub) {
             // 浮点端点：轴向也不再走矩形带 —— 10.5 的横线本来就该落成两行各半，
             // 这正是"125% 下细线不再忽有忽无"的那半个像素。
-            raster.fill(s, p.contours, p.bounds, brush, cm);
+            if (grad) {
+                raster.fillGradient(s, p.contours, p.bounds, p.brush, s.format, gamma, cm);
+            } else {
+                raster.fill(s, p.contours, p.bounds, brush, cm);
+            }
             break;
         }
         const int t = thicknessOf(p.thickness);
         if (p.p0.y == p.p1.y) {
             const int x0 = std::min(p.p0.x, p.p1.x);
             const int x1 = std::max(p.p0.x, p.p1.x);
-            raster.fillRectFast(s, Rect(x0, p.p0.y, x1 - x0, t), brush, cm);
+            if (grad) {
+                raster.fillRectGradient(s, Rect(x0, p.p0.y, x1 - x0, t), p.brush, s.format, gamma, cm);
+            } else {
+                raster.fillRectFast(s, Rect(x0, p.p0.y, x1 - x0, t), brush, cm);
+            }
         } else if (p.p0.x == p.p1.x) {
             const int y0 = std::min(p.p0.y, p.p1.y);
             const int y1 = std::max(p.p0.y, p.p1.y);
-            raster.fillRectFast(s, Rect(p.p0.x, y0, t, y1 - y0), brush, cm);
+            if (grad) {
+                raster.fillRectGradient(s, Rect(p.p0.x, y0, t, y1 - y0), p.brush, s.format, gamma, cm);
+            } else {
+                raster.fillRectFast(s, Rect(p.p0.x, y0, t, y1 - y0), brush, cm);
+            }
         } else {
-            raster.fill(s, p.contours, p.bounds, brush, cm);
+            // 斜线：整条笔画的轮廓已经在 buildPrim 里建好，渐变直接按轮廓填
+            if (grad) {
+                raster.fillGradient(s, p.contours, p.bounds, p.brush, s.format, gamma, cm);
+            } else {
+                raster.fill(s, p.contours, p.bounds, brush, cm);
+            }
         }
         break;
     }

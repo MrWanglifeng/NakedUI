@@ -93,7 +93,7 @@ CanvasCaps DisplayListCanvas::caps() const {
     c.blendModes = true;     // C2 未做
     c.mipmap = false;         // I1 未做
     c.subpixel = true;        // G3：RectF/PointF 几何真的不取整（fillRectSub + 浮点轮廓）
-    c.gradientStroke = false; // C6 未做
+    c.gradientStroke = true;  // C6：四种描边形状 + 任意路径都能带 Brush，旋转也不再退化成中点色
     c.maxGradientStops = 4;   // brush.h 的 stops[4]
     return c;
 }
@@ -185,7 +185,7 @@ void DisplayListCanvas::fillRoundRect(const Rect& r, const Corners& corners, con
     if (m_.hasRotation()) {
         PathData rr;
         fillRoundRectPath(r, dc, rr);
-        emitPath(rr, b.color, false, Point(0, 0));
+        emitPath(rr, b, false, Point(0, 0));
         return;
     }
     const Rect d = toDevice(r);
@@ -404,6 +404,34 @@ void DisplayListCanvas::emitPath(const PathData& geometry, const Color& c, bool 
     cmd.color = c;
 }
 
+void DisplayListCanvas::emitPath(const PathData& geometry, const Brush& b, bool deviceCoords, const Point& at) {
+    // 纯色：逐字节沿用老出口（C6 之前的所有调用点都必须保持原样）
+    if (b.kind == BrushKind::Solid) {
+        emitPath(geometry, b.color, deviceCoords, at);
+        return;
+    }
+    if (!b.valid()) return;
+    PathData mapped;
+    const PathData* use = &geometry;
+    if (!deviceCoords) {
+        transformPath(geometry, m_, mapped);
+        use = &mapped;
+    }
+    if (use->empty()) return;
+    const Rect bnd = use->bounds.translated(at);
+    if (!visible(bnd)) return;
+
+    auto shared = std::make_shared<PathData>(*use);
+    DrawCmd& cmd = push(CmdType::FillPath);
+    cmd.path = shared;
+    cmd.p0 = at;
+    cmd.rect = bnd;
+    // color 只是"降级用的代表色"（渲染端走 brush 时它不参与像素），
+    // 但必须给中位色而不是留空：留空是默认的不透明黑，一旦哪条降级链读到它就整块涂黑。
+    cmd.color = b.representativeColor();
+    cmd.brush = b.toDevice(m_);
+}
+
 void DisplayListCanvas::strokePath(const PathRef& path, const Point& at, const Color& c, int width) {
     if (!path || path->empty()) return;
     const float w = static_cast<float>(std::max(1, width));
@@ -427,12 +455,151 @@ void DisplayListCanvas::strokePath(const PathRef& path, const Point& at, const C
     emitPath(outline, c, false, Point(0, 0));
 }
 
+// ---------------------------------------------------------------- 渐变描边（C6）
+//
+// 三件事按这个顺序判定，和纯色版的形状分支一一对应，保证"换成 Brush::solid 就逐位回老路"：
+//   1. 纯色画刷 → 直接转调纯色重载（一个字节都不变）；
+//   2. 旋转 / 虚线 / 线帽拐角 → 先算轮廓，再作为一条带 brush 的 FillPath 落下来；
+//   3. 都没有 → 录带 brush 的 StrokeRect / StrokeRoundRect / StrokeEllipse / Line。
+
+void DisplayListCanvas::strokePath(const PathRef& path, const Point& at, const Brush& b, int width) {
+    if (!path || path->empty() || !b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        strokePath(path, at, b.color, width);
+        return;
+    }
+    const float w = static_cast<float>(std::max(1, width));
+    PathData outline;
+    std::vector<PointF> pts;
+    int offset = 0;
+    for (int n : path->counts) {
+        pts.assign(path->pts.begin() + offset, path->pts.begin() + offset + n);
+        offset += n;
+        if (pts.size() < 2) continue;
+        PathData one;
+        strokeOutline(pts.data(), static_cast<int>(pts.size()), w, stroke_, false, one);
+        for (int cnt : one.counts) outline.counts.push_back(cnt);
+        outline.pts.insert(outline.pts.end(), one.pts.begin(), one.pts.end());
+    }
+    if (outline.counts.empty()) return;
+    outline.computeBounds(1);
+    outline.translate(static_cast<float>(at.x), static_cast<float>(at.y));
+    emitPath(outline, b, false, Point(0, 0));
+}
+
+void DisplayListCanvas::strokeRect(const Rect& r, const Brush& b, int width) {
+    if (!b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        strokeRect(r, b.color, width);
+        return;
+    }
+    const float scaledW = static_cast<float>(std::max(1, width)) * m_.scaleAvg();
+    if (m_.hasRotation() || stroke_.dashed() || stroke_.cap != StrokeCap::Butt ||
+        stroke_.join != StrokeJoin::Miter) {
+        PathData outline;
+        strokeRectOutline(r, scaledW, stroke_, outline);
+        emitPath(outline, b, false, Point(0, 0));
+        return;
+    }
+    const Rect d = toDevice(r);
+    if (!visible(d)) return;
+    DrawCmd& cmd = push(CmdType::StrokeRect);
+    cmd.rect = d;
+    cmd.thickness = scaledW;
+    cmd.color = b.representativeColor();
+    cmd.brush = b.toDevice(m_);
+}
+
+void DisplayListCanvas::strokeRoundRect(const Rect& r, int radius, const Brush& b, int width) {
+    if (!b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        strokeRoundRect(r, radius, b.color, width);
+        return;
+    }
+    const float scaledW = static_cast<float>(std::max(1, width)) * m_.scaleAvg();
+    if (m_.hasRotation() || stroke_.dashed()) {
+        PathData outline;
+        strokeRoundRectPath(r, static_cast<float>(dp(radius)), scaledW, stroke_, outline);
+        emitPath(outline, b, false, Point(0, 0));
+        return;
+    }
+    const Rect d = toDevice(r);
+    if (!visible(d)) return;
+    DrawCmd& cmd = push(CmdType::StrokeRoundRect);
+    cmd.rect = d;
+    cmd.radius = static_cast<float>(dp(radius)) * m_.scaleAvg();
+    cmd.corners = Corners(cmd.radius);
+    cmd.thickness = scaledW;
+    cmd.color = b.representativeColor();
+    cmd.brush = b.toDevice(m_);
+}
+
+void DisplayListCanvas::strokeRoundRect(const Rect& r, const Corners& corners, const Brush& b, int width) {
+    if (!b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        strokeRoundRect(r, corners, b.color, width);
+        return;
+    }
+    if (corners.uniform()) {
+        strokeRoundRect(r, static_cast<int>(std::lround(corners.tl)), b, width);
+        return;
+    }
+    const float scaledW = static_cast<float>(std::max(1, width)) * m_.scaleAvg();
+    const float k = m_.scaleAvg();
+    const Corners dc(corners.tl * k, corners.tr * k, corners.br * k, corners.bl * k);
+    if (m_.hasRotation() || stroke_.dashed()) {
+        PathData outline;
+        strokeRoundRectPath(r, dc, scaledW, stroke_, outline);
+        emitPath(outline, b, false, Point(0, 0));
+        return;
+    }
+    const Rect d = toDevice(r);
+    if (!visible(d)) return;
+    DrawCmd& cmd = push(CmdType::StrokeRoundRect);
+    cmd.rect = d;
+    cmd.radius = dc.tl;
+    cmd.corners = dc;
+    cmd.thickness = scaledW;
+    cmd.color = b.representativeColor();
+    cmd.brush = b.toDevice(m_);
+}
+
+void DisplayListCanvas::strokeEllipse(const Rect& r, const Brush& b, int width) {
+    if (!b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        strokeEllipse(r, b.color, width);
+        return;
+    }
+    const float scaledW = static_cast<float>(std::max(1, width)) * m_.scaleAvg();
+    if (m_.hasRotation() || stroke_.dashed()) {
+        PathData outline;
+        strokeEllipsePath(r, scaledW, stroke_, outline);
+        emitPath(outline, b, false, Point(0, 0));
+        return;
+    }
+    const Rect d = toDevice(r);
+    if (!visible(d)) return;
+    DrawCmd& cmd = push(CmdType::StrokeEllipse);
+    cmd.rect = d;
+    cmd.thickness = scaledW;
+    cmd.color = b.representativeColor();
+    cmd.brush = b.toDevice(m_);
+}
+
 // ---------------------------------------------------------------- 填充
 
 void DisplayListCanvas::fillRect(const Rect& r, const Brush& b) {
     if (!b.valid()) return;
     if (b.kind == BrushKind::Solid) {
         fillRect(r, b.color);
+        return;
+    }
+    // 旋转/斜切：形状必须走轮廓，否则会按 AABB 涂出一块比矩形大的方块（C6 之前的表现）。
+    // 渐变坐标照旧过矩阵，于是"转 45° 的卡片"里渐变方向跟着一起转。
+    if (m_.hasRotation()) {
+        PathData quad;
+        fillRectPath(r, quad);
+        emitPath(quad, b, false, Point(0, 0));
         return;
     }
     const Rect d = toDevice(r);
@@ -449,6 +616,12 @@ void DisplayListCanvas::fillRoundRect(const Rect& r, int radius, const Brush& b)
         fillRoundRect(r, radius, b.color);
         return;
     }
+    if (m_.hasRotation()) {
+        PathData rr;
+        fillRoundRectPath(r, static_cast<float>(dp(radius)), rr);
+        emitPath(rr, b, false, Point(0, 0));
+        return;
+    }
     const Rect d = toDevice(r);
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::FillRoundRect);
@@ -462,6 +635,12 @@ void DisplayListCanvas::fillEllipse(const Rect& r, const Brush& b) {
     if (!b.valid()) return;
     if (b.kind == BrushKind::Solid) {
         fillEllipse(r, b.color);
+        return;
+    }
+    if (m_.hasRotation()) {
+        PathData el;
+        fillEllipsePath(r, el);
+        emitPath(el, b, false, Point(0, 0));
         return;
     }
     const Rect d = toDevice(r);
@@ -657,6 +836,54 @@ void DisplayListCanvas::drawPolyline(const Point* pts, int count, const Color& c
     for (int i = 1; i < count; ++i) drawLine(pts[i - 1], pts[i], c, width);
 }
 
+void DisplayListCanvas::drawLine(const Point& a, const Point& b, const Brush& br, int width) {
+    if (!br.valid()) return;
+    if (br.kind == BrushKind::Solid) {
+        drawLine(a, b, br.color, width);
+        return;
+    }
+    const float scaledW = static_cast<float>(std::max(1, width)) * m_.scaleAvg();
+    if (m_.hasRotation() || stroke_.dashed() || stroke_.cap != StrokeCap::Butt) {
+        const PointF pts[2] = {PointF{static_cast<float>(a.x), static_cast<float>(a.y)},
+                               PointF{static_cast<float>(b.x), static_cast<float>(b.y)}};
+        PathData outline;
+        strokeOutline(pts, 2, scaledW, stroke_, false, outline);
+        emitPath(outline, br, false, Point(0, 0));
+        return;
+    }
+    const Point p0 = toDevice(a);
+    const Point p1 = toDevice(b);
+    const Rect bound(std::min(p0.x, p1.x), std::min(p0.y, p1.y), std::abs(p1.x - p0.x) + 1,
+                     std::abs(p1.y - p0.y) + 1);
+    if (!visible(bound)) return;
+    DrawCmd& cmd = push(CmdType::Line);
+    cmd.p0 = p0;
+    cmd.p1 = p1;
+    cmd.thickness = scaledW;
+    cmd.color = br.representativeColor();
+    cmd.brush = br.toDevice(m_);
+}
+
+void DisplayListCanvas::drawPolyline(const Point* pts, int count, const Brush& b, int width) {
+    if (!pts || count < 2 || !b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        drawPolyline(pts, count, b.color, width);
+        return;
+    }
+    // 与纯色版同一取舍：虚线/旋转必须整段算相位与轮廓，否则每段都从"实"重新开始
+    if (stroke_.dashed() || m_.hasRotation()) {
+        std::vector<PointF> v;
+        v.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) v.push_back(PointF{static_cast<float>(pts[i].x), static_cast<float>(pts[i].y)});
+        const float scaledW = static_cast<float>(std::max(1, width)) * m_.scaleAvg();
+        PathData outline;
+        strokeOutline(v.data(), count, scaledW, stroke_, false, outline);
+        emitPath(outline, b, false, Point(0, 0));
+        return;
+    }
+    for (int i = 1; i < count; ++i) drawLine(pts[i - 1], pts[i], b, width);
+}
+
 void DisplayListCanvas::fillPath(const PathRef& path, const Point& at, const Color& c) {
     if (!path || path->empty()) return;
     if (m_.isTranslation()) {
@@ -672,6 +899,60 @@ void DisplayListCanvas::fillPath(const PathRef& path, const Point& at, const Col
     PathData moved = *path;
     moved.translate(static_cast<float>(at.x), static_cast<float>(at.y));
     emitPath(moved, c, false, Point(0, 0));
+}
+
+void DisplayListCanvas::fillPath(const PathRef& path, const Point& at, const Brush& b) {
+    if (!path || path->empty() || !b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        fillPath(path, at, b.color);
+        return;
+    }
+    if (m_.isTranslation()) {
+        const Rect bd = path->bounds.translated(at).translated(translationOf(m_));
+        if (!visible(bd)) return;
+        DrawCmd& cmd = push(CmdType::FillPath);
+        cmd.path = path;
+        cmd.p0 = Point(at.x + translationOf(m_).x, at.y + translationOf(m_).y);
+        cmd.rect = bd;
+        cmd.color = b.representativeColor();
+        cmd.brush = b.toDevice(m_);
+        return;
+    }
+    PathData moved = *path;
+    moved.translate(static_cast<float>(at.x), static_cast<float>(at.y));
+    emitPath(moved, b, false, Point(0, 0));
+}
+
+void DisplayListCanvas::fillPath(const PathRef& path, const PointF& at, const Brush& b) {
+    if (!path || path->empty() || !b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        fillPath(path, at, b.color);
+        return;
+    }
+    if (isIntegralPoint(at)) {
+        fillPath(path, Point(static_cast<int>(std::lround(at.x)), static_cast<int>(std::lround(at.y))), b);
+        return;
+    }
+    if (m_.hasRotation()) {
+        PathData mapped;
+        transformPath(*path, m_, mapped);
+        mapped.translate(at.x, at.y);
+        emitPath(mapped, b, true, Point(0, 0));
+        return;
+    }
+    const RectF d = RectF(static_cast<float>(path->bounds.x) + at.x, static_cast<float>(path->bounds.y) + at.y,
+                          static_cast<float>(path->bounds.w), static_cast<float>(path->bounds.h));
+    if (d.intersected(RectF(clip_)).isEmpty()) return;
+    auto shared = std::make_shared<PathData>(*path);
+    DrawCmd& cmd = push(CmdType::FillPath);
+    cmd.path = shared;
+    cmd.p0f = at;
+    cmd.p0 = Point(static_cast<int>(std::floor(at.x)), static_cast<int>(std::floor(at.y)));
+    cmd.rf = d;
+    cmd.rect = coveringRect(d);
+    cmd.subpixel = true;
+    cmd.color = b.representativeColor();
+    cmd.brush = b.toDevice(m_);
 }
 
 void DisplayListCanvas::drawImage(const ImageRef& img, const Rect& src, const Rect& dst, float alpha,
@@ -879,6 +1160,16 @@ void DisplayListCanvas::emitContoursTransformed(Contours cs, const Color& c) {
     emitContoursDevice(cs, c);
 }
 
+void DisplayListCanvas::emitContoursDevice(const Contours& deviceCs, const Brush& b) {
+    if (deviceCs.empty()) return;
+    emitPath(toPathData(deviceCs), b, true, Point(0, 0));
+}
+
+void DisplayListCanvas::emitContoursTransformed(Contours cs, const Brush& b) {
+    mapContours(m_, cs);
+    emitContoursDevice(cs, b);
+}
+
 void DisplayListCanvas::fillRect(const RectF& r, const Color& c) {
     if (isIntegralRect(r)) {
         fillRect(roundedRect(r), c);
@@ -908,9 +1199,8 @@ void DisplayListCanvas::fillRect(const RectF& r, const Brush& b) {
         return;
     }
     if (m_.hasRotation()) {
-        // 与整数版同一取舍：旋转下的渐变退化成代表色（渐变坐标跟着矩阵转，
-        // 采样窗口却是轴对齐包围盒，接不进 fillPath —— 那是 C6 的账）
-        emitContoursTransformed(makeRectContour(r), b.color);
+        // 旋转下的渐变：形状走轮廓，渐变坐标跟着矩阵转，两者在设备空间对齐（C6）
+        emitContoursTransformed(makeRectContour(r), b);
         return;
     }
     const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
@@ -957,7 +1247,7 @@ void DisplayListCanvas::fillRoundRect(const RectF& r, float radius, const Brush&
     const float rad = std::max(0.f, radius) * scale_ * m_.scaleAvg();
     const Corners oc(rad);
     if (m_.hasRotation()) {
-        emitContoursTransformed(makeRoundRectContour(r, oc), b.color);
+        emitContoursTransformed(makeRoundRectContour(r, oc), b);
         return;
     }
     const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
@@ -1014,7 +1304,7 @@ void DisplayListCanvas::fillRoundRect(const RectF& r, const Corners& corners, co
         return;
     }
     if (m_.hasRotation()) {
-        emitContoursTransformed(makeRoundRectContour(r, dc), b.color);
+        emitContoursTransformed(makeRoundRectContour(r, dc), b);
         return;
     }
     const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
@@ -1130,7 +1420,7 @@ void DisplayListCanvas::fillEllipse(const RectF& r, const Brush& b) {
         return;
     }
     if (m_.hasRotation()) {
-        emitContoursTransformed(makeEllipseContour(r), b.color);
+        emitContoursTransformed(makeEllipseContour(r), b);
         return;
     }
     const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
@@ -1258,5 +1548,23 @@ void DisplayListCanvas::strokePath(const PathRef& path, const PointF& at, const 
     if (outline.empty()) return;
     transformPath(outline, m_, outline);
     emitPath(outline, c, true, Point(0, 0));
+}
+
+void DisplayListCanvas::strokePath(const PathRef& path, const PointF& at, const Brush& b, float width) {
+    if (!path || path->empty() || !b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        strokePath(path, at, b.color, width);
+        return;
+    }
+    std::vector<PointF> pts;
+    pts.reserve(path->pts.size());
+    const float ox = at.x;
+    const float oy = at.y;
+    for (const PointF& p : path->pts) pts.push_back(PointF{p.x + ox, p.y + oy});
+    PathData outline;
+    strokeOutline(pts.data(), static_cast<int>(pts.size()), width * m_.scaleAvg(), stroke_, false, outline);
+    if (outline.empty()) return;
+    transformPath(outline, m_, outline);
+    emitPath(outline, b, true, Point(0, 0));
 }
 } // namespace nui

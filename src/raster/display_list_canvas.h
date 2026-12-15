@@ -66,6 +66,17 @@ public:
     void fillRoundRect(const Rect& r, int radius, const Brush& b) override;
     void strokeRect(const Rect& r, const Color& c, int width) override;
     void strokeRoundRect(const Rect& r, int radius, const Color& c, int width) override;
+    // 渐变描边（C6）：纯色画刷直接转调上面的整数重载（逐位不变），
+    // 渐变才走"指令带 brush"，渲染端四种描边形状都已有渐变分支。
+    void strokeRect(const Rect& r, const Brush& b, int width) override;
+    void strokeRoundRect(const Rect& r, int radius, const Brush& b, int width) override;
+    void strokeRoundRect(const Rect& r, const Corners& corners, const Brush& b, int width) override;
+    void strokeEllipse(const Rect& r, const Brush& b, int width) override;
+    void drawLine(const Point& a, const Point& b, const Brush& br, int width) override;
+    void drawPolyline(const Point* pts, int count, const Brush& b, int width) override;
+    void strokePath(const PathRef& path, const Point& at, const Brush& b, int width) override;
+    void fillPath(const PathRef& path, const Point& at, const Brush& b) override;
+    void fillPath(const PathRef& path, const PointF& at, const Brush& b) override;
     // 四角独立圆角（S2）：uniform 直接转调上面四个 int 重载，保证默认路径逐位不变
     void fillRoundRect(const Rect& r, const Corners& corners, const Color& c) override;
     void fillRoundRect(const Rect& r, const Corners& corners, const Brush& b) override;
@@ -99,6 +110,7 @@ public:
     void drawLine(const PointF& a, const PointF& b, const Color& c, float width) override;
     void fillPath(const PathRef& path, const PointF& at, const Color& c) override;
     void strokePath(const PathRef& path, const PointF& at, const Color& c, float width) override;
+    void strokePath(const PathRef& path, const PointF& at, const Brush& b, float width) override;
     void drawImage(const ImageRef& img, const Rect& src, const Rect& dst, float alpha,
                    ImageQuality quality) override;
     void drawNinePatch(const ImageRef& img, const Rect& src, const Margins& insets, const Rect& dst, float alpha,
@@ -116,8 +128,11 @@ public:
 private:
     // 亚像素几何的两个出口：设备空间轮廓 → 一条 FillPath 指令
     void emitContoursDevice(const Contours& deviceCs, const Color& c);
+    // 同上，但落一支渐变（C6）：旋转后的矩形/圆角矩形/椭圆不再退化成"中点色"
+    void emitContoursDevice(const Contours& deviceCs, const Brush& b);
     // 同上，但轮廓是本地坐标，先整体过当前变换（旋转/斜切和虚线兜底走这条）
     void emitContoursTransformed(Contours cs, const Color& c);
+    void emitContoursTransformed(Contours cs, const Brush& b);
     // 把片段的"部分填写"字体按当前字体补全（规则同 resolveTextSpanFont），录制与测量共用
     std::vector<TextSpan> resolveSpans(const std::vector<TextSpan>& spans) const;
     Rect toDevice(const Rect& r) const;
@@ -129,6 +144,8 @@ private:
 
     // 把"填充/描边"烘成一条 FillPath（旋转后的矩形、虚线、任意角度圆角矩形都走这条）
     void emitPath(const PathData& geometry, const Color& c, bool deviceCoords, const Point& at);
+    // 同上，但落一支渐变（C6）：渲染端的 FillPath 早就有渐变分支，缺的只是录制入口
+    void emitPath(const PathData& geometry, const Brush& b, bool deviceCoords, const Point& at);
     void emitStroke(const PathData& outlineLocal, const Color& c, int width);
     // 本地坐标的轮廓整体过一遍当前变换，写进 out
     static void transformPath(const PathData& src, const Mat2x3& m, PathData& out);

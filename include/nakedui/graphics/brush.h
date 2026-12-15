@@ -108,6 +108,26 @@ struct Brush {
     // 单色标 / 空色标时的兜底：返回 false 表示这不是一个能采样的渐变
     bool valid() const { return kind == BrushKind::Solid || stopCount > 0; }
 
+    // 代表色：纯色返回自身，渐变返回**跨越中点 t=0.5** 处的颜色（与 sampleGradient
+    // 同一套 sRGB 直通插值）。只有一个用途——后端不支持渐变时的降级落笔。
+    // 别拿 color 字段当代表色：渐变里它是未赋值的默认值（不透明黑），
+    // 于是"降级"会变成"整块涂黑"，这在 C6 之前是旋转渐变填充的真实表现。
+    Color representativeColor() const {
+        if (kind == BrushKind::Solid || stopCount == 0) return color;
+        if (stopCount == 1) return stops[0].color;
+        const float t = 0.5f;
+        if (t <= stops[0].pos) return stops[0].color;
+        for (int i = 1; i < stopCount; ++i) {
+            if (t <= stops[i].pos) {
+                const float p0 = stops[i - 1].pos;
+                const float p1 = stops[i].pos;
+                const float f = (p1 - p0) <= 1e-6f ? 0.f : (t - p0) / (p1 - p0);
+                return Color::lerp(stops[i - 1].color, stops[i].color, f);
+            }
+        }
+        return stops[stopCount - 1].color;
+    }
+
     // 值比较：Style 的 operator== 要靠它判断「画刷变了没」，进而决定是否重绘
     bool operator==(const Brush& o) const {
         if (kind != o.kind || stopCount != o.stopCount || radius != o.radius) return false;
