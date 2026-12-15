@@ -3378,6 +3378,13 @@ P0 与 P1 全部完成，P2 完成 **M6（SIMD 热点）** 与 **M8（评估后�
 ```
 
 语言标准 C++20，Release 为 `-O3 -DNDEBUG -Wall -Wextra -Wno-unused-parameter`。
+
+**目录结构（2026-12-15 起）**：`include/nakedui/` 已按分类拆成子目录 —— `core/`、`graphics/`、
+`anim/`、`model/`、`data/`、`concurrency/`、`theme/`、`widgets/`，不再有扁平的
+`include/nakedui/xxx.h`（根上只剩聚合头 `include/nakedui/nakedui.h`）。`src/` 仍按模块分
+（`raster/`、`text/`、`widgets/`、`platform/`、`core/`）。`docs/CANVAS-GAP.md` 里 2026-12-15 之后
+写的路径都是新结构；之前的小节若出现 `include/nakedui/brush.h` 这类扁平路径，按分类到对应
+子目录下找。构建目录 `build/`、`build-*/`、`out/` 都在 `.gitignore` 里，**不进仓库**。
 **不要把 `build-night` 换成新目录重新 configure 后直接比对耗时** —— 首次 configure 的
 编译选项与 `build` 不同会影响内联，历史数据都是在 `build-night` 上取的。
 
@@ -3404,6 +3411,17 @@ Remove-Item Env:NAKEDUI_SIMD
 # 逐像素对拍
 .\nakedui_bench.exe --verify --gamma      # 期望：verify 0 / 8294400 px differ
 ```
+
+**golden 的 `.bin` 不入库**：仓库里只有 `bench/golden/*.hash`（每个 256×256 tile 一个 FNV-1a64，
+几百字节），`.bin`（3.6 MB/张）被 `.gitignore` 掉。所以新机器 clone 下来第一次跑，输出会是
+
+```
+golden: 0/15 tile differ（指纹一致, mt=1 gamma=0 tile=256 dpi=1）
+```
+
+而不是 `0 px differ` —— **这是正常的**，`--check` 在没有 `.bin` 时自动退化成纯指纹比对，
+退出码仍为 0。想拿到像素级差值/包围盒/diff 图，先 `--store ..\bench\golden\scene.bin` 本地生成；
+但**跨机器生成的 `.bin` 不能当基线**（文本块依赖本机字体，换机器会整块变），要对比得同机同字体。
 
 **单测基线**：`build-night\ut\*.exe` 共 91 个，**已知 3 个失败**是 `ribbon_test`、
 `switch_test`、`toolbar_test` —— 都是同事正在改的控件，与 Canvas 无关，不是回归。
@@ -3451,10 +3469,11 @@ $bad = ($o -match '(?m)^FAIL ') -or ($o -match 'fails=[1-9]') -or
 - **只用 `git commit -F <msgfile>`，绝不带 `-- <paths>`** —— 带路径会把工作区版本整个提交，
   绕过 index，把同事的半成品一起提上去。
 - 提交前 `git status --short` 逐行看：**只 `git add` 自己的文件**。
-- 同事长期占用的未提交文件（不要 add）：`docs/shots/commandgroup-current.png`、
-  `include/nakedui/nakedui.h`、`theme/style.h`、`theme.h`、
-  `widgets/{checkbox,chiprow,commandgroup,ribbon,ribbonform,sidebar,statusbar,switch,titlebar,toolbarbutton}.h`、
-  `src/widgets/{checkbox,chiprow,commandgroup,ribbon/ribbon,ribbon/ribbonform,sidebar,statusbar,switch,titlebar,toolbar}.cpp`。
+- **2026-12-15 全量同步之后工作区是干净的**，此前那份"同事常驻未提交文件"清单已失效（那些改动
+  都已入库）。但同事仍在高频改动 `include/nakedui/widgets/*`、`src/widgets/*`、`docs/shots/*`，
+  随时可能出现新的半成品 —— 每次提交前都必须 `git status --short` 逐行确认。
+- 需要"整个工作区同步上去"时（保证 Gitee 与本地一致）：先增量构建 + `golden --check` +
+  `bench --verify`，确认这批半成品能编能跑，再 `git add -A` 一次入库；**不要提交未验证的工作区**。
 - **`CMakeLists.txt` 有历史包袱**：工作区版本常混着同事新增的两行。要提交自己新增的测试行时，
   做法是：先 `Copy-Item CMakeLists.txt .git\CMakeLists.workN.txt -Force` → `git checkout -- CMakeLists.txt`
   → 用 `[System.IO.File]::WriteAllText` 在锚点（`nui_unit_test(rotated_text_test ...)` 之后）插入自己那行
