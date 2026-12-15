@@ -33,7 +33,23 @@ RibbonForm::RibbonForm(Widget* parent) : Widget(parent) {
 
     search_ = new RibbonCommandSearchButton();
     search_->setTooltip("搜索命令");
-    search_->clicked.connect([this] { ribbon_->openCommandSearch(); });
+    // 放大镜被本壳收进了标题栏：页签行右端那一格是空的，所以必须把**自己的窗口坐标**
+    // 当锚点交给命令面板。走 openCommandSearch() 会让面板按"页签行那一格"定位，
+    // 那格为空 → 直接 return，表现为"点了没反应"。
+    search_->clicked.connect([this] {
+        const Rect anchor = search_->windowRect();
+        ribbon_->openCommandSearchAt(anchor);
+    });
+
+    // QAT 右端常驻「▾」：自定义快速访问栏（H 版 _customize）。数据只有一份，
+    // 菜单的勾选状态由 RibbonBar 从共享模型里读，改完 QAT 立刻跟着变。
+    quick_->setCustomizeVisible(true);
+    quick_->customizeClicked.connect([this] {
+        const Rect anchor = quick_->windowRect();
+        const Rect cz = quick_->customizeRect();
+        ribbon_->openQuickCustomizeAt(
+            Rect(anchor.x + cz.x, anchor.y + cz.y, std::max(1, cz.w), std::max(1, cz.h)));
+    });
 
     syncChromeMetrics();
     applyChromePlacement();

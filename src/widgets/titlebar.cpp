@@ -186,6 +186,13 @@ void TitleBar::layoutSlots() {
         w->setGeometry(Rect(x, box.first, ww, box.second));
         x += ww + gap;
     }
+
+    // 插槽几何一变，平台层的"这块是客户区（能收鼠标）"就必须跟着变。
+    // 以前只在 notifyStyleChanged 里报一次：宿主在构造之后再 addTrailingWidget(
+    // 联系我们 / 关于 / 搜索…)，那份矩形表就停在旧内容上，新部件落进 HTCAPTION
+    // 区 —— 表现就是"标题栏里这几颗按钮点了毫无反应，但同一个控件的 QAT 好使"。
+    // 放在 layoutSlots 末尾是唯一不漏的位置：增、删、DPI 重排、内容伸缩都经过这里。
+    syncCaptionRects();
 }
 
 Rect TitleBar::titleRect() const {

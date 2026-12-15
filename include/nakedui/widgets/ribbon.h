@@ -699,6 +699,12 @@ public:
     bool isChecked(int id) const;
     void setMaxVisible(int n);   // 0 = 不限；超出部分收进右端「⋯」
     int maxVisible() const { return maxVisible_; }
+    // 右端常驻的「▾」：自定义快速访问栏（PipeUI RibbonQuickAccessBar::_customize）。
+    // 与「⋯」不是一回事：「⋯」是"被 maxVisible 挡掉的那几项"，
+    // 「▾」是"想加/想删快捷命令"的入口，恒在、和条目数无关。
+    void setCustomizeVisible(bool on);
+    bool isCustomizeVisible() const { return customizeVisible_; }
+    Rect customizeRect() const;
     Rect itemRect(int index) const;
     Rect overflowRect() const;
     Size sizeHint() const override;
@@ -708,6 +714,7 @@ public:
 
     Signal<int> clicked;          // (id)
     Signal<int> overflowClicked;  // 点了「⋯」，宿主自己弹菜单
+    Signal<> customizeClicked;    // 点了「▾」
 
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseReleaseEvent(MouseEvent& e) override;
@@ -722,9 +729,12 @@ private:
     RibbonQuickAccessModel* model_ = nullptr;
     int modelConn_ = 0;
     int maxVisible_ = 0;
+    bool customizeVisible_ = false;
     int hovered_ = -1;
     int pressed_ = -1;
     int hoveredOverflow_ = -1;
+    bool hoveredCustomize_ = false;
+    bool pressedCustomize_ = false;
 };
 
 // 命令搜索按钮（PipeUI 的 RibbonCommandSearchButton）：一个放大镜方按钮。
@@ -851,6 +861,12 @@ public:
     void setCommandSearchVisible(bool on);
     // 打开命令搜索面板（标题栏上的搜索按钮 / 宿主自己的入口都走它）
     void openCommandSearch() { openCommandPalette(); }
+    // 同上，但由宿主指定锚点（**窗口客户区坐标**）。
+    // RibbonForm 把放大镜收进标题栏时，页签行右端那一格是空的，
+    // 这时候必须用这版，否则面板会因为"锚点为空"直接 return —— 点了毫无反应。
+    void openCommandSearchAt(const Rect& anchorInWindow) { openCommandPaletteAt(anchorInWindow); }
+    // QAT「▾」：自定义快速访问栏。同样支持宿主指定锚点（RibbonForm 的标题栏 QAT）
+    void openQuickCustomizeAt(const Rect& anchorInWindow);
 
     // ---- 页签行宿主槽位（R4，PipeUI setCornerWidget / addTabRowWidget / trailing）----
     // 左端：leading 槽 + 追加槽（可多个，按加入顺序从左往右排）；右端：搜索槽（设了就顶掉
@@ -1081,6 +1097,7 @@ private:
     void updateQuickHover(int index);
     void moveCurrent(int dir);
     void openCommandPalette();   // 页签行右端放大镜：带输入框的命令搜索
+    void openCommandPaletteAt(const Rect& anchorInWindow);   // 锚点由宿主给（标题栏那一枚用）
     void openQuickCustomize();   // QAT 的「▾」：自定义快速访问栏
     void openQuickOverflow();    // QAT 的「⋯」：收进去的那几项
     int visibleQuickCount() const;

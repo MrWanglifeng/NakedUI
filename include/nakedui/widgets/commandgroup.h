@@ -133,6 +133,14 @@ public:
     void setItemCornerRadius(int dp);
     int itemMinExtent() const { return minExtent_; }   // 按钮沿轴最小尺寸，默认 30
     void setItemMinExtent(int dp);
+    // 压某一档的几何（都是 dp；-1 = 该项不覆盖）。
+    // 用途：状态栏、浮动条这类"既不是功能区也不是侧栏"的宿主——它们要的是
+    // 28×28 的方形格子，而 Small 档缺省按"图标 + 文字"的口径给宽（40dp 起），
+    // 排三枚就成了三颗药丸。宿主报出自己那一档的方格尺寸即可，不必改绘制代码。
+    // DPI 变化后按 dp 重算（和 setIconSize 同一条路径），不会换屏缩水。
+    void setItemMetrics(CommandButtonSize sz, int iconDp, int padXDp, int minWidthDp,
+                        int heightDp);
+    void clearItemMetrics();
     bool isScrollable() const { return scrollable_; }
     void setScrollable(bool on);
 
@@ -235,6 +243,19 @@ private:
     int spacingOverride_ = -1;
     int iconOverride_ = -1;
     int radiusOverride_ = -1;
+
+    // 某一档的几何覆盖（dp，-1 = 不覆盖）。存在这里而不是直接写进 itemStyle_，
+    // 是因为 itemStyle_ 每次换主题 / 换 DPI 都会重新解析，写进去就会被冲掉。
+    struct MetricsPatch {
+        int icon = -1;
+        int padX = -1;
+        int minWidth = -1;
+        int height = -1;
+        bool any() const {
+            return icon >= 0 || padX >= 0 || minWidth >= 0 || height >= 0;
+        }
+    };
+    MetricsPatch metricsPatch_[3];
 
     bool hasRibbon_ = false;
     RibbonMetrics ribbon_;

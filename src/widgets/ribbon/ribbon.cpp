@@ -6922,6 +6922,19 @@ private:
 
 // 命令面板：把三页里所有项摊平，选中直接切页并执行
 void RibbonBar::openCommandPalette() {
+    const Rect sr = commandSearchRect();
+    if (sr.isEmpty()) {
+        // 页签行右端那一枚没显示（被 RibbonForm 收进标题栏了）：退到页签行右上角，
+        // 至少不会"点了什么都不发生"。宿主想精确对齐自己的按钮，用 openCommandPaletteAt。
+        const Rect wr = windowRect();
+        openCommandPaletteAt(Rect(wr.w - dp(48), wr.y, dp(40), dp(28)));
+        return;
+    }
+    const Rect wr = windowRect();
+    openCommandPaletteAt(Rect(wr.x + sr.x, wr.y + sr.y, std::max(1, sr.w), std::max(1, sr.h)));
+}
+
+void RibbonBar::openCommandPaletteAt(const Rect& anchorInWindow) {
     std::vector<RibbonCommandPalette::Row> rows;
     for (int i = 0; i < pageCount(); ++i) {
         RibbonPage* pg = page(i);
@@ -6947,12 +6960,9 @@ void RibbonBar::openCommandPalette() {
         }
     }
     if (rows.empty()) return;
-    const Rect sr = commandSearchRect();
-    if (sr.isEmpty()) return;
-    const Rect wr = windowRect();
+    if (anchorInWindow.isEmpty()) return;
     RibbonCommandPalette* palette =
-        RibbonCommandPalette::popupAt(this, Rect(wr.x + sr.x, wr.y + sr.y, std::max(1, sr.w), std::max(1, sr.h)),
-                                      std::move(rows));
+        RibbonCommandPalette::popupAt(this, anchorInWindow, std::move(rows));
     if (!palette) return;
     palette->chosen.connect([this](int p, int item) {
         setCurrentIndex(p);
@@ -7258,16 +7268,53 @@ void RibbonBar::refreshCommands() {
 
 // QAT 的「▾」：自定义快速访问栏 —— 注册表里的每条命令都能勾进 / 勾出
 void RibbonBar::openQuickCustomize() {
+    const Rect dr = quickAccessDropRect();
+    if (dr.isEmpty()) return;
+    const Rect wr = windowRect();
+    openQuickCustomizeAt(Rect(wr.x + dr.x, wr.y + dr.y, dr.w, dr.h));
+}
+
+void RibbonBar::openQuickCustomizeAt(const Rect& anchorInWindow) {
+    // 候选清单：注册表优先，注册表空就退回"页签里真实摆着的条目"。
+    // 为什么要有这个回退：宿主把按钮直接加到页签上、没走 registerCommand 时，
+    // 注册表是空的，▾ 就成了一个只有"（先往命令注册表里加命令）"的死菜单。
+    // 用户看到的按钮明明都在，菜单里却一条也没有 —— 这是最容易踩的一脚。
+    // 命令搜索面板本来就按页签遍历，两边取同一个数据源，清单自然一致。
+    struct Cand {
+        int id = 0;
+        std::string label;
+        IconId icon = IconId::None;
+    };
+    std::vector<Cand> cands;
+    for (const RibbonCommand& c : registry_.commands())
+        cands.push_back({c.id, c.text.empty() ? c.tooltip : c.text, c.icon});
+    if (cands.empty()) {
+        for (int i = 0; i < pageCount(); ++i) {
+            RibbonPage* pg = page(i);
+            if (!pg) continue;
+            for (int k = 0; k < pg->itemCount(); ++k) {
+                const int id = pg->itemIdByIndex(k);
+                if (id < 0) continue;
+                const std::string text = pg->itemTextByIndex(k);
+                if (text.empty()) continue;
+                bool dup = false;
+                for (const Cand& e : cands) dup = dup || e.id == id;
+                if (dup) continue;
+                cands.push_back({id, text, pg->itemIcon(k)});
+            }
+        }
+    }
+
     std::vector<MenuItem> items;
-    if (registry_.count() == 0) {
+    if (cands.empty()) {
         MenuItem m;
         m.label = "（先往命令注册表里加命令）";
         m.enabled = false;
         items.push_back(m);
     } else {
-        for (const RibbonCommand& c : registry_.commands()) {
+        for (const Cand& c : cands) {
             MenuItem m;
-            m.label = c.text;
+            m.label = c.label;
             m.id = c.id;
             m.checked = quickIndexById(c.id) >= 0;
             items.push_back(std::move(m));
@@ -7281,15 +7328,13 @@ void RibbonBar::openQuickCustomize() {
         reset.showCheck = false;   // 这是一条动作，不是一个开关：不摆勾选框
         items.push_back(reset);
     }
-    const Rect dr = quickAccessDropRect();
-    if (dr.isEmpty()) return;
-    const Rect wr = windowRect();
-    Menu* m = Menu::popupAt(this, Rect(wr.x + dr.x, wr.y + dr.y, dr.w, dr.h), items, Placement::Below);
+    if (anchorInWindow.isEmpty()) return;
+    Menu* m = Menu::popupAt(this, anchorInWindow, items, Placement::Below);
     if (!m) return;
     m->setCheckable(true);   // 每一行都摆勾选框：没加进 QAT 的也要看得见"可以勾"
     // 勾一项就收面板太难受：清单保持打开、边勾边生效，关面板交给点外面 / Esc。
     m->setKeepOpenOnCheck(true);
-    m->triggered.connect([this](int id) {
+    m->triggered.connect([this, cands](int id) {
         if (id == -1) {
             clearQuickAccess();
             return;
@@ -7297,11 +7342,21 @@ void RibbonBar::openQuickCustomize() {
         const bool in = quickIndexById(id) >= 0;
         if (in) removeQuickAccess(id);
         else {
-            const RibbonCommand* c = registry_.find(id);
-            // 名字取 text（清单里显示的那个），不是 tooltip：清单和栏里必须是同一个字，
-            // 否则同一个命令会出现"清单叫矩形、栏里叫绘制矩形"。
-            const std::string label = !c ? std::string() : (c->text.empty() ? c->tooltip : c->text);
-            addQuickAccess(id, c ? c->icon : IconId::None, label);
+            // 名字/图标取候选清单里的那一份（清单里叫"矩形"，栏里就得叫"矩形"）。
+            // 以前只查注册表：注册表空时勾进来是一条没有名字、没有图标的空条目。
+            std::string label;
+            IconId icon = IconId::None;
+            for (const Cand& c : cands) {
+                if (c.id != id) continue;
+                label = c.label;
+                icon = c.icon;
+                break;
+            }
+            if (label.empty()) {
+                if (const RibbonCommand* c = registry_.find(id))
+                    label = c->text.empty() ? c->tooltip : c->text;
+            }
+            addQuickAccess(id, icon, label);
         }
         quickAccessToggled.emit(id, !in);
     });
@@ -9152,11 +9207,30 @@ Rect RibbonQuickAccessBar::overflowRect() const {
     return Rect(visibleCount() * (sd + gap), y, sd, sd);
 }
 
+Rect RibbonQuickAccessBar::customizeRect() const {
+    if (!customizeVisible_) return Rect();
+    const int sd = side();
+    const int gap = dp(2);
+    const int y = std::max(0, (height() - sd) / 2);
+    int n = visibleCount();
+    if (maxVisible_ > 0 && model_->count() > maxVisible_) ++n;   // 先让「⋯」占一格
+    if (n > 0) return Rect(n * (sd + gap), y, sd, sd);
+    return Rect(0, y, sd, sd);
+}
+
+void RibbonQuickAccessBar::setCustomizeVisible(bool on) {
+    if (customizeVisible_ == on) return;
+    customizeVisible_ = on;
+    updateGeometry();
+    update();
+}
+
 Size RibbonQuickAccessBar::sizeHint() const {
     const int sd = side();
     const int gap = dp(2);
     int n = visibleCount();
     if (maxVisible_ > 0 && model_->count() > maxVisible_) ++n;   // 「⋯」
+    if (customizeVisible_) ++n;                                  // 「▾」
     const int w = n > 0 ? n * sd + (n - 1) * gap : 0;
     return Size(std::max(0, w), sd);
 }
@@ -9334,6 +9408,21 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
         const int g2 = std::max(dp(4), o.w / 4);
         for (int k = -1; k <= 1; ++k) c.fillEllipse(Rect(cx + k * g2 - r2, cy - r2, r2 * 2, r2 * 2), fg);
     }
+    // 「▾」自定义快速访问栏：常驻在最后，和「⋯」同一套底色规则
+    const Rect cz = customizeRect();
+    if (!cz.isEmpty()) {
+        const int radius = std::max(dp(2), std::min(cz.w, cz.h) * 14 / 100);
+        if (pressedCustomize_) c.fillRoundRect(cz, radius, s.btnBgPressed);
+        else if (hoveredCustomize_) c.fillRoundRect(cz, radius, s.btnBgHover);
+        const Color fg = (hoveredCustomize_ || pressedCustomize_) ? s.text : s.icon;
+        const int px = std::max(dp(8), cz.w * 45 / 100);
+        if (const PathRef g = iconPaintGeometry(IconId::ChevronDown, px, std::max(1.f, px / 9.f))) {
+            const Rect ib = g->bounds;
+            const float inkCy = ib.y + static_cast<float>(ib.h) / 2.f;
+            const float cy = static_cast<float>(cz.y) + static_cast<float>(cz.h) / 2.f;
+            c.fillPath(g, Point(static_cast<float>(cz.x + (cz.w - px) / 2), cy - inkCy), fg);
+        }
+    }
 }
 
 bool RibbonQuickAccessBar::mousePressEvent(MouseEvent& e) {
@@ -9350,6 +9439,14 @@ bool RibbonQuickAccessBar::mousePressEvent(MouseEvent& e) {
     if (!o.isEmpty() && o.contains(e.pos())) {
         pressed_ = -1;
         hoveredOverflow_ = 1;
+        update();
+        e.accept();
+        return true;
+    }
+    const Rect cz = customizeRect();
+    if (!cz.isEmpty() && cz.contains(e.pos())) {
+        pressedCustomize_ = true;
+        hoveredCustomize_ = true;
         update();
         e.accept();
         return true;
@@ -9374,6 +9471,14 @@ bool RibbonQuickAccessBar::mouseReleaseEvent(MouseEvent& e) {
         e.accept();
         return true;
     }
+    if (pressedCustomize_) {
+        pressedCustomize_ = false;
+        update();
+        const Rect cz = customizeRect();
+        e.accept();
+        if (!cz.isEmpty() && cz.contains(e.pos())) customizeClicked.emit();
+        return true;
+    }
     return false;
 }
 
@@ -9387,20 +9492,27 @@ bool RibbonQuickAccessBar::mouseMoveEvent(MouseEvent& e) {
     }
     const Rect o = overflowRect();
     const int hovOver = (!o.isEmpty() && o.contains(e.pos())) ? 1 : -1;
-    if (hot != hovered_ || hovOver != hoveredOverflow_) {
+    const Rect cz = customizeRect();
+    const bool hovCz = !cz.isEmpty() && cz.contains(e.pos());
+    if (hot != hovered_ || hovOver != hoveredOverflow_ || hovCz != hoveredCustomize_) {
         hovered_ = hot;
         hoveredOverflow_ = hovOver;
-        setCursor(hot >= 0 ? CursorShape::Hand : CursorShape::Arrow);
+        hoveredCustomize_ = hovCz;
+        setCursor(hot >= 0 || hovOver == 1 || hovCz ? CursorShape::Hand : CursorShape::Arrow);
         update();
     }
     return false;
 }
 
 void RibbonQuickAccessBar::leaveEvent() {
-    if (hovered_ == -1 && hoveredOverflow_ == -1 && pressed_ == -1) return;
+    if (hovered_ == -1 && hoveredOverflow_ == -1 && pressed_ == -1 && !hoveredCustomize_ &&
+        !pressedCustomize_)
+        return;
     hovered_ = -1;
     hoveredOverflow_ = -1;
     pressed_ = -1;
+    hoveredCustomize_ = false;
+    pressedCustomize_ = false;
     update();
 }
 

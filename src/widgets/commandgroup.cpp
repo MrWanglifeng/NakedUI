@@ -64,6 +64,17 @@ void CommandGroup::ensureStyle() const {
         itemStyle_.small.iconPx = dp(iconOverride_);
         itemStyle_.medium.iconPx = dp(iconOverride_);
     }
+
+    // 宿主报过的"这一档该多大"压过解析结果。放最后，所以能覆盖 setIconSize。
+    for (int i = 0; i < 3; ++i) {
+        const MetricsPatch& p = metricsPatch_[i];
+        if (!p.any()) continue;
+        CommandButtonMetrics& m = itemStyle_.metricsFor(static_cast<CommandButtonSize>(i));
+        if (p.icon >= 0) m.iconPx = dp(p.icon);
+        if (p.padX >= 0) m.padX = dp(p.padX);
+        if (p.minWidth >= 0) m.minWidth = dp(p.minWidth);
+        if (p.height >= 0) m.height = dp(p.height);
+    }
 }
 
 void CommandGroup::setStyle(const CommandGroupStyle& s) {
@@ -335,6 +346,27 @@ void CommandGroup::setItemCornerRadius(int dpValue) {
 void CommandGroup::setItemMinExtent(int dpValue) {
     if (minExtent_ == dpValue) return;
     minExtent_ = dpValue;
+    relayout();
+    updateGeometry();
+    update();
+}
+
+void CommandGroup::setItemMetrics(CommandButtonSize sz, int iconDp, int padXDp, int minWidthDp,
+                                 int heightDp) {
+    MetricsPatch& p = metricsPatch_[static_cast<int>(sz)];
+    p.icon = iconDp;
+    p.padX = padXDp;
+    p.minWidth = minWidthDp;
+    p.height = heightDp;
+    styleDirty_ = true;   // 让 ensureStyle 重新解析并套上覆盖
+    relayout();
+    updateGeometry();
+    update();
+}
+
+void CommandGroup::clearItemMetrics() {
+    for (MetricsPatch& p : metricsPatch_) p = MetricsPatch{};
+    styleDirty_ = true;
     relayout();
     updateGeometry();
     update();
