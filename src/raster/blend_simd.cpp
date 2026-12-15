@@ -661,6 +661,112 @@ __attribute__((target("avx512f,avx512bw"))) void blendMaskAvx512(uint32_t* dst, 
 
 #endif // NUI_USE_X86_SIMD
 
+// ------------------------------------------------- 覆盖率 × 裁剪遮罩（1~4 层）
+
+// 标量参考。逐层 (a * m) / 255 的**逐层截断**不能合并成一次乘法：
+// (200*200/255)*200/255 = 156*200/255 = 122，而 200*200*200/255/255 = 123 —— 差 1。
+// ClipMask::at() 就是逐层截断，这里必须照抄。
+void blendMaskLayeredScalar(uint32_t* dst, const uint8_t* cov, const uint8_t* const* masks, int maskCount, int n,
+                            uint32_t srgb) {
+    for (int i = 0; i < n; ++i) {
+        uint32_t a = cov[i];
+        for (int m = 0; m < maskCount; ++m) {
+            if (!masks[m] || a == 0) continue;
+            a = (a * masks[m][i]) / 255u;
+        }
+        dst[i] = blendPremultiplied(dst[i], srgb, a);
+    }
+}
+
+#if defined(NUI_USE_X86_SIMD)
+
+// 调制：out[i] = cov[i] * m0[i] * m1[i] * ... （逐层 /255 精确截断）
+//
+// 每层的除法用恒等式 (p + 1 + (p>>8)) >> 8 == p/255（p = a*m ≤ 65025 时精确）。
+// 32 位车道做：8 像素一次，向量里只多两条指令（vpmulld + 两次移位一次加）。
+__attribute__((target("avx2"))) inline void modulateAvx2(uint8_t* out, const uint8_t* cov,
+                                                        const uint8_t* const* masks, int maskCount, int n) {
+    const __m256i one = _mm256_set1_epi32(1);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256i c = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(cov + i)));
+        for (int m = 0; m < maskCount; ++m) {
+            if (!masks[m]) continue;
+            const __m256i mv = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(masks[m] + i)));
+            const __m256i p = _mm256_mullo_epi32(c, mv);
+            c = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(p, one), _mm256_srli_epi32(p, 8)), 8);
+        }
+        const __m128i lo = _mm256_castsi256_si128(c);
+        const __m128i hi = _mm256_extracti128_si256(c, 1);
+        const __m128i p16 = _mm_packus_epi32(lo, hi);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out + i), _mm_packus_epi16(p16, p16));
+    }
+    for (; i < n; ++i) {
+        uint32_t a = cov[i];
+        for (int m = 0; m < maskCount; ++m) {
+            if (masks[m]) a = (a * masks[m][i]) / 255u;
+        }
+        out[i] = static_cast<uint8_t>(a);
+    }
+}
+
+__attribute__((target("avx512f,avx512bw"))) inline void modulateAvx512(uint8_t* out, const uint8_t* cov,
+                                                                      const uint8_t* const* masks, int maskCount,
+                                                                      int n) {
+    const __m512i one = _mm512_set1_epi32(1);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512i c = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(cov + i)));
+        for (int m = 0; m < maskCount; ++m) {
+            if (!masks[m]) continue;
+            const __m512i mv = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(masks[m] + i)));
+            const __m512i p = _mm512_mullo_epi32(c, mv);
+            c = _mm512_srli_epi32(_mm512_add_epi32(_mm512_add_epi32(p, one), _mm512_srli_epi32(p, 8)), 8);
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm512_cvtepi32_epi8(c));
+    }
+    for (; i < n; ++i) {
+        uint32_t a = cov[i];
+        for (int m = 0; m < maskCount; ++m) {
+            if (masks[m]) a = (a * masks[m][i]) / 255u;
+        }
+        out[i] = static_cast<uint8_t>(a);
+    }
+}
+
+// 分块：先调制到栈上小缓冲，再交给已有的混合内核。
+// 为什么不把调制直接写进混合循环：那样混合内核的 4 个分支（不透明/半透明 × AVX2/AVX-512）
+// 都要各改一遍，而缓冲只有 256 字节、常驻 L1，往返成本可以忽略。
+constexpr int kLayeredChunk = 256;
+
+__attribute__((target("avx2"))) void blendMaskLayeredAvx2(uint32_t* dst, const uint8_t* cov,
+                                                          const uint8_t* const* masks, int maskCount, int n,
+                                                          uint32_t srgb) {
+    alignas(32) uint8_t tmp[kLayeredChunk];
+    for (int i = 0; i < n; i += kLayeredChunk) {
+        const int cnt = (n - i < kLayeredChunk) ? (n - i) : kLayeredChunk;
+        const uint8_t* shifted[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (int m = 0; m < maskCount; ++m) shifted[m] = masks[m] ? masks[m] + i : nullptr;
+        modulateAvx2(tmp, cov + i, shifted, maskCount, cnt);
+        blendMaskAvx2(dst + i, tmp, cnt, srgb);
+    }
+}
+
+__attribute__((target("avx512f,avx512bw"))) void blendMaskLayeredAvx512(uint32_t* dst, const uint8_t* cov,
+                                                                        const uint8_t* const* masks, int maskCount,
+                                                                        int n, uint32_t srgb) {
+    alignas(64) uint8_t tmp[kLayeredChunk];
+    for (int i = 0; i < n; i += kLayeredChunk) {
+        const int cnt = (n - i < kLayeredChunk) ? (n - i) : kLayeredChunk;
+        const uint8_t* shifted[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (int m = 0; m < maskCount; ++m) shifted[m] = masks[m] ? masks[m] + i : nullptr;
+        modulateAvx512(tmp, cov + i, shifted, maskCount, cnt);
+        blendMaskAvx512(dst + i, tmp, cnt, srgb);
+    }
+}
+
+#endif // NUI_USE_X86_SIMD
+
 } // namespace
 
 namespace {
@@ -864,6 +970,23 @@ void blendMaskRow(uint32_t* dst, const uint8_t* cov, int n, uint32_t srgb) {
     default: break;
     }
     blendMaskScalar(dst, cov, n, srgb);
+}
+
+void blendMaskRowLayered(uint32_t* dst, const uint8_t* cov, const uint8_t* const* masks, int maskCount, int n,
+                         uint32_t srgb) {
+    if (n <= 0 || !cov) return;
+    if (!masks || maskCount <= 0) {
+        blendMaskRow(dst, cov, n, srgb);
+        return;
+    }
+    switch (checkedLevel()) {
+    case Level::Avx512: blendMaskLayeredAvx512(dst, cov, masks, maskCount, n, srgb); return;
+    case Level::Avx2: blendMaskLayeredAvx2(dst, cov, masks, maskCount, n, srgb); return;
+    // SSE2 / 标量档：混合本身就没有 AVX2 内核，调制向量化省下的那点不够抵消
+    // 一次缓冲往返，直接走标量参考（结果逐位相同）。
+    default: break;
+    }
+    blendMaskLayeredScalar(dst, cov, masks, maskCount, n, srgb);
 }
 
 void gradRow(uint32_t* dst, int x0, int n, const GradRow& p, const uint32_t* lut, bool over) {

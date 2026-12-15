@@ -922,6 +922,16 @@ void Rasterizer::blitCoverage(Surface& s, int x, int y, const uint8_t* cov, int 
             simd::blendMaskRow(row + x + x0, src + x0, span, brush.srgb);
             continue;
         }
+        // 带裁剪遮罩（圆角卡片、图层裁剪、带裁剪的字形/阴影）以前整段是标量，
+        // 实测比无遮罩慢 8.5x(1 层)~10.7x(2 层)，是 M6 里最大的一块。
+        // 这里把"覆盖率 × 各层遮罩"交给 SIMD 先调制、再复用同一个混合内核：
+        // 调制逐层 (a*m)/255 精确截断，与 cm->at() 完全一致，所以像素不变。
+        if (cm && !brush.gamma && cm->count > 0 && cm->count <= ClipMask::kMaxLayers) {
+            const uint8_t* mrows[ClipMask::kMaxLayers] = {nullptr, nullptr, nullptr, nullptr};
+            for (int k = 0; k < cm->count; ++k) mrows[k] = cm->rowBase(dy, k) + (x + x0);
+            simd::blendMaskRowLayered(row + x + x0, src + x0, mrows, cm->count, span, brush.srgb);
+            continue;
+        }
         for (int i = x0; i < x1; ++i) {
             uint32_t a = src[i];
             if (a == 0) continue;

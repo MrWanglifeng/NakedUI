@@ -85,5 +85,21 @@ bool mask255Run(const uint8_t* m, int n, int& pos, int& s, int& e);
 // 只有 AVX2 / AVX-512 有内核；SSE2 没有 pmulld（32 位 lane 乘不出来），留在标量。
 void blendMaskRow(uint32_t* dst, const uint8_t* cov, int n, uint32_t srgb);
 
+// 一行"覆盖率 × 裁剪遮罩（1~4 层）× 常量预乘色"的合成。
+//
+// 为什么单独开一条：带 ClipMask 的覆盖率合成以前整段是标量，而它是圆角卡片、
+// 图层裁剪、带裁剪的字形贴图/阴影软边的公共路径 —— 实测比无遮罩慢 8.5x（1 层）
+// 到 10.7x（2 层），是 M6 里收益最大的一块。
+//
+// 逐位等价于 rasterizer.cpp::blitCoverage 的
+//   a = cov[i]; for each layer: a = a * m[i] / 255u;   （**逐层截断**，不可合并成一次乘法）
+//   dst[i] = blendPremultiplied(dst[i], srgb, a);
+// 每层的 /255 用恒等式 (p + 1 + (p>>8)) >> 8（p = a*m ≤ 65025 时精确等于整除）。
+//
+// masks 是各层"已在行首对齐"的指针（调用方用 ClipMask::rowBase(y, layer) 再加 x），
+// 允许其中某项为 nullptr（视为该层满档 255）。maskCount ∈ [1, 4]。
+void blendMaskRowLayered(uint32_t* dst, const uint8_t* cov, const uint8_t* const* masks, int maskCount, int n,
+                         uint32_t srgb);
+
 } // namespace simd
 } // namespace nui
