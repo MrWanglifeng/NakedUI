@@ -527,9 +527,14 @@ Rect Sidebar::contentRect() const {
 Rect Sidebar::headerRect() const {
     if (!headerVisible_ || collapsed_ || currentIndex_ < 0) return Rect();
     const Rect c = contentRect();
-    if (c.w <= 0) return Rect();
+    const Rect f = frameRect();
+    if (c.w <= 0 || f.w <= 0) return Rect();
     const int h = std::min(headerHeightPx(), c.h);
-    return Rect(c.x, c.y, c.w, h);
+    // 标题带要一路铺到外框那条边（连抓手带一起盖住），否则右端会剩一条底板色，
+    // 看起来就是"标题栏右侧没填满"。抓手的三颗点画在标题带之上，不受影响。
+    const int x = side_ == Side::Left ? c.x : f.x;
+    const int w = side_ == Side::Left ? std::max(0, f.right() - c.x) : std::max(0, c.right() - f.x);
+    return Rect(x, c.y, w, h);
 }
 
 Rect Sidebar::pageAreaRect() const {
@@ -731,6 +736,9 @@ void Sidebar::buildShapes() const {
 
 void Sidebar::paintFrameBorder(Canvas& c) {
     if (!borderVisible_) return;
+    // 收起态不描外框：那圈边框是"展开的面板"的轮廓，收起后只剩窄条，
+    // 再描一圈就把圆角重新勾出来了（用户说的"边上还有一块带圆弧的区域"）。
+    if (collapsed_) return;
     const Rect f = frameRect();
     if (f.isEmpty()) return;
     buildShapes();
@@ -751,8 +759,10 @@ void Sidebar::paint(Canvas& c) {
         VisualState vs;
         vs.enabled = isEnabled();
         st.shape.call(c, Rect(0, 0, width(), height()), vs);
-    } else if (!collapsed_ || borderVisible_) {
+    } else if (!collapsed_) {
         // ---- 1. 内容区底色（只圆贴工作区那两侧的角）----
+        // 收起态**整块不画**：那时只剩一条窄条，再铺一块带圆角的面板底、描一圈边框，
+        // 视觉上就是"侧栏没收干净、边上还留着一块圆弧"。H 版收起后就是一条干净窄条。
         if (framePath_) c.fillPath(framePath_, Point(0, 0), st.frameBg);
     }
 

@@ -220,6 +220,11 @@ public:
     // 缩放变了（WM_DPICHANGED）：先给整棵树投递 DpiChangeEvent，再走样式失效链。
     // suggested 是系统建议的新窗口矩形（设备像素），空表示平台没给。
     void frameDpiChanged(float scale, const Rect& suggested = Rect());
+    // 自检入口：进程内模拟一次 DPI 变更，走的正是 WM_DPICHANGED 那条生产路径。
+    // 单显示器机器上没法真的把窗口拖到另一块屏，跨进程 PostMessage(WM_DPICHANGED)
+    // 又拿不到真实分支（平台层靠 wParam 取值，只认自己那条消息），所以留这一个
+    // "等同于换屏"的口子给自检与回归用。scale 是缩放比（1.0 / 1.5 / 2.0）。
+    void simulateDpiChange(float scale, const Rect& suggested = Rect());
     // 换屏了（DPI 可能没变）：整棵树投递 ScreenChangeEvent。宿主自绘位图的控件
     // 在这里决定要不要按新屏的缩放重采样。
     void frameScreenChanged(int screenIndex, const Rect& screenRect, float scale, const Rect& windowRect);

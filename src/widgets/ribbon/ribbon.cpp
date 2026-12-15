@@ -2963,6 +2963,15 @@ void RibbonPage::ensureLayout() const {
             collapsedRects_[g] = Rect(gx, contentTop, compactW[g], contentH);
             gx += compactW[g];
         } else {
+            // 量出来是 0 宽的组（项全是还没落位的真控件、或项被逐个隐藏）：不摆它。
+            // 否则它的面板会与后面那一组落在同一个 x 上，两组的字叠在一起 ——
+            // 用户看到的"全局编号压在标注样式上"就是这一种。
+            if (widths[g] <= 0) {
+                hiddenGroup_[g] = true;
+                groupRects_[g] = Rect();
+                collapsedRects_[g] = Rect();
+                continue;
+            }
             groupRects_[g] = Rect(gx, groupY, widths[g], groupH);
             gx += widths[g];
         }
@@ -5892,6 +5901,10 @@ const RibbonStyle& RibbonBar::style() const {
 
 void RibbonBar::notifyStyleChanged() {
     styleDirty_ = true;
+    // 度量也是 dp 派生量：换主题 / 换 DPI 后页签行高、三档按钮宽高、内容区高都得重算。
+    // 只标 styleDirty_ 的话，功能区会拿**上一套缩放比**的度量去排新字号的按钮 ——
+    // 槽位小、字形大，表现就是"换到 4K 后命令组整体变小、文字被裁、右边留一大片空白"。
+    metricsDirty_ = true;
     for (Tab& t : tabs_) {
         if (t.page) t.page->notifyStyleChanged();
     }

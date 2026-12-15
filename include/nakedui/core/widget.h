@@ -279,6 +279,12 @@ public:
     // 逻辑像素 -> 设备像素（与 Canvas::dp 同一口径，方便在 paint 之外算尺寸）
     int dp(int v) const;
 
+    // 缩放比变了，按比例重算"已经落成设备像素"的量（固定/最小尺寸 + 布局外边距间距）。
+    // setFixedSize 之类收的是设备像素，换屏后不会自己变，这里统一补一刀。
+    void rebaseForScale(float factor);
+    // 最近一次见到的缩放比（notifyStyleChanged 里用来判定"比例是不是换了"）
+    float lastScaleForRebase() const { return lastScale_; }
+
 protected:
     void scheduleLayout() { layoutDirty_ = true; }
     // Qt 的 event()：把 Event 分派给对应的具体虚函数。子类覆盖它来截获整类事件
@@ -308,6 +314,7 @@ protected:
     bool hasExplicitMin_ = false;
     Size fixed_;
     bool hasFixed_ = false;
+    float lastScale_ = 0.f;   // 上次 notifyStyleChanged 见到的缩放比（0 = 还没记过）
     CursorShape cursor_ = CursorShape::Arrow;
     std::string toolTip_;
     std::unique_ptr<Layout> layout_;

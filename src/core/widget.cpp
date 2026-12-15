@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 
 namespace nui {
 
@@ -409,6 +410,21 @@ void Widget::clearThemeOverride() {
 }
 
 void Widget::notifyStyleChanged() {
+    // 先看缩放比是不是换了（换屏 / 换 DPI）：换了就把"按旧比例算出来的设备像素量"
+    // 整体按比例重算一遍，再往下通知。
+    // 为什么必须有这一步：dp() 是现算的（跟着窗口比例走），但 setFixedSize /
+    // setMinimumSize 存的是**当时的设备像素**、Layout 存的外边距与间距也是。换屏之后
+    // 前者不跟着变，就出现"一行固定 132dp 的容器在 200% 屏上还是 165px（= 132×1.25）"，
+    // 组宽算窄了、文字按新比例画，于是被裁、整体变小、右边空一大片。
+    const float sc = scaleFactor();
+    if (lastScale_ <= 0.f) {
+        lastScale_ = sc;
+    } else if (std::fabs(sc - lastScale_) > 0.001f) {
+        const float factor = sc / lastScale_;
+        lastScale_ = sc;
+        rebaseForScale(factor);
+    }
+
     for (Widget* c : children_) c->notifyStyleChanged();
     // 主题换了，字号、内边距、最小高度都可能变 —— 只 update() 会让控件保持旧尺寸，
     // 视觉上就是"换主题后尺寸不跟着换"。这里让父布局失效，下一帧按新 sizeHint 重排。
@@ -417,6 +433,28 @@ void Widget::notifyStyleChanged() {
     // "正在遍历子控件"的途中触发重排（重排里可能增删子控件），把遍历器写坏。
     updateGeometry();
     update();
+}
+
+// 缩放比变了：固定 / 最小尺寸、布局的外边距与间距都按比例重算。
+// 只乘比例、不重算逻辑值，是为了让"调用方传进来的就是设备像素"的既有口径不破。
+void Widget::rebaseForScale(float factor) {
+    if (factor <= 0.f || std::fabs(factor - 1.f) < 0.001f) return;
+    const auto scaleSize = [factor](Size s) {
+        return Size(std::max(0, static_cast<int>(std::lround(s.w * factor))),
+                    std::max(0, static_cast<int>(std::lround(s.h * factor))));
+    };
+    if (hasFixed_) {
+        fixed_ = scaleSize(fixed_);
+        explicitMin_ = fixed_;
+        setGeometry(Rect(geo_.x, geo_.y, fixed_.w, fixed_.h));
+        layoutDirty_ = true;
+        if (layout_) layout_->apply(rect());
+        update();
+    } else if (hasExplicitMin_) {
+        explicitMin_ = scaleSize(explicitMin_);
+        layoutDirty_ = true;
+    }
+    if (layout_) layout_->rebaseForScale(factor);
 }
 
 // ---------------------------------------------------------------- 事件入口

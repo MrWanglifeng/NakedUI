@@ -89,8 +89,12 @@ void Switch::animateKnobTo(float target) {
 Rect Switch::trackRect() const {
     const SwitchStyle& s = style();
     const Rect r = rect();
-    const int tw = dp(std::max(1, s.trackWidth));
-    const int th = dp(std::max(1, s.trackHeight));
+    // 轨道首选项是样式里那对逻辑尺寸（默认 32×18），但**不能超过控件自己的矩形**：
+    // 调用方把它塞进一条 20 高的标题栏行、或显式 setFixedSize(26,15) 时，
+    // 轨道再按 32×18 画就会被控件边界裁掉半个 —— 看起来就是"开关显示不全"。
+    // 这里按控件可用空间夹一次，纵向居中，小号开关因此也能正确成形。
+    const int tw = std::min(dp(std::max(1, s.trackWidth)), std::max(0, r.w));
+    const int th = std::min(dp(std::max(1, s.trackHeight)), std::max(0, r.h));
     return Rect(r.x, r.y + (r.h - th) / 2, tw, th);
 }
 

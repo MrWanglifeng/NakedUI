@@ -57,6 +57,10 @@ public:
 
     // 按控件自身的矩形（含外边距）重新摆放所有子项
     virtual void apply(const Rect& widgetRect);
+    // 缩放比变了：外边距、间距、以及在 addSpacing 里记下的定值占位都按比例重算。
+    // 这些量存的是**设备像素**（构建时 dp() 已经换算过），换屏之后不重算就会
+    // "控件都放大了、缝还是旧的那几条"。
+    void rebaseForScale(float factor);
     virtual Size sizeHint() const;
     virtual Size minimumSize() const;
 

@@ -24,6 +24,21 @@ void Layout::addSpacing(int amount) {
     if (owner_) owner_->relayout();
 }
 
+// 缩放比变了：把以设备像素记下的量按比例重算。
+// 口径与 Widget::rebaseForScale 一致 —— 只乘比例，不改"调用方给的就是设备像素"这个约定。
+void Layout::rebaseForScale(float factor) {
+    if (factor <= 0.f || std::fabs(factor - 1.f) < 0.001f) return;
+    const auto rr = [factor](int v) {
+        return static_cast<int>(std::lround(static_cast<double>(v) * factor));
+    };
+    margins_ = Margins(rr(margins_.left), rr(margins_.top), rr(margins_.right), rr(margins_.bottom));
+    spacing_ = rr(spacing_);
+    for (Item& it : items_) {
+        if (it.isSpacer) it.fixedSize = rr(it.fixedSize);
+    }
+    if (owner_) owner_->relayout();
+}
+
 void Layout::addStretch(int stretch) {
     items_.push_back(Item{nullptr, stretch < 1 ? 1 : stretch, 0, true});
     if (owner_) owner_->relayout();

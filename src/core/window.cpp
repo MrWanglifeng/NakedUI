@@ -1049,6 +1049,15 @@ void Window::frameDpiChanged(float scale, const Rect& suggested) {
     invalidateAll();
 }
 
+void Window::simulateDpiChange(float scale, const Rect& suggested) {
+    // 只走"缩放比变了"这条链路：真机上 WM_DPICHANGED 还会带一块建议矩形让窗口跟着
+    // 换尺寸，但**自检时不要自己改窗口大小** —— 单屏机器上把窗口撑到超出屏幕，
+    // Windows 会按它所在那块屏的真实 DPI 再回一条 WM_DPICHANGED，把刚设的
+    // 缩放比改回去，抓出来的图就成了"窗口变大、字没变大"的假象。
+    // 真机路径本来就有系统给的 suggested（平台层 SetWindowPos），不受影响。
+    frameDpiChanged(scale, suggested);
+}
+
 void Window::broadcastEventTo(Widget* w, Event& e) {
     if (!w) return;
     w->sendEvent(e);   // 认不认领都不影响继续往下传：这是通知，不是可冒泡的输入
