@@ -35,6 +35,13 @@ struct EngineConfig {
     int minTilesForParallel = 4;
     // tile 边长（设备像素）
     int tileSize = 256;
+    // tile 内再切成几条水平 band 当独立任务（M1：tile 内命令分片）。
+    //   0 或 1 = 关；N = 至多切 N 条。
+    // 只在"任务数喂不饱线程"时自动启用：splits = ceil(workers / tiles)，上限本值。
+    // 每个 band 的像素互不重叠、也从不相加（AA、遮罩、渐变全在 band 内各自算），
+    // 所以与整块 tile 逐位相同 —— 只是换了更小的 tileClip，不需要重放裁剪栈
+    // （裁剪在 prepare 阶段已烘进每条 Prim 的 p.clip）。
+    int maxTileSplits = 8;
 
     // ---- 抗锯齿质量档 ----
     // 形状/遮罩光栅化的垂直子采样数（每像素打几条子扫描线）。水平方向是解析积分

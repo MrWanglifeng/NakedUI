@@ -230,6 +230,7 @@ nui_unit_test(screen_event_test     tests/core/screen_event_test.cpp)
 nui_unit_test(json_test             tests/core/json_test.cpp)
 nui_unit_test(task_queue_test       tests/core/task_queue_test.cpp)
 nui_unit_test(task_graph_test       tests/core/task_graph_test.cpp)
+nui_unit_test(tile_band_test        tests/raster/tile_band_test.cpp)
 nui_unit_test(table_model_test      tests/core/table_model_test.cpp)
 nui_unit_test(table_range_test      tests/core/table_range_test.cpp)
 

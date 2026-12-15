@@ -306,6 +306,7 @@ struct Args {
     int tile = 256;
     int dpi = 1;  // 设备倍率：2 = HiDPI 基线（尺寸 x2，另存一份基线）
     int aa = 4;   // 形状/遮罩子采样档（EngineConfig::aaSamples）
+    int bands = 8;  // tile 内分片上限（EngineConfig::maxTileSplits）；1 = 关，与老路径逐位相同
 };
 
 void render(std::vector<uint32_t>& px, const Args& a) {
@@ -323,6 +324,7 @@ void render(std::vector<uint32_t>& px, const Args& a) {
     cfg.gammaCorrectBlend = a.gamma;
     cfg.tileSize = a.tile;
     cfg.aaSamples = a.aa;
+    cfg.maxTileSplits = a.bands;
     setEngineConfig(cfg);
 
     Renderer r;
@@ -500,8 +502,8 @@ int check(const Args& a) {
 
     const double pct = 100.0 * static_cast<double>(diff) / (static_cast<double>(gW) * gH);
     if (diff == 0) {
-        std::printf("golden: 0 px differ (%dx%d, mt=%d gamma=%d tile=%d dpi=%d)\n", gW, gH, a.mt ? 1 : 0,
-                    a.gamma ? 1 : 0, a.tile, a.dpi);
+        std::printf("golden: 0 px differ (%dx%d, mt=%d gamma=%d tile=%d dpi=%d bands=%d)\n", gW, gH, a.mt ? 1 : 0,
+                    a.gamma ? 1 : 0, a.tile, a.dpi, a.bands);
         return 0;
     }
     std::printf("golden: %ld px differ (%.4f%%), max delta %d, bbox (%d,%d)-(%d,%d), mt=%d gamma=%d tile=%d dpi=%d\n",
@@ -603,6 +605,12 @@ int main(int argc, char** argv) {
             next(v);
             a.dpi = std::atoi(v.c_str());
             if (a.dpi < 1 || a.dpi > 4) a.dpi = 1;
+        } else if (k == "--bands") {
+            std::string v;
+            next(v);
+            a.bands = std::atoi(v.c_str());
+            if (a.bands < 1) a.bands = 1;
+            if (a.bands > 64) a.bands = 64;
         } else if (k == "--aa") {
             std::string v;
             next(v);
@@ -611,7 +619,7 @@ int main(int argc, char** argv) {
             if (a.aa > 64) a.aa = 64;
         } else if (k == "--help" || k == "-h") {
             std::printf("usage: nakedui_golden --store <f> | --check <f> [--diff <f>] | --bench | --selfcheck\n"
-                        "       [--mt 0|1] [--gamma 0|1] [--tile N] [--dpi 1..4] [--aa N]\n");
+                        "       [--mt 0|1] [--gamma 0|1] [--tile N] [--dpi 1..4] [--aa N] [--bands N]\n");
             return 0;
         }
     }

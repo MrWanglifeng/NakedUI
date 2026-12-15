@@ -64,6 +64,8 @@ public:
     GlyphAtlas& atlas() { return atlas_; }
     size_t lastPrimitiveCount() const { return prims_.size(); }
     size_t lastTileCount() const { return lastTiles_; }
+    // 实际派发的任务数（开了 tile 内分片时 = tile 数 x 每 tile 切出的 band 数）
+    size_t lastTaskCount() const { return lastTasks_; }
     bool lastParallel() const { return lastParallel_; }
     size_t lastReusedPrimitives() const { return lastReused_; }
     size_t lastRebuiltPrimitives() const { return lastRebuilt_; }
@@ -254,6 +256,8 @@ private:
     std::vector<uint64_t> hashes_;  // 本帧每条指令的内容哈希
     std::vector<uint64_t> prevHashes_;
     std::vector<Rect> tiles_;
+    // M1：本帧实际派发的任务（tile，或 tile 内切出的水平 band）。tiles_ 只做计数/回归用。
+    std::vector<Rect> bands_;
     std::unordered_map<int, Layer> layers_;
     std::unordered_map<uint64_t, Mask> masks_;
     std::unordered_map<uint64_t, Mask> specMasks_;  // 软遮罩（S5）：按 spec 缓存
@@ -282,6 +286,7 @@ private:
     size_t lastLayerBytes_ = 0;
     GlyphAtlas atlas_;
     size_t lastTiles_ = 0;
+    size_t lastTasks_ = 0;
     size_t lastReused_ = 0;
     size_t lastRebuilt_ = 0;
     bool lastParallel_ = false;

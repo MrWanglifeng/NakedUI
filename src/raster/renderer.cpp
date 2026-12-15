@@ -1548,6 +1548,8 @@ void Renderer::render(Surface& target, const DisplayList& list, const std::vecto
         }
     }
     lastTiles_ = tiles_.size();
+    bands_.clear();
+    lastTasks_ = 0;
 
     if (tiles_.empty() || prims_.empty()) {
         lastParallel_ = false;
@@ -1559,12 +1561,54 @@ void Renderer::render(Surface& target, const DisplayList& list, const std::vecto
     const int tileCount = static_cast<int>(tiles_.size());
     const int parallelFloor = cfg.minTilesForParallel > 1 ? cfg.minTilesForParallel : 2;
 
-    if (scheduler && tileCount >= parallelFloor) {
+    // M1：tile 内命令分片。
+    // 以前并行粒度固定是"一个 tile"，而真实场景（一张大图表、一个两万行的表）会出现
+    // "整帧只有 1 个 tile、里面塞着几千条命令"——那时 N 条线程只有 1 条在干活。
+    // 现在把每个 tile 再按行切成若干 band 交给线程池。band 之间像素不重叠、也从不相加，
+    // 裁剪在 prepare 阶段已经烘进每条 Prim 的 p.clip，所以 band 只是"更小的 tileClip"，
+    // 不需要重放裁剪栈；逐位结果与整块 tile 完全相同（--bands 1/2/4/8 全 0 px）。
+    // 只在任务数喂不饱线程时才切：splits = ceil(workers / tiles)，上限 maxTileSplits。
+    int splits = 1;
+    if (scheduler && cfg.maxTileSplits > 1 && tileCount > 0) {
+        const int workers = scheduler->workerCount();
+        if (workers > tileCount) {
+            splits = (workers + tileCount - 1) / tileCount;
+            if (splits > cfg.maxTileSplits) splits = cfg.maxTileSplits;
+        }
+    }
+    if (splits > 1) {
+        // 再薄就只剩"遍历全部指令"的开销，没有并行收益
+        constexpr int kMinBandHeight = 32;
+        for (const Rect& t : tiles_) {
+            int n = splits;
+            const int cap = t.h / kMinBandHeight;
+            if (cap < n) n = cap;
+            if (n <= 1) {
+                bands_.push_back(t);
+                continue;
+            }
+            const int base = t.h / n;
+            const int rem = t.h % n;
+            int y = t.y;
+            for (int k = 0; k < n; ++k) {
+                const int hh = base + (k < rem ? 1 : 0);
+                bands_.push_back(Rect(t.x, y, t.w, hh));
+                y += hh;
+            }
+        }
+    }
+
+    const std::vector<Rect>& tasks = bands_.empty() ? tiles_ : bands_;
+    lastTasks_ = tasks.size();
+    // 只有 1 个 tile 时也要走并行：分片本身就是"把 1 个 tile 拆成 N 个任务"
+    if (scheduler && (tileCount >= parallelFloor || !bands_.empty())) {
         lastParallel_ = true;
-        scheduler->parallelFor(tileCount, [this, &target, gamma](int i) { drawTile(target, tiles_[i], gamma); });
+        scheduler->parallelFor(static_cast<int>(tasks.size()), [this, &target, gamma, &tasks](int i) {
+            drawTile(target, tasks[i], gamma);
+        });
     } else {
         lastParallel_ = false;
-        for (const Rect& t : tiles_) drawTile(target, t, gamma);
+        for (const Rect& t : tasks) drawTile(target, t, gamma);
     }
     lastRasterMs_ = nui::nowMs() - t0 - lastPrepareMs_ - lastLayerMs_;
 }
