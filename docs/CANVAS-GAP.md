@@ -102,7 +102,7 @@
 | 条目 | 现状（代码事实） | 使用者的痛 | 天 |
 |---|---|---|---|
 | S7 模糊（backdrop / 高斯） | 无（OVERVIEW 记 `BlurUtils` 缺） | 弹层"磨砂玻璃"、Mica 背景、模态遮罩虚化 | 3 |
-| G3 子像素坐标 | 几何是整数 `Rect`，`display_list_canvas` 用 `lround` 取整（`RectF/PointF` 已有，Canvas API 不收） | 125%/150% 缩放下细线闪、1px 边框忽有忽无 | 2 |
+| G3 子像素坐标 | 几何是整数 `Rect`，`display_list_canvas` 用 `lround` 取整（`RectF/PointF` 已有，Canvas API 不收） | 125%/150% 缩放下细线闪、1px 边框忽有忽无 | 2 | **已完成**（2026-12-15，见 §10.28） |
 | G8 浮点线宽 | `strokePath(..., int width)`、`drawLine(..., int width)` | 0.5px 分隔线画不出来，只能取整 | 1 |
 | G9 dash offset | `StrokeStyle.dashes` 有、`offset` 无（`stroke.cpp::splitByDash` 从 0 相位起） | 虚线动画（跑马灯边框）、PDF/图表里的相位都丢了 | 0.5 |
 | G7 even-odd 填充 | `fillPath` 只有非零环绕 | 自交轮廓（星形、齿轮、镂空图标）留洞留错 | 1 |
@@ -187,7 +187,7 @@
 | T4 亚像素文字 | 缺 2 天 | **已实现** | `text_tuning.h subpixel` / `font.cpp:350` | 2 |
 | R2 图层容量 + 命中回报 | 缺 1 天 | **已实现** | `engine.h` 三预算 + `Renderer::Stats` | 1 |
 | R3 离屏缓冲池 | 缺 1.5 天 | **已实现** | `renderer.cpp::drawGroup` 的 thread_local 池 | 1.5 |
-| G3 子像素坐标 | 3 天 | 改 2 天（`RectF/PointF` 已有，只缺 API 与光栅保留小数） | `geometry.h` | 1 |
+| G3 子像素坐标 | 3 天 | **已落地**（`RectF/PointF` 全套重载 + `fillRectSub` + 浮点轮廓，见 §10.28） | `geometry.h` / `canvas.h` / `rasterizer.cpp` | 1 |
 | M8 tile 自适应 | 1.5 天 | 改 0.5 天（`tileSize` 已可配） | `core/engine.h` | 1 |
 | I4 采样档暴露 | 0.5 天 | **已落地**：`ImageQuality` 五档（Nearest/Bilinear/Box/CatmullRom/Lanczos3），`bool smooth` 保留为兼容重载 | `image.h` / `canvas.h` / `raster/resample.cpp` | 0.5 |
 
@@ -1127,9 +1127,9 @@ virtual CanvasCaps caps() const { return CanvasCaps(); }   // 基类默认：全
 - `false` = 基类默认实现会给出"不画错、只是不做"的降级，调用方要非它不可的效果就自己做替代。
 
 **`DisplayListCanvas::caps()`**：`clipPath / clipRoundCorners / corners / strokeAlign / shadow /
-ninePatch / imageXform / imageQuality / rotatedText` 全 `true`（每一项都对应一条能录下来的
-`CmdType`），`mask / blendModes / mipmap / subpixel / gradientStroke` 保持 `false`——
-S5/C2/I1/G3/C6 还没做，**一个都不许提前翻 true**。
+ninePatch / imageXform / imageQuality / rotatedText / mask / subpixel` 全 `true`（每一项都对应一条
+能录下来的 `CmdType`），`blendModes / mipmap / gradientStroke` 保持 `false`——C2/I1/C6 还没做，
+**一个都不许提前翻 true**。（`subpixel` 原为 `false`，G3 落地后翻 `true`，见 §10.28。）
 
 **踩到的坑（写代码的人一定会踩）**：派生类重载了 `fillRoundRect(int, ...)` 会把基类的
 `fillRoundRect(Corners, ...)` **隐藏**（C++ 名字隐藏，不是重载失败）。所以 `DisplayListCanvas`
@@ -1146,7 +1146,7 @@ using Canvas::strokeRoundRect;`。自己写后端的人也得照抄这四行，�
 [3] true 项用录制结果验：shadow -> Shadow 1 条；corners -> 单条 FillRoundRect 且 corners 非 uniform；
     clipRoundCorners -> RoundClip.corners 非 uniform；strokeAlign(Outer) -> 轮廓 FillPath 1 条
     mask -> beginMask 之间的 fillRect 带上 mask，caps().mask 为 true
-[4] 未实现的 blendModes/mipmap/subpixel/gradientStroke 仍为 false
+[4] 未实现的 blendModes/mipmap/gradientStroke 仍为 false（subpixel 已随 G3 翻 true）
 ```
 
 回归：golden 三份基线 0 px differ、`--selfcheck` 23/23、`--verify` 0/8294400、
@@ -1467,3 +1467,101 @@ band 只是"更小的 tileClip"。所以 `drawTile(target, bandRect, gamma)` 原
 4. **不给 band 加重试/迁移**：一条 band 的耗时不均（比如某条正好压在一堆文字上）时，
    由"余数分给前几条"和"最小 32 行"两条规则兜住，不做 work-stealing ——
    那需要把 `parallelFor` 换成任务队列，属于另一个量级的改动，收益只在长尾帧上。
+
+### 10.28 G3：子像素几何（已落地）
+
+**问题**：`Canvas` 的几何接口全是整数 `Rect/Point`，`DisplayListCanvas` 再 `lround` 一遍。
+125% / 150% 缩放下 1 个设计像素 = 1.25 / 1.5 设备像素，取整的结果就是同样的分隔线
+在某些位置 2 设备像素、挪一像素变 1 像素 —— 界面"I跳一下就粗了"。PDF 那边更糟：
+页面坐标是 `double`，先取整再画等于把所有路径对齐到整数网格。
+
+**关键发现（决定了工作量）**：光栅内核 `Rasterizer::fill(Surface&, const Contours&, ...)`
+**本来就吃浮点轮廓**（`Contours = vector<vector<PointF>>`），`PathData` 也是浮点。
+所以"保留小数"不需要重写光栅内核，只需要：
+
+1. `DisplayListCanvas` 别再把小数 `lround` 掉；
+2. 给矩形/圆角/椭圆/直线这种"解析形状"开一条走小数的快路（否则每条细线都退化成
+   轮廓填充，慢一个数量级）；
+3. `DrawCmd` 能录下小数（原来只有一个整数 `Rect`）。
+
+**三条统一规则**（写进 `display_list_canvas.cpp` 的注释，所有浮点重载都照它）：
+
+| 情形 | 处理 | 结果 |
+|---|---|---|
+| 四条边**都在整像素上** | 一律转调**整数重载** | 逐位不变、不付浮点代价 |
+| 有旋转/斜切（`hasRotation()`） | 烘成路径（与整数版同一策略） | 复用既有路径通路 |
+| 轴对齐**且带小数** | 录 `rf` + 覆盖盒，`subpixel = true` | 走 `fillRectSub` / 浮点轮廓 |
+
+第一条是"整数进整数出"的保险丝：DPI=1 的整数版面**一个像素都不许动**，golden 基线
+因此不用重刷（否则每次几何改动都要重拍基准图，"0 像素差"这条硬指标就废了）。
+
+**`RectF` 变成一等公民**（`include/nakedui/graphics/geometry.h`）：补齐
+`left/top/right/bottom/width/height/isEmpty/topLeft/center/translated/adjusted/inflated/
+intersected(RectF|Rect)`、`operator==/!=`；新增三个自由函数
+`coveringRect(RectF)`（floor/ceil 覆盖盒）、`isIntegralRect/isIntegralPoint`（容差 1e-4）、
+`roundedRect()`（**唯一**显式抹小数的入口）。
+
+**`RectF(const Rect&)` 必须是 `explicit`**。隐式的时候 `fillRoundRect(rect, 8.f, c)` 会在
+`(Rect,int,Color)` 与 `(RectF,float,Color)` 之间二义：GCC 只给一句
+"ISO C++ says that these are ambiguous" 的 **warning**，然后静默挑一个。
+"这条命令算不算亚像素"不该由重载解析猜。加 `explicit` 之后全库 0 warning。
+
+**录制端**：`DrawCmd` 尾部加
+
+```cpp
+RectF   rf;                    // 精确几何（rect 恒为覆盖盒语义，剔除只读 rect）
+PointF  p0f, p1f;              // Line 的精确端点
+bool    subpixel = false;      // true 才会去看 rf/p0f/p1f
+```
+
+`Canvas` 新增 14 个虚函数（`fillRect/fillRoundRect/strokeRect/strokeRoundRect/fillEllipse/
+strokeEllipse` 的 `RectF` 版、`drawLine(PointF,PointF,Color,float)`、`fillPath/strokePath` 的
+`PointF` 落点版），**默认实现一律"抹成覆盖盒再转整数重载"** —— 自写后端的人不实现也不会
+画错，只是没精度。
+
+**光栅端**：`Rasterizer::fillRectSub(Surface&, const RectF&, ...)`。矩形与像素的相交面积
+有闭式解，比子采样更准：覆盖率可分离 `cov = cx·cy`，内部整块
+`[ceil(x0),floor(x1))×[ceil(y0),floor(y1))` 直接复用 `fillRectFast`；上下两条残行、
+左右两条残列各算一次一维重叠走 `blitCoverage`；宽/高 < 1 时用 `yBot == yTop` / `xR == xL`
+去重防叠两遍；四个角已含在残行那一段里，不重复计。
+
+**渲染端**（`renderer.cpp`）：`Prim` 加 `sub / rf / p0f / p1f`。三处容易错：
+
+1. `hashCmd` 必须把 `rf/p0f/p1f` 混进哈希 —— 否则"只把 y 从 10.0 挪到 10.5"会命中上帧
+   哈希，直接复用旧像素（画面冻结在一个亚像素位置）。
+2. `roundRectBodyContains` / `ellipseBodyContains` 这两个"整块在形状内部 → 覆盖率恒 255"
+   的快路，必须加 `!p.sub` 前置条件 —— 覆盖盒比真实形状多半像素，拿覆盖盒当"内部"
+   会让边缘像素拿到 255，正好是这次要消灭的台阶。
+3. 浮点椭圆的弧段数 = `arcSegmentsFor(rmax) * 4` 夹到 `12..96`，按弦高 < 0.25px 定。
+
+**已知取舍**（都不是 bug，是账）：
+
+- 浮点 + 虚线 / 非 Butt 线帽 / 非 Miter 拐角 → 退化成"实心环"轮廓（归 G9）；
+- 浮点 + 旋转下的渐变 → 退化成代表色（与整数版同一条降级）；
+- 相邻两个亚像素形状的公共边**仍会出接缝**（各自 AA 一半，不是解析上的可加），
+  这与 Qt / AGG / pdfium 同病，不是本库特有；要根治得整片合成，不在 G3 范围。
+
+**验收**（`tests/raster/subpixel_geom_test.cpp`，14 段全 PASS，已入 CMake）：
+
+```
+[A1] 整数几何：RectF/PointF 接口与 Rect/Point 接口逐字节相同（8 种形状一批比）
+[A2] 同上 + 组透明 + 半透明 + 64px tile + 多线程
+[B1] 矩形左右半像素沿 = 191、内部 255、外侧 0（解析解 0.75×255）
+[B2] 上下半像素沿 = 191
+[B3] 角像素 = 0.75×0.75 → 143（±1）
+[B4] 浮点圆角矩形：直角处 0、弧上 0<v<255、上沿 ~127、内部 255
+[C1] 线心 10.3：9 行 64、10 行 191、11 行 0（4 级子扫描线的量化值，不是误差）
+[C2] 1px 线总量守恒 = 1.000
+[C3] 线心 10.5：正好压满第 10 行（不该被劈成 50/50）
+[D1] 亚像素输出与 tile 尺寸/线程数无关
+[E1] 浮点矩形面积守恒 < 0.1%
+[E2] 浮点椭圆面积 = πab（±1%，折线本来就略小）
+[F1] caps().subpixel = true；只有带小数的指令才置 subpixel
+[F2] rect 是 rf 的覆盖盒（floor/ceil）
+```
+
+回归（全部 0 差异，说明"整数进整数出"这条保险丝真的通着）：golden `scene / scene-gamma /
+scene@2x(dpi2) / --tile 64` 四份基线 0 px differ、`--selfcheck` 23/23、
+`nakedui_bench --verify` `0 / 8294400 px differ`、组透明 `FF4B6BA7` 无二次衰减；
+`ut` 76 个可执行只剩 `ribbon_test`(6) / `sidebar_test`(4) —— 同事并行改控件，与光栅无关。
+`canvas_caps_test` 的 [4] 随之从"subpixel 仍为 false"改成"subpixel 已为 true"。

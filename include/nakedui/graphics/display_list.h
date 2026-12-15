@@ -147,6 +147,18 @@ struct DrawCmd {
     float shBlur = 0.f;
     float shSpread = 0.f;
     bool shInset = false;
+
+    // ---- 亚像素几何（G3）----
+    // rf 是设备空间的**精确**几何；rect 恒为它的覆盖盒（左右 floor/ceil），
+    // 所有既有判据（裁剪求交、tile 剔除、图层包围盒、缓存键）仍然只读 rect，
+    // 所以带上 rf 不会让任何剔除逻辑漏画，也不会改变任何既有指令的字节。
+    // subpixel == false 时 rf/p0f/p1f 无意义，渲染端走原来的整数路径（逐位不变）。
+    RectF rf;
+    // 线段的精确端点（type == Line）。坐标是几何位置，不是"像素中心"——
+    // 老的整数接口给的是像素索引，这里给的是边，两者差 0.5 的故事写在 canvas.h。
+    PointF p0f;
+    PointF p1f;
+    bool subpixel = false;
 };
 
 class DisplayList {

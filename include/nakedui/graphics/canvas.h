@@ -286,6 +286,71 @@ public:
     virtual void strokeEllipse(const Rect& r, const Color& c, int width = 1) = 0;
     virtual void drawPolyline(const Point* pts, int count, const Color& c, int width = 1) = 0;
 
+    // ---- 亚像素几何（G3）----
+    //
+    // 上面那套 Rect/Point 接口的坐标是**整像素索引**，"10 到 60"就是第 10~59 列。
+    // 下面这套 RectF/PointF 的坐标是**几何位置的边**，"10.0 到 60.0"同样是第 10~59 列
+    // （左边压在第 10 列的外沿），所以整数进整数出与上面的结果一致 —— 这也是判定口径：
+    // 四条边都在整像素上时，实现**必须**转调整数重载，输出逐位相同（由
+    // tests/raster/subpixel_geom_test.cpp 的 [A] 组钉住）。
+    //
+    // 亚像素只在这三处真正产生价值，也是它存在的理由：
+    //   1. 非整数 DPI（125%/150%/175%）：控件边不再被 lround 拽到整像素，细线不再忽有忽无；
+    //   2. PDF/矢量内容：页面坐标天生是浮点的，1:1 录制时不该先丢精度再谈"还原";
+    //   3. 动画：0.5px 的位移不再跳成 1px 的台阶。
+    //
+    // 默认实现一律"抹成覆盖盒再转调整数重载"：不支持的后端不会崩、不会少画，
+    // 只是那半个像素被拉齐（宁可钝一点，不可漏一点）。真实现看 caps().subpixel。
+    virtual void fillRect(const RectF& r, const Color& c) { fillRect(coveringRect(r), c); }
+    virtual void fillRect(const RectF& r, const Brush& b) { fillRect(coveringRect(r), b); }
+    virtual void fillRoundRect(const RectF& r, float radius, const Color& c) {
+        fillRoundRect(coveringRect(r), static_cast<int>(std::lround(radius)), c);
+    }
+    virtual void fillRoundRect(const RectF& r, float radius, const Brush& b) {
+        fillRoundRect(coveringRect(r), static_cast<int>(std::lround(radius)), b);
+    }
+    // 四角独立 + 亚像素：uniform 时转上面那个（与整数路径同一口径），否则抹成覆盖盒走路径
+    virtual void fillRoundRect(const RectF& r, const Corners& corners, const Color& c) {
+        if (corners.uniform()) {
+            fillRoundRect(r, corners.tl, c);
+            return;
+        }
+        fillRoundRect(coveringRect(r), corners, c);
+    }
+    virtual void fillRoundRect(const RectF& r, const Corners& corners, const Brush& b) {
+        if (corners.uniform()) {
+            fillRoundRect(r, corners.tl, b);
+            return;
+        }
+        fillRoundRect(coveringRect(r), corners, b);
+    }
+    virtual void strokeRect(const RectF& r, const Color& c, float width = 1.f) {
+        strokeRect(coveringRect(r), c, std::max(1, static_cast<int>(std::lround(width))));
+    }
+    virtual void strokeRoundRect(const RectF& r, float radius, const Color& c, float width = 1.f) {
+        strokeRoundRect(coveringRect(r), static_cast<int>(std::lround(radius)), c,
+                        std::max(1, static_cast<int>(std::lround(width))));
+    }
+    virtual void fillEllipse(const RectF& r, const Color& c) { fillEllipse(coveringRect(r), c); }
+    virtual void fillEllipse(const RectF& r, const Brush& b) { fillEllipse(coveringRect(r), b); }
+    virtual void strokeEllipse(const RectF& r, const Color& c, float width = 1.f) {
+        strokeEllipse(coveringRect(r), c, std::max(1, static_cast<int>(std::lround(width))));
+    }
+    virtual void drawLine(const PointF& a, const PointF& b, const Color& c, float width = 1.f) {
+        drawLine(Point(static_cast<int>(std::lround(a.x)), static_cast<int>(std::lround(a.y))),
+                 Point(static_cast<int>(std::lround(b.x)), static_cast<int>(std::lround(b.y))), c,
+                 std::max(1, static_cast<int>(std::lround(width))));
+    }
+    // 路径的浮点落点：几何本体已经是浮点（PathData），这里只补上"落点也带小数"。
+    // 老接口的 at 是整像素，PDF 那种"每页 CTM 带小数"的场景会被抹掉半像素。
+    virtual void fillPath(const PathRef& path, const PointF& at, const Color& c) {
+        fillPath(path, Point(static_cast<int>(std::lround(at.x)), static_cast<int>(std::lround(at.y))), c);
+    }
+    virtual void strokePath(const PathRef& path, const PointF& at, const Color& c, float width) {
+        strokePath(path, Point(static_cast<int>(std::lround(at.x)), static_cast<int>(std::lround(at.y))), c,
+                   std::max(1, static_cast<int>(std::lround(width))));
+    }
+
     // 带落位的描边（S2）：Center 且四角 uniform 时直接转调上面的老接口（快路，逐位不变）；
     // 其它组合走轮廓路径 —— 像素正确，代价是每条指令多构造一次 PathData。
     // 之所以不把 align 塞进快路：StrokeRect 的快速实现是"四条内带"，只有 Inner 语义，

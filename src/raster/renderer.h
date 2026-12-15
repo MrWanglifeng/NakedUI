@@ -151,6 +151,13 @@ private:
         Rect bounds;
         Rect rect;
         Rect clip;
+        // ---- 亚像素几何（G3）----
+        // sub == true 时 geometry 一律来自 rf/p0f/p1f（精确设备坐标），
+        // 绘制走浮点轮廓；rect/bounds 仍是它们的覆盖盒，只用于剔除。
+        bool sub = false;
+        RectF rf;
+        PointF p0f;
+        PointF p1f;
         Color color;
         float radius = 0.f;
         float thickness = 1.f;

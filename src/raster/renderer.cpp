@@ -56,6 +56,21 @@ uint64_t hashCmd(const DrawCmd& c) {
     h.mix(static_cast<uint64_t>(c.type));
     h.mixRect(c.rect);
     h.mixRect(c.clip);
+    // 亚像素几何必须进哈希：否则"只把 y 从 10.0 挪到 10.5"会命中上帧哈希、
+    // 复用旧的整数像素（动画会卡住）。只在 subpixel 时才多混 10 个 float。
+    if (c.subpixel) {
+        h.mix(1u);
+        h.mixF32(c.rf.x);
+        h.mixF32(c.rf.y);
+        h.mixF32(c.rf.w);
+        h.mixF32(c.rf.h);
+        h.mixF32(c.p0f.x);
+        h.mixF32(c.p0f.y);
+        h.mixF32(c.p1f.x);
+        h.mixF32(c.p1f.y);
+    } else {
+        h.mix(0u);
+    }
     h.mixU32(c.color.argbValue());
     h.mixF32(c.radius);
     h.mixF32(c.thickness);
@@ -523,10 +538,27 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
     p.glyphs.clear();
     p.glyphImages.clear();
     p.colorLayers.clear();
+    // 亚像素几何：精确几何与覆盖盒一起带过来。覆盖盒（p.rect/p.bounds）参与剔除，
+    // 精确几何（p.rf/p0f/p1f）参与建轮廓 —— 两者分工，谁也不替谁兜底。
+    p.sub = cmd.subpixel;
+    p.rf = cmd.rf;
+    p.p0f = cmd.p0f;
+    p.p1f = cmd.p1f;
     resolveMasks(p);
 
     switch (cmd.type) {
     case CmdType::Line: {
+        if (cmd.subpixel) {
+            // 浮点端点的斜线：包围盒按半线宽外扩（45° 时投影最长，取满 t 就够）
+            const float t = std::max(0.5f, cmd.thickness);
+            const float x0 = std::min(cmd.p0f.x, cmd.p1f.x) - t;
+            const float y0 = std::min(cmd.p0f.y, cmd.p1f.y) - t;
+            const float x1 = std::max(cmd.p0f.x, cmd.p1f.x) + t;
+            const float y1 = std::max(cmd.p0f.y, cmd.p1f.y) + t;
+            p.bounds = coveringRect(RectF(x0, y0, x1 - x0, y1 - y0));
+            p.contours = makeLineContour(cmd.p0f, cmd.p1f, std::max(0.35f, cmd.thickness));
+            break;
+        }
         const int t = thicknessOf(cmd.thickness) + 2;
         const int x0 = std::min(cmd.p0.x, cmd.p1.x) - t;
         const int y0 = std::min(cmd.p0.y, cmd.p1.y) - t;
@@ -591,12 +623,42 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
 
     case CmdType::FillRoundRect:
         p.bounds = cmd.rect;
-        p.contours = makeRoundRectContour(cmd.rect, cmd.effectiveCorners());
+        p.contours = cmd.subpixel ? makeRoundRectContour(cmd.rf, cmd.effectiveCorners())
+                                  : makeRoundRectContour(cmd.rect, cmd.effectiveCorners());
         break;
 
     case CmdType::FillEllipse:
         p.bounds = cmd.rect;
-        p.contours = makeEllipseContour(cmd.rect);
+        if (cmd.subpixel) {
+            // 浮点下半径不再固定，弧段数按"较大半径"挑：弦高误差 < 0.25px 的老准则
+            const float rmax = std::max(cmd.rf.w, cmd.rf.h) * 0.5f;
+            int seg = arcSegmentsFor(rmax) * 4;
+            if (seg < 12) seg = 12;
+            if (seg > 96) seg = 96;
+            p.contours = makeEllipseContour(cmd.rf, seg);
+        } else {
+            p.contours = makeEllipseContour(cmd.rect);
+        }
+        break;
+
+    case CmdType::FillRect:
+        if (cmd.subpixel) {
+            p.bounds = cmd.rect;
+            p.contours = makeRectContour(cmd.rf);
+        } else {
+            p.bounds = cmd.rect;
+        }
+        break;
+
+    case CmdType::StrokeRect:
+        p.bounds = cmd.rect;
+        if (cmd.subpixel) {
+            // 描边也走轮廓：浮点矩形不能拆成四条矩形带（缝在 0.5 偏移下会露）
+            const float t = std::max(0.5f, cmd.thickness);
+            Contours outer = makeRectContour(cmd.rf);
+            Contours inner = makeRectContour(cmd.rf.adjusted(t, t, t, t));
+            p.contours = makeRing(std::move(outer), std::move(inner));
+        }
         break;
 
     case CmdType::FillPath: {
@@ -604,8 +666,9 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
         const PathData& pd = *cmd.path;
         p.contours.resize(pd.counts.size());
         size_t at = 0;
-        const float ox = static_cast<float>(cmd.p0.x);
-        const float oy = static_cast<float>(cmd.p0.y);
+        // 落点可以是浮点（G3）：PDF 每页 CTM 带小数时这里就是那半个像素的入口
+        const float ox = cmd.subpixel ? cmd.p0f.x : static_cast<float>(cmd.p0.x);
+        const float oy = cmd.subpixel ? cmd.p0f.y : static_cast<float>(cmd.p0.y);
         for (size_t i = 0; i < pd.counts.size(); ++i) {
             const int n = pd.counts[i];
             std::vector<PointF>& c = p.contours[i];
@@ -613,14 +676,23 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
             for (int k = 0; k < n; ++k) c[static_cast<size_t>(k)] = PointF{pd.pts[at + k].x + ox, pd.pts[at + k].y + oy};
             at += static_cast<size_t>(n);
         }
-        p.bounds = pd.bounds.translated(cmd.p0);
+        p.bounds = cmd.subpixel ? coveringRect(RectF(pd.bounds.x + ox, pd.bounds.y + oy,
+                                                    static_cast<float>(pd.bounds.w), static_cast<float>(pd.bounds.h)))
+                                : pd.bounds.translated(cmd.p0);
         break;
     }
 
     case CmdType::StrokeRoundRect: {
         p.bounds = cmd.rect;
-        const int t = thicknessOf(cmd.thickness);
         const Corners oc = cmd.effectiveCorners();
+        if (cmd.subpixel) {
+            const float t = std::max(0.5f, cmd.thickness);
+            Contours outer = makeRoundRectContour(cmd.rf, oc);
+            Contours inner = makeRoundRectContour(cmd.rf.adjusted(t, t, t, t), oc.shrunk(t));
+            p.contours = makeRing(std::move(outer), std::move(inner));
+            break;
+        }
+        const int t = thicknessOf(cmd.thickness);
         Contours outer = makeRoundRectContour(cmd.rect, oc);
         Contours inner = makeRoundRectContour(cmd.rect.adjusted(t, t, t, t), oc.shrunk(static_cast<float>(t)));
         p.contours = makeRing(std::move(outer), std::move(inner));
@@ -629,6 +701,17 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
 
     case CmdType::StrokeEllipse: {
         p.bounds = cmd.rect;
+        if (cmd.subpixel) {
+            const float t = std::max(0.5f, cmd.thickness);
+            const float rmax = std::max(cmd.rf.w, cmd.rf.h) * 0.5f;
+            int seg = arcSegmentsFor(rmax) * 4;
+            if (seg < 12) seg = 12;
+            if (seg > 96) seg = 96;
+            Contours outer = makeEllipseContour(cmd.rf, seg);
+            Contours inner = makeEllipseContour(cmd.rf.adjusted(t, t, t, t), seg);
+            p.contours = makeRing(std::move(outer), std::move(inner));
+            break;
+        }
         const int t = thicknessOf(cmd.thickness);
         Contours outer = makeEllipseContour(cmd.rect);
         Contours inner = makeEllipseContour(cmd.rect.adjusted(t, t, t, t));
@@ -1903,6 +1986,17 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
     }
 
     case CmdType::FillRect:
+        if (p.sub) {
+            // 浮点矩形：走解析式亚像素填充（不是通用扫描线）—— 四条边的覆盖率可以直接乘出
+            // 来，内部整段仍是 fillRectFast 的整行覆写，所以 PDF/125% 这种"全是浮点矩形"
+            // 的帧不会掉进逐像素轮廓扫描。渐变仍走轮廓（色标要靠逐像素采样）。
+            if (grad) {
+                raster.fillGradient(s, p.contours, p.bounds, p.brush, s.format, gamma, cm);
+            } else {
+                raster.fillRectSub(s, p.rf, brush, cm);
+            }
+            break;
+        }
         if (grad) {
             raster.fillRectGradient(s, p.rect, p.brush, s.format, gamma, cm);
         } else {
@@ -1914,7 +2008,9 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
         // 分块光栅下轮廓路径的账不在扫描线本身，而在"每 tile 每行都要重扫一遍轮廓"：        // 整屏圆角矩形 1 tile 是 0.23ms、40 tile 是 0.59ms，同样的像素量差 2.5 倍。
         // 但一块 tile 只要整块落在直边带里（碰不到任何圆角），覆盖率就恒为 255，
         // 与 fillRectFast 逐位相同 —— 这类 tile 占绝大多数，直接走矩形快路。
-        if (roundRectBodyContains(p.rect, p.radius, s.safeClip())) {
+        // 亚像素指令不能走这条：p.rect 只是浮点几何的覆盖盒，比真实形状多出至多半像素，
+        // 拿它当"内部"会让边缘那一条像素拿到 255（这正是要消灭的台阶）。
+        if (!p.sub && roundRectBodyContains(p.rect, p.radius, s.safeClip())) {
             if (grad) {
                 // 覆盖率恒 255 = 行内核的"整段 255"分支，与轮廓版逐位相同
                 raster.fillRectGradient(s, p.rect, p.brush, s.format, gamma, cm);
@@ -1934,7 +2030,8 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
     case CmdType::FillEllipse: {
         // 同圆角矩形：tile 整块落在内接矩形内时覆盖率恒 255，直接走矩形快路。
         // 铺满整屏的椭圆有 ~63% 面积落在这个内接矩形里，够把 3.19× 压到 1.5× 左右。
-        if (ellipseBodyContains(p.rect, s.safeClip())) {
+        // 亚像素同理被排除：判据吃的是覆盖盒，不是浮点椭圆本身。
+        if (!p.sub && ellipseBodyContains(p.rect, s.safeClip())) {
             if (grad) {
                 raster.fillRectGradient(s, p.rect, p.brush, s.format, gamma, cm);
             } else {
@@ -1961,6 +2058,15 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
         break;
 
     case CmdType::StrokeRect: {
+        if (p.sub) {
+            // 浮点描边已经是环形轮廓了（buildPrim 里建好），直接填
+            if (grad) {
+                raster.fillGradient(s, p.contours, p.bounds, p.brush, s.format, gamma, cm);
+            } else {
+                raster.fill(s, p.contours, p.bounds, brush, cm);
+            }
+            break;
+        }
         const int t = thicknessOf(p.thickness);
         const Rect& r = p.rect;
         if (grad) {
@@ -1978,6 +2084,12 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
     }
 
     case CmdType::Line: {
+        if (p.sub) {
+            // 浮点端点：轴向也不再走矩形带 —— 10.5 的横线本来就该落成两行各半，
+            // 这正是"125% 下细线不再忽有忽无"的那半个像素。
+            raster.fill(s, p.contours, p.bounds, brush, cm);
+            break;
+        }
         const int t = thicknessOf(p.thickness);
         if (p.p0.y == p.p1.y) {
             const int x0 = std::min(p.p0.x, p.p1.x);

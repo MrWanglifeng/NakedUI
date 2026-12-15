@@ -1,6 +1,7 @@
 #include "display_list_canvas.h"
 
 #include "nakedui/graphics/font.h"
+#include "graphics/shapes.h"
 #include "shadow.h"
 
 #include <algorithm>
@@ -88,7 +89,7 @@ CanvasCaps DisplayListCanvas::caps() const {
     c.mask = true;            // S5 beginMask（渐变 / 图像 alpha）已实现
     c.blendModes = false;     // C2 未做
     c.mipmap = false;         // I1 未做
-    c.subpixel = false;       // G3 未做（几何仍是整数 Rect）
+    c.subpixel = true;        // G3：RectF/PointF 几何真的不取整（fillRectSub + 浮点轮廓）
     c.gradientStroke = false; // C6 未做
     c.maxGradientStops = 4;   // brush.h 的 stops[4]
     return c;
@@ -808,4 +809,390 @@ Size DisplayListCanvas::measureText(const std::string& utf8, int maxWidth, int f
                 static_cast<int>(std::lround(static_cast<float>(l.height) * k)));
 }
 
+// ---------------------------------------------------------------- 亚像素几何（G3）
+//
+// 这一组的坐标是"几何位置的边"而不是像素索引；四条边全在整像素上时**一律**转调整数
+// 重载，所以老调用方看到的像素一个都不会变（[A] 组单测钉的就是这条）。
+//
+// 三条统一规则：
+//   1. 整数 → 整数重载（逐位不变，且不用付浮点的代价）；
+//   2. 有旋转/斜切 → 烘成路径（与整数版同一策略：p 空间的矩形已经不是矩形了）；
+//   3. 轴对齐带小数 → 录 rf + 覆盖盒（subpixel=true），渲染端走 fillRectSub / 浮点轮廓。
+
+namespace {
+
+// 本地轮廓整体过一遍变换（旋转/斜切下才用得到）
+void mapContours(const Mat2x3& m, Contours& cs) {
+    for (auto& c : cs) {
+        for (auto& p : c) p = m.apply(p);
+    }
+}
+
+PathData toPathData(const Contours& cs) {
+    PathData pd;
+    for (const auto& c : cs) {
+        if (c.size() < 3) continue;
+        pd.beginContour();
+        for (const PointF& p : c) pd.addPoint(p.x, p.y);
+    }
+    pd.computeBounds(1);
+    return pd;
+}
+
+// 整数半径/线宽的重载与浮点重载共用的取整（只有"确实都是整数"时才交给整数版）
+inline bool wholeNumber(float v) {
+    return std::fabs(v - std::round(v)) < 1e-4f;
+}
+
+} // namespace
+
+void DisplayListCanvas::emitContoursDevice(const Contours& deviceCs, const Color& c) {
+    if (deviceCs.empty()) return;
+    emitPath(toPathData(deviceCs), c, true, Point(0, 0));
+}
+
+void DisplayListCanvas::emitContoursTransformed(Contours cs, const Color& c) {
+    mapContours(m_, cs);
+    emitContoursDevice(cs, c);
+}
+
+void DisplayListCanvas::fillRect(const RectF& r, const Color& c) {
+    if (isIntegralRect(r)) {
+        fillRect(roundedRect(r), c);
+        return;
+    }
+    if (m_.hasRotation()) {
+        emitContoursTransformed(makeRectContour(r), c);
+        return;
+    }
+    const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::FillRect);
+    cmd.rect = coveringRect(d);
+    cmd.rf = d;
+    cmd.subpixel = true;
+    cmd.color = c;
+}
+
+void DisplayListCanvas::fillRect(const RectF& r, const Brush& b) {
+    if (!b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        fillRect(r, b.color);
+        return;
+    }
+    if (isIntegralRect(r)) {
+        fillRect(roundedRect(r), b);
+        return;
+    }
+    if (m_.hasRotation()) {
+        // 与整数版同一取舍：旋转下的渐变退化成代表色（渐变坐标跟着矩阵转，
+        // 采样窗口却是轴对齐包围盒，接不进 fillPath —— 那是 C6 的账）
+        emitContoursTransformed(makeRectContour(r), b.color);
+        return;
+    }
+    const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::FillRect);
+    cmd.rect = coveringRect(d);
+    cmd.rf = d;
+    cmd.subpixel = true;
+    cmd.brush = b.toDevice(m_);
+}
+
+void DisplayListCanvas::fillRoundRect(const RectF& r, float radius, const Color& c) {
+    const float rad = std::max(0.f, radius) * scale_ * m_.scaleAvg();
+    if (isIntegralRect(r) && wholeNumber(radius)) {
+        fillRoundRect(roundedRect(r), static_cast<int>(std::lround(radius)), c);
+        return;
+    }
+    const Corners oc(rad);
+    if (m_.hasRotation()) {
+        emitContoursTransformed(makeRoundRectContour(r, oc), c);
+        return;
+    }
+    const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::FillRoundRect);
+    cmd.rect = coveringRect(d);
+    cmd.rf = d;
+    cmd.subpixel = true;
+    cmd.radius = rad;
+    cmd.corners = oc;
+    cmd.color = c;
+}
+
+void DisplayListCanvas::fillRoundRect(const RectF& r, float radius, const Brush& b) {
+    if (!b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        fillRoundRect(r, radius, b.color);
+        return;
+    }
+    if (isIntegralRect(r) && wholeNumber(radius)) {
+        fillRoundRect(roundedRect(r), static_cast<int>(std::lround(radius)), b);
+        return;
+    }
+    const float rad = std::max(0.f, radius) * scale_ * m_.scaleAvg();
+    const Corners oc(rad);
+    if (m_.hasRotation()) {
+        emitContoursTransformed(makeRoundRectContour(r, oc), b.color);
+        return;
+    }
+    const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::FillRoundRect);
+    cmd.rect = coveringRect(d);
+    cmd.rf = d;
+    cmd.subpixel = true;
+    cmd.radius = rad;
+    cmd.corners = oc;
+    cmd.brush = b.toDevice(m_);
+}
+
+void DisplayListCanvas::fillRoundRect(const RectF& r, const Corners& corners, const Color& c) {
+    if (corners.uniform()) {
+        fillRoundRect(r, corners.tl, c);
+        return;
+    }
+    const float k = scale_ * m_.scaleAvg();
+    const Corners dc(corners.tl * k, corners.tr * k, corners.br * k, corners.bl * k);
+    if (isIntegralRect(r)) {
+        fillRoundRect(roundedRect(r), dc, c);
+        return;
+    }
+    if (m_.hasRotation()) {
+        emitContoursTransformed(makeRoundRectContour(r, dc), c);
+        return;
+    }
+    const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::FillRoundRect);
+    cmd.rect = coveringRect(d);
+    cmd.rf = d;
+    cmd.subpixel = true;
+    cmd.radius = dc.tl;
+    cmd.corners = dc;
+    cmd.color = c;
+}
+
+void DisplayListCanvas::fillRoundRect(const RectF& r, const Corners& corners, const Brush& b) {
+    if (!b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        fillRoundRect(r, corners, b.color);
+        return;
+    }
+    if (corners.uniform()) {
+        fillRoundRect(r, corners.tl, b);
+        return;
+    }
+    const float k = scale_ * m_.scaleAvg();
+    const Corners dc(corners.tl * k, corners.tr * k, corners.br * k, corners.bl * k);
+    if (isIntegralRect(r)) {
+        fillRoundRect(roundedRect(r), dc, b);
+        return;
+    }
+    if (m_.hasRotation()) {
+        emitContoursTransformed(makeRoundRectContour(r, dc), b.color);
+        return;
+    }
+    const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::FillRoundRect);
+    cmd.rect = coveringRect(d);
+    cmd.rf = d;
+    cmd.subpixel = true;
+    cmd.radius = dc.tl;
+    cmd.corners = dc;
+    cmd.brush = b.toDevice(m_);
+}
+
+void DisplayListCanvas::strokeRect(const RectF& r, const Color& c, float width) {
+    const float w = std::max(0.25f, width) * m_.scaleAvg();
+    if (isIntegralRect(r) && wholeNumber(w)) {
+        strokeRect(roundedRect(r), c, std::max(1, static_cast<int>(std::lround(width))));
+        return;
+    }
+    if (m_.hasRotation() || stroke_.dashed() || stroke_.cap != StrokeCap::Butt ||
+        stroke_.join != StrokeJoin::Miter) {
+        // 虚线/圆头/圆角拐点在浮点矩形上暂时退化成"实心环"：宁可少一个效果，
+        // 不把一个位置错的轮廓画上去。虚线相位是 G9 的账，那里会一次性补齐。
+        const float t = std::max(0.5f, w);
+        const RectF inner = r.adjusted(t, t, t, t);
+        Contours cs = makeRing(makeRectContour(r), makeRectContour(inner));
+        emitContoursTransformed(std::move(cs), c);
+        return;
+    }
+    const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::StrokeRect);
+    cmd.rect = coveringRect(d);
+    cmd.rf = d;
+    cmd.subpixel = true;
+    cmd.thickness = w;
+    cmd.color = c;
+}
+
+void DisplayListCanvas::strokeRoundRect(const RectF& r, float radius, const Color& c, float width) {
+    const float rad = std::max(0.f, radius) * scale_ * m_.scaleAvg();
+    const float w = std::max(0.25f, width) * m_.scaleAvg();
+    if (isIntegralRect(r) && wholeNumber(radius) && wholeNumber(w)) {
+        strokeRoundRect(roundedRect(r), static_cast<int>(std::lround(radius)), c,
+                        std::max(1, static_cast<int>(std::lround(width))));
+        return;
+    }
+    const Corners oc(rad);
+    if (m_.hasRotation() || stroke_.dashed()) {
+        const float t = std::max(0.5f, w);
+        Contours cs = makeRing(makeRoundRectContour(r, oc), makeRoundRectContour(r.adjusted(t, t, t, t), oc.shrunk(t)));
+        emitContoursTransformed(std::move(cs), c);
+        return;
+    }
+    const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::StrokeRoundRect);
+    cmd.rect = coveringRect(d);
+    cmd.rf = d;
+    cmd.subpixel = true;
+    cmd.radius = rad;
+    cmd.corners = oc;
+    cmd.thickness = w;
+    cmd.color = c;
+}
+
+void DisplayListCanvas::fillEllipse(const RectF& r, const Color& c) {
+    if (isIntegralRect(r)) {
+        fillEllipse(roundedRect(r), c);
+        return;
+    }
+    if (m_.hasRotation()) {
+        emitContoursTransformed(makeEllipseContour(r), c);
+        return;
+    }
+    const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::FillEllipse);
+    cmd.rect = coveringRect(d);
+    cmd.rf = d;
+    cmd.subpixel = true;
+    cmd.color = c;
+}
+
+void DisplayListCanvas::fillEllipse(const RectF& r, const Brush& b) {
+    if (!b.valid()) return;
+    if (b.kind == BrushKind::Solid) {
+        fillEllipse(r, b.color);
+        return;
+    }
+    if (isIntegralRect(r)) {
+        fillEllipse(roundedRect(r), b);
+        return;
+    }
+    if (m_.hasRotation()) {
+        emitContoursTransformed(makeEllipseContour(r), b.color);
+        return;
+    }
+    const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::FillEllipse);
+    cmd.rect = coveringRect(d);
+    cmd.rf = d;
+    cmd.subpixel = true;
+    cmd.brush = b.toDevice(m_);
+}
+
+void DisplayListCanvas::strokeEllipse(const RectF& r, const Color& c, float width) {
+    const float w = std::max(0.25f, width) * m_.scaleAvg();
+    if (isIntegralRect(r) && wholeNumber(w)) {
+        strokeEllipse(roundedRect(r), c, std::max(1, static_cast<int>(std::lround(width))));
+        return;
+    }
+    if (m_.hasRotation()) {
+        const float t = std::max(0.5f, w);
+        Contours cs = makeRing(makeEllipseContour(r), makeEllipseContour(r.adjusted(t, t, t, t)));
+        emitContoursTransformed(std::move(cs), c);
+        return;
+    }
+    const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::StrokeEllipse);
+    cmd.rect = coveringRect(d);
+    cmd.rf = d;
+    cmd.subpixel = true;
+    cmd.thickness = w;
+    cmd.color = c;
+}
+
+void DisplayListCanvas::drawLine(const PointF& a, const PointF& b, const Color& c, float width) {
+    const float w = std::max(0.25f, width) * m_.scaleAvg();
+    if (isIntegralPoint(a) && isIntegralPoint(b) && wholeNumber(w)) {
+        drawLine(Point(static_cast<int>(std::lround(a.x)), static_cast<int>(std::lround(a.y))),
+                 Point(static_cast<int>(std::lround(b.x)), static_cast<int>(std::lround(b.y))), c,
+                 std::max(1, static_cast<int>(std::lround(width))));
+        return;
+    }
+    const PointF p0 = m_.apply(a);
+    const PointF p1 = m_.apply(b);
+    const float half = w;
+    const RectF bb(std::min(p0.x, p1.x) - half, std::min(p0.y, p1.y) - half, std::fabs(p1.x - p0.x) + 2 * half,
+                   std::fabs(p1.y - p0.y) + 2 * half);
+    const RectF d = bb.intersected(RectF(clip_));
+    if (d.isEmpty()) return;
+    DrawCmd& cmd = push(CmdType::Line);
+    cmd.p0f = p0;
+    cmd.p1f = p1;
+    cmd.p0 = Point(static_cast<int>(std::lround(p0.x)), static_cast<int>(std::lround(p0.y)));
+    cmd.p1 = Point(static_cast<int>(std::lround(p1.x)), static_cast<int>(std::lround(p1.y)));
+    cmd.rect = coveringRect(d);
+    cmd.rf = RectF(static_cast<float>(cmd.rect.x), static_cast<float>(cmd.rect.y),
+                   static_cast<float>(cmd.rect.w), static_cast<float>(cmd.rect.h));
+    cmd.subpixel = true;
+    cmd.thickness = w;
+    cmd.color = c;
+}
+
+void DisplayListCanvas::fillPath(const PathRef& path, const PointF& at, const Color& c) {
+    if (!path || path->empty()) return;
+    if (isIntegralPoint(at)) {
+        fillPath(path, Point(static_cast<int>(std::lround(at.x)), static_cast<int>(std::lround(at.y))), c);
+        return;
+    }
+    // 几何本体本来就是浮点，这里只是把"落点也带小数"录进去
+    if (m_.hasRotation()) {
+        PathData mapped;
+        transformPath(*path, m_, mapped);
+        mapped.translate(at.x, at.y);
+        emitPath(mapped, c, true, Point(0, 0));
+        return;
+    }
+    const RectF d = RectF(static_cast<float>(path->bounds.x) + at.x, static_cast<float>(path->bounds.y) + at.y,
+                          static_cast<float>(path->bounds.w), static_cast<float>(path->bounds.h));
+    if (d.intersected(RectF(clip_)).isEmpty()) return;
+    auto shared = std::make_shared<PathData>(*path);
+    DrawCmd& cmd = push(CmdType::FillPath);
+    cmd.path = shared;
+    cmd.p0f = at;
+    cmd.p0 = Point(static_cast<int>(std::floor(at.x)), static_cast<int>(std::floor(at.y)));
+    cmd.rf = d;
+    cmd.rect = coveringRect(d);
+    cmd.subpixel = true;
+    cmd.color = c;
+}
+
+void DisplayListCanvas::strokePath(const PathRef& path, const PointF& at, const Color& c, float width) {
+    if (!path || path->empty()) return;
+    if (isIntegralPoint(at) && wholeNumber(width)) {
+        strokePath(path, Point(static_cast<int>(std::lround(at.x)), static_cast<int>(std::lround(at.y))), c,
+                   std::max(1, static_cast<int>(std::lround(width))));
+        return;
+    }
+    std::vector<PointF> pts;
+    pts.reserve(path->pts.size());
+    const float ox = at.x;
+    const float oy = at.y;
+    for (const PointF& p : path->pts) pts.push_back(PointF{p.x + ox, p.y + oy});
+    PathData outline;
+    strokeOutline(pts.data(), static_cast<int>(pts.size()), width * m_.scaleAvg(), stroke_, false, outline);
+    if (outline.empty()) return;
+    transformPath(outline, m_, outline);
+    emitPath(outline, c, true, Point(0, 0));
+}
 } // namespace nui

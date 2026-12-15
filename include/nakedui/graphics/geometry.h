@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 
 namespace nui {
 
@@ -102,8 +103,9 @@ inline bool operator==(const Rect& a, const Rect& b) {
     return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
 }
 
-// 浮点矩形：变换后的包围盒、几何求交用。整像素的 Rect 仍然是主流，
-// 这个只出现在"旋转/缩放中间结果"里，绝不进绘制命令。
+// 浮点矩形：变换后的包围盒、几何求交用。整像素的 Rect 仍然是主流。
+// 从 G3 起它也会进绘制命令（亚像素几何），但只走显式的 RectF 重载；
+// 老接口传 Rect 时录下来的仍是整数，逐位不变。
 struct RectF {
     float x = 0.f;
     float y = 0.f;
@@ -112,11 +114,81 @@ struct RectF {
 
     RectF() = default;
     RectF(float xx, float yy, float ww, float hh) : x(xx), y(yy), w(ww), h(hh) {}
+    // 整像素矩形 → 浮点矩形：**显式**。隐式的话 `fillRoundRect(rect, 8.f, c)` 会在
+    // (Rect,int,Color) 与 (RectF,float,Color) 之间二义（编译器给个"更优"的警告然后
+    // 静默选一个）—— 位置和"是不是亚像素"这种语义不该由重载解析猜。
+    explicit RectF(const Rect& r)
+        : x(static_cast<float>(r.x)), y(static_cast<float>(r.y)), w(static_cast<float>(r.w)),
+          h(static_cast<float>(r.h)) {}
 
+    float left() const { return x; }
+    float top() const { return y; }
     float right() const { return x + w; }
     float bottom() const { return y + h; }
+    float width() const { return w; }
+    float height() const { return h; }
     bool isEmpty() const { return w <= 0.f || h <= 0.f; }
+
+    PointF topLeft() const { return PointF(x, y); }
+    PointF center() const { return PointF(x + w * 0.5f, y + h * 0.5f); }
+
+    RectF translated(float dx, float dy) const { return RectF(x + dx, y + dy, w, h); }
+    RectF adjusted(float l, float t, float r, float b) const {
+        return RectF(x + l, y + t, w - l - r, h - t - b);
+    }
+    RectF inflated(float d) const { return RectF(x - d, y - d, w + 2.f * d, h + 2.f * d); }
+
+    RectF intersected(const RectF& o) const {
+        const float l = std::max(x, o.x);
+        const float t = std::max(y, o.y);
+        const float r = std::min(right(), o.right());
+        const float b = std::min(bottom(), o.bottom());
+        if (r <= l || b <= t) return RectF();
+        return RectF(l, t, r - l, b - t);
+    }
+    RectF intersected(const Rect& o) const { return intersected(RectF(o)); }
 };
+
+inline bool operator==(const RectF& a, const RectF& b) {
+    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
+}
+inline bool operator!=(const RectF& a, const RectF& b) { return !(a == b); }
+
+// ---- 亚像素几何（G3）的两把尺子 ----
+//
+// coveringRect：把浮点矩形包成最小的整数矩形（左/上取 floor，右/下取 ceil）。
+// 它是**所有既有判据**（裁剪求交、tile 剔除、图层包围盒、缓存键）读的那份几何 ——
+// 只会更宽、不会更窄，所以亚像素几何不会让任何剔除逻辑漏画。
+inline Rect coveringRect(const RectF& r) {
+    const int x0 = static_cast<int>(std::floor(r.x));
+    const int y0 = static_cast<int>(std::floor(r.y));
+    const int x1 = static_cast<int>(std::ceil(r.right()));
+    const int y1 = static_cast<int>(std::ceil(r.bottom()));
+    if (x1 <= x0 || y1 <= y0) return Rect();
+    return Rect(x0, y0, x1 - x0, y1 - y0);
+}
+
+// isIntegralRect：四条边都落在整像素上（容差 1e-4，容忍 1.25 倍屏上 0.9999999 这种
+// 浮点毛刺）。为真时亚像素重载会直接转调整数重载 —— 于是"DPI=1、整数版面"这条
+// 绝大多数路径的输出一个字节都不会变，golden 基线因此不用重刷。
+inline bool isIntegralRect(const RectF& r) {
+    constexpr float kEps = 1e-4f;
+    return std::fabs(r.x - std::round(r.x)) < kEps && std::fabs(r.y - std::round(r.y)) < kEps &&
+           std::fabs(r.right() - std::round(r.right())) < kEps &&
+           std::fabs(r.bottom() - std::round(r.bottom())) < kEps;
+}
+inline bool isIntegralPoint(const PointF& p) {
+    constexpr float kEps = 1e-4f;
+    return std::fabs(p.x - std::round(p.x)) < kEps && std::fabs(p.y - std::round(p.y)) < kEps;
+}
+// 浮点 -> 整数的四舍五入（唯一允许的"抹掉小数"入口，语义显式）
+inline Rect roundedRect(const RectF& r) {
+    const int x0 = static_cast<int>(std::lround(r.x));
+    const int y0 = static_cast<int>(std::lround(r.y));
+    const int x1 = static_cast<int>(std::lround(r.right()));
+    const int y1 = static_cast<int>(std::lround(r.bottom()));
+    return Rect::fromLTRB(x0, y0, std::max(x0, x1), std::max(y0, y1));
+}
 
 struct Margins {
     int left = 0;

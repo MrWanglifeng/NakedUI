@@ -78,21 +78,20 @@ struct Mat2x3 {
     PointF applyVector(float x, float y) const { return PointF{a * x + c * y, b * x + d * y}; }
 
     // 四角变换后的轴对齐包围盒（浮点，不外扩）
-    RectF mapRectF(const Rect& r) const {
-        const float x0 = static_cast<float>(r.x);
-        const float y0 = static_cast<float>(r.y);
-        const float x1 = static_cast<float>(r.x + r.w);
-        const float y1 = static_cast<float>(r.y + r.h);
-        const PointF p0 = apply(PointF{x0, y0});
-        const PointF p1 = apply(PointF{x1, y0});
-        const PointF p2 = apply(PointF{x1, y1});
-        const PointF p3 = apply(PointF{x0, y1});
+    // 纯缩放/平移（以及 90° 轴交换）下，包围盒就是矩形本身 —— 亚像素几何（G3）
+    // 靠这一点保住"边"的精确值，不会被中间的包围盒运算凑整。
+    RectF mapRectF(const RectF& r) const {
+        const PointF p0 = apply(PointF{r.x, r.y});
+        const PointF p1 = apply(PointF{r.right(), r.y});
+        const PointF p2 = apply(PointF{r.right(), r.bottom()});
+        const PointF p3 = apply(PointF{r.x, r.bottom()});
         const float minX = std::fmin(std::fmin(p0.x, p1.x), std::fmin(p2.x, p3.x));
         const float minY = std::fmin(std::fmin(p0.y, p1.y), std::fmin(p2.y, p3.y));
         const float maxX = std::fmax(std::fmax(p0.x, p1.x), std::fmax(p2.x, p3.x));
         const float maxY = std::fmax(std::fmax(p0.y, p1.y), std::fmax(p2.y, p3.y));
         return RectF{minX, minY, maxX - minX, maxY - minY};
     }
+    RectF mapRectF(const Rect& r) const { return mapRectF(RectF(r)); }
 
     bool isIdentity() const {
         return std::fabs(a - 1.f) < 1e-6f && std::fabs(b) < 1e-6f && std::fabs(c) < 1e-6f &&

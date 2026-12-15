@@ -73,6 +73,15 @@ public:
     // 轴对齐矩形快速路径
     void fillRectFast(Surface& s, const Rect& r, const RasterBrush& brush, const ClipMask* cm = nullptr) const;
 
+    // 亚像素轴对齐矩形（G3）：四条边可以是小数。
+    //
+    // 为什么单独开一条而不是让它走通用扫描线：矩形是"覆盖率可分离"的形状 ——
+    // cov(x,y) = cx(x) · cy(y)，最多只有 2 行和 2 列是残的，内部整块覆盖率恒 255。
+    // 于是内部直接复用 fillRectFast（含遮罩/半透明/gamma 的全部既有处理），
+    // 四条残边只算一次覆盖率再 blitCoverage。比轮廓扫描快一个量级，结果还更准
+    // （没有子采样近似：矩形边界与像素的相交面积是解析解）。
+    void fillRectSub(Surface& s, const RectF& r, const RasterBrush& brush, const ClipMask* cm = nullptr) const;
+
     // 用 8 位覆盖图着色
     void blitCoverage(Surface& s, int x, int y, const uint8_t* cov, int cw, int ch, int covStride,
                       const RasterBrush& brush, const ClipMask* cm = nullptr) const;

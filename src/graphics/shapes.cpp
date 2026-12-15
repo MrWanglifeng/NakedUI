@@ -198,4 +198,121 @@ Contours makeRing(Contours outer, Contours inner) {
     return cs;
 }
 
+
+// ---------------------------------------------------------------- 亚像素版本（G3）
+//
+// 这里刻意**不**复用整数版再逐个点平移：那会让弧段数、夹取、遍历方向跟着整数版的
+// 半径取整走一遍，浮点半径 3.4 会先被抹成 3。所以浮点版自己算，但公式与整数版一一对应
+// （同样的 segFor、同样的 TL/左/BL/下/BR/右/TR 顺序），整数进整数出时点集完全重合。
+
+int arcSegmentsFor(float radius) {
+    if (radius <= 0.01f) return 1;
+    int seg = static_cast<int>(std::ceil(radius * 0.5f));
+    if (seg < 4) seg = 4;
+    if (seg > 16) seg = 16;
+    return seg;
+}
+
+Contours makeRectContour(const RectF& r) {
+    Contours cs;
+    std::vector<PointF> c;
+    c.reserve(4);
+    c.push_back(PointF(r.x, r.y));
+    c.push_back(PointF(r.right(), r.y));
+    c.push_back(PointF(r.right(), r.bottom()));
+    c.push_back(PointF(r.x, r.bottom()));
+    cs.push_back(std::move(c));
+    return cs;
+}
+
+Contours makeRoundRectContour(const RectF& r, const Corners& corners) {
+    const float w = r.w;
+    const float h = r.h;
+    const float limit = std::min(w, h) * 0.5f;
+    const float rad[4] = {
+        std::min(std::max(0.f, corners.tl), limit),  // TL
+        std::min(std::max(0.f, corners.tr), limit),  // TR
+        std::min(std::max(0.f, corners.br), limit),  // BR
+        std::min(std::max(0.f, corners.bl), limit),  // BL
+    };
+    if (rad[0] <= 0.01f && rad[1] <= 0.01f && rad[2] <= 0.01f && rad[3] <= 0.01f) return makeRectContour(r);
+
+    const float x = r.x;
+    const float y = r.y;
+    const float x1 = r.right();
+    const float y1 = r.bottom();
+
+    std::vector<PointF> c;
+    c.reserve(80);
+
+    // 遍历方向与整数版一致：TL -> (左) BL -> (下) BR -> (右) TR
+    const int segTL = arcSegmentsFor(rad[0]);
+    for (int i = 0; i <= segTL; ++i) {
+        const float a = static_cast<float>(i) / static_cast<float>(segTL) * kPi * 0.5f;
+        c.push_back(PointF(x + rad[0] - rad[0] * std::sin(a), y + rad[0] - rad[0] * std::cos(a)));
+    }
+    c.push_back(PointF(x, y1 - rad[3]));
+
+    const int segBL = arcSegmentsFor(rad[3]);
+    for (int i = 0; i <= segBL; ++i) {
+        const float a = static_cast<float>(i) / static_cast<float>(segBL) * kPi * 0.5f;
+        c.push_back(PointF(x + rad[3] - rad[3] * std::cos(a), y1 - rad[3] + rad[3] * std::sin(a)));
+    }
+    c.push_back(PointF(x1 - rad[2], y1));
+
+    const int segBR = arcSegmentsFor(rad[2]);
+    for (int i = 0; i <= segBR; ++i) {
+        const float a = static_cast<float>(i) / static_cast<float>(segBR) * kPi * 0.5f;
+        c.push_back(PointF(x1 - rad[2] + rad[2] * std::sin(a), y1 - rad[2] + rad[2] * std::cos(a)));
+    }
+    c.push_back(PointF(x1, y + rad[1]));
+
+    const int segTR = arcSegmentsFor(rad[1]);
+    for (int i = 0; i <= segTR; ++i) {
+        const float a = static_cast<float>(i) / static_cast<float>(segTR) * kPi * 0.5f;
+        c.push_back(PointF(x1 - rad[1] + rad[1] * std::cos(a), y + rad[1] - rad[1] * std::sin(a)));
+    }
+
+    Contours cs;
+    cs.push_back(std::move(c));
+    return cs;
+}
+
+Contours makeEllipseContour(const RectF& r, int segments) {
+    Contours cs;
+    if (segments < 8) segments = 8;
+    const float cx = r.x + r.w * 0.5f;
+    const float cy = r.y + r.h * 0.5f;
+    const float rx = r.w * 0.5f;
+    const float ry = r.h * 0.5f;
+    std::vector<PointF> c;
+    c.reserve(static_cast<size_t>(segments));
+    for (int i = 0; i < segments; ++i) {
+        const float a = 2.f * kPi * static_cast<float>(i) / static_cast<float>(segments);
+        c.push_back(PointF(cx + rx * std::cos(a), cy + ry * std::sin(a)));
+    }
+    cs.push_back(std::move(c));
+    return cs;
+}
+
+Contours makeLineContour(const PointF& p0, const PointF& p1, float thickness) {
+    const float dx = p1.x - p0.x;
+    const float dy = p1.y - p0.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    Contours cs;
+    if (len < 0.001f) return cs;
+
+    const float half = std::max(0.35f, thickness * 0.5f);
+    const float nx = -dy / len * half;
+    const float ny = dx / len * half;
+
+    std::vector<PointF> c;
+    c.reserve(4);
+    c.push_back(PointF(p0.x + nx, p0.y + ny));
+    c.push_back(PointF(p1.x + nx, p1.y + ny));
+    c.push_back(PointF(p1.x - nx, p1.y - ny));
+    c.push_back(PointF(p0.x - nx, p0.y - ny));
+    cs.push_back(std::move(c));
+    return cs;
+}
 } // namespace nui

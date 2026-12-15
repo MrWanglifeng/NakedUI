@@ -636,6 +636,87 @@ void Rasterizer::fillRectFast(Surface& s, const Rect& r, const RasterBrush& brus
     }
 }
 
+// ---------------------------------------------------------------- 亚像素矩形（G3）
+//
+// 覆盖率可分离：cov(x,y) = cx(x) · cy(y)。于是
+//   · 内部整块（x 在 [ceil(x0), floor(x1))、y 在 [ceil(y0), floor(y1))）恒为 255 → 走 fillRectFast；
+//   · 上下两条残行、左右两条残列各自只算一次一维重叠，交给 blitCoverage；
+//   · 四个角 = 残行 ∩ 残列，已经包含在残行那一段里（残列只补中间那几行），不会叠两次。
+// 矩形与像素的相交面积是解析解，没有子采样误差 —— 这是 fillRectSub 比轮廓扫描更准的原因。
+void Rasterizer::fillRectSub(Surface& s, const RectF& rf, const RasterBrush& brush, const ClipMask* cm) const {
+    if (s.isEmpty() || rf.w <= 0.f || rf.h <= 0.f) return;
+    const Rect area = coveringRect(rf).intersected(s.safeClip());
+    if (area.isEmpty()) return;
+
+    const float x0 = rf.x;
+    const float y0 = rf.y;
+    const float x1 = rf.right();
+    const float y1 = rf.bottom();
+
+    // 一维重叠长度（像素 [a, a+1) 与区间 [b0, b1) 的相交）
+    auto ov = [](float a, float b0, float b1) {
+        const float lo = std::max(a, b0);
+        const float hi = std::min(a + 1.f, b1);
+        return hi > lo ? hi - lo : 0.f;
+    };
+
+    const int xl = std::max(area.x, static_cast<int>(std::ceil(x0)));
+    const int xr = std::min(area.right(), static_cast<int>(std::floor(x1)));
+    const int yl = std::max(area.y, static_cast<int>(std::ceil(y0)));
+    const int yr = std::min(area.bottom(), static_cast<int>(std::floor(y1)));
+
+    // 1) 内部整块：与 fillRectFast 完全同一条路（遮罩 / 半透明 / gamma 口径一致）
+    if (xr > xl && yr > yl) fillRectFast(s, Rect(xl, yl, xr - xl, yr - yl), brush, cm);
+
+    // 2) 上下残行：x 覆盖整条可见跨度（含两个角），y 用真实重叠
+    const int xs0 = std::max(area.x, static_cast<int>(std::floor(x0)));
+    const int xs1 = std::min(area.right(), static_cast<int>(std::ceil(x1)));
+    const int n = xs1 - xs0;
+    if (n <= 0) return;
+
+    static thread_local std::vector<uint8_t> cov;
+    if (cov.size() < static_cast<size_t>(n)) cov.resize(static_cast<size_t>(n));
+
+    const int yTop = static_cast<int>(std::floor(y0));
+    const int yBot = static_cast<int>(std::floor(y1));
+    for (int pass = 0; pass < 2; ++pass) {
+        const int y = pass == 0 ? yTop : yBot;
+        if (pass == 1 && yBot == yTop) break;  // 高度 < 1 时上下是同一行，别叠两遍
+        if (y < area.y || y >= area.bottom()) continue;
+        if (y >= yl && y < yr) continue;  // 已经是"整行"了，归 fillRectFast
+        const float fy = ov(static_cast<float>(y), y0, y1);
+        if (fy <= 0.002f) continue;
+        bool any = false;
+        for (int i = 0; i < n; ++i) {
+            const float fx = ov(static_cast<float>(xs0 + i), x0, x1);
+            int a = static_cast<int>(fx * fy * 255.f + 0.5f);
+            if (a > 255) a = 255;
+            cov[static_cast<size_t>(i)] = static_cast<uint8_t>(a);
+            if (a != 0) any = true;
+        }
+        if (any) blitCoverage(s, xs0, y, cov.data(), n, 1, n, brush, cm);
+    }
+
+    // 3) 左右残列：只补中间那几行（角已经在上一步画过）
+    const int h = yr - yl;
+    if (h <= 0) return;
+    const int xL = static_cast<int>(std::floor(x0));
+    const int xR = static_cast<int>(std::floor(x1));
+    for (int pass = 0; pass < 2; ++pass) {
+        const int x = pass == 0 ? xL : xR;
+        if (pass == 1 && xR == xL) break;  // 宽度 < 1 时左右是同一列
+        if (x < area.x || x >= area.right()) continue;
+        if (x >= xl && x < xr) continue;  // 已经是"整列"了
+        const float fx = ov(static_cast<float>(x), x0, x1);
+        if (fx <= 0.002f) continue;
+        int a = static_cast<int>(fx * 255.f + 0.5f);
+        if (a > 255) a = 255;
+        if (a == 0) continue;
+        if (cov.size() < static_cast<size_t>(h)) cov.resize(static_cast<size_t>(h));
+        std::fill(cov.begin(), cov.begin() + h, static_cast<uint8_t>(a));
+        blitCoverage(s, x, yl, cov.data(), 1, h, 1, brush, cm);
+    }
+}
 void Rasterizer::fill(Surface& s, const Contours& cs, const RasterBrush& brush, const ClipMask* cm) const {
     if (s.isEmpty() || cs.empty()) return;
     fill(s, cs, contoursBounds(cs), brush, cm);
