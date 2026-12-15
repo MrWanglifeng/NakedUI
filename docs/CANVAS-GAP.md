@@ -111,7 +111,7 @@
 | C6 渐变描边 | `strokePath` 只吃 `Color`（`fillRect/fillRoundRect/fillEllipse` 才有 `Brush` 重载） | 霓虹描边、渐变边框只能拿两个形状差集模拟 | 1.5 |
 | I1 mipmap | `drawImage(smooth)` 只有双线性 | 缩略图、大图预览摩尔纹 | 3 | **已完成**（2026-12-15，见 §10.30） |
 | I3 `[多核]` 缩放可调度 | `Bitmap::scaled` 同步跑完 | UI 线程缩 4000×3000 掉 3 帧 | 2 |
-| I4 采样档暴露 | `drawImage(..., bool smooth)` 只有两档；`Bitmap::Sampling{Nearest,Bilinear,Box}` 三档只在 `Bitmap::scaled` | `drawImage` 表达不了"图标锐、照片柔" | 0.5 |
+| I4 采样档暴露 | `drawImage(..., bool smooth)` 只有两档；`Bitmap::Sampling{Nearest,Bilinear,Box}` 三档只在 `Bitmap::scaled` | `drawImage` 表达不了"图标锐、照片柔" | 0.5 | **已完成**（2026-12-15，见 §10.31） |
 | I2 各向异性 | 无 | 斜看的表格线/图纸糊成一片 | 2 |
 | I5 图像版本标识 | `ImageData` 无 id/version（只有 `ImageRef` 指针比较） | 换内容后图层哈希/缓存无法判定可复用 | 1 |
 | T2 `[多核]` 字形缓存预热 | 首绘时同步栅格化（无预热路径） | 新字号首次显示卡一下 | 2 |
@@ -1706,3 +1706,38 @@ emitPath(outline, c, /*deviceCoords=*/false, Point(0, 0));
 --bands 1|2|4|8|64` 全部 0 px differ、`--selfcheck` 23/23、`--verify` `0 / 8294400 px differ`
 （最大通道差 0）、组透明 `FF4B6BA7` 无二次衰减；`ut` 78 个可执行只剩 `ribbon_test`(6) /
 `sidebar_test`(4)（同事并行改控件，非光栅）。
+
+### 10.31 I4 采样档统一：CPU 造图与渲染器共用一套重采样（已落地）
+
+**问题**：`drawImage` 早就有 `ImageQuality` 五档（`canvas.h:430`），但 CPU 侧的
+`Bitmap::scaled` 只有 `Sampling{Nearest,Bilinear,Box}` 三档，而且是**另一份实现**
+（`areaAverage` 解析面积平均 + 手写双线性）。两套滤波各自演化，结果必然漂移：
+"先 CPU 缩好再 1:1 贴"和"直接缩着贴"出来的像素不一样，用的人没法预期。
+
+**做法：加五档重载，高质量三档直接落到 `raster/resample.cpp`。**
+
+```cpp
+Bitmap scaled(int w, int h, Sampling s = Sampling::Box) const;   // 历史三档，行为冻结
+Bitmap scaled(int w, int h, ImageQuality q) const;               // 五档（新代码用这条）
+```
+
+- `Nearest / Bilinear`：**转调历史循环**，与旧档逐位相同（不引入第二份双线性）。
+- `Box / CatmullRom / Lanczos3`：目标缓冲包成 `Surface`，调 `resampleImage`（`useMip` 取
+  `engineConfig().mipmapDownscale`）。渲染器画图走的是同一个函数，所以两条路的像素级行为一致。
+- 同尺寸仍然直接共享像素（`ref()` 相同，不拷贝）。
+- `Sampling` 不删：既有调用点（`image_test`、宿主代码）不用改；`Sampling::Box` 与
+  `ImageQuality::Box` 的差别是"解析积分 vs 离散抽头"，实测 0 灰阶差（四位色图恰好
+  128 对 128），一般图 ≤1 灰阶，已在注释里写明。
+
+**验收**（`tests/raster/image_test.cpp` 新增 `[6]`，8 段全 PASS）：
+
+```
+Nearest  两版逐位相同          Bilinear 两版逐位相同
+同尺寸 Lanczos3 直接共享像素    ImageQuality::Box 1x1 = 128
+与解析面积平均差 ≤1 灰阶（new=128 old=128）
+Lanczos3 缩 8× 后 1px 棋盘格处处同灰（min=max=128）→ 确实建了 mip 链
+全透明图 Lanczos3 放大后仍全透明（预乘不破）
+```
+
+回归：golden 12 种组合 0 px differ、`--selfcheck` 23/23、`--verify` `0 / 8294400 px differ`；
+`image_test` 全 PASS（其余段未改）。

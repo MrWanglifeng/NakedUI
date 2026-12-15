@@ -267,6 +267,59 @@ void testChannelConversion() {
     check((clearPm.pixels()[0] >> 24) == 0u, "alpha=0 解预乘后仍是全透明");
 }
 
+// [6] I4：五档重载 —— CPU 造图与渲染器同一套重采样
+void testScaledQuality() {
+    std::printf("\n[6] scaled(…, ImageQuality) 五档\n");
+    Bitmap quad = makeQuad();
+    // Nearest/Bilinear 与旧 Sampling 档逐位相同（同一条循环）
+    const Bitmap n1 = quad.scaled(8, 8, Bitmap::Sampling::Nearest);
+    const Bitmap n2 = quad.scaled(8, 8, ImageQuality::Nearest);
+    const Bitmap b1 = quad.scaled(8, 8, Bitmap::Sampling::Bilinear);
+    const Bitmap b2 = quad.scaled(8, 8, ImageQuality::Bilinear);
+    check(std::memcmp(n1.pixels(), n2.pixels(), n1.width() * n1.height() * 4) == 0,
+          "Nearest 两版逐位相同");
+    check(std::memcmp(b1.pixels(), b2.pixels(), b1.width() * b1.height() * 4) == 0,
+          "Bilinear 两版逐位相同");
+
+    // 同尺寸仍共享像素（不白白拷一份）
+    check(quad.scaled(4, 4, ImageQuality::Lanczos3).ref() == quad.ref(), "同尺寸 Lanczos3 直接共享像素");
+
+    // Box 缩到 1x1：四象限等权 = 128 灰；与解析面积平均（旧 Sampling::Box）差 ≤1
+    const Bitmap boxQ = quad.scaled(1, 1, ImageQuality::Box);
+    const Color boxC = boxQ.colorAt(0, 0);
+    check(boxC.r >= 127 && boxC.r <= 129, "ImageQuality::Box 1x1 ≈ 128", "r=" + std::to_string(boxC.r));
+    const Color oldBox = quad.scaled(1, 1, Bitmap::Sampling::Box).colorAt(0, 0);
+    check(std::abs(static_cast<int>(boxC.r) - static_cast<int>(oldBox.r)) <= 1,
+          "与解析面积平均差 ≤1 灰阶",
+          "new=" + std::to_string(boxC.r) + " old=" + std::to_string(oldBox.r));
+
+    // 大比例缩小：1px 棋盘格 64x64 -> 8x8，Lanczos3 必须处处同灰（无摩尔纹）
+    Bitmap chk(64, 64);
+    {
+        uint32_t* p = chk.mutablePixels();
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) p[y * 64 + x] = ((x + y) & 1) ? 0xFFFFFFFFu : 0xFF000000u;
+        }
+    }
+    const Bitmap small = chk.scaled(8, 8, ImageQuality::Lanczos3);
+    int lo = 255, hi = 0;
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            const int v = small.colorAt(x, y).r;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+    }
+    check(hi - lo <= 2, "Lanczos3 缩 8× 后处处同灰（mip + 宽核生效）",
+          "min=" + std::to_string(lo) + " max=" + std::to_string(hi));
+    check(chk.ref()->mipNext != nullptr, "8× 缩小确实建了 mip 链");
+
+    // 全透明图放大不能诈尸着色
+    Bitmap clear(2, 2);
+    checkColor(clear.scaled(8, 8, ImageQuality::Lanczos3).colorAt(4, 4), Color(0, 0, 0, 0), 0,
+               "全透明图 Lanczos3 放大后仍全透明");
+}
+
 } // namespace
 
 int main() {
@@ -276,6 +329,7 @@ int main() {
     testOrient();
     testCodec();
     testChannelConversion();
+    testScaledQuality();
     std::printf("\n%s fails=%d\n", g_fails == 0 ? "OK" : "FAILED", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

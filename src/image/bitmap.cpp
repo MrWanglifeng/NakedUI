@@ -4,7 +4,11 @@
 // unpremultiplied()/colorAt() 这种"对外直通"的出口才换算。
 #include "nakedui/graphics/image.h"
 
+#include "nakedui/core/engine.h"
 #include "nakedui/data/file.h"
+#include "nakedui/graphics/surface.h"
+
+#include "raster/resample.h"
 
 #include <algorithm>
 #include <cmath>
@@ -224,6 +228,29 @@ void Bitmap::detach() {
 Color Bitmap::colorAt(int x, int y) const {
     if (!valid()) return Color(0, 0, 0, 0);
     return pixelColor(*data_, x, y);
+}
+
+// 五档重载（I4）：Nearest/Bilinear 直接复用上面那条循环（逐位相同），
+// 三档高质量交给 raster/resample.cpp —— 与渲染器同一份代码，避免两套滤波各自漂移。
+Bitmap Bitmap::scaled(int w, int h, ImageQuality q) const {
+    if (!valid() || w <= 0 || h <= 0) return Bitmap();
+    if (w == width() && h == height()) return *this;
+    switch (q) {
+        case ImageQuality::Nearest:
+            return scaled(w, h, Sampling::Nearest);
+        case ImageQuality::Bilinear:
+            return scaled(w, h, Sampling::Bilinear);
+        default:
+            break;
+    }
+    Bitmap out(w, h);
+    if (!out.valid()) return out;
+    // 目标缓冲包成 Surface（行紧凑 BGRA），1:1 已在上面的早退里处理
+    Surface dst = Surface::fromBuffer(out.data_->pixels.data(), w, h, w, PixelFormat::BGRA8);
+    dst.clip = Rect(0, 0, w, h);
+    resampleImage(dst, *data_, Rect(0, 0, data_->width, data_->height), Rect(0, 0, w, h), 1.f, nullptr, q,
+                  false, engineConfig().mipmapDownscale);
+    return out;
 }
 
 Bitmap Bitmap::scaled(int w, int h, Sampling s) const {

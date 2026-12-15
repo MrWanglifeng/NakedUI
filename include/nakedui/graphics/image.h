@@ -115,9 +115,19 @@ public:
     ImageRef ref() const { return data_; }
 
     // ---- 变换 ----
+    // 历史三档（解析式实现，只在 CPU 造图用；行为已冻结，勿改）：
     // Box = 面积平均（缩小时唯一正确的档，放大退化为 Bilinear）
     enum class Sampling : uint8_t { Nearest, Bilinear, Box };
     Bitmap scaled(int w, int h, Sampling s = Sampling::Box) const;
+
+    // 五档（I4）：**和渲染器里的 drawImage 走完全同一套实现**（raster/resample.cpp），
+    // 所以"先 CPU 缩好再 1:1 贴"与"直接缩着贴"结果一致。新代码请用这一版。
+    //  - Nearest / Bilinear：与上面 Sampling 两档逐位相同（同一循环）；
+    //  - Box / CatmullRom / Lanczos3：核加权两遍可分离，缩小时核自动加宽；
+    //    比例 < 1/2 且源是整张图时自动沿 mip 链降级（EngineConfig::mipmapDownscale）。
+    //  - 与 Sampling::Box（解析面积平均）差 ≤1 灰阶，那是"离散抽头 vs 解析积分"的固有差别。
+    // 同尺寸仍直接共享像素（不拷贝）。
+    Bitmap scaled(int w, int h, ImageQuality q) const;
     Bitmap mirrored(bool horizontal, bool vertical = false) const;
     Bitmap cropped(const Rect& r) const;
     // 顺时针旋转，只认 90 的整数倍（其余按最近的 90 倍处理）。
