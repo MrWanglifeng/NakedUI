@@ -282,6 +282,11 @@ struct RibbonStyle {
     int radius = 5;
     int overflowWidth = 22;
     int launcherPx = 12;
+    // 快速访问栏（QAT）方按钮与图标的逻辑边长。口径照 PipeUI RibbonQuickAccessBar
+    // 的 _buttonSize{26} / _iconExtent{18}：图标占按钮的 0.69，而不是从 controlMedium
+    // 再折 3/5（那样只有 14.4，视觉上永远是"图标缩在中间一圈空"）。
+    int quickAccessButton = 26;
+    int quickAccessIcon = 18;
     int compactGroupW = 44;    // 组折叠成"组名按钮"时的最小宽（整字竖排）
     int scrollArrowW = 18;     // 滚动档左右翻页箭头的宽
     int popupPad = 8;          // 弹层内边距
@@ -341,6 +346,7 @@ struct RibbonStyle {
                iconSmall == o.iconSmall && iconGap == o.iconGap && fontPt == o.fontPt && tabPt == o.tabPt &&
                titlePt == o.titlePt && radius == o.radius && overflowWidth == o.overflowWidth &&
                launcherPx == o.launcherPx && compactGroupW == o.compactGroupW &&
+               quickAccessButton == o.quickAccessButton && quickAccessIcon == o.quickAccessIcon &&
                scrollArrowW == o.scrollArrowW && popupPad == o.popupPad && popupGap == o.popupGap &&
                popupIcon == o.popupIcon && popupBg == o.popupBg && popupBorder == o.popupBorder &&
                chipBgHover == o.chipBgHover && groupIconIdle == o.groupIconIdle &&

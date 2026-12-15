@@ -11,7 +11,9 @@ namespace nui {
 
 namespace {
 // 标题带比页签行高出的逻辑像素（右侧系统部件靠它拿到上下的呼吸边距）
-constexpr int kTitleExtraLogical = 6;
+constexpr int kTitleExtraLogical = 8;
+// QAT 方按钮上下至少各留这么多逻辑像素：26 的按钮要 34 的带子才不顶天立地
+constexpr int kQatPadLogical = 8;
 }
 
 RibbonForm::RibbonForm(Widget* parent) : Widget(parent) {
@@ -50,7 +52,13 @@ void RibbonForm::syncChromeMetrics() {
     if (!title_ || !ribbon_) return;
     const float s = std::max(0.5f, scaleFactor());
     const int logical = static_cast<int>(std::lround(ribbon_->tabHeight() / s));
-    title_->setBarHeight(std::max(26, logical + kTitleExtraLogical));
+    // 三个下限取最大：页签行 + 留白、主题的 titleBarHeight、QAT 方按钮 + 上下呼吸边。
+    // 少了最后一条，26dp 的 QAT 放进来就是贴顶贴底（图标再大点干脆被裁）。
+    const RibbonStyle rs = resolveRibbon(theme(), ribbon_->density());
+    const int qatFloor = std::max(20, rs.quickAccessButton) + kQatPadLogical;
+    const int themeFloor = resolveTitleBar(theme()).height;
+    title_->setBarHeight(std::max(26, std::max(std::max(logical + kTitleExtraLogical, themeFloor),
+                                               qatFloor)));
 }
 
 RibbonForm::~RibbonForm() {

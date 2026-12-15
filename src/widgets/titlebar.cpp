@@ -6,6 +6,7 @@
 #include "nakedui/core/window.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace nui {
 
@@ -128,6 +129,14 @@ void TitleBar::layoutSlots() {
     const int sh = slotHeight();
     const int top = std::max(0, (h - sh) / 2);
     const int gap = dp(8);
+    // 插槽控件**不再被拉到整条槽高**：以前一律 setGeometry(..., sh)，于是 26dp 的主题
+    // 下拉、24dp 的工具条全被撑成 43，视觉上就贴死在标题带上下边上。现在按控件自己的
+    // sizeHint 高取小、垂直居中，槽高只当上限（这是库侧口径，宿主无需各自补救）。
+    auto slotBox = [&](Widget* w) {
+        const int want = w->sizeHint().h;
+        const int hh = want > 0 ? std::min(sh, want) : sh;
+        return std::pair<int, int>(std::max(0, (h - hh) / 2), hh);
+    };
 
     // trailing 从右往左贴着窗口按钮排（按添加顺序从右到左，第一个加的最靠右）
     // 基准是**最左边那个按钮**的 x：按钮三个是 最小化/最大化/关闭 自左向右排，
@@ -147,8 +156,9 @@ void TitleBar::layoutSlots() {
         // 按内容取宽，但给标题留出 dp(80)：窗口极窄时先压插槽、别把标题挤成零宽
         const int avail = std::max(0, right - dp(80) - dp(14));
         const int ww = std::min(w->sizeHint().w, avail);
+        const auto box = slotBox(w);
         right -= ww;
-        w->setGeometry(Rect(right, top, ww, sh));
+        w->setGeometry(Rect(right, box.first, ww, box.second));
         right -= gap;
     }
 
@@ -162,7 +172,8 @@ void TitleBar::layoutSlots() {
         }
         const int avail = std::max(0, right - dp(40) - x);
         const int ww = std::min(w->sizeHint().w, avail);
-        w->setGeometry(Rect(x, top, ww, sh));
+        const auto box = slotBox(w);
+        w->setGeometry(Rect(x, box.first, ww, box.second));
         x += ww + gap;
     }
 }

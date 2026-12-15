@@ -5335,7 +5335,11 @@ int RibbonBar::visibleQuickCount() const {
 }
 
 int RibbonBar::quickItemWidth() const {
-    return std::max(1, metrics().controlSide);
+    // 与 RibbonQuickAccessBar::side() 同口径：QAT 方按钮边长是主题里的一档（PipeUI 26）。
+    // 以前这格取 metrics().controlSide、图标取 tabIcon，和标题栏里那颗独立控件算出来
+    // 两套尺寸 —— 同一个 QAT 换个挂点就变大小。
+    const RibbonStyle s = resolveRibbon(theme(), RibbonDensity::Normal);
+    return std::max(1, dp(std::max(20, s.quickAccessButton)));
 }
 
 Rect RibbonBar::quickStripRect() const {
@@ -5977,9 +5981,11 @@ void RibbonBar::paint(Canvas& c) {
     FontSpec f;
     f.family = theme().fontFamily;
     f.pointSize = tabPointSize();
-    // 页签自己的小图标比条上的按钮图标小一档（按钮图标 = tabIcon，跟搜索放大镜同大）
+    // 页签自己的小图标比条上的按钮图标小一档（按钮图标跟搜索放大镜同大）
     const int iconPx = std::max(1, dp(s.iconSmall) + dp(2));
-    const int qatIconPx = std::max(1, metrics().tabIcon);
+    // QAT 图标同样读主题那一档（和 RibbonQuickAccessBar::paint 同一口径）
+    const int qatIconPx = std::max(1, std::min(quickItemWidth() - dp(2),
+                                                  dp(std::max(12, s.quickAccessIcon))));
     const int iconGap = dp(std::max(0, s.iconGap));
     const int ih = std::max(1, dp(2));
     const int inset = dp(std::max(0, s.tabPadX) / 2);
@@ -6141,9 +6147,11 @@ void RibbonBar::paint(Canvas& c) {
             const int lw = std::max(dp(2), visualStroke(c, 2));
             // 比例照 PipeUI RibbonGlyphPainter::paintSearch：半径 0.30*side、镜心左上偏
             // 0.06*side、柄从圆的 45° 点接出、长度 0.34*side。
-            // 只把 side 从"按钮短边"换成"QAT 图标档"——用户要的是跟快速访问栏图标一样大，
-            // 按按钮算出来的放大镜会顶满整颗按钮、比图标大一圈。
-            const float side = static_cast<float>(std::max(dp(12), metrics().tabIcon));
+            // 0.60（镜圈）+ 0.24（45° 手柄在横竖上的投影）= 0.84 —— 拿 side 除回来，
+            // 放大镜的**总占位**就正好等于 QAT 图标那一档（quickAccessIcon），
+            // 而不再跟着按钮短边走（那样会顶满整颗按钮、比图标大一圈）。
+            const int footprint = std::max(dp(12), dp(std::max(12, s.quickAccessIcon)));
+            const float side = static_cast<float>(footprint) / 0.84f;
             const float radius = side * 0.30f;
             const float cx = static_cast<float>(sr.x) + static_cast<float>(sr.w) * 0.5f - side * 0.06f;
             const float cy = static_cast<float>(sr.y) + static_cast<float>(sr.h) * 0.5f - side * 0.06f;
@@ -9066,8 +9074,16 @@ void RibbonQuickAccessBar::setModel(RibbonQuickAccessModel* m) {
 }
 
 int RibbonQuickAccessBar::side() const {
+    // PipeUI RibbonQuickAccessBar：_buttonSize{26}。以前取 controlMedium(24) 够"能点"，
+    // 但图标再按 3/5 折成 14.4，塞进标题带里就是"图标缩在正中、四周一圈空"。
     const RibbonStyle s = resolveRibbon(theme(), RibbonDensity::Normal);
-    return std::max(dp(20), dp(std::max(20, s.controlMedium)));
+    return std::max(dp(20), dp(std::max(20, s.quickAccessButton)));
+}
+
+int RibbonQuickAccessBar::iconSide() const {
+    // _iconExtent{18}：固定一档，不跟着按钮边长按比例飘。
+    const RibbonStyle s = resolveRibbon(theme(), RibbonDensity::Normal);
+    return std::max(1, std::min(side() - dp(2), dp(std::max(12, s.quickAccessIcon))));
 }
 
 int RibbonQuickAccessBar::visibleCount() const {
@@ -9138,8 +9154,8 @@ void RibbonQuickAccessBar::notifyStyleChanged() {
 
 void RibbonQuickAccessBar::paint(Canvas& c) {
     const RibbonStyle& s = resolveRibbon(theme(), RibbonDensity::Normal);
-    const int sd = side();
-    const int iconPx = std::max(1, sd * 3 / 5);
+    // 图标一档固定（PipeUI _iconExtent），不再按按钮边长折比例
+    const int iconPx = iconSide();
     auto paintCell = [&](const Rect& r, int idx, bool checked, IconId icon) {
         const int radius = std::max(dp(2), std::min(r.w, r.h) * 14 / 100);
         if (pressed_ == idx) c.fillRoundRect(r, radius, s.btnBgPressed);

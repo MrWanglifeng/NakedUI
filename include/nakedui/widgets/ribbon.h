@@ -699,6 +699,7 @@ public:
 
 private:
     int side() const;
+    int iconSide() const;
     int visibleCount() const;
     RibbonQuickAccessModel owned_;
     RibbonQuickAccessModel* model_ = nullptr;
