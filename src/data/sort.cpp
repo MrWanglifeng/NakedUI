@@ -1,5 +1,6 @@
 #include "nakedui/data/sort.h"
 
+#include "nakedui/core/sort_algos.h"
 #include "nakedui/model/table_model.h"
 
 #include <algorithm>
@@ -105,131 +106,10 @@ struct SortKeys {
     }
 };
 
-void insertionSort(std::vector<int>& v, std::size_t lo, std::size_t hi, const SortKeys& k) {
-    for (std::size_t i = lo + 1; i <= hi; ++i) {
-        const int key = v[i];
-        std::size_t j = i;
-        while (j > lo && k.lessPos(key, v[j - 1])) {
-            v[j] = v[j - 1];
-            --j;
-        }
-        v[j] = key;
-    }
-}
-
-// 三数取中 + Hoare 分区；小段交给插入排序。先递归小的一侧，栈深 O(log n)。
-void quickSort(std::vector<int>& v, std::size_t lo, std::size_t hi, const SortKeys& k) {
-    while (lo < hi) {
-        if (hi - lo < 24) {
-            insertionSort(v, lo, hi, k);
-            return;
-        }
-        const std::size_t mid = lo + (hi - lo) / 2;
-        if (k.lessPos(v[mid], v[lo])) std::swap(v[mid], v[lo]);
-        if (k.lessPos(v[hi], v[lo])) std::swap(v[hi], v[lo]);
-        if (k.lessPos(v[mid], v[hi])) std::swap(v[mid], v[hi]);
-        const int pivot = v[hi];
-        std::size_t i = lo;
-        for (std::size_t j = lo; j < hi; ++j) {
-            if (k.lessPos(v[j], pivot)) std::swap(v[i++], v[j]);
-        }
-        std::swap(v[i], v[hi]);
-        if (i - lo < hi - i) {
-            if (i > lo) quickSort(v, lo, i - 1, k);
-            lo = i + 1;
-        } else {
-            if (i < hi) quickSort(v, i + 1, hi, k);
-            hi = i > 0 ? i - 1 : 0;
-            if (i == 0) break;
-        }
-    }
-}
-
-void shellSort(std::vector<int>& v, const SortKeys& k) {
-    const std::size_t n = v.size();
-    for (std::size_t gap = n / 2; gap > 0; gap /= 2) {
-        for (std::size_t i = gap; i < n; ++i) {
-            const int key = v[i];
-            std::size_t j = i;
-            while (j >= gap && k.lessPos(key, v[j - gap])) {
-                v[j] = v[j - gap];
-                j -= gap;
-            }
-            v[j] = key;
-        }
-    }
-}
-
-// 自底向上归并：稳定、无递归、顺序访问。临时数组只开一次。
-void mergeSort(std::vector<int>& v, const SortKeys& k) {
-    const std::size_t n = v.size();
-    if (n < 2) return;
-    std::vector<int> buf(n);
-    for (std::size_t width = 1; width < n; width *= 2) {
-        for (std::size_t lo = 0; lo < n; lo += width * 2) {
-            const std::size_t mid = std::min(lo + width, n);
-            const std::size_t hi = std::min(lo + width * 2, n);
-            std::size_t i = lo;
-            std::size_t j = mid;
-            std::size_t out = lo;
-            while (i < mid && j < hi) {
-                // 相等取左边：稳定排序的硬要求
-                if (k.lessPos(v[j], v[i])) {
-                    buf[out++] = v[j++];
-                } else {
-                    buf[out++] = v[i++];
-                }
-            }
-            while (i < mid) buf[out++] = v[i++];
-            while (j < hi) buf[out++] = v[j++];
-        }
-        v.swap(buf);
-    }
-}
-
-void heapSort(std::vector<int>& v, const SortKeys& k) {
-    const std::size_t n = v.size();
-    auto siftDown = [&](std::size_t root, std::size_t end) {
-        for (;;) {
-            const std::size_t left = root * 2 + 1;
-            if (left >= end) return;
-            std::size_t child = left;
-            if (left + 1 < end && k.lessPos(v[left], v[left + 1])) child = left + 1;
-            if (!k.lessPos(v[root], v[child])) return;
-            std::swap(v[root], v[child]);
-            root = child;
-        }
-    };
-    for (std::size_t start = n / 2; start-- > 0;) siftDown(start, n);
-    for (std::size_t end = n; end > 1;) {
-        std::swap(v[0], v[--end]);
-        siftDown(0, end);
-    }
-}
-
-void selectionSort(std::vector<int>& v, const SortKeys& k) {
-    const std::size_t n = v.size();
-    for (std::size_t i = 0; i + 1 < n; ++i) {
-        std::size_t best = i;
-        for (std::size_t j = i + 1; j < n; ++j) {
-            if (k.lessPos(v[j], v[best])) best = j;
-        }
-        if (best != i) std::swap(v[i], v[best]);
-    }
-}
-
-void bubbleSort(std::vector<int>& v, const SortKeys& k) {
-    const std::size_t n = v.size();
-    for (std::size_t end = n; end > 1; --end) {
-        bool swapped = false;
-        for (std::size_t i = 1; i < end; ++i) {
-            if (k.lessPos(v[i], v[i - 1])) {
-                std::swap(v[i], v[i - 1]);
-                swapped = true;
-            }
-        }
-        if (!swapped) return;
-    }
+// 8 档算法的本体搬到了 core/sort_algos.h（光栅化也要排序，不该有第二份实现）。
+// 这里只把"表格行号 + 列 key"折成一个谓词交给算法。
+auto keysLess(const SortKeys& k) {
+    return [&k](int a, int b) { return k.lessPos(a, b); };
 }
 
 }  // namespace
@@ -286,16 +166,17 @@ bool sortRowsByColumn(std::vector<int>& rows, const TableModel& model, int col,
 
     std::vector<int> pos(n);
     std::iota(pos.begin(), pos.end(), 0);
+    const auto less = keysLess(k);
     switch (algo) {
-    case SortAlgorithm::Insertion: insertionSort(pos, 0, n - 1, k); break;
-    case SortAlgorithm::Selection: selectionSort(pos, k); break;
-    case SortAlgorithm::Bubble: bubbleSort(pos, k); break;
-    case SortAlgorithm::Shell: shellSort(pos, k); break;
-    case SortAlgorithm::Quick: quickSort(pos, 0, n - 1, k); break;
-    case SortAlgorithm::Heap: heapSort(pos, k); break;
+    case SortAlgorithm::Insertion: sortInsertion(pos, less); break;
+    case SortAlgorithm::Selection: sortSelection(pos, less); break;
+    case SortAlgorithm::Bubble: sortBubble(pos, less); break;
+    case SortAlgorithm::Shell: sortShell(pos, less); break;
+    case SortAlgorithm::Quick: sortQuick(pos, less); break;
+    case SortAlgorithm::Heap: sortHeap(pos, less); break;
     case SortAlgorithm::Merge:
     case SortAlgorithm::Stable:
-    default: mergeSort(pos, k); break;
+    default: sortMergeStable(pos, less); break;
     }
 
     // 一次性落位：pos 是位置排列，rows 只读，不会自己踩自己

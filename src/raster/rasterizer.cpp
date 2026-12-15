@@ -1,6 +1,7 @@
 #include "rasterizer.h"
 
 #include "nakedui/core/engine.h"
+#include "nakedui/core/sort_algos.h"
 #include "graphics/shapes.h"
 #include "simd.h"
 #include "text_tuning.h"
@@ -149,6 +150,10 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
     static thread_local std::vector<float> xs;
     static thread_local std::vector<int> dirs;
     static thread_local std::vector<float> spans;
+    // 大交点集的排序用：下标数组 + 一次性置换的两个临时缓冲（不换的话 xs/dirs 得来回搬）
+    static thread_local std::vector<int> xi;
+    static thread_local std::vector<float> xsTmp;
+    static thread_local std::vector<int> dirsTmp;
 
     edges.clear();
     for (const auto& c : cs) {
@@ -222,17 +227,39 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
                 uniform = false;
                 continue;
             }
-            for (int i = 1; i < m; ++i) {
-                const float x = xs[static_cast<size_t>(i)];
-                const int d = dirs[static_cast<size_t>(i)];
-                int j = i - 1;
-                while (j >= 0 && xs[static_cast<size_t>(j)] > x) {
-                    xs[static_cast<size_t>(j + 1)] = xs[static_cast<size_t>(j)];
-                    dirs[static_cast<size_t>(j + 1)] = dirs[static_cast<size_t>(j)];
-                    --j;
+            // 横切点必须按 x 升序。边表是按 ymin 入表的，x 序基本是随机的，手写插入排序
+            // 在这种输入上退化 O(m²)：238 段虚线一条扫描行约 478 个交点 -> 实测 178 µs/行
+            // （同一批轮廓拆成 8 次 fill 只要 48 µs，差 3.6×）。
+            // 小规模（≤24）插入排序常数最小、照旧走；大规模换成稳定归并。
+            // "稳定"是硬要求：相等 x 的边必须保持入表次序，否则非零环绕的 span 配对立变 -> 像素差。
+            if (m > 24) {
+                xi.resize(static_cast<size_t>(m));
+                for (int i = 0; i < m; ++i) xi[static_cast<size_t>(i)] = i;
+                sortMergeStable(xi, [&](int a, int b) {
+                    return xs[static_cast<size_t>(a)] < xs[static_cast<size_t>(b)];
+                });
+                xsTmp.resize(static_cast<size_t>(m));
+                dirsTmp.resize(static_cast<size_t>(m));
+                for (int i = 0; i < m; ++i) {
+                    const size_t src = static_cast<size_t>(xi[static_cast<size_t>(i)]);
+                    xsTmp[static_cast<size_t>(i)] = xs[src];
+                    dirsTmp[static_cast<size_t>(i)] = dirs[src];
                 }
-                xs[static_cast<size_t>(j + 1)] = x;
-                dirs[static_cast<size_t>(j + 1)] = d;
+                xs.swap(xsTmp);
+                dirs.swap(dirsTmp);
+            } else {
+                for (int i = 1; i < m; ++i) {
+                    const float x = xs[static_cast<size_t>(i)];
+                    const int d = dirs[static_cast<size_t>(i)];
+                    int j = i - 1;
+                    while (j >= 0 && xs[static_cast<size_t>(j)] > x) {
+                        xs[static_cast<size_t>(j + 1)] = xs[static_cast<size_t>(j)];
+                        dirs[static_cast<size_t>(j + 1)] = dirs[static_cast<size_t>(j)];
+                        --j;
+                    }
+                    xs[static_cast<size_t>(j + 1)] = x;
+                    dirs[static_cast<size_t>(j + 1)] = d;
+                }
             }
             int wind = 0;
             float st = 0.f;
