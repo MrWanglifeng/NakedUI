@@ -510,10 +510,15 @@ Rect Sidebar::stripRect() const {
 }
 
 Rect Sidebar::contentRect() const {
+    // 内容区 = 外框 - 窄条 - 抓手带。抓手带永远贴控件最外侧那条边
+    // （宿主给了外边距就落在那道缝里，没给就压在框沿上），所以这里必须让开它，
+    // 否则 currentContentWidth() 与真实可用宽会差一个抓手宽。
     const Rect f = frameRect();
     const int strip = std::min(stripWidthPx(), f.w);
-    const int cw = std::max(0, f.w - strip);
-    return side_ == Side::Left ? Rect(f.x + strip, f.y, cw, f.h) : Rect(f.x, f.y, cw, f.h);
+    const int grip = resizable_ ? std::min(dp(gripWidth_), std::max(0, f.w - strip)) : 0;
+    const int cw = std::max(0, f.w - strip - grip);
+    return side_ == Side::Left ? Rect(f.x + strip, f.y, cw, f.h)
+                               : Rect(f.x + grip, f.y, cw, f.h);
 }
 
 Rect Sidebar::headerRect() const {
@@ -528,7 +533,7 @@ Rect Sidebar::pageAreaRect() const {
     const Rect c = contentRect();
     const Rect h = headerRect();
     const int top = h.isEmpty() ? 0 : h.h;
-    // 抓手已经搬到外框之外，内容区不再让出那一条
+    // contentRect() 已经把窄条与抓手带都扣掉了，这里只需再让开标题带
     return Rect(c.x, c.y + top, c.w, std::max(0, c.h - top));
 }
 
@@ -554,16 +559,14 @@ Rect Sidebar::closeButtonRect() const {
 }
 
 Rect Sidebar::gripRect() const {
-    // 抓手在外框**外侧**那道缝里：贴工作区的那一边，从外框边缘一直取到控件边缘。
-    // 所以宿主要求"缝多宽、抓手就多宽"时，只要把这一侧的 frameMargin 与
-    // gripWidth 给成同一个数，抓手正好填满整道缝。
+    // 抓手占控件最外侧那条边（贴工作区的一侧）：宿主把这一侧的外边距与 gripWidth 给成
+    // 同一个数时，它正好填满那道缝；外边距给 0 时它就压在框沿上，也不会消失。
     if (!resizable_) return Rect();
     const Rect f = frameRect();
     if (f.h <= 0) return Rect();
-    const int avail = side_ == Side::Left ? std::max(0, width() - f.right()) : std::max(0, f.x);
-    const int w = std::min(dp(gripWidth_), avail);
+    const int w = std::min(dp(gripWidth_), std::max(0, width()));
     if (w <= 0) return Rect();
-    const int x = side_ == Side::Left ? width() - w : f.x - w;
+    const int x = side_ == Side::Left ? width() - w : 0;
     return Rect(x, f.y, w, f.h);
 }
 

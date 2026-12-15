@@ -13,6 +13,7 @@
 #include "nakedui/theme/theme.h"
 #include "nakedui/widgets/label.h"
 #include "nakedui/widgets/commandgroup.h"
+#include "nakedui/widgets/commandbutton.h"
 #include "nakedui/widgets/sidebar.h"
 #include "raster/display_list_canvas.h"
 #include "text/ttf_font_engine.h"
@@ -46,13 +47,23 @@ void checkInt(const std::string& name, int got, int want) {
 void clickButton(Sidebar& s, int index) {
     CommandGroup* strip = s.strip();
     if (!strip) return;
-    const Rect b = strip->buttonRect(index);
+    // v1.5x 起组里承载的是真正的 CommandButton 控件，点击要走那个子控件
+    CommandButton* btn = strip->button(index);
+    Widget* target = btn ? static_cast<Widget*>(btn) : static_cast<Widget*>(strip);
+    Rect b;
+    if (btn) {
+        const Rect g = btn->geometry();
+        b = Rect(g.x, g.y, g.w, g.h);
+    } else {
+        b = strip->buttonRect(index);
+    }
     if (b.isEmpty()) return;
-    const Point p(b.x + b.w / 2, b.y + b.h / 2);
+    // 事件交给子控件时坐标要换成它自己的局部坐标
+    const Point p = btn ? Point(b.w / 2, b.h / 2) : Point(b.x + b.w / 2, b.y + b.h / 2);
     MouseEvent down(MousePress, p, p, MouseButton::Left, LeftButton, 0, NoModifier);
-    strip->mousePressEvent(down);
+    target->mousePressEvent(down);
     MouseEvent up(MouseRelease, p, p, MouseButton::Left, NoButton, 0, NoModifier);
-    strip->mouseReleaseEvent(up);
+    target->mouseReleaseEvent(up);
 }
 
 void clickClose(Sidebar& s, const Point& p) {
@@ -89,7 +100,9 @@ void testDefaults() {
     check(s.currentPage() == nullptr, "没有当前页");
     checkInt("默认内容宽 240dp", s.expandedWidth(), 240);
     check(s.stripThickness() >= s.dp(30), "窄条至少 30dp");
-    checkInt("收起宽度 = 窄条", s.minimumSizeHint().w, s.stripThickness());
+    // 抓手画在外框之外，收起态 = 窄条 + 抓手那道缝
+    checkInt("收起宽度 = 窄条 + 抓手", s.minimumSizeHint().w,
+             s.stripThickness() + s.dp(s.gripWidth()));
 }
 
 // ---------------------------------------------------------------- 2. 页面
@@ -143,15 +156,16 @@ void testLayout() {
     s.setGeometry(Rect(0, 0, 300, 400));
 
     const int strip = s.stripThickness();
+    const int grip = s.dp(s.gripWidth());
     const int header = s.pageHeaderHeight();
-    check(page->x() == strip, "内容从窄条右侧开始");
-    check(page->y() == header, "内容接在标题带下方");
-    check(page->width() == 300 - strip - s.dp(4), "内容宽度扣掉窄条与抓手");
+    check(page->x() == s.dp(s.frameMarginLeft()) + strip, "内容从窄条右侧开始");
+    check(page->y() == s.dp(s.frameMarginTop()) + header, "内容接在标题带下方");
+    check(page->width() == 300 - strip - grip, "内容宽度扣掉窄条与抓手");
     check(page->height() == 400 - header, "内容高度扣掉标题带");
 
     // 标题带关掉：内容顶到最上面
     s.setPageHeaderVisible(false);
-    check(page->y() == 0, "关掉标题带后内容顶到 0");
+    check(page->y() == s.dp(s.frameMarginTop()), "关掉标题带后内容顶到外框顶");
 
     // 抓手关掉：内容吃满整宽
     s.setResizable(false);
@@ -161,8 +175,8 @@ void testLayout() {
     s.setPageHeaderVisible(true);
     s.setResizable(true);
     s.setSide(Sidebar::Side::Right);
-    check(page->x() == s.dp(4), "贴右时内容让开内侧抓手，从 4dp 开始");
-    check(page->width() == 300 - strip - s.dp(4), "贴右时宽度同样扣掉窄条与抓手");
+    check(page->x() == s.dp(s.frameMarginLeft()) + grip, "贴右时内容让开外侧抓手");
+    check(page->width() == 300 - strip - grip, "贴右时宽度同样扣掉窄条与抓手");
 
     s.setPageHeaderHeight(40);
     checkInt("标题带高度可覆盖", s.pageHeaderHeight(), 40);
@@ -177,7 +191,8 @@ void testCollapse() {
     auto* page = new Label("A");
     s.addPage(IconId::Layers, "图层", page);
     s.setExpandedWidth(200);
-    s.setGeometry(Rect(0, 0, s.stripThickness() + 200 + s.dp(4), 300));
+    // 总宽 = 外框外边距 + 窄条 + 内容 + 抓手
+    s.setGeometry(Rect(0, 0, s.minimumSizeHint().w + 200, 300));
     const int expandedW = s.width();
 
     bool collapsedSignal = false;
@@ -186,7 +201,7 @@ void testCollapse() {
     check(collapsedSignal, "收起发 collapsedChanged(true)");
     check(!page->isVisible(), "收起后页面隐藏");
     s.animate(1000.0);  // 离屏没有帧循环，手动把动画跑到底
-    checkInt("收起后宽度只剩窄条", s.width(), s.stripThickness());
+    checkInt("收起后宽度只剩窄条+抓手", s.width(), s.minimumSizeHint().w);
 
     s.setCollapsed(false);
     s.animate(1000.0);
