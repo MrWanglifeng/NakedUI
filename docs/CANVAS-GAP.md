@@ -28,7 +28,7 @@
 | 亚像素文字落位 | `text_tuning.h subpixel`（默认 on）+ `font.cpp:350` | `textTuning().subpixel=false` 才是整像素退化档 |
 | 图层容量策略 + 命中率回报 | `core/engine.h` 三个 layer 预算 + `Renderer::Stats{layerRebuilds,layerBlits,layerDeferredStale,layerFallback,layerMs}` | 含 `layerAdaptiveCap_` 按上帧耗时回灌 |
 | 组透明离屏缓冲复用 | `renderer.cpp::drawGroup` 的 `static thread_local bufs` | 已经是按线程池化，不是每 tile 新分配 |
-| tile 尺寸/并行粒度可调 | `EngineConfig{tileSize, minTilesPerTask, minTilesForParallel}` | 只是"不会自己按内容挑档"，不是没有 |
+| tile 尺寸/并行粒度可调 | `EngineConfig{tileSize, minTilesPerTask, minTilesForParallel}` | 只是"不会自己按内容挑档"，不是没有；"按内容挑档"已实测评估为不做，见 §10.47 |
 
 **"Canvas 缺什么"不要再往"PDF 需要什么"上靠**。下面只列**任何 UI 都会被卡住**的。
 
@@ -122,18 +122,20 @@
 
 ## 四、P2 —— 标配，晚补要返工，合计 **38.5 人日**
 
-| 条目 | 天 |
-|---|---|
-| M6 `[多核]` SIMD 热点（blit/缩放/alpha/扫描线）—— **已完成**（见 §10.43~10.46，五条主路径全覆盖） | 6 |
-| T5 复杂脚本整形（阿拉伯/印度语系） | 5 |
-| G5 路径布尔运算（并/交/差）—— `path.h` 无任何 op | 4 |
-| C3 颜色管理 sRGB → ICC —— 只有 `srgbToLinearChannel` 近似 | 4 |
-| M4 `[多核]` 字形/路径/图像缓存并发 | 4 |
-| R5 GPU / Direct2D 后端 | 10+ |
-| C5 图案填充 `PatternBrush` —— `BrushKind` 只有 Solid/Linear/Radial/Sweep | 2 |
-| R4 命令层优化（同色合并、裁剪剔除） | 2 |
-| M5 `[多核]` tile→线程亲和 | 1 |
-| M8 `[多核]` tile 尺寸自适应 —— **已评估：不做自适应**（见 §10.47，四场景最优值互不相同、收益 1.08~1.54x，改为记录选型数据 + 上限护栏） | 0.5 |
+| 条目 | 天 | 状态 |
+|---|---|---|
+| M6 `[多核]` SIMD 热点（blit/缩放/alpha/扫描线） | 6 | **已完成**（§10.43~10.46，五条主路径全覆盖） |
+| M5 `[多核]` tile→线程亲和 | 1 | 未开始（下一个） |
+| R4 命令层优化（同色合并、裁剪剔除） | 2 | 未开始（下一个） |
+| C5 图案填充 `PatternBrush` —— `BrushKind` 只有 Solid/Linear/Radial/Sweep | 2 | 未开始 |
+| M4 `[多核]` 字形/路径/图像缓存并发 | 4 | 未开始 |
+| G5 路径布尔运算（并/交/差）—— `path.h` 无任何 op | 4 | 未开始 |
+| C3 颜色管理 sRGB → ICC —— 只有 `srgbToLinearChannel` 近似 | 4 | 未开始 |
+| T5 复杂脚本整形（阿拉伯/印度语系） | 5 | 未开始 |
+| R5 GPU / Direct2D 后端 | 10+ | 未开始（最大一项，最后做） |
+| M8 `[多核]` tile 尺寸自适应 | 0.5 | **已评估：不做自适应**（§10.47，改为记录选型数据 + 上限护栏） |
+
+P2 已完成 6.5 / 38.5 人日（M6 的 6 天 + M8 的 0.5 天评估）。
 
 ---
 
@@ -165,7 +167,10 @@
 6. **S3b** 富文本 2 天（**已完成**，见 §10.25），然后 M4/M5/M6。
 7. ~~**I2** 各向异性~~（**已完成**，见 §10.39）、~~**T2** 字形缓存预热~~（**已完成**，见 §10.40）、
    ~~**T3** 旋转文字缓存~~（**已完成**，见 §10.41）、~~**M3** 录制/渲染两段式交接~~
-   （**已完成**，见 §10.42）。**P1 至此全部完成**，下一档是 P2。
+   （**已完成**，见 §10.42）。**P1 至此全部完成**。
+8. **P2 进行中**：~~**M6** SIMD 热点~~（**已完成**，§10.43~10.46，五条主路径全覆盖）、
+   ~~**M8** tile 自适应~~（**已评估，不做**，§10.47）。下一个是 **M5**（tile→线程亲和，1d）
+   与 **R4**（命令层优化，2d）；再往后 **C5** → **M4** → **G5** → **C3** → **T5** → **R5**。
 
 **总计约 89 人日**（P0 17.5 / P1 26.5 / P2 38.5 / P3 6.5）。P0 做完，"能不能写出一个像样的现代 UI"就过了。
 
@@ -3342,3 +3347,163 @@ prim 数会抖动，tileSize 随之跳变，脏区粒度也跟着跳 —— 换�
 **这条也算 M8 的交付**：M8 立项时的假设是"tile 太大/太小都有明显代价，应该自动选"，
 实测证明代价确实存在（最差 2.86x），但**最优点不可预测且收益绝对值很小**，所以正确的
 工程决策是"给定值域 + 记录选型数据"，而不是引入一个会抖的启发式。
+---
+
+## 十一、交接（2026-12-15）
+
+这一节是给"下一次接手的人"看的：环境怎么搭、改完怎么验、哪些坑已经踩过不用再踩。
+前面的 §10.x 是实现记录，遇到疑问先来这里定位到对应小节，再读那一节。
+
+### 11.1 一句话现状
+
+P0 与 P1 全部完成，P2 完成 **M6（SIMD 热点）** 与 **M8（评估后决定不做）**。
+全库仍满足硬指标：**默认路径 0 像素差**（golden 三份基线 + 4 档 tile + mt 0 +
+`NAKEDUI_SIMD=scalar` 全部 0 px differ），`nakedui_bench --verify --gamma` 为
+`0 / 8294400 px differ`。
+
+### 11.2 环境与构建
+
+| 项 | 路径 |
+|---|---|
+| 工程根 | `D:\QtProject\NakedUI` |
+| 编译器 | `D:\CppToolchain\mingw64_V16.1.0\bin\g++.exe` |
+| Ninja | `D:\CppToolchain\Ninja_V1.13.2\ninja.exe` |
+| CMake | `D:\CppToolchain\CMake_V4.5.1\bin\cmake.exe`（**不在 mingw 目录下**） |
+| 本机构建目录 | `build-night`（同事用的是 `build`，别混） |
+
+增量构建：
+
+```powershell
+& D:\CppToolchain\CMake_V4.5.1\bin\cmake.exe --build D:\QtProject\NakedUI\build-night -j 20
+```
+
+语言标准 C++20，Release 为 `-O3 -DNDEBUG -Wall -Wextra -Wno-unused-parameter`。
+**不要把 `build-night` 换成新目录重新 configure 后直接比对耗时** —— 首次 configure 的
+编译选项与 `build` 不同会影响内联，历史数据都是在 `build-night` 上取的。
+
+### 11.3 验收（每次改完 Canvas 都跑这一整套）
+
+```powershell
+cd D:\QtProject\NakedUI\build-night
+
+# 视觉基线：三份 + tile 变体 + 单线程
+.\nakedui_golden.exe --check ..\bench\golden\scene.bin
+.\nakedui_golden.exe --check ..\bench\golden\scene-gamma.bin --gamma 1
+.\nakedui_golden.exe --check "..\bench\golden\scene@2x.bin" --dpi 2
+.\nakedui_golden.exe --check ..\bench\golden\scene.bin --tile 64
+.\nakedui_golden.exe --check ..\bench\golden\scene.bin --tile 512
+.\nakedui_golden.exe --check ..\bench\golden\scene.bin --tile 1024
+.\nakedui_golden.exe --check ..\bench\golden\scene.bin --mt 0
+
+# 降档必须仍然 0 差（SIMD 改了就得跑这一遍）
+$env:NAKEDUI_SIMD="scalar"
+.\nakedui_golden.exe --check ..\bench\golden\scene.bin
+.\nakedui_golden.exe --check ..\bench\golden\scene-gamma.bin --gamma 1
+Remove-Item Env:NAKEDUI_SIMD
+
+# 逐像素对拍
+.\nakedui_bench.exe --verify --gamma      # 期望：verify 0 / 8294400 px differ
+```
+
+**单测基线**：`build-night\ut\*.exe` 共 91 个，**已知 3 个失败**是 `ribbon_test`、
+`switch_test`、`toolbar_test` —— 都是同事正在改的控件，与 Canvas 无关，不是回归。
+`treeview_uia_test` 在"遍历全部 exe 连着跑"的批处理里偶尔会报失败，单独跑
+`fails=0`、退出码 0，属于判定脚本在批处理顺序下的误报，不用查。
+
+判定用的这一行（避免误判）：
+
+```powershell
+$o = & $_.FullName 2>&1 | Out-String
+$bad = ($o -match '(?m)^FAIL ') -or ($o -match 'fails=[1-9]') -or
+       ($o -match '[(（][1-9][0-9]*\s*(failures|项失败)') -or ($LASTEXITCODE -ne 0)
+```
+
+### 11.4 性能探针（**没有入库**，换机器要重建）
+
+探针都放在 `D:\QtProject\_ab\`，不在 git 里 —— 它们只是取数用的临时程序。换机器后
+按下面的模板重建即可（注意**不要加 `-mwindows`**，要看到控制台输出）：
+
+```powershell
+& D:\CppToolchain\mingw64_V16.1.0\bin\g++.exe -O3 -DNDEBUG -std=c++20 -static `
+  -DNOMINMAX -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN `
+  -I D:\QtProject\NakedUI\include -I D:\QtProject\NakedUI\src -I D:\QtProject\NakedUI\nkfont\include `
+  probe.cpp D:\QtProject\NakedUI\build-night\libnakedui.a D:\QtProject\NakedUI\build-night\nkfont\libnkfont.a `
+  -luser32 -lgdi32 -limm32 -lshell32 -luiautomationcore -loleaut32 -lole32 -luuid -lcomdlg32 -ladvapi32 `
+  -o probe.exe
+```
+
+各探针的职责（文件名即用途）：
+
+| 探针 | 测什么 |
+|---|---|
+| `m3_probe.cpp` | submit / waitRender 两段式交接，UI 线程占用比例 |
+| `m6_probe.cpp` | 覆盖率 × 遮罩（无 cm / 1 层 / 2 层） |
+| `m6_grad_probe.cpp` | 渐变 + 多层遮罩 |
+| `m6_layer_probe.cpp` | `blitPremul` / `blitPremulMasked` 每帧图层合成 |
+| `m6_image_probe.cpp` | `blitImage` 双线性缩放（无遮罩 / 2 层遮罩 × simd / scalar） |
+| `m8_tile_probe.cpp` | tileSize 扫描（4 套内容 × 8 档尺寸） |
+
+**探针改了库要重新编译 exe**，否则链的还是旧 `libnakedui.a`，会得出"改了但没变化"的假结论
+（踩过）。
+
+### 11.5 提交纪律（并行开发，必须遵守）
+
+- **只用 `git commit -F <msgfile>`，绝不带 `-- <paths>`** —— 带路径会把工作区版本整个提交，
+  绕过 index，把同事的半成品一起提上去。
+- 提交前 `git status --short` 逐行看：**只 `git add` 自己的文件**。
+- 同事长期占用的未提交文件（不要 add）：`docs/shots/commandgroup-current.png`、
+  `include/nakedui/nakedui.h`、`theme/style.h`、`theme.h`、
+  `widgets/{checkbox,chiprow,commandgroup,ribbon,ribbonform,sidebar,statusbar,switch,titlebar,toolbarbutton}.h`、
+  `src/widgets/{checkbox,chiprow,commandgroup,ribbon/ribbon,ribbon/ribbonform,sidebar,statusbar,switch,titlebar,toolbar}.cpp`。
+- **`CMakeLists.txt` 有历史包袱**：工作区版本常混着同事新增的两行。要提交自己新增的测试行时，
+  做法是：先 `Copy-Item CMakeLists.txt .git\CMakeLists.workN.txt -Force` → `git checkout -- CMakeLists.txt`
+  → 用 `[System.IO.File]::WriteAllText` 在锚点（`nui_unit_test(rotated_text_test ...)` 之后）插入自己那行
+  → `git add CMakeLists.txt` → 把备份复制回来 → `git commit`。
+  **`git checkout` 之后如果不立刻恢复工作区版本，构建会 link 失败**（同事那两行没了）。
+- 文件是 LF。用 `[System.IO.File]::WriteAllText(path, text, (New-Object System.Text.UTF8Encoding($false)))`
+  保 LF；用 `Out-File` 或 `Set-Content` 会变成 CRLF 并在下次 git 操作时刷出一堆噪音 diff。
+- 中文提交信息用 here-string `@'...'@` 写进 `.git\COMMIT_MSG_*.txt` 再 `-F`。
+
+### 11.6 硬约束（违反即为缺陷，不要"优化"掉）
+
+1. **坐标物理 1:1、DPI 显式**：录制层不做 DPI 缩放，`DisplayListCanvas` 拿到的就是设备像素。
+2. **SIMD 三级分发 + 逐级回退**：`Sse2 / Avx2 / Avx512`，`NAKEDUI_SIMD=scalar|sse2|avx2|avx512`
+   可强制降档；**降档只能变慢不能变错**，且降档后不许比改造前更慢（§10.45 踩过：
+   标量参考写成通用循环反而慢 2.7x，见那一节的"降档不能变慢"）。
+3. **默认路径 0 像素差**：近似只能走显式开关（`fastApprox…`），不能默认开。
+4. **gamma 混合默认关**：所有 gamma 分支可以落后于非 gamma 分支，但不能错。
+5. 新增 SIMD 内核必须同时给：标量参考 + AVX2 + （能写的）AVX-512 + 调度函数 +
+   `masked_blend_test` / `simd_blend_test` 里的逐位对拍。**参考实现要逐条照抄定义，不做化简** ——
+   化简过的"参考"会把 bug 一起化简掉。
+
+### 11.7 刻意不做（别再试一遍）
+
+| 项 | 为什么 |
+|---|---|
+| `blitCoverageRot90` 的遮罩分支 | 目标行对应源列，访问完全不连续，gather 也救不了 |
+| `blendSrcRow` / masked blit 的 SSE2 版 | 每通道 3~4 次 32 位乘法，16 位 lane 会通道进位，拆位开销超过标量 |
+| `blitImage` 的 `exact`(1:1) 分支 SIMD 化 | 跳过全透明像素的命中率极高，SIMD 的内存往返反而更贵（P1 已实测） |
+| `fill` / `fillGradient` 的 gamma 分支 SIMD 化 | 浮点 + 三次查表，默认关，优先级低 |
+| tile 尺寸按内容自适应 | §10.47：四个场景最优点互不相同（768/128/384/128），收益 1.08~1.54x，抖动代价更高 |
+| 扫描线定点化 | 已证伪（§10.x 相关小节） |
+| 横向渐变 `t += dt` 增量快路 | 与逐位相同的判据冲突 |
+| 降 `kGlyphSubSamples`(=16) 换速度 | 质量红线 |
+| 按行分带并行（4K 大半径） | 实测比按 tile 更慢 |
+| AVX2/AVX-512 用在 4 通道逐格点渐变上 | 无额外收益（I2 实测） |
+| `PathData::toContours()` / `StrokeStyle::width` | 不存在，别假设有 |
+
+### 11.8 下一步的切入点
+
+**M5（tile→线程亲和，1d）**：现在 `tiles_` 顺序压给线程池，同一 tile 每帧可能换线程，
+私有 L1/L2 里的数据白扔。做法是给每个 tile 一个稳定的 `owner = index % workerCount`，
+提交时按 owner 分组，让同一 worker 连续领到自己的 tile。验收同样是 0 像素差
+（像素归属与线程无关，只是**谁**来算）。
+
+**R4（命令层优化，2d）**：两个方向，风险不同：
+- *裁剪剔除*：tile 与 `p.clip` 完全不相交时提前跳过 —— 现在已经做了相交测试，这条要看
+  能否把"遍历 + 测试"也省掉（例如按 y 排序做区间索引）。
+- *同色合并*：两条**相邻**、同色、同为直角矩形且能合成一个矩形时才合并。必须证明
+  "合并后覆盖的像素集合与合并前逐像素相同"，否则 golden 立刻挂。中间夹任何别的绘制都不能合。
+
+两个都要注意：`prepare()` 阶段已经把裁剪烘进 `p.clip`，改 `prims_` 的顺序或数量会影响
+T3 的指令哈希（`builds`/`hits` 计数），改完记得看 `Stats` 的那两个计数器是否仍符合预期。
