@@ -122,6 +122,16 @@ int main() {
         const auto latin = decode("abc 123");
         const nfont::BidiResult r2 = nfont::bidiResolve(latin);
         check(r2.levels[4] == 0, "拉丁文后的数字是级别 0（W7: EN→L）");
+        // 纯数字串：没有强字符，W7 得靠 sos 兜底把 EN 收成 L，否则数字停在级别 2、
+        // 中间空格按 N1 变 R（级别 1），L2 一重排「1 / 122」会显示成「122 / 1」。
+        const auto onlyDigits = decode("1 / 122");
+        const nfont::BidiResult r3 = nfont::bidiResolve(onlyDigits);
+        bool allLtr = true;
+        for (uint8_t v : r3.levels) allLtr = allLtr && (v & 1) == 0;
+        const auto dOrder = nfont::bidiVisualOrder(r3.levels);
+        bool identity = dOrder.size() == r3.levels.size();
+        for (std::size_t k = 0; identity && k < dOrder.size(); ++k) identity = dOrder[k] == k;
+        check(allLtr && identity, "纯数字串「1 / 122」保持左起顺序（W7 的 sos 兜底）");
     }
 
     // ---------- 4b) I2：RTL 段里的拉丁/数字必须抬到偶数级，否则会被当 RTL 逐字反序

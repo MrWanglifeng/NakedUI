@@ -142,7 +142,9 @@ void StatusBar::relayoutSlots() {
     int cursor = rightLimit;
     for (int i = static_cast<int>(right_.size()) - 1; i >= 0; --i) {
         Widget* w = right_[static_cast<size_t>(i)];
-        const Size sh = w->sizeHint();
+        // 用 preferredSize()：槽位里常是 setFixedSize 过的工具栏/标签，
+        // 只问 sizeHint() 会把"正方形按钮"拉成内容宽。
+        const Size sh = w->preferredSize();
         const int ww = std::max(0, std::min(sh.w, std::max(0, rightLimit - pad)));
         const int hh = std::max(0, std::min(sh.h, h));
         cursor -= ww;
@@ -156,7 +158,7 @@ void StatusBar::relayoutSlots() {
     int x = pad;
     const bool leftVisible = message_.empty();
     for (Widget* w : left_) {
-        const Size sh = w->sizeHint();
+        const Size sh = w->preferredSize();
         const int ww = std::max(0, std::min(sh.w, std::max(0, width() - pad * 2)));
         const int hh = std::max(0, std::min(sh.h, h));
         const Rect r(x, (h - hh) / 2, ww, hh);
@@ -176,7 +178,7 @@ Size StatusBar::sizeHint() const {
     const int pad = dp(style().padX);
     const int gap = dp(style().gap);
     int w = dp(160) + pad * 2;
-    for (size_t i = 0; i < right_.size(); ++i) w += right_[i]->sizeHint().w + (i ? gap : 0);
+    for (size_t i = 0; i < right_.size(); ++i) w += right_[i]->preferredSize().w + (i ? gap : 0);
     return Size(w, std::max(dp(style().height), dp(18)));
 }
 

@@ -79,9 +79,14 @@ public:
     Side side() const { return side_; }
     void setSide(Side side);
 
-    // 内侧（贴工作区那一侧）那条 4dp 抓手：拖动改内容区宽度
+    // 内侧（贴工作区那一侧）那条抓手：拖动改内容区宽度。
+    // 抓手画在**外框之外**（外框与邻居之间那道缝里），常驻可见，宽度自己一份，
+    // 不再从内容区里抠 —— 这样宿主把 Sidebar 与工作区用同宽间隙分开时，
+    // 抓手正好就是那道缝本身。
     bool isResizable() const { return resizable_; }
     void setResizable(bool on);
+    int gripWidth() const { return gripWidth_; }
+    void setGripWidth(int dpWidth);
 
     // ---- 外观 ----
     bool isPageHeaderVisible() const { return headerVisible_; }
@@ -96,8 +101,15 @@ public:
     // 只圆贴工作区那两个角（外框那一侧永远是直角），0 = 直角，负值 = 跟随主题 radius
     int cornerRadius() const { return cornerRadius_; }
     void setCornerRadius(int dpRadius);
-    int frameMargin() const { return frameMargin_; }
+    int frameMargin() const { return frameL_; }
     void setFrameMargin(int dpMargin);
+    // 四边分开给（对齐 PipeUI 的 QMargins 口径）：外面贴窗口边缘那侧通常给 0，
+    // 上下给一道缝，内侧留给抓手。
+    void setFrameMargins(int dpLeft, int dpTop, int dpRight, int dpBottom);
+    int frameMarginLeft() const { return frameL_; }
+    int frameMarginTop() const { return frameT_; }
+    int frameMarginRight() const { return frameR_; }
+    int frameMarginBottom() const { return frameB_; }
 
     // ---- 外观（外观与对象分离：只持 Style，绘制端不反查主题）----
     void setStyle(const SidebarStyle& s);
@@ -179,7 +191,11 @@ private:
     bool closeVisible_ = true;
     bool borderVisible_ = true;
     int cornerRadius_ = -1;     // -1 = 跟随主题 radius
-    int frameMargin_ = 0;
+    int frameL_ = 0;            // 外框四边留白（逻辑像素）
+    int frameT_ = 0;
+    int frameR_ = 0;
+    int frameB_ = 0;
+    int gripWidth_ = 6;         // 抓手带宽（逻辑像素）：画在外框外侧
 
     int headerHeightOverride_ = 0;
 

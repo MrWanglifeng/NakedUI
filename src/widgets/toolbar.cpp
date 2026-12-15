@@ -342,11 +342,12 @@ int Toolbar::naturalLength(int index) const {
         return 0;  // 弹性：由剩余空间决定，见 ensureLayout
     case Kind::Widget:
         if (!it.widget) return 0;
-        // 真控件按"要多少给多少"：sizeHint 优先，但显式最小尺寸/固定尺寸要压过它
-        // （基类 Widget::sizeHint() 是 0×0，只 setFixedSize 过的控件不能因此变成 0 宽）
+        // 真控件按"要多少给多少"：preferredSize() = 固定尺寸 > max(sizeHint, minimumSize)。
+        // 用 sizeHint 会漏掉只 setFixedSize 过的控件（如状态栏里的滑块），
+        // 那些控件 sizeHint 是 0×0，条目宽就塌成 0，看着像"滑块没了"。
         return orientation_ == Orientation::Horizontal
-                   ? std::max(it.widget->sizeHint().w, it.widget->minimumSize().w)
-                   : std::max(it.widget->sizeHint().h, it.widget->minimumSize().h);
+                   ? it.widget->preferredSize().w
+                   : it.widget->preferredSize().h;
     default:
         break;
     }

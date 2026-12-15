@@ -19,7 +19,7 @@ namespace {
 constexpr int kStripPad = 4;      // 窄条上下留白
 constexpr int kStripSidePad = 2;  // 窄条左右留白
 constexpr int kButtonGap = 2;
-constexpr int kGripWidth = 4;
+constexpr int kGripMinWidth = 4;  // 抓手带最窄宽度（小于它拖不动）
 constexpr float kPi = 3.14159265358979323846f;
 
 inline void setFontOf(Canvas& c, const Theme& t, int pt, bool bold) {
@@ -407,11 +407,31 @@ void Sidebar::setCornerRadius(int dpRadius) {
 }
 
 void Sidebar::setFrameMargin(int dpMargin) {
-    const int v = std::max(0, dpMargin);
-    if (v == frameMargin_) return;
-    frameMargin_ = v;
+    setFrameMargins(dpMargin, dpMargin, dpMargin, dpMargin);
+}
+
+void Sidebar::setFrameMargins(int dpLeft, int dpTop, int dpRight, int dpBottom) {
+    const int l = std::max(0, dpLeft);
+    const int t = std::max(0, dpTop);
+    const int r = std::max(0, dpRight);
+    const int b = std::max(0, dpBottom);
+    if (l == frameL_ && t == frameT_ && r == frameR_ && b == frameB_) return;
+    frameL_ = l;
+    frameT_ = t;
+    frameR_ = r;
+    frameB_ = b;
     invalidatePaths();
     updateChildGeometry();
+    updateGeometry();
+    update();
+}
+
+void Sidebar::setGripWidth(int dpWidth) {
+    const int v = std::max(kGripMinWidth, dpWidth);
+    if (v == gripWidth_) return;
+    gripWidth_ = v;
+    updateChildGeometry();
+    updateGeometry();
     update();
 }
 
@@ -459,23 +479,28 @@ Size Sidebar::sizeHint() const {
 Size Sidebar::minimumSizeHint() const { return Size(totalWidthFor(0), dp(120)); }
 
 int Sidebar::totalWidthFor(int contentWidth) const {
-    const int m = dp(frameMargin_) * 2;
+    const int m = dp(frameL_) + dp(frameR_);
     const int strip = stripWidthPx();
-    if (contentWidth <= 0) return m + strip;
-    return m + strip + contentWidth + (resizable_ ? dp(kGripWidth) : 0);
+    const int grip = resizable_ ? dp(gripWidth_) : 0;
+    if (contentWidth <= 0) return m + strip + grip;
+    return m + strip + contentWidth + grip;
 }
 
 int Sidebar::currentContentWidth() const {
-    const int total = width() - dp(frameMargin_) * 2 - stripWidthPx() - (resizable_ ? dp(kGripWidth) : 0);
+    const int total =
+        width() - dp(frameL_) - dp(frameR_) - stripWidthPx() - (resizable_ ? dp(gripWidth_) : 0);
     return std::max(0, total);
 }
 
 // ------------------------------------------------------------------ 几何
 
 Rect Sidebar::frameRect() const {
-    const int m = dp(frameMargin_);
     const Rect r = rect();
-    return Rect(r.x + m, r.y + m, std::max(0, r.w - m * 2), std::max(0, r.h - m * 2));
+    const int l = dp(frameL_);
+    const int t = dp(frameT_);
+    const int rr = dp(frameR_);
+    const int b = dp(frameB_);
+    return Rect(r.x + l, r.y + t, std::max(0, r.w - l - rr), std::max(0, r.h - t - b));
 }
 
 Rect Sidebar::stripRect() const {
@@ -503,16 +528,8 @@ Rect Sidebar::pageAreaRect() const {
     const Rect c = contentRect();
     const Rect h = headerRect();
     const int top = h.isEmpty() ? 0 : h.h;
-    const int grip = resizable_ ? dp(kGripWidth) : 0;
-    int x = c.x;
-    int w = c.w;
-    if (side_ == Side::Left) {
-        w = std::max(0, w - grip);
-    } else {
-        x += grip;
-        w = std::max(0, w - grip);
-    }
-    return Rect(x, c.y + top, w, std::max(0, c.h - top));
+    // 抓手已经搬到外框之外，内容区不再让出那一条
+    return Rect(c.x, c.y + top, c.w, std::max(0, c.h - top));
 }
 
 Rect Sidebar::buttonRect(int index) const {
@@ -537,11 +554,17 @@ Rect Sidebar::closeButtonRect() const {
 }
 
 Rect Sidebar::gripRect() const {
-    if (!resizable_ || collapsed_ || currentIndex_ < 0) return Rect();
-    const Rect c = contentRect();
-    const int w = dp(kGripWidth);
-    if (c.w <= w) return Rect();
-    return side_ == Side::Left ? Rect(c.right() - w, c.y, w, c.h) : Rect(c.x, c.y, w, c.h);
+    // 抓手在外框**外侧**那道缝里：贴工作区的那一边，从外框边缘一直取到控件边缘。
+    // 所以宿主要求"缝多宽、抓手就多宽"时，只要把这一侧的 frameMargin 与
+    // gripWidth 给成同一个数，抓手正好填满整道缝。
+    if (!resizable_) return Rect();
+    const Rect f = frameRect();
+    if (f.h <= 0) return Rect();
+    const int avail = side_ == Side::Left ? std::max(0, width() - f.right()) : std::max(0, f.x);
+    const int w = std::min(dp(gripWidth_), avail);
+    if (w <= 0) return Rect();
+    const int x = side_ == Side::Left ? width() - w : f.x - w;
+    return Rect(x, f.y, w, f.h);
 }
 
 int Sidebar::buttonAt(const Point& p) const {
@@ -772,10 +795,19 @@ void Sidebar::paint(Canvas& c) {
         }
     }
 
-    // ---- 5. 内侧抓手（悬停/拖动时才画三颗点）----
-    if (hoverGrip_ || draggingGrip_) {
+    // ---- 5. 外侧抓手：常驻可见，悬停/拖动时露出一条胶囊底 ----
+    {
         const Rect g = gripRect();
         if (!g.isEmpty()) {
+            const bool hot = hoverGrip_ || draggingGrip_;
+            if (hot) {
+                const int tw = dp(st.gripTrackWidth);
+                const int th = std::max(0, g.h - dp(st.gripTrackPadY) * 2);
+                if (th > 0)
+                    c.fillRoundRect(Rect(g.x + (g.w - tw) / 2, g.y + dp(st.gripTrackPadY), tw, th),
+                                    std::max(1, dp(st.gripRadius)),
+                                    draggingGrip_ ? st.gripActive : st.gripTrack);
+            }
             const int dot = std::max(2, dp(st.gripDotSize));
             const int cx = g.x + g.w / 2;
             const int cy = g.y + g.h / 2;
@@ -845,6 +877,9 @@ bool Sidebar::mouseMoveEvent(MouseEvent& e) {
             applyWidthNow(totalWidthFor(clamped));
             updateChildGeometry();
             update();
+            // 拖拽过程中也要通知宿主：它右侧的邻居（工作区 / 停靠宿主）得跟着让位，
+            // 不能等松手才重排。
+            expandedWidthChanged.emit(clamped);
         }
         e.accept();
         return true;

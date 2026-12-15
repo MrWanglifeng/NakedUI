@@ -882,7 +882,9 @@ struct SidebarStyle {
     Color closeHoverBg;
     Color closeGlyph;
     Color closeGlyphHover;
-    Color gripDot;
+    Color gripDot;            // 抓手三颗点
+    Color gripTrack;          // 抓手底条（悬停时的胶囊）
+    Color gripActive;         // 拖动中的抓手底条
     Color frameBorder;
     int dividerWidth = 1;     // 逻辑像素
     int closeRadius = 4;
@@ -890,6 +892,9 @@ struct SidebarStyle {
     int closeGap = 6;         // 标题与关闭键之间的距离
     int gripDotSize = 2;
     int gripDotGap = 6;
+    int gripTrackWidth = 3;   // 抓手底条宽度（逻辑像素）
+    int gripTrackPadY = 10;   // 底条比可视区上下各缩多少
+    int gripRadius = 3;
     // 收起 / 展开（时长与曲线都进主题口径）
     Motion collapse{240, ease::outCubic()};
     VisualPaint shape;        // 接管整个侧栏底板
@@ -900,10 +905,13 @@ struct SidebarStyle {
                headerBg == o.headerBg && titleText == o.titleText &&
                titleTextDisabled == o.titleTextDisabled && closeHoverBg == o.closeHoverBg &&
                closeGlyph == o.closeGlyph && closeGlyphHover == o.closeGlyphHover &&
-               gripDot == o.gripDot && frameBorder == o.frameBorder &&
+               gripDot == o.gripDot && gripTrack == o.gripTrack && gripActive == o.gripActive &&
+               frameBorder == o.frameBorder &&
                dividerWidth == o.dividerWidth && closeRadius == o.closeRadius &&
                headerPadX == o.headerPadX && closeGap == o.closeGap &&
                gripDotSize == o.gripDotSize && gripDotGap == o.gripDotGap &&
+               gripTrackWidth == o.gripTrackWidth && gripTrackPadY == o.gripTrackPadY &&
+               gripRadius == o.gripRadius &&
                collapse == o.collapse && shape == o.shape && decor == o.decor;
     }
     bool operator!=(const SidebarStyle& o) const { return !(*this == o); }

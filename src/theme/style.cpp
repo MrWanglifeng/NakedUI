@@ -684,6 +684,8 @@ SidebarStyle resolveSidebar(const Theme& t) {
     s.closeGlyph = t.textSecondary;
     s.closeGlyphHover = t.textPrimary;
     s.gripDot = t.textDisabled;
+    s.gripTrack = t.controlHover;
+    s.gripActive = mixColor(t.controlHover, t.accent, 0.45f);
     s.frameBorder = t.border;
     s.dividerWidth = 1;
     s.closeRadius = 4;
@@ -691,6 +693,9 @@ SidebarStyle resolveSidebar(const Theme& t) {
     s.closeGap = 6;
     s.gripDotSize = 2;
     s.gripDotGap = 6;
+    s.gripTrackWidth = 3;
+    s.gripTrackPadY = 10;
+    s.gripRadius = 3;
     s.collapse = Motion{t.motionSlowMs, t.motionStandard};
     return s;
 }

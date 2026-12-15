@@ -287,17 +287,24 @@ void resolveWeak(std::vector<CharState>& st, const std::vector<size_t>& seq, Bid
         const BidiClass c = ty(k);
         if (c == BidiClass::ES || c == BidiClass::ET || c == BidiClass::CS) setTy(k, BidiClass::ON);
     }
-    // W7：前面最近的强字符是 L 的 EN → L
+    // W7：前面最近的强字符是 L 的 EN → L。
+    // 两头都不能漏：
+    //  · 扫到头没找到强字符要用 sos 兜底（UAX#9 W7 的 "or sos"）。漏了它，纯数字串
+    //    「1 / 122」里的 1 就还是 EN（级别 2），中间空格 N1 解析成 R（级别 1），
+    //    L2 一重排整个串反成「122 / 1」—— 页码、尺寸这类标签全中招。
+    //  · 中间的 EN/AN 只是跳过，不是"停止搜索"（原来 break 掉了，串里第二个数字
+    //    因此永远扫不到最前面的 L）。
     for (size_t k = 0; k < m; ++k) {
         if (ty(k) != BidiClass::EN) continue;
+        BidiClass strong = sos;
         for (size_t j = k; j-- > 0;) {
             const BidiClass c = ty(j);
-            if (c == BidiClass::L) {
-                setTy(k, BidiClass::L);
+            if (c == BidiClass::L || c == BidiClass::R) {
+                strong = c;
                 break;
             }
-            if (c == BidiClass::R || isNumber(c)) break;
         }
+        if (strong == BidiClass::L) setTy(k, BidiClass::L);
     }
 }
 
