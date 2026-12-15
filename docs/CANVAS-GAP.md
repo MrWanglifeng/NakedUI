@@ -103,8 +103,8 @@
 |---|---|---|---|
 | S7 模糊（backdrop / 高斯） | 无（OVERVIEW 记 `BlurUtils` 缺） | 弹层"磨砂玻璃"、Mica 背景、模态遮罩虚化 | 3 |
 | G3 子像素坐标 | 几何是整数 `Rect`，`display_list_canvas` 用 `lround` 取整（`RectF/PointF` 已有，Canvas API 不收） | 125%/150% 缩放下细线闪、1px 边框忽有忽无 | 2 | **已完成**（2026-12-15，见 §10.28） |
-| G8 浮点线宽 | `strokePath(..., int width)`、`drawLine(..., int width)` | 0.5px 分隔线画不出来，只能取整 | 1 |
-| G9 dash offset | `StrokeStyle.dashes` 有、`offset` 无（`stroke.cpp::splitByDash` 从 0 相位起） | 虚线动画（跑马灯边框）、PDF/图表里的相位都丢了 | 0.5 |
+| G8 浮点线宽 | `strokePath(..., int width)`、`drawLine(..., int width)` | 0.5px 分隔线画不出来，只能取整 | 1 | **已完成**（2026-12-15，见 §10.29） |
+| G9 dash offset | `StrokeStyle.dashes` 有、`offset` 无（`stroke.cpp::splitByDash` 从 0 相位起） | 虚线动画（跑马灯边框）、PDF/图表里的相位都丢了 | 0.5 | **已完成**（2026-12-15，见 §10.29） |
 | G7 even-odd 填充 | `fillPath` 只有非零环绕 | 自交轮廓（星形、齿轮、镂空图标）留洞留错 | 1 |
 | C4 渐变多 stop + midpoint | `brush.h:45 GradientStop stops[4]` 定长 | 现代渐变（分层阴影、金属、玻璃）4 个 stop 不够；无 midpoint 出现灰带 | 1.5 |
 | C2 混合模式 | 无 `BlendMode`，只有 source-over | 高亮、荧光笔、正片叠底做不了 | 2 |
@@ -1536,7 +1536,7 @@ strokeEllipse` 的 `RectF` 版、`drawLine(PointF,PointF,Color,float)`、`fillPa
 
 **已知取舍**（都不是 bug，是账）：
 
-- 浮点 + 虚线 / 非 Butt 线帽 / 非 Miter 拐角 → 退化成"实心环"轮廓（归 G9）；
+- 浮点 + 虚线 / 非 Butt 线帽 / 非 Miter 拐角 → 录制期就烘成真轮廓（G9 已补齐，见 §10.29）；
 - 浮点 + 旋转下的渐变 → 退化成代表色（与整数版同一条降级）；
 - 相邻两个亚像素形状的公共边**仍会出接缝**（各自 AA 一半，不是解析上的可加），
   这与 Qt / AGG / pdfium 同病，不是本库特有；要根治得整片合成，不在 G3 范围。
@@ -1565,3 +1565,83 @@ scene@2x(dpi2) / --tile 64` 四份基线 0 px differ、`--selfcheck` 23/23、
 `nakedui_bench --verify` `0 / 8294400 px differ`、组透明 `FF4B6BA7` 无二次衰减；
 `ut` 76 个可执行只剩 `ribbon_test`(6) / `sidebar_test`(4) —— 同事并行改控件，与光栅无关。
 `canvas_caps_test` 的 [4] 随之从"subpixel 仍为 false"改成"subpixel 已为 true"。
+
+### 10.29 G8 + G9：浮点线宽与虚线相位（已落地）
+
+**G8（浮点线宽）**：要的是"0.5px 的分隔线真的画成半覆盖"。查下来有三处钳位把细线
+抬粗了，且都只在 width < 1 时生效（所以整数调用方和 golden 完全没被影响）：
+
+| 位置 | 原值 | 现值 | 后果 |
+|---|---|---|---|
+| `stroke.cpp::strokeOutline` 半宽 | `max(0.5f, w*0.5)` | `max(0.125f, w*0.5)` | 0.5px 描边以前其实是 1px |
+| `shapes.cpp::makeLineContour` 半宽（整数/浮点两版） | `max(0.35f, t*0.5)` | `max(0.125f, t*0.5)` | 0.5px 线以前是 0.7px |
+| `renderer.cpp` Line 浮点分支 | `max(0.35f, thickness)` | `max(0.25f, thickness)` | 同上一行 |
+
+下限取 0.125（总宽 0.25px）：再细就只剩不到 1/4 覆盖率，视觉上等于"不画"，
+而且会把轮廓撑成退化四边形。0.25px 现在实测 64/255（25%），0.5px 实测 128/255（50%），
+覆盖面积 50.2px vs 期望 50.0px。
+
+**顺手修掉的浮点描边对齐**（G3 遗留的坑）：`StrokeRect / StrokeRoundRect / StrokeEllipse`
+的浮点分支（`buildPrim`）原来按"从边界往里画"建环，并且环厚是 `t` 而不是 `t/2` —— 于是
+1px 浮点描边会把 0.5px 的边画成 1px 宽、还整体偏里半像素。现在浮点分支改成
+**中心线口径**：环外扩 `hw = max(0.125, t*0.5)`、内缩同量，与 SVG / PDF / AGG 一致，
+`p.bounds` 也随之扩到外环（否则最外一列会被剔除）。
+
+整数字段（`rect` + `thicknessOf`）一分没动 —— 那是 golden 基线锁住的历史"往里画"语义，
+两者各自自洽：整数网格上往里画可以保证边框不糊到相邻像素，浮点几何上必须跨边界才对称。
+
+**G9（虚线相位）**：`StrokeStyle` 加 `float offset`（设备像素），语义同
+SVG `stroke-dashoffset` / `CGContextSetLineDash` 的 phase：**正值 = 图案沿路径回退
+offset，线头从图案中间开始**；负值按图案总长取模，等价于 `total + offset`。
+`splitByDash` 在走线前先把图案"预走" phase，之后照旧逐段切。
+
+两个必须处理的退化情形（都在 `splitByDash` 里一次挡掉）：
+
+1. 表项 ≤ 0：先把整张表夹到 `≥ 1e-3`。否则 `{0,4}` 这种表在"remaining 恰好为 0"时
+   会原地打转（`segLen` 不减、`remaining` 也不减）。相位推进更容易把 remaining 推到 0，
+   所以这条从"潜在坑"变成了"必然踩到"。
+2. `offset` 落在空段中间 / 恰好落在分界上：相位推进用整除式的 while 逐个减，
+   只用一次浮点取模 + 循环，不做"从 0 起跑到 offset"那种 O(offset/dash) 的模拟。
+
+**G9 的第二件事：浮点形状上的虚线不再退化成"实心环"**。G3 时为了不画错，
+`strokeRect / strokeRoundRect / strokeEllipse` 的浮点版本一遇 `dashed() / cap != Butt /
+join != Miter` 就直接退成内外两个同形轮廓的环（等于实线）。现在这三条路改成
+**把形状边界当中心线做真描边**：
+
+```cpp
+const Contours bd = makeRectContour(r);        // 边界 = 描边中心线（圆角/椭圆同理）
+strokeOutline(bd.front().data(), n, w, stroke_, /*closed=*/true, outline);
+emitPath(outline, c, /*deviceCoords=*/false, Point(0, 0));
+```
+
+口径与整数版逐字对齐：中心线在画布空间、线宽在设备空间、`emitPath(false)` 负责过矩阵。
+纯旋转（没有虚线/圆头）仍走原来的"外环"快路 —— 那是 golden 基线过的像素，
+没理由为了统一而改它。浮点 `drawLine` 同样补上了这条烘焙（G3 时它只录 `Line` 指令，
+虚线会被静默忽略）。
+
+**验收**（`tests/raster/dash_width_test.cpp`，15 段全 PASS，已入 CMake）：
+
+```
+[A1] 0.5px 横线：单行 128（50%）、上下无溢出
+[A2] 0.5px 线面积 = 50.2px vs 期望 50.0px（旧钳位会是 70）
+[A3] 1px 横线仍为满覆盖（钳位改动不影响常规线宽）
+[A4] 0.25px 横线 = 64（25%，下限生效）
+[B1] 0.5px 矩形描边：上下边各 128、中间透明
+[B2] 1px 矩形描边：上边满覆盖（修掉"往里画 + 双倍厚"）
+[C1] offset=0：可见 [10,14)、空 [14,18)
+[C2] offset=2：可见 [10,12)、空 [12,16)
+[C3] 不同相位确实画出不同像素（40px）
+[C4] offset=8(=总长) 与 offset=0 逐字节相同
+[C5] offset=-2 与 offset=6 逐字节相同（负值取模）
+[C6] 相位不改变实虚比例（各 40px）
+[C7] 虚线相位与线程数无关
+[C8] 闭合矩形描边的相位也生效（320px 差异）
+[D1] 浮点矩形虚线：上边 43 on / 40 off（不再整圈填满）
+[D2] 浮点圆角矩形虚线同样有实有虚
+[E1] {0,4} + offset=3.5：正常返回不死循环，实段长度≈0
+[E2] offset 落在空段中间也能正常出图
+```
+
+回归：golden `scene / scene-gamma / scene@2x(dpi2) / --tile 64 / --bands 1 / --mt 0` 六种
+组合全部 0 px differ、`--selfcheck` 23/23、`--verify` `0 / 8294400 px differ`、组透明
+`FF4B6BA7` 无二次衰减；`ut` 77 个可执行只剩 `ribbon_test`(6) / `sidebar_test`(4)。

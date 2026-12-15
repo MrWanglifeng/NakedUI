@@ -120,14 +120,45 @@ void appendJoin(PathData& out, const PointF& at, const PointF& d0, const PointF&
 }
 
 // 把点数组按 dash 表切成若干"可见段"（每段是沿线的一对端点）
-void splitByDash(const PointF* pts, int count, bool closed, const std::vector<float>& dashes,
+//
+// phase（G9）：进循环之前先把图案"预走" phase 像素，语义与 SVG stroke-dashoffset /
+// CGContextSetLineDash 的 phase 一致 —— 正值 = 图案向起点方向回退，线头从图案中间开始。
+// 每条子轮廓都从同一个相位起算（与 SVG 一致：dashoffset 是整条路径的，但每段子路径
+// 各自重新起算，见 SVG 2 §13.5.5"stroke-dasharray 在每个子路径起点重置"）。
+//
+// 表项先夹到 ≥ 1e-3：{0,4} 这种退化表在老代码里会让 `remaining == 0` 的 while 循环
+// 原地打转（segLen 不减、remaining 也不减），相位推进又更容易把 remaining 归零，
+// 所以这里一次性把退化值挡掉。
+void splitByDash(const PointF* pts, int count, bool closed, const std::vector<float>& dashes, float phase,
                  std::vector<std::pair<PointF, PointF>>& out) {
     if (dashes.empty()) return;
-    const int total = closed ? count : count - 1;
+
+    std::vector<float> table(dashes.size());
+    float total = 0.f;
+    for (size_t i = 0; i < dashes.size(); ++i) {
+        table[i] = std::max(1e-3f, dashes[i]);
+        total += table[i];
+    }
+
     std::size_t idx = 0;
-    float remaining = dashes[0];
     bool on = true;
-    for (int i = 0; i < total; ++i) {
+    float remaining = table[0];
+    // 相位推进：整圈取模后逐个减，落在哪一格就从哪一格的剩余量起算
+    float ph = std::fmod(phase, total);
+    if (ph < 0.f) ph += total;
+    while (ph > 0.f) {
+        if (ph >= table[idx]) {
+            ph -= table[idx];
+            idx = (idx + 1) % table.size();
+            on = !on;
+        } else {
+            remaining = table[idx] - ph;
+            ph = 0.f;
+        }
+    }
+
+    const int segs = closed ? count : count - 1;
+    for (int i = 0; i < segs; ++i) {
         PointF a = pts[i];
         const PointF b = pts[(i + 1) % count];
         float segLen = length(PointF{b.x - a.x, b.y - a.y});
@@ -143,8 +174,8 @@ void splitByDash(const PointF* pts, int count, bool closed, const std::vector<fl
                 on = !on;
                 segLen -= remaining;
                 a = mid;
-                idx = (idx + 1) % dashes.size();
-                remaining = dashes[idx];
+                idx = (idx + 1) % table.size();
+                remaining = table[idx];
             }
         }
     }
@@ -170,7 +201,9 @@ StrokeStyle StrokeStyle::dashDot(float width) {
 void strokeOutline(const PointF* pts, int count, float width, const StrokeStyle& style, bool closed,
                    PathData& out) {
     if (!pts || count < 2) return;
-    const float hw = std::max(0.5f, width * 0.5f);
+    // 半宽下限 0.125 = 总宽 0.25px（G8）：0.5px 描边要能真的画出半覆盖。
+    // 整数调用方传进来的 width 都 ≥1，这条钳位对它们不生效。
+    const float hw = std::max(0.125f, width * 0.5f);
 
     // 奇数个 dash 自动补成偶数（SVG 约定）
     StrokeStyle st = style;
@@ -181,7 +214,7 @@ void strokeOutline(const PointF* pts, int count, float width, const StrokeStyle&
 
     if (st.dashed()) {
         std::vector<std::pair<PointF, PointF>> dashes;
-        splitByDash(pts, count, closed, st.dashes, dashes);
+        splitByDash(pts, count, closed, st.dashes, st.offset, dashes);
         for (const auto& d : dashes) {
             appendSegment(out, d.first, d.second, hw);
             // 虚线的每一小段都是独立线段：cap 规则按单段算

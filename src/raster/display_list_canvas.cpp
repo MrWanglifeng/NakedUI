@@ -1011,10 +1011,20 @@ void DisplayListCanvas::strokeRect(const RectF& r, const Color& c, float width) 
         strokeRect(roundedRect(r), c, std::max(1, static_cast<int>(std::lround(width))));
         return;
     }
-    if (m_.hasRotation() || stroke_.dashed() || stroke_.cap != StrokeCap::Butt ||
-        stroke_.join != StrokeJoin::Miter) {
-        // 虚线/圆头/圆角拐点在浮点矩形上暂时退化成"实心环"：宁可少一个效果，
-        // 不把一个位置错的轮廓画上去。虚线相位是 G9 的账，那里会一次性补齐。
+    if (stroke_.dashed() || stroke_.cap != StrokeCap::Butt || stroke_.join != StrokeJoin::Miter) {
+        // G9：虚线/圆头/圆角拐角不再退化成"实心环"，把矩形边界当中心线真描边
+        // （dash 相位、线帽、拐角一律生效）。整数版走 strokeRectOutline，这里没有浮点版本，
+        // 直接用 makeRectContour 取边界点，口径与整数版一致：中心线在画布空间、
+        // 线宽在设备空间，emitPath(deviceCoords=false) 负责把轮廓过矩阵。
+        const Contours bd = makeRectContour(r);
+        if (bd.empty() || bd.front().size() < 2) return;
+        PathData outline;
+        strokeOutline(bd.front().data(), static_cast<int>(bd.front().size()), w, stroke_, true, outline);
+        emitPath(outline, c, false, Point(0, 0));
+        return;
+    }
+    if (m_.hasRotation()) {
+        // 只是转了角度：轮廓式"外环"比 96 段折线描边便宜，也不必引入折线拐角
         const float t = std::max(0.5f, w);
         const RectF inner = r.adjusted(t, t, t, t);
         Contours cs = makeRing(makeRectContour(r), makeRectContour(inner));
@@ -1040,7 +1050,17 @@ void DisplayListCanvas::strokeRoundRect(const RectF& r, float radius, const Colo
         return;
     }
     const Corners oc(rad);
-    if (m_.hasRotation() || stroke_.dashed()) {
+    if (stroke_.dashed() || stroke_.cap != StrokeCap::Butt || stroke_.join != StrokeJoin::Miter) {
+        // G9：同 strokeRect(F) —— 圆角矩形边界就是描边中心线，相位/线帽/拐角都生效。
+        // 注意半径用画布空间的 radius（不是已乘过缩放的 rad），边界点随后整体过矩阵。
+        const Contours bd = makeRoundRectContour(r, Corners(std::max(0.f, radius)));
+        if (bd.empty() || bd.front().size() < 2) return;
+        PathData outline;
+        strokeOutline(bd.front().data(), static_cast<int>(bd.front().size()), w, stroke_, true, outline);
+        emitPath(outline, c, false, Point(0, 0));
+        return;
+    }
+    if (m_.hasRotation()) {
         const float t = std::max(0.5f, w);
         Contours cs = makeRing(makeRoundRectContour(r, oc), makeRoundRectContour(r.adjusted(t, t, t, t), oc.shrunk(t)));
         emitContoursTransformed(std::move(cs), c);
@@ -1105,7 +1125,17 @@ void DisplayListCanvas::strokeEllipse(const RectF& r, const Color& c, float widt
         strokeEllipse(roundedRect(r), c, std::max(1, static_cast<int>(std::lround(width))));
         return;
     }
+    if (stroke_.dashed() || stroke_.cap != StrokeCap::Butt || stroke_.join != StrokeJoin::Miter) {
+        // G9：椭圆边界（同一份折线，弦高 < 0.25px）当中心线做真描边
+        const Contours bd = makeEllipseContour(r, arcSegmentsFor(std::max(r.w, r.h) * 0.5f));
+        if (bd.empty() || bd.front().size() < 2) return;
+        PathData outline;
+        strokeOutline(bd.front().data(), static_cast<int>(bd.front().size()), w, stroke_, true, outline);
+        emitPath(outline, c, false, Point(0, 0));
+        return;
+    }
     if (m_.hasRotation()) {
+        // 只是转了角度：仍走轮廓式"外环"（与整数版同一策略，逐位不变）
         const float t = std::max(0.5f, w);
         Contours cs = makeRing(makeEllipseContour(r), makeEllipseContour(r.adjusted(t, t, t, t)));
         emitContoursTransformed(std::move(cs), c);
@@ -1127,6 +1157,17 @@ void DisplayListCanvas::drawLine(const PointF& a, const PointF& b, const Color& 
         drawLine(Point(static_cast<int>(std::lround(a.x)), static_cast<int>(std::lround(a.y))),
                  Point(static_cast<int>(std::lround(b.x)), static_cast<int>(std::lround(b.y))), c,
                  std::max(1, static_cast<int>(std::lround(width))));
+        return;
+    }
+    if (stroke_.dashed() || stroke_.cap != StrokeCap::Butt || stroke_.join != StrokeJoin::Miter) {
+        // 虚线 / 非平头线帽 / 非尖角：必须在录制期就烘成轮廓（与整数版同一策略），
+        // 相位也在这里一次性生效。中心线用画布空间，线宽用设备空间，
+        // emitPath(deviceCoords=false) 负责过矩阵。
+        const PointF pts[2] = {a, b};
+        PathData outline;
+        strokeOutline(pts, 2, w, stroke_, false, outline);
+        if (outline.empty()) return;
+        emitPath(outline, c, false, Point(0, 0));
         return;
     }
     const PointF p0 = m_.apply(a);

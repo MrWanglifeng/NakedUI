@@ -59,6 +59,10 @@ struct StrokeStyle {
     StrokeJoin join = StrokeJoin::Miter;
     float miterLimit = 4.f;
     std::vector<float> dashes;
+    // 虚线相位（设备像素），语义同 SVG stroke-dashoffset / CGContextSetLineDash 的 phase：
+    // 正值 = 图案整体沿路径**回退** offset（线头从图案中间开始），负值按图案总长取模后等价。
+    // 跑马灯边框就是每帧把 offset 加一点；PDF 的 `d` 数组 + `d0` 也是这个相位。
+    float offset = 0.f;
 
     bool dashed() const { return !dashes.empty(); }
     static StrokeStyle dashedLine(float on, float off, float width = 1.f);

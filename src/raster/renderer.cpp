@@ -556,7 +556,8 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
             const float x1 = std::max(cmd.p0f.x, cmd.p1f.x) + t;
             const float y1 = std::max(cmd.p0f.y, cmd.p1f.y) + t;
             p.bounds = coveringRect(RectF(x0, y0, x1 - x0, y1 - y0));
-            p.contours = makeLineContour(cmd.p0f, cmd.p1f, std::max(0.35f, cmd.thickness));
+            // 半宽下限 0.125（G8）：0.5px 线画出半覆盖；0.25 以下没意义
+            p.contours = makeLineContour(cmd.p0f, cmd.p1f, std::max(0.25f, cmd.thickness));
             break;
         }
         const int t = thicknessOf(cmd.thickness) + 2;
@@ -653,11 +654,19 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
     case CmdType::StrokeRect:
         p.bounds = cmd.rect;
         if (cmd.subpixel) {
-            // 描边也走轮廓：浮点矩形不能拆成四条矩形带（缝在 0.5 偏移下会露）
-            const float t = std::max(0.5f, cmd.thickness);
-            Contours outer = makeRectContour(cmd.rf);
-            Contours inner = makeRectContour(cmd.rf.adjusted(t, t, t, t));
-            p.contours = makeRing(std::move(outer), std::move(inner));
+            // 描边也走轮廓：浮点矩形不能拆成四条矩形带（缝在 0.5 偏移下会露）。
+            // 波段**跨在边界上**（外扩 hw / 内缩 hw），与 SVG/PDF/AGG 的中心线口径一致；
+            // 整数版仍是"往里画"，那是 golden 基线锁住的历史行为，两者各自自洽。
+            const float hw = std::max(0.125f, cmd.thickness * 0.5f);
+            const RectF outer{cmd.rf.x - hw, cmd.rf.y - hw, cmd.rf.w + 2 * hw, cmd.rf.h + 2 * hw};
+            p.bounds = coveringRect(outer);
+            Contours oc = makeRectContour(outer);
+            if (cmd.rf.w > 2 * hw && cmd.rf.h > 2 * hw) {
+                Contours ic = makeRectContour(cmd.rf.adjusted(hw, hw, hw, hw));
+                p.contours = makeRing(std::move(oc), std::move(ic));
+            } else {
+                p.contours = std::move(oc);  // 形状比线宽还窄：整块涂满
+            }
         }
         break;
 
@@ -686,10 +695,17 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
         p.bounds = cmd.rect;
         const Corners oc = cmd.effectiveCorners();
         if (cmd.subpixel) {
-            const float t = std::max(0.5f, cmd.thickness);
-            Contours outer = makeRoundRectContour(cmd.rf, oc);
-            Contours inner = makeRoundRectContour(cmd.rf.adjusted(t, t, t, t), oc.shrunk(t));
-            p.contours = makeRing(std::move(outer), std::move(inner));
+            // 中心线口径：波段跨在边界上（外扩 hw / 内缩 hw），与 SVG/PDF/AGG 一致
+            const float hw = std::max(0.125f, cmd.thickness * 0.5f);
+            const RectF outer{cmd.rf.x - hw, cmd.rf.y - hw, cmd.rf.w + 2 * hw, cmd.rf.h + 2 * hw};
+            p.bounds = coveringRect(outer);
+            Contours o = makeRoundRectContour(outer, oc.shrunk(-hw));
+            if (cmd.rf.w > 2 * hw && cmd.rf.h > 2 * hw) {
+                Contours i = makeRoundRectContour(cmd.rf.adjusted(hw, hw, hw, hw), oc.shrunk(hw));
+                p.contours = makeRing(std::move(o), std::move(i));
+            } else {
+                p.contours = std::move(o);
+            }
             break;
         }
         const int t = thicknessOf(cmd.thickness);
@@ -702,14 +718,21 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
     case CmdType::StrokeEllipse: {
         p.bounds = cmd.rect;
         if (cmd.subpixel) {
-            const float t = std::max(0.5f, cmd.thickness);
-            const float rmax = std::max(cmd.rf.w, cmd.rf.h) * 0.5f;
+            // 中心线口径：椭圆环跨在边界上（外扩 hw / 内缩 hw）
+            const float hw = std::max(0.125f, cmd.thickness * 0.5f);
+            const RectF outer{cmd.rf.x - hw, cmd.rf.y - hw, cmd.rf.w + 2 * hw, cmd.rf.h + 2 * hw};
+            const float rmax = std::max(outer.w, outer.h) * 0.5f;
             int seg = arcSegmentsFor(rmax) * 4;
             if (seg < 12) seg = 12;
             if (seg > 96) seg = 96;
-            Contours outer = makeEllipseContour(cmd.rf, seg);
-            Contours inner = makeEllipseContour(cmd.rf.adjusted(t, t, t, t), seg);
-            p.contours = makeRing(std::move(outer), std::move(inner));
+            p.bounds = coveringRect(outer);
+            Contours o = makeEllipseContour(outer, seg);
+            if (cmd.rf.w > 2 * hw && cmd.rf.h > 2 * hw) {
+                Contours i = makeEllipseContour(cmd.rf.adjusted(hw, hw, hw, hw), seg);
+                p.contours = makeRing(std::move(o), std::move(i));
+            } else {
+                p.contours = std::move(o);
+            }
             break;
         }
         const int t = thicknessOf(cmd.thickness);

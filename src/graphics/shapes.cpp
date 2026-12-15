@@ -176,7 +176,10 @@ Contours makeLineContour(const Point& p0, const Point& p1, float thickness) {
     if (len < 0.001f) return cs;
 
     // 轴向 1px 线走矩形快路径由调用方处理，这里只做通用斜线
-    const float half = std::max(0.35f, thickness * 0.5f);
+    // 半宽下限 0.125 = 总宽 0.25px：0.5px 的分隔线必须真的画出 50% 覆盖，
+    // 不能像以前那样被 0.35 抬成 0.7px（G8）。整数线宽 ≥1 时这条钳位不生效，
+    // 所以 golden 基线逐位不变。
+    const float half = std::max(0.125f, thickness * 0.5f);
     const float nx = -dy / len * half;
     const float ny = dx / len * half;
 
@@ -302,7 +305,10 @@ Contours makeLineContour(const PointF& p0, const PointF& p1, float thickness) {
     Contours cs;
     if (len < 0.001f) return cs;
 
-    const float half = std::max(0.35f, thickness * 0.5f);
+    // 半宽下限 0.125 = 总宽 0.25px：0.5px 的分隔线必须真的画出 50% 覆盖，
+    // 不能像以前那样被 0.35 抬成 0.7px（G8）。整数线宽 ≥1 时这条钳位不生效，
+    // 所以 golden 基线逐位不变。
+    const float half = std::max(0.125f, thickness * 0.5f);
     const float nx = -dy / len * half;
     const float ny = dx / len * half;
 
