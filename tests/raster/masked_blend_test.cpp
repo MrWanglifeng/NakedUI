@@ -166,6 +166,148 @@ void testBlitCoverageE2E() {
     }
 }
 
+// fillRectFast 的多层遮罩合成：早期实现只乘了前 3 层，count==4 时第 4 层被静默漏掉
+// （遮罩没乘满 ⇒ 画面偏亮，实测偏差可达 30+）。
+//
+// 基准选 blitCoverage 而不是通用 fill：fill 的快速路径走 ClipMask::mulCoverage 的
+// **近似** /255（(a*b+0x80+(...))>>8，误差 < 1/255），而 fillRectFast / blitCoverage 走
+// 精确 (a*b)/255。4 层累积下来两条路径本来就会差几个数位，拿它当基准只会测出既有差异。
+// 这里两条都走精确路径，才能逐字节对拍。
+void testFourLayerRectFast() {
+    std::printf("\n-- fillRectFast 4 层遮罩与 blitCoverage 对拍 --\n");
+    const int W = 128, H = 96;
+    std::vector<uint8_t> cov(static_cast<size_t>(W) * H, 255);
+    for (int mode = 0; mode < 3; ++mode) {
+        std::vector<uint8_t> masks[4];
+        for (int k = 0; k < 4; ++k) {
+            masks[k].assign(static_cast<size_t>(W) * H, 0);
+            for (auto& v : masks[k]) {
+                switch (mode) {
+                case 0: v = 255; break;                          // 全满：4 层乘完仍是 255
+                case 1: v = static_cast<uint8_t>(rnd()); break;  // 随机
+                default: v = static_cast<uint8_t>((k & 1) ? 200 : 180); break;
+                }
+            }
+        }
+        ClipMask cm;
+        for (int k = 0; k < 4; ++k) {
+            cm.bits[k] = masks[k].data();
+            cm.stride[k] = W;
+        }
+        cm.count = 4;
+
+        std::vector<uint32_t> pa(static_cast<size_t>(W) * H, 0xFF6A7A8Au);
+        std::vector<uint32_t> pb = pa;
+        Surface sa = Surface::fromBuffer(pa.data(), W, H, W, PixelFormat::BGRA8);
+        Surface sb = Surface::fromBuffer(pb.data(), W, H, W, PixelFormat::BGRA8);
+        const Rect r(0, 0, W, H);
+        const RasterBrush br = makeBrush(Color(60, 140, 220, 255), PixelFormat::BGRA8, false);
+        Rasterizer rz;
+
+        rz.fillRectFast(sa, r, br, &cm);
+        rz.blitCoverage(sb, 0, 0, cov.data(), W, H, W, br, &cm);
+
+        int diff = 0, maxd = 0;
+        for (size_t i = 0; i < pa.size(); ++i) {
+            if (pa[i] == pb[i]) continue;
+            ++diff;
+            for (int sh = 0; sh < 32; sh += 8) {
+                const int d = std::abs(static_cast<int>((pa[i] >> sh) & 255u) - static_cast<int>((pb[i] >> sh) & 255u));
+                if (d > maxd) maxd = d;
+            }
+        }
+        check(diff == 0, "4 层遮罩 fillRectFast == blitCoverage (mode " + std::to_string(mode) + ")",
+              "diff=" + std::to_string(diff) + " maxd=" + std::to_string(maxd));
+    }
+
+    // 额外守住"第 4 层真的参与了"：3 层与 4 层在同一批遮罩下必须产生不同结果，
+    // 否则修复只是删掉了漏乘而没接上第 4 层。
+    {
+        std::vector<uint8_t> masks[4];
+        for (int k = 0; k < 4; ++k) {
+            masks[k].assign(static_cast<size_t>(W) * H, 0);
+            for (auto& v : masks[k]) v = static_cast<uint8_t>(128 + (k * 20));
+        }
+        ClipMask cm3;
+        for (int k = 0; k < 3; ++k) {
+            cm3.bits[k] = masks[k].data();
+            cm3.stride[k] = W;
+        }
+        cm3.count = 3;
+        ClipMask cm4 = cm3;
+        cm4.bits[3] = masks[3].data();
+        cm4.stride[3] = W;
+        cm4.count = 4;
+
+        std::vector<uint32_t> pa(static_cast<size_t>(W) * H, 0xFF000000u);
+        std::vector<uint32_t> pb = pa;
+        Surface sa = Surface::fromBuffer(pa.data(), W, H, W, PixelFormat::BGRA8);
+        Surface sb = Surface::fromBuffer(pb.data(), W, H, W, PixelFormat::BGRA8);
+        const RasterBrush br = makeBrush(Color(255, 255, 255, 255), PixelFormat::BGRA8, false);
+        Rasterizer rz;
+        rz.fillRectFast(sa, Rect(0, 0, W, H), br, &cm3);
+        rz.fillRectFast(sb, Rect(0, 0, W, H), br, &cm4);
+        int diff = 0;
+        for (size_t i = 0; i < pa.size(); ++i) diff += (pa[i] != pb[i]) ? 1 : 0;
+        check(diff == static_cast<int>(pa.size()), "第 4 层确实参与（4 层结果与 3 层全不同）",
+              "diff=" + std::to_string(diff) + " total=" + std::to_string(pa.size()));
+    }
+}
+
+// 渐变 + 多层遮罩：以前 count>1 直接退回逐像素标量，等于圆角卡片上的渐变吃不到 SIMD。
+// 这里验证"多层先乘成一层"的结果与 Simd/Scalar 逐字节一致。
+void testGradientMultiLayer() {
+    std::printf("\n-- 渐变 + 多层遮罩：SIMD 与标量逐字节一致 --\n");
+    const int W = 200, H = 160;
+    std::vector<uint8_t> mA(static_cast<size_t>(W) * H), mB(static_cast<size_t>(W) * H);
+    for (int i = 0; i < W * H; ++i) {
+        mA[static_cast<size_t>(i)] = static_cast<uint8_t>(rnd());
+        mB[static_cast<size_t>(i)] = static_cast<uint8_t>(rnd());
+    }
+    ClipMask cm;
+    cm.bits[0] = mA.data();
+    cm.stride[0] = W;
+    cm.bits[1] = mB.data();
+    cm.stride[1] = W;
+    cm.count = 2;
+
+    Brush g;
+    g.kind = BrushKind::LinearGradient;
+    g.from = PointF(0.f, 0.f);
+    g.to = PointF(static_cast<float>(W), static_cast<float>(H));
+    g.stop(0.f, Color(40, 90, 200, 255));
+    g.stop(1.f, Color(220, 80, 60, 255));
+
+    Brush ga = g;   // 半透明色标：走 over 分支
+    ga = Brush::linear(PointF(0.f, 0.f), PointF(static_cast<float>(W), static_cast<float>(H)));
+    ga.stop(0.f, Color(40, 90, 200, 170));
+    ga.stop(1.f, Color(220, 80, 60, 170));
+
+    const Rect r(0, 0, W, H);
+    Contours cs;
+    cs.push_back({PointF(0.f, 0.f), PointF(static_cast<float>(W), 0.f), PointF(static_cast<float>(W), static_cast<float>(H)),
+                  PointF(0.f, static_cast<float>(H))});
+
+    for (int variant = 0; variant < 2; ++variant) {
+        const Brush& brush = variant == 0 ? g : ga;
+        std::vector<uint32_t> pa(static_cast<size_t>(W) * H, 0xFF303840u);
+        std::vector<uint32_t> pb = pa;
+        Surface sa = Surface::fromBuffer(pa.data(), W, H, W, PixelFormat::BGRA8);
+        Surface sb = Surface::fromBuffer(pb.data(), W, H, W, PixelFormat::BGRA8);
+        Rasterizer rz;
+
+        simd::setLevelOverride(simd::Level::Scalar);
+        rz.fillGradient(sa, cs, r, brush, PixelFormat::BGRA8, false, &cm);
+        simd::setLevelOverride(simd::cpuLevel());
+        rz.fillGradient(sb, cs, r, brush, PixelFormat::BGRA8, false, &cm);
+
+        int diff = 0;
+        for (size_t i = 0; i < pa.size(); ++i) diff += (pa[i] != pb[i]) ? 1 : 0;
+        check(diff == 0, std::string("渐变 2 层遮罩 ") + (variant == 0 ? "不透明" : "半透明"),
+              "diff=" + std::to_string(diff));
+    }
+}
+
 // 无遮罩路径不能被改坏：nullptr mask 数组应等价于 blendMaskRow
 void testNoMaskFallback() {
     std::printf("\n-- 空 masks 退回普通路径 --\n");
@@ -194,6 +336,8 @@ int main() {
     }
     testEdgeValues();
     testBlitCoverageE2E();
+    testFourLayerRectFast();
+    testGradientMultiLayer();
     testNoMaskFallback();
     std::printf("\n%s (%d 项失败)\n", g_fails == 0 ? "ALL PASS" : "FAILED", g_fails);
     return g_fails == 0 ? 0 : 1;

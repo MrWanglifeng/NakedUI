@@ -3066,3 +3066,61 @@ API：`simd::blendMaskRowLayered(dst, cov, masks, maskCount, n, srgb)`，
 - 插入新内核时把 `blendMaskAvx512` 之后那个 `#endif // NUI_USE_X86_SIMD` 一起替换掉了，
   结果前面一个 `#if` 悬空，报 `unterminated #if`。加内核时要先确认 `#if` 的配对边界，
   不能把收尾的 `#endif` 当成"这段的结束符"顺手吃掉。
+---
+
+### 10.44 M6-2：多层遮罩合成统一 + 修两个 4 层漏乘（2026-12-15）
+
+**发现的两个真实 bug**
+
+`fillRectFast` 里有两处（半透明笔刷 / 不透明笔刷）把各层 ClipMask 乘成一行，两处都是
+**硬编码三层**：
+
+```cpp
+const uint8_t* b0 = cm->rowBase(y, 0) + d.left();
+const uint8_t* b1 = c > 1 ? cm->rowBase(y, 1) + d.left() : nullptr;
+const uint8_t* b2 = c > 2 ? cm->rowBase(y, 2) + d.left() : nullptr;
+// b3 从来没有过
+```
+
+而 `ClipMask::kMaxLayers == 4`。`count == 4` 时第 4 层被静默漏掉 —— 遮罩没乘满，
+整块**偏亮**。用随机遮罩实测，偏差在单通道上达到 34。
+
+修法：抽出 `composeMaskRow(cm, y, x0, n, buf)`，按 `count` 循环（上限 `kMaxLayers`），
+两处都改成调用它。顺带把 `gradRowSpan` 里"多层就 return false 退回标量"也换掉，
+于是**渐变 + 多层遮罩**第一次能吃到 SIMD。
+
+**渐变 + 多层遮罩实测**（512×512，AVX2，`_ab/m6_grad_probe.cpp`）
+
+| 场景 | 多层走标量 | 多层走 SIMD | 提升 |
+|---|---|---|---|
+| 不透明渐变 + 2 层遮罩 | 0.733 ms | **0.386 ms** | 1.9x |
+| 半透明渐变 + 2 层遮罩 | 1.938 ms | **0.395 ms** | 4.9x |
+
+无遮罩基线是 0.094 / 0.200 ms，所以"圆角卡片上的渐变"现在只比无遮罩贵 2~4 倍，
+以前是贵 8~10 倍（多层直接退出 SIMD，落到 `fillGradient` 的逐像素慢路径）。
+
+**为什么不用同一个基准做对拍**
+
+`fill` 的快速路径用的是 `ClipMask::mulCoverage` 的**近似** `/255`
+（`(a*b + 0x80 + ((a*b+0x80)>>8)) >> 8`，误差 < 1/255），而 `fillRectFast` 与
+`blitCoverage` 用精确 `(a*b)/255`。4 层累积下来两条路径本来就会差几个数位，
+拿 `fill` 当基准只会测出既有差异。所以 4 层对拍改成 `fillRectFast` vs `blitCoverage`
+（两条都走精确路径），才可能逐字节相同。
+
+**验收**
+
+- golden `scene` / `scene-gamma` / `scene@2x`：0 px differ
+- `--tile 64/256/512`、`--mt 0`：0 px differ；`NAKEDUI_SIMD=scalar` 仍 0 px differ
+- `nakedui_bench --verify --gamma`：`0 / 8294400 px differ`
+- `masked_blend_test` 新增两段：
+  - 4 层遮罩 × 3 种取值（全 255 / 随机 / 固定 200-180），`fillRectFast` 与
+    `blitCoverage` 逐字节相同
+  - "第 4 层确实参与"：同一批遮罩下 4 层与 3 层的结果必须**全像素不同**
+    （这条能抓住"只删掉漏乘而没真接上第 4 层"的假修复）
+  - 渐变 2 层遮罩（不透明 / 半透明）SIMD 与标量逐字节相同
+
+**踩到的坑**
+
+- 第一次只改了半透明那一处，另一处（不透明笔刷）仍然三层。测试里用不透明白色笔刷
+  恰好走的就是没改的那条，`diff` 直接等于整块像素数 —— 这就是为什么测试要覆盖
+  "不透明笔刷 + 遮罩"和"半透明笔刷 + 遮罩"两条分支，而不是挑一条测。

@@ -523,6 +523,30 @@ inline bool makeGradRow(const Brush& g, float cy, simd::GradRow& p) {
     return false;
 }
 
+// 把第 y 行 [x0, x0+n) 上的各层裁剪遮罩乘成一层。
+//
+// 三层含义：
+//   * 单层时零拷贝直接返回原指针（最常见：只有一个圆角遮罩）；
+//   * 多层时逐层 (v*m)/255 **精确截断**写进 buf，与 ClipMask::at() 逐位一致；
+//   * 层数上限是 ClipMask::kMaxLayers（4），循环按 count 走 —— 早先这里写死了
+//     b0/b1/b2 三层，count==4 时第 4 层会被静默漏掉（遮罩没乘满，画面偏亮）。
+inline const uint8_t* composeMaskRow(const ClipMask* cm, int y, int x0, int n, std::vector<uint8_t>& buf) {
+    if (!cm || cm->count <= 0 || n <= 0) return nullptr;
+    const uint8_t* first = cm->rowBase(y, 0) + x0;
+    if (cm->count == 1) return first;
+    buf.resize(static_cast<size_t>(n));
+    std::memcpy(buf.data(), first, static_cast<size_t>(n));
+    const int layers = cm->count < ClipMask::kMaxLayers ? cm->count : ClipMask::kMaxLayers;
+    for (int k = 1; k < layers; ++k) {
+        const uint8_t* mk = cm->rowBase(y, k) + x0;
+        for (int i = 0; i < n; ++i) {
+            const size_t idx = static_cast<size_t>(i);
+            buf[idx] = static_cast<uint8_t>((buf[idx] * mk[i]) / 255u);
+        }
+    }
+    return buf.data();
+}
+
 // 渐变一行的快路径：把 [x0, x1) 按覆盖率 255 切成段，整段交给 SIMD 内核，
 // 遮罩边缘那圈零散像素仍走逐像素标量（与改动前的代码一字不差）。
 // 返回 false 表示这一行没碰，调用方继续走自己的标量循环。
@@ -542,8 +566,11 @@ inline bool gradRowSpan(Surface& s, int y, int x0, int x1, const Brush& g, const
         simd::gradRow(row, x0, n, gr, lut.px, !cover);
         return true;
     }
-    if (cm->count != 1) return false;  // 多层遮罩要把各层乘起来，退回标量
-    const uint8_t* m = cm->rowBase(y, 0) + x0;
+    // 多层遮罩先乘成一层再走同一段：以前这里直接 return false 退回标量，
+    // 等于"圆角卡片上的渐变"完全吃不到 SIMD。
+    static thread_local std::vector<uint8_t> maskRow;
+    const uint8_t* m = composeMaskRow(cm, y, x0, n, maskRow);
+    if (!m) return false;
     int pos = 0, rs = 0, re = 0;
     while (simd::mask255Run(m, n, pos, rs, re)) simd::gradRow(row, x0 + rs, re - rs, gr, lut.px, !cover);
     // 剩下的非 255 像素：逐像素（含 m==0 的跳过）
@@ -587,23 +614,8 @@ void Rasterizer::fillRectFast(Surface& s, const Rect& r, const RasterBrush& brus
             // 半透明笔刷 + 遮罩：圆角卡片/半透明蒙层是 UI 里的常客。
             // 内部仍是"255 连续段"，这些段直接走 SIMD 常量覆盖（与 cov==255 的
             // blendPremultiplied 逐位一致），只有边缘的亚像素覆盖率逐像素算。
-            const uint8_t* p0;
-            if (cm->count == 1) {
-                p0 = cm->rowBase(y, 0) + d.left();
-            } else {
-                covRow.resize(static_cast<size_t>(w));
-                p0 = covRow.data();
-                const int c = cm->count;
-                const uint8_t* b0 = cm->rowBase(y, 0) + d.left();
-                const uint8_t* b1 = c > 1 ? cm->rowBase(y, 1) + d.left() : nullptr;
-                const uint8_t* b2 = c > 2 ? cm->rowBase(y, 2) + d.left() : nullptr;
-                for (int k = 0; k < w; ++k) {
-                    uint32_t v = b0[k];
-                    if (b1) v = (v * b1[k]) / 255u;
-                    if (b2) v = (v * b2[k]) / 255u;
-                    covRow[static_cast<size_t>(k)] = static_cast<uint8_t>(v);
-                }
-            }
+            const uint8_t* p0 = composeMaskRow(cm, y, d.left(), w, covRow);
+            if (!p0) continue;
             const uint32_t srgb = brush.srgb;
             int x = d.left();
             const int xe = d.right();
@@ -633,23 +645,8 @@ void Rasterizer::fillRectFast(Surface& s, const Rect& r, const RasterBrush& brus
         // 不透明笔刷 + 遮罩：覆盖率直接当 over 的 alpha 用，省掉 RasterBrush 那一套。
         // 内层按"255 连续段"批量覆写 —— 圆角矩形遮罩内部几乎全是 255，
         // 逐像素调 blendPremultiplied 是纯浪费（实测这一档占了遮罩填充的大头）。
-        const uint8_t* p0;
-        if (cm->count == 1) {
-            p0 = cm->rowBase(y, 0) + d.left();
-        } else {
-            covRow.resize(static_cast<size_t>(w));
-            p0 = covRow.data();
-            const int c = cm->count;
-            const uint8_t* b0 = cm->rowBase(y, 0) + d.left();
-            const uint8_t* b1 = c > 1 ? cm->rowBase(y, 1) + d.left() : nullptr;
-            const uint8_t* b2 = c > 2 ? cm->rowBase(y, 2) + d.left() : nullptr;
-            for (int i = 0; i < w; ++i) {
-                uint32_t v = b0[i];
-                if (b1) v = (v * b1[i]) / 255u;
-                if (b2) v = (v * b2[i]) / 255u;
-                covRow[static_cast<size_t>(i)] = static_cast<uint8_t>(v);
-            }
-        }
+        const uint8_t* p0 = composeMaskRow(cm, y, d.left(), w, covRow);
+        if (!p0) continue;
         int x = d.left();
         const int xe = d.right();
         const uint32_t srgb = brush.srgb;
