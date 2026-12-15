@@ -307,6 +307,10 @@ public:
     // 徽标由页面自己画：RibbonPage 是子控件，画在 RibbonBar::paint 里会被整块盖掉。
     void setKeyTipBadges(bool on, const std::string& filter = std::string());
     bool keyTipBadges() const { return keyTipBadges_; }
+private:
+    // 把徽标状态转给页内嵌的命令组（组的按钮不是页条目，页面画不到）
+    static void propagateKeyTips(Widget* w, bool on, const std::string& filter);
+public:
     int itemCountInGroup(int group) const;
     int itemGroupOf(int index) const;                        // 项属于哪一组；-1 = 越界
     void setItemCheckBox(int id, bool on);                   // 把一项变成"勾选项"外观

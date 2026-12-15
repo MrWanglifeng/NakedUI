@@ -1234,6 +1234,14 @@ const DockStyle& DockManager::dockStyle() const {
 
 void DockManager::paint(Canvas& c) { c.fillRect(rect(), dockStyle().windowBg); }
 
+void DockManager::notifyStyleChanged() {
+    Widget::notifyStyleChanged();
+    // 自动隐藏条靠边贴的厚度、浮层位置都是 dp 派生量；换主题或换屏后不重排就会
+    // 在旧的厚度上画出新厚度的条，中间缝一条背景色。
+    layoutBars();
+    positionFlyout();
+}
+
 void DockManager::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
     installWindowHooks();

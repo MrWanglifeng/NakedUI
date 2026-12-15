@@ -411,7 +411,10 @@ void Widget::clearThemeOverride() {
 void Widget::notifyStyleChanged() {
     for (Widget* c : children_) c->notifyStyleChanged();
     // 主题换了，字号、内边距、最小高度都可能变 —— 只 update() 会让控件保持旧尺寸，
-    // 视觉上就是"换主题后尺寸不跟着换"。这里同时让父布局失效，下一帧按新 sizeHint 重排。
+    // 视觉上就是"换主题后尺寸不跟着换"。这里让父布局失效，下一帧按新 sizeHint 重排。
+    // 自己那一份 dirty 不在这里标：带 Layout 的控件由各自的重排入口负责，手写布局的
+    // 控件靠覆盖 notifyStyleChanged 里的 relayout() 收拾 —— 全局硬标一份会在
+    // "正在遍历子控件"的途中触发重排（重排里可能增删子控件），把遍历器写坏。
     updateGeometry();
     update();
 }

@@ -564,7 +564,9 @@ Rect Sidebar::closeButtonRect() const {
 Rect Sidebar::gripRect() const {
     // 抓手占控件最外侧那条边（贴工作区的一侧）：宿主把这一侧的外边距与 gripWidth 给成
     // 同一个数时，它正好填满那道缝；外边距给 0 时它就压在框沿上，也不会消失。
-    if (!resizable_) return Rect();
+    // 收起态只剩一条窄条，没有"宽度"可调：此时抓手既不画也不收命中（H 版同款），
+    // 否则收起后那道缝里会一直挂着三颗点，看着像还没收完。
+    if (!resizable_ || collapsed_) return Rect();
     const Rect f = frameRect();
     if (f.h <= 0) return Rect();
     const int w = std::min(dp(gripWidth_), std::max(0, width()));

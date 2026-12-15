@@ -1928,7 +1928,18 @@ void RibbonPage::setKeyTipBadges(bool on, const std::string& filter) {
     if (keyTipBadges_ == on && keyTipFilter_ == filter) return;
     keyTipBadges_ = on;
     keyTipFilter_ = filter;
+    // 页里嵌的命令组不是"页条目"，页面这套徽标画不到它们的按钮上 —— 把状态转给组，
+    // 由组自己按按钮矩形画（以前按下 Alt 只有页条目亮、组按钮一片空白）。
+    propagateKeyTips(this, on, filter);
     update();
+}
+
+void RibbonPage::propagateKeyTips(Widget* w, bool on, const std::string& filter) {
+    if (!w) return;
+    for (Widget* c : w->children()) {
+        if (auto* g = dynamic_cast<CommandGroup*>(c)) g->setKeyTipBadges(on, filter);
+        propagateKeyTips(c, on, filter);
+    }
 }
 
 std::string RibbonPage::keyTipOfItem(int index) const {

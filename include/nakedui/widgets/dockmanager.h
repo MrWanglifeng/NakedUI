@@ -175,6 +175,8 @@ public:
     void resizeEvent(const Size& oldSize) override;
     bool animate(double dtMs) override;
     bool keyPressEvent(KeyEvent& e) override;
+    // 换主题 / 换 DPI 后自动隐藏条、浮层的厚度都是 dp 派生量，得按新样式重排一遍
+    void notifyStyleChanged() override;
 
 private:
     friend class DockContainer;

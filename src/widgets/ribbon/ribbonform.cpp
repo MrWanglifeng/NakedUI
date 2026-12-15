@@ -9,6 +9,11 @@
 
 namespace nui {
 
+namespace {
+// 标题带比页签行高出的逻辑像素（右侧系统部件靠它拿到上下的呼吸边距）
+constexpr int kTitleExtraLogical = 6;
+}
+
 RibbonForm::RibbonForm(Widget* parent) : Widget(parent) {
     setClipRadius(0);
     setFocusVisible(false);
@@ -39,11 +44,13 @@ RibbonForm::RibbonForm(Widget* parent) : Widget(parent) {
 
 // 一体化：标题带和页签行同高、同底色、无分隔线，上边这两条看起来就是一条 chrome。
 // 页签行高是设备像素（受 DPI 缩放），TitleBar 收的是逻辑像素，所以按 scaleFactor 折回去。
+// 标题带比页签行再高一点：右侧那排系统部件（联系我们/关于/主题）原本顶天立地，
+// 上下各留 3 逻辑像素的余量才不像"贴在边框上"。
 void RibbonForm::syncChromeMetrics() {
     if (!title_ || !ribbon_) return;
     const float s = std::max(0.5f, scaleFactor());
     const int logical = static_cast<int>(std::lround(ribbon_->tabHeight() / s));
-    title_->setBarHeight(std::max(20, logical));
+    title_->setBarHeight(std::max(26, logical + kTitleExtraLogical));
 }
 
 RibbonForm::~RibbonForm() {
@@ -64,23 +71,23 @@ void RibbonForm::applyChromePlacement() {
     if (!title_ || !ribbon_ || !quick_) return;
 
     if (placement_ == ChromePlacement::TitleBar) {
-        // 从页签行摘下来（只摘不删），挂回标题栏；搜索收进标题栏右侧
+        // 从页签行摘下来（只摘不删），挂回标题栏
         ribbon_->removeTabRowWidget(quick_);
         title_->addLeadingWidget(quick_);
         quick_->setVisible(quickVisible_);
 
-        ribbon_->setCommandSearchVisible(false);
-        title_->addTrailingWidget(search_);
-        search_->setVisible(searchVisible_);
+        // 搜索入口留在 ribbon 页签行右端 —— 那是 PipeUI 的 RibbonCommandSearchButton
+        // （放大镜 + 命令面板）。标题栏里那枚文字按钮只是它的替身，两者不能同时出现，
+        // 否则右上角会并排一个"搜索"和一把放大镜。
     } else {
         title_->removeSlotWidget(quick_);
         ribbon_->addTabRowWidget(quick_);
         quick_->setVisible(quickVisible_);
-
-        title_->removeSlotWidget(search_);
-        search_->setVisible(false);
-        ribbon_->setCommandSearchVisible(searchVisible_);
     }
+    // 两种摆法下搜索入口都用 ribbon 自己那一枚（见上）
+    title_->removeSlotWidget(search_);
+    search_->setVisible(false);
+    ribbon_->setCommandSearchVisible(searchVisible_);
     layoutChildren();
     updateGeometry();
     update();

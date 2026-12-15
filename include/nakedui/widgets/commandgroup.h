@@ -89,6 +89,15 @@ public:
     int cursorIndex() const { return cursor_; }       // 键盘游标（-1 = 没有）
     void setCursorIndex(int index);
 
+    // ---- KeyTip（Alt 快捷键徽标）----
+    // 组内按钮不是 RibbonPage 的条目，页面那套徽标画不到它们身上，所以组自己画。
+    // 徽标文字默认从按钮文本派生（与 RibbonCommandRegistry::deriveKeyTip 同规则），
+    // 需要显式指定时用 setKeyTip()。filter 非空时只亮出以它开头的徽标（Alt → 字母 → 回车）。
+    void setKeyTipBadges(bool on, const std::string& filter = std::string());
+    bool keyTipBadgesVisible() const { return keyTipBadges_; }
+    void setKeyTip(int index, const std::string& tip);   // 空串 = 回到派生值
+    std::string keyTip(int index) const;
+
     // ---- 度量：宿主（Ribbon）灌功能区度量，组换算三档再灌给按钮 ----
     void setRibbonMetrics(const RibbonMetrics& m);
     void clearRibbonMetrics();
@@ -152,6 +161,7 @@ public:
 private:
     struct Item {
         CommandButton* button = nullptr;   // nullptr = 分割线
+        std::string keyTip;                // 显式 KeyTip（空 = 派生）
     };
 
     void ensureStyle() const;
@@ -185,6 +195,8 @@ private:
 
     std::vector<Item> items_;
     int current_ = -1;
+    bool keyTipBadges_ = false;
+    std::string keyTipFilter_;
     int hoverArrow_ = 0;
     int pressedArrow_ = 0;
     // 两端箭头底片的渐显进度：下标 dir+1（0 = 起始端，1 = 中，2 = 结束端）。

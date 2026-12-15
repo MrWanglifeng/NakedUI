@@ -9,6 +9,7 @@
 #include "nakedui/theme/theme.h"
 
 #include <algorithm>
+#include <cctype>
 #include <utility>
 
 namespace nui {
@@ -16,6 +17,25 @@ namespace nui {
 namespace {
 
 int clampInt(int v, int lo, int hi) { return std::max(lo, std::min(hi, v)); }
+
+// 徽标文字派生：跟 RibbonCommandRegistry::deriveKeyTip 同一规则（跳过空白与 & 前缀，
+// ASCII 字母大写、汉字整字）。组不依赖 ribbon.h，所以这里各留一份小实现。
+std::string deriveKeyTipText(const std::string& text) {
+    size_t i = 0;
+    while (i < text.size() && (text[i] == ' ' || text[i] == '&' || text[i] == '\t')) ++i;
+    if (i >= text.size()) return std::string();
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c < 0x80) {
+        char up = static_cast<char>(std::toupper(c));
+        return std::string(1, up);
+    }
+    size_t len = 1;
+    if ((c & 0xE0) == 0xC0) len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0) len = 4;
+    if (i + len > text.size()) len = text.size() - i;
+    return text.substr(i, len);
+}
 
 }   // namespace
 
@@ -75,6 +95,10 @@ void CommandGroup::notifyStyleChanged() {
     for (const Item& it : items_) {
         if (it.button) it.button->notifyStyleChanged();
     }
+    // 换主题 / 换 DPI 都会走到这里：组内按钮的度量全是 dp 派生量，样式一变它们就
+    // 换了一套尺寸，但组的子控件位置是 relayout() 现算的。少了这一句，按钮会按新
+    // 尺寸画、按旧槽位摆，视觉上就是"文字叠到隔壁去了"（换屏后 ribbon 乱掉的根因）。
+    relayout();
     Widget::notifyStyleChanged();
 }
 
@@ -118,7 +142,7 @@ CommandButton* CommandGroup::addButton(std::string text, IconId icon) {
         const int idx = buttonIndexOf(b);
         if (idx >= 0) onButtonClicked(idx);
     });
-    items_.push_back(Item{b});
+    items_.push_back(Item{b, std::string()});
     relayout();
     updateGeometry();
     update();
@@ -480,6 +504,41 @@ int CommandGroup::buttonAt(const Point& local) const {
     return -1;
 }
 
+// ------------------------------------------------------------------ KeyTip 徽标
+
+void CommandGroup::setKeyTipBadges(bool on, const std::string& filter) {
+    if (keyTipBadges_ == on && keyTipFilter_ == filter) return;
+    keyTipBadges_ = on;
+    keyTipFilter_ = filter;
+    update();
+}
+
+void CommandGroup::setKeyTip(int index, const std::string& tip) {
+    int n = 0;
+    for (Item& it : items_) {
+        if (!it.button) continue;
+        if (n == index) {
+            it.keyTip = tip;
+            update();
+            return;
+        }
+        ++n;
+    }
+}
+
+std::string CommandGroup::keyTip(int index) const {
+    int n = 0;
+    for (const Item& it : items_) {
+        if (!it.button) continue;
+        if (n == index) {
+            if (!it.keyTip.empty()) return it.keyTip;
+            return deriveKeyTipText(it.button->text());
+        }
+        ++n;
+    }
+    return std::string();
+}
+
 int CommandGroup::hitArrow(const Point& local) const {
     if (!hasOverflow()) return 0;
     const Rect r = rect();
@@ -762,6 +821,48 @@ void CommandGroup::paint(Canvas& c) {
                 break;
             }
             ++n;
+        }
+    }
+
+    // ---- 6. KeyTip 徽标 ----
+    // 画法与 RibbonPage 的徽标统一：0.85 字号加粗、accent 底、textOnAccent 字，
+    // 落位优先"按钮底部居中"，按钮矮到放不下时改成右上角内缩 1px。
+    // filter 非空时只亮出以它开头的徽标（Alt → 字母 → 回车那套逐级收敛）。
+    if (keyTipBadges_) {
+        FontSpec kf;
+        kf.family = theme().fontFamily;
+        // 字号跟着当前档位的按钮走（徽标比按钮文字小 0.85）
+        const CommandButtonMetrics& bm = metricsOf(resolvedSize_);
+        kf.pointSize = std::max(8, static_cast<int>(std::lround(static_cast<double>(bm.fontPt) * 0.85)));
+        kf.bold = true;
+        const Color bg = theme().accent;
+        const Color fg = theme().textOnAccent;
+        const int badgeH = std::max(dp(14), measureTextStandalone("A", kf, scaleFactor()).h + dp(4));
+        const int badgeR = dp(3);
+        int n = 0;
+        for (int i = 0; i < itemCount(); ++i) {
+            if (!items_[static_cast<size_t>(i)].button) continue;
+            const int index = n++;
+            const std::string kt = keyTip(index);
+            if (kt.empty()) continue;
+            if (!keyTipFilter_.empty() &&
+                (kt.size() < keyTipFilter_.size() || kt.compare(0, keyTipFilter_.size(), keyTipFilter_) != 0))
+                continue;
+            const Rect b = itemRectAt(i);
+            if (b.isEmpty()) continue;
+            const int badgeW = std::max(dp(14), measureTextStandalone(kt, kf, scaleFactor()).w + dp(8));
+            int bx = b.x + b.w / 2 - badgeW / 2;
+            int by = b.y + b.h - badgeH - dp(1);
+            if (b.h < badgeH + dp(10)) {
+                bx = b.right() - badgeW + 1;
+                by = b.y + 1;
+            }
+            bx = std::max(0, std::min(bx, std::max(0, r.w - badgeW)));
+            by = std::max(0, std::min(by, std::max(0, r.h - badgeH)));
+            const Rect badge(bx, by, badgeW, badgeH);
+            c.fillRoundRect(badge, badgeR, bg);
+            c.setFont(kf);
+            c.drawText(badge, kt, fg, AlignHCenter | AlignVCenter | TextClip);
         }
     }
 }
