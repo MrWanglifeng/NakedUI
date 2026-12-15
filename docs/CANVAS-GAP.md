@@ -131,11 +131,13 @@
 | M4 `[多核]` 字形/路径/图像缓存并发 | 4 | 未开始 |
 | G5 路径布尔运算（并/交/差）—— `path.h` 无任何 op | 4 | 未开始 |
 | C3 颜色管理 sRGB → ICC —— 只有 `srgbToLinearChannel` 近似 | 4 | 未开始 |
-| T5 复杂脚本整形（阿拉伯/印度语系） | 5 | 未开始 |
+| T5 复杂脚本整形（阿拉伯/印度语系） | 5 → 2 | **部分完成**：阿拉伯文（bidi + GSUB `isol/init/medi/fina` 连接形式）已在 `nkfont` 落地（`src/bidi.cpp`、`src/shape.cpp`、测试 `tests/nfont_arabic.cpp`）；剩 Indic（天城文等）音节重排未做。注意 nkfont 的单测要单独 `cmake -S nkfont -B build-nfont` 才构建，不在主工程 91 个 ut 里 |
 | R5 GPU / Direct2D 后端 | 10+ | 未开始（最大一项，最后做） |
 | M8 `[多核]` tile 尺寸自适应 | 0.5 | **已评估：不做自适应**（§10.47，改为记录选型数据 + 上限护栏） |
 
-P2 已完成 6.5 / 38.5 人日（M6 的 6 天 + M8 的 0.5 天评估）。
+P2 已完成 6.5 / 38.5 人日（M6 的 6 天 + M8 的 0.5 天评估）。T5 的阿拉伯文部分在
+`nkfont` 里已落地，但尚未纳入主工程验收，账面仍按未完成计。2026-12-15 合入了同事的
+路径裁剪修复（`4ac0140`，见 §10.48），它不属于 P2 条目，是既有实现的缺陷修复。
 
 ---
 
@@ -153,6 +155,14 @@ P2 已完成 6.5 / 38.5 人日（M6 的 6 天 + M8 的 0.5 天评估）。
 `ThemeEditor`、资源打包、i18n），以及 §4.5（菜单真投影、焦点链无障碍语义）。
 滚动惯性/回弹、控件间拖放（现在只有 `WM_DROPFILES` 文件拖入）也在那一类里，不算 Canvas 的账。
 
+**另有一条 2026-12-15 新发现的硬伤，优先级高于上面几条**：程序在**中文用户名**的机器上会崩。
+新机器（`DESKTOP-H7SUAFM`，用户名 `王利峰`）上 `font_engine_test`、`font_catalog_test`、
+`font_match_test`、`dispatch_test` 四个测试直接 terminate，抛
+`std::filesystem::filesystem_error: Illegal byte sequence`；`gdi_nfont_compare` exit=1。
+根因是 MinGW 的 `std::filesystem` 把 `C:\Users\王利峰\...` 这类 UTF-8 路径转本地 ANSI 编码时
+抛异常。只要库里有任何一处碰用户目录（字体缓存、配置落盘、临时文件），交付给中文用户名用户
+就会崩 —— **这条应当优先于 P2 修**，且与 Canvas 无关，属于"地基"。
+
 ---
 
 ## 七、建议顺序
@@ -169,8 +179,10 @@ P2 已完成 6.5 / 38.5 人日（M6 的 6 天 + M8 的 0.5 天评估）。
    ~~**T3** 旋转文字缓存~~（**已完成**，见 §10.41）、~~**M3** 录制/渲染两段式交接~~
    （**已完成**，见 §10.42）。**P1 至此全部完成**。
 8. **P2 进行中**：~~**M6** SIMD 热点~~（**已完成**，§10.43~10.46，五条主路径全覆盖）、
-   ~~**M8** tile 自适应~~（**已评估，不做**，§10.47）。下一个是 **M5**（tile→线程亲和，1d）
-   与 **R4**（命令层优化，2d）；再往后 **C5** → **M4** → **G5** → **C3** → **T5** → **R5**。
+   ~~**M8** tile 自适应~~（**已评估，不做**，§10.47）。2026-12-15 另合入了同事的路径裁剪
+   坐标同源修复（§10.48，属既有缺陷修复，不在 P2 条目里）。下一个是 **M5**（tile→线程
+   亲和，1d）与 **R4**（命令层优化，2d）；再往后 **C5** → **M4** → **G5** → **C3** →
+   **T5**（阿拉伯文已落地，只剩 Indic 音节重排）→ **R5**。
 
 **总计约 89 人日**（P0 17.5 / P1 26.5 / P2 38.5 / P3 6.5）。P0 做完，"能不能写出一个像样的现代 UI"就过了。
 
@@ -3349,6 +3361,95 @@ prim 数会抖动，tileSize 随之跳变，脏区粒度也跟着跳 —— 换�
 工程决策是"给定值域 + 记录选型数据"，而不是引入一个会抖的启发式。
 ---
 
+### 10.48 合入 PR 4ac0140：路径裁剪的坐标同源修复 + 2x 基线重建（2026-12-15）
+
+同事提交的分支 `codex/pdf-canvas-clip-path-binning`（单提交 `4ac0140`，父提交 `f901e8a`）
+改了 8 个文件，内容分两块：一块是**会改变像素的语义修复**，一块是**默认关闭的实验特性**。
+合并后 master 为 `4ac0140`，基线重建提交为 `9c0c295`。
+
+#### 10.48.1 修的是什么：包围盒与轮廓不同源
+
+旧 `DisplayListCanvas::clipPath` 记录的是"路径 + 平移量"：
+
+```cpp
+pathClip_.path = path;      // 逻辑坐标
+pathClip_.at   = at;        // 平移量
+pathClip_.bounds = box;     // 设备坐标（已经过 m_）
+```
+
+包围盒在录制期就按设备坐标算了，**轮廓却被推到渲染期才叠变换**。DPI≠1 时两者不同源，
+遮罩与轮廓错位，填充就漏到裁剪区外。1x 下 `m_` 是单位矩阵，两套坐标恰好重合，所以这个
+bug 只在**高 DPI** 下暴露 —— 对一个要支持 125%/150%/200% 的 UI 库来说，等于所有路径裁剪
+在高 DPI 下都是漏的。
+
+golden 场景的星形裁剪块就是这个形状：`--dpi 2` 实测 19320 px 差异（0.52%，max delta 244），
+逐像素定性后确认方向 —— 差异像素全部由 `FFD35400`（橙色填充）变成 `EFF1F4`（场景背景），
+即**旧实现把橙色画到了星形轮廓外**，新实现裁掉了。
+
+同时修掉第二层退化：旧代码在已有一层 `pathClip_` 时，第二层直接退化成"外层包围盒 ∩
+本层包围盒"（注释自承"最多少切"），也就是嵌套裁剪根本不裁，只是缩小了矩形范围。
+
+#### 10.48.2 新实现
+
+- **录制期烘设备坐标**：`clipPath` 里用当前 `m_` 把轮廓逐点变换成设备坐标存进 `mapped`，
+  `at` 归零。之后 `setTransform` 不再影响已建立的裁剪 —— 这正是 SVG / CSS `clip-path`
+  的口径（裁剪在建立时固定），旧行为（跟着后续变换走）本身也是错的。
+- **父子链**：`PathClip` 新增 `std::shared_ptr<const PathClip> parent`，支持真正的多层嵌套。
+- **指纹**：`fingerprint` 在录制期算一次轮廓哈希，作为遮罩缓存键，避免逐指令重扫顶点。
+- **包围盒用 `Rect::fromLTRB`** 替代手算 `w/h`，与轮廓共用同一次变换结果。
+- **图层坐标**：`beginLayer` 里 `pathClip_ = {}`（层内是局部坐标），`endLayer` 恢复
+  `f.prevPathClip`，父级裁剪只在整层合成时应用一次。
+
+#### 10.48.3 取舍
+
+烘设备坐标的代价是每条路径裁剪多一次 `PathData` 拷贝（点数组），但裁剪路径通常几十个点，
+相对遮罩生成的成本可忽略。真正的语义变化是"裁剪不再跟随后续变换" —— 这是修正，不是退化；
+如果哪里的界面依赖了旧行为（先 `clipPath` 再 `setTransform` 期望裁剪跟着动），那是调用方
+写错了，应该改调用方。
+
+#### 10.48.4 验收实测（合并后在 `build-night` 上）
+
+| 项 | 结果 |
+|---|---|
+| `--check scene.bin` | **0 px differ** |
+| `--check scene-gamma.bin --gamma 1` | **0 px differ** |
+| `--check scene@2x.bin --dpi 2` | 19320 px（修复方向，见 10.48.1）→ 重建基线后 **0 px** |
+| `--mt 0` / `--tile 64/512/1024` | 全部 **0 px differ** |
+| `NAKEDUI_SIMD=scalar` | **0 px differ** |
+| `nakedui_bench --verify --gamma` | **0 / 8294400 px differ** |
+| `clip_path_test` / `tile_band_test` / `masked_blend_test` | 全部 PASS |
+
+`scene@2x.hash` 已按新实现重建（`.bin` 不入库，只提交 `.hash`）。**1x 与 gamma 基线未动**，
+因为这两档的渲染结果一个像素都没变。
+
+#### 10.48.5 同一 PR 里的路径分片索引（默认关，未启用）
+
+`Renderer` 新增 `setPathBinningEnabled(bool)`，默认 `pathBinningEnabled_ = false`；
+配套 `lastPathBinning()` / `lastPathCandidates()` 两个评估用查询接口。启用后按 tile 建
+`pathBins_`，把纯填充路径预先分到瓦片，减少每 tile 的剔除遍历。
+
+**默认关闭 ⇒ 生产路径完全不受影响**，这也是它能安全合入的原因。它目前只在
+"纯填充路径 + 单个重绘区域 + 多个任务"的组合下生效，没有接过 `EngineConfig`，
+也没有实测收益数据。要不要开、开在什么场景，归到 R4（命令层优化）里一起测 ——
+R4 本来就要动 `prims_` 的遍历方式，两件事的数据可以一起出。
+
+#### 10.48.6 踩坑
+
+- **改了裁剪语义就必须重建 2x 基线**。不重建的话，新机器 `--check --dpi 2` 会稳定报
+  19320 px，看起来像回归。判断"修复还是回归"的办法不是看数字，是**看像素往哪个方向变**：
+  差异像素从"填充色"变成"背景色"就是修好了（少画了不该画的），反过来才是回归。
+- **烘设备坐标后 `at` 必须归零**。留着原 `at` 会让渲染端二次加偏移，表现为整块裁剪平移。
+- 对比两版像素时，`--store` 出来的 `.bin` 格式是 `"NUGOLD1\n"` + `int32 w` + `int32 h` +
+  `uint32[]`，头 16 字节，之后按行连续存放，可以直接用脚本逐像素比，不必开图。
+
+#### 10.48.7 刻意不做
+
+- 不把分片索引默认打开 —— 没有实测数据就说"更快"违反本项目纪律。
+- 不做"裁剪按 y 排序做区间索引" —— 那是 R4 的范围，放在这里会让一次修改同时动
+  语义和性能，出问题分不清是哪边引起的。
+
+---
+
 ## 十一、交接（2026-12-15）
 
 这一节是给"下一次接手的人"看的：环境怎么搭、改完怎么验、哪些坑已经踩过不用再踩。
@@ -3356,25 +3457,52 @@ prim 数会抖动，tileSize 随之跳变，脏区粒度也跟着跳 —— 换�
 
 ### 11.1 一句话现状
 
-P0 与 P1 全部完成，P2 完成 **M6（SIMD 热点）** 与 **M8（评估后决定不做）**。
+P0 与 P1 全部完成，P2 完成 **M6（SIMD 热点）** 与 **M8（评估后决定不做）**，另有同事的
+路径裁剪修复已合入（§10.48）。master 当前是 `9c0c295`（`4ac0140` + 2x 基线重建），
+远端与本地一致。
 全库仍满足硬指标：**默认路径 0 像素差**（golden 三份基线 + 4 档 tile + mt 0 +
 `NAKEDUI_SIMD=scalar` 全部 0 px differ），`nakedui_bench --verify --gamma` 为
 `0 / 8294400 px differ`。
 
+**P2 账面剩余 8 项（32 人日）**：M5(1d)、R4(2d)、C5(2d)、M4(4d)、G5(4d)、C3(4d)、
+T5(5d，阿拉伯文已落地只剩 Indic 重排，可压到 2d)、R5(10d+)。详见 §四 表格。
+
 ### 11.2 环境与构建
+
+**2026-12-15 起工具链与工程都迁到了移动硬盘 F: 盘**（旧文档里的 `D:` 路径全部作废）：
 
 | 项 | 路径 |
 |---|---|
-| 工程根 | `D:\QtProject\NakedUI` |
-| 编译器 | `D:\CppToolchain\mingw64_V16.1.0\bin\g++.exe` |
-| Ninja | `D:\CppToolchain\Ninja_V1.13.2\ninja.exe` |
-| CMake | `D:\CppToolchain\CMake_V4.5.1\bin\cmake.exe`（**不在 mingw 目录下**） |
+| 工程根 | `F:\QtProject\NakedUI` |
+| 编译器 | `F:\CppToolchain\mingw64_V16.1.0\bin\g++.exe` |
+| 汇编器 | `F:\CppToolchain\mingw64_V16.1.0\x86_64-w64-mingw32\bin\as.exe`（**依赖 `mingw64_V16.1.0\bin` 里的 DLL**） |
+| Ninja | `F:\CppToolchain\Ninja_V1.13.2\ninja.exe` |
+| CMake | `F:\CppToolchain\CMake_V4.5.1\bin\cmake.exe`（**不在 mingw 目录下**） |
+| Git | `F:\CppToolchain\Git_V2.54.0\cmd\git.exe`（默认不在 PATH） |
 | 本机构建目录 | `build-night`（同事用的是 `build`，别混） |
+
+**PATH 里必须同时有 `mingw64_V16.1.0\bin` 和 `x86_64-w64-mingw32\bin`**。只加后者的话，
+`g++.exe --version` 能跑、但编译任何文件都在调用 `as.exe` 时失败（`as.exe` 报
+`0xC0000135` = STATUS_DLL_NOT_FOUND），表现为 CMake `TryCompile` 直接失败、零输出。
+新机器第一次开机会话里先执行：
+
+```powershell
+$env:PATH = 'F:\CppToolchain\mingw64_V16.1.0\bin;F:\CppToolchain\Git_V2.54.0\cmd;F:\CppToolchain\CMake_V4.5.1\bin;F:\CppToolchain\Ninja_V1.13.2;' + $env:PATH
+```
+
+首次配置（换机器必须 `--fresh`，缓存里存的是绝对路径）：
+
+```powershell
+& F:\CppToolchain\CMake_V4.5.1\bin\cmake.exe -S F:\QtProject\NakedUI -B F:\QtProject\NakedUI\build-night `
+  --fresh -G Ninja -DCMAKE_BUILD_TYPE=Release `
+  -DCMAKE_CXX_COMPILER=F:/CppToolchain/mingw64_V16.1.0/bin/g++.exe `
+  -DCMAKE_MAKE_PROGRAM=F:/CppToolchain/Ninja_V1.13.2/ninja.exe
+```
 
 增量构建：
 
 ```powershell
-& D:\CppToolchain\CMake_V4.5.1\bin\cmake.exe --build D:\QtProject\NakedUI\build-night -j 20
+& F:\CppToolchain\CMake_V4.5.1\bin\cmake.exe --build F:\QtProject\NakedUI\build-night -j 16
 ```
 
 语言标准 C++20，Release 为 `-O3 -DNDEBUG -Wall -Wextra -Wno-unused-parameter`。
@@ -3391,7 +3519,7 @@ P0 与 P1 全部完成，P2 完成 **M6（SIMD 热点）** 与 **M8（评估后�
 ### 11.3 验收（每次改完 Canvas 都跑这一整套）
 
 ```powershell
-cd D:\QtProject\NakedUI\build-night
+cd F:\QtProject\NakedUI\build-night
 
 # 视觉基线：三份 + tile 变体 + 单线程
 .\nakedui_golden.exe --check ..\bench\golden\scene.bin
@@ -3423,8 +3551,18 @@ golden: 0/15 tile differ（指纹一致, mt=1 gamma=0 tile=256 dpi=1）
 退出码仍为 0。想拿到像素级差值/包围盒/diff 图，先 `--store ..\bench\golden\scene.bin` 本地生成；
 但**跨机器生成的 `.bin` 不能当基线**（文本块依赖本机字体，换机器会整块变），要对比得同机同字体。
 
-**单测基线**：`build-night\ut\*.exe` 共 91 个，**已知 3 个失败**是 `ribbon_test`、
-`switch_test`、`toolbar_test` —— 都是同事正在改的控件，与 Canvas 无关，不是回归。
+**`scene@2x.hash` 已在 2026-12-15 按路径裁剪修复后的实现重建**（提交 `9c0c295`，见 §10.48）。
+1x 与 gamma 两份**没有**重建，因为那两个档位的渲染结果一个像素都没变。如果 `--dpi 2` 报
+19320 px 差异，先确认基线是否已包含 `9c0c295`，别急着当回归查。
+
+**单测基线**：`build-night\ut\*.exe` 共 91 个。在**旧机器**（ASCII 用户名 `MR-WANG`）上已知
+3 个失败：`ribbon_test`、`switch_test`、`toolbar_test` —— 都是同事正在改的控件，与 Canvas 无关。
+**2026-12-15 迁到新机器（用户名 `王利峰`）后失败数变成 8 个**，多出来的 5 个是
+`font_engine_test`、`font_catalog_test`、`font_match_test`、`dispatch_test`（抛
+`std::filesystem::filesystem_error: Illegal byte sequence` 直接 terminate）和
+`gdi_nfont_compare`（exit=1）。**这 5 个是中文用户名导致的环境问题，不是 Canvas 回归**，
+根因与待办见 §六。判断某个测试是不是真回归，先看它是否碰了用户目录/`std::filesystem`。
+
 `treeview_uia_test` 在"遍历全部 exe 连着跑"的批处理里偶尔会报失败，单独跑
 `fails=0`、退出码 0，属于判定脚本在批处理顺序下的误报，不用查。
 
@@ -3438,14 +3576,14 @@ $bad = ($o -match '(?m)^FAIL ') -or ($o -match 'fails=[1-9]') -or
 
 ### 11.4 性能探针（**没有入库**，换机器要重建）
 
-探针都放在 `D:\QtProject\_ab\`，不在 git 里 —— 它们只是取数用的临时程序。换机器后
+探针都放在 `F:\QtProject\_ab\`，**F 盘上还没有、换机器要重建**，不在 git 里 —— 它们只是取数用的临时程序。换机器后
 按下面的模板重建即可（注意**不要加 `-mwindows`**，要看到控制台输出）：
 
 ```powershell
-& D:\CppToolchain\mingw64_V16.1.0\bin\g++.exe -O3 -DNDEBUG -std=c++20 -static `
+& F:\CppToolchain\mingw64_V16.1.0\bin\g++.exe -O3 -DNDEBUG -std=c++20 -static `
   -DNOMINMAX -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN `
-  -I D:\QtProject\NakedUI\include -I D:\QtProject\NakedUI\src -I D:\QtProject\NakedUI\nkfont\include `
-  probe.cpp D:\QtProject\NakedUI\build-night\libnakedui.a D:\QtProject\NakedUI\build-night\nkfont\libnkfont.a `
+  -I F:\QtProject\NakedUI\include -I F:\QtProject\NakedUI\src -I F:\QtProject\NakedUI\nkfont\include `
+  probe.cpp F:\QtProject\NakedUI\build-night\libnakedui.a F:\QtProject\NakedUI\build-night\nkfont\libnkfont.a `
   -luser32 -lgdi32 -limm32 -lshell32 -luiautomationcore -loleaut32 -lole32 -luuid -lcomdlg32 -ladvapi32 `
   -o probe.exe
 ```
@@ -3482,6 +3620,21 @@ $bad = ($o -match '(?m)^FAIL ') -or ($o -match 'fails=[1-9]') -or
 - 文件是 LF。用 `[System.IO.File]::WriteAllText(path, text, (New-Object System.Text.UTF8Encoding($false)))`
   保 LF；用 `Out-File` 或 `Set-Content` 会变成 CRLF 并在下次 git 操作时刷出一堆噪音 diff。
 - 中文提交信息用 here-string `@'...'@` 写进 `.git\COMMIT_MSG_*.txt` 再 `-F`。
+- **新机器（或新 clone）第一件事是配身份**，否则 `git commit` 直接
+  `fatal: unable to auto-detect email address`：
+  ```powershell
+  & F:\CppToolchain\Git_V2.54.0\cmd\git.exe config --local user.name "王利峰"
+  & F:\CppToolchain\Git_V2.54.0\cmd\git.exe config --local user.email "314192533@qq.com"
+  ```
+- **push 必须显式重置 credential helper**，否则会无限挂起：
+  ```powershell
+  & git.exe -c credential.helper= -c credential.helper=wincred push origin master
+  ```
+  根因：`F:\CppToolchain\Git_V2.54.0\etc\gitconfig` 里配了
+  `credential.helper = helper-selector`，它每次都弹「CredentialHelperSelector」图形窗口等选择，
+  窗口在后台就永远等不到。单独用 `-c credential.helper=wincred` **无效**（`-c` 只追加不清空
+  已配的 helper），必须先用空值把它清掉再指定。挂住时杀掉
+  `git` / `git-credential-helper-selector` / `git-remote-https` 进程再重试。
 
 ### 11.6 硬约束（违反即为缺陷，不要"优化"掉）
 
@@ -3520,7 +3673,9 @@ $bad = ($o -match '(?m)^FAIL ') -or ($o -match 'fails=[1-9]') -or
 
 **R4（命令层优化，2d）**：两个方向，风险不同：
 - *裁剪剔除*：tile 与 `p.clip` 完全不相交时提前跳过 —— 现在已经做了相交测试，这条要看
-  能否把"遍历 + 测试"也省掉（例如按 y 排序做区间索引）。
+  能否把"遍历 + 测试"也省掉（例如按 y 排序做区间索引）。**§10.48.5 的 `pathBins_` 已经是
+  半个现成基础设施**（默认关，`setPathBinningEnabled(true)` 打开），R4 可以直接在它上面
+  取数，不用从零写。
 - *同色合并*：两条**相邻**、同色、同为直角矩形且能合成一个矩形时才合并。必须证明
   "合并后覆盖的像素集合与合并前逐像素相同"，否则 golden 立刻挂。中间夹任何别的绘制都不能合。
 
