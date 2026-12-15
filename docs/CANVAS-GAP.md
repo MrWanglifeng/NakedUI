@@ -107,7 +107,7 @@
 | G9 dash offset | `StrokeStyle.dashes` 有、`offset` 无（`stroke.cpp::splitByDash` 从 0 相位起） | 虚线动画（跑马灯边框）、PDF/图表里的相位都丢了 | 0.5 | **已完成**（2026-12-15，见 §10.29） |
 | G7 even-odd 填充 | `fillPath` 只有非零环绕 | 自交轮廓（星形、齿轮、镂空图标）留洞留错 | 1 |
 | C4 渐变多 stop + midpoint | `brush.h:45 GradientStop stops[4]` 定长 | 现代渐变（分层阴影、金属、玻璃）4 个 stop 不够；无 midpoint 出现灰带 | 1.5 |
-| C2 混合模式 | 无 `BlendMode`，只有 source-over | 高亮、荧光笔、正片叠底做不了 | 2 |
+| C2 混合模式 | ~~无 `BlendMode`，只有 source-over~~ | ~~高亮、荧光笔、正片叠底做不了~~ | 2 | **已完成**（2026-12-15，见 §10.34） |
 | C6 渐变描边 | `strokePath` 只吃 `Color`（`fillRect/fillRoundRect/fillEllipse` 才有 `Brush` 重载） | 霓虹描边、渐变边框只能拿两个形状差集模拟 | 1.5 |
 | I1 mipmap | `drawImage(smooth)` 只有双线性 | 缩略图、大图预览摩尔纹 | 3 | **已完成**（2026-12-15，见 §10.30） |
 | I3 `[多核]` 缩放可调度 | `Bitmap::scaled` 同步跑完 | UI 线程缩 4000×3000 掉 3 帧 | 2 | **已完成**（2026-12-15，见 §10.32） |
@@ -159,7 +159,7 @@
 2. **M2 → M1**（先调度再分片）—— 9 天（M2 **已完成**，见 §10.26），决定大页面/大表格是否丝滑。
 3. **S5 + S6**（遮罩、caps）—— 2.5 天，把降级路径立规矩。
 4. **I1 + I3 + I4 / G3 + G8 + G9**（图像缩放、几何精度）—— 10 天。
-5. ~~**S7** 模糊~~（已完成，见 §10.33）+ **C2 + C6**（混合、渐变描边）—— 5 天，现代观感。
+5. ~~**S7** 模糊~~、~~**C2** 混合模式~~（已完成，见 §10.33 / §10.34）+ **C6** 渐变描边 —— 3.5 天，现代观感。
 6. **S3b** 富文本 2 天（**已完成**，见 §10.25），然后 M4/M5/M6。
 
 **总计约 89 人日**（P0 17.5 / P1 26.5 / P2 38.5 / P3 6.5）。P0 做完，"能不能写出一个像样的现代 UI"就过了。
@@ -1128,7 +1128,7 @@ virtual CanvasCaps caps() const { return CanvasCaps(); }   // 基类默认：全
 
 **`DisplayListCanvas::caps()`**：`clipPath / clipRoundCorners / corners / strokeAlign / shadow /
 ninePatch / imageXform / imageQuality / rotatedText / mask / subpixel` 全 `true`（每一项都对应一条
-能录下来的 `CmdType`），`blendModes / mipmap / gradientStroke` 保持 `false`——C2/I1/C6 还没做，
+能录下来的 `CmdType`），`blendModes / mipmap / gradientStroke` 里没做的保持 `false`（现只有 `gradientStroke` 还 false）——C6 还没做，
 **一个都不许提前翻 true**。（`subpixel` 原为 `false`，G3 落地后翻 `true`，见 §10.28。）
 
 **踩到的坑（写代码的人一定会踩）**：派生类重载了 `fillRoundRect(int, ...)` 会把基类的
@@ -1826,3 +1826,91 @@ void resampleImage(..., bool useMip = true, bool parallel = false);
 
 测试：`tests/raster/backdrop_test.cpp`（13 断言）+ `tests/raster/blur_test.cpp`（三档 SIMD 与
 朴素三重循环逐位对照）。验收：golden 三变体 0 px、自检 23/23、`--verify` `0 / 8294400`、ut 全绿。
+
+---
+
+## 10.34 C2 混合模式（BlendMode）
+
+**完成日期**：2026-12-15。**验收**：golden 三变体（默认 / gamma / @2x）+ `--tile 64|512|1024` + `--mt 0` + `--bands 1|2|4|64` 全部 **0 px differ**；`--selfcheck` 23/23；`--verify 0 / 8294400 px differ`；`blend_mode_test` 全 PASS（含 SSE2 / AVX2 与标量逐位对照）；`ut` 79 个测试里仅 `ribbon_test` / `sidebar_test` 失败（同事正在改的控件，与本项无关）。
+
+### 10.34.1 语义：图层隔离，不是逐像素混
+
+一条设置了混合模式的指令**先在自己的透明缓冲里照常画完**（抗锯齿、渐变、字形、描边全部走 SourceOver），**再整片按 B(Cb,Cs) 合到背景**。理由是必须的，不是图省事：
+
+- 逐像素混的话，圆角矩形边缘的半覆盖像素会被混两次（一次覆盖率、一次模式），边缘出现一圈深一档的暗边；
+- 同一指令内部的多个子形状重叠处（描边拐角、字形交叠）也会互相污染；
+- 隔离后边缘只有一个 `alpha = 覆盖率` 的整片合成 —— 这才是 Photoshop / PDF / CSS 的语义。
+
+代价：每条带混合模式的指令多一次 tile 级离屏 + 一次合成。**默认路径（SourceOver）多走的只有一个比较**：`if (p.blend != BlendMode::SourceOver)`。
+
+### 10.34.2 合成公式（W3C Compositing Level 1）
+
+```
+as = src.a/255, ab = dst.a/255
+Cs = src/as, Cb = dst/ab                    （直通色；alpha 0 一侧记 0）
+Co = as(1-ab)·Cs + as·ab·B(Cb,Cs) + (1-as)·ab·Cb      ← 已经是预乘量
+ao = as + ab - as·ab
+```
+
+三项各有职责：① 底透明的地方源原地留下（**漏了这一项，透明底上做正片叠底会整片涂黑**）；② 底与源都盖住的地方按 B 混；③ 源没盖住的地方保留底。SourceOver 时 B(Cb,Cs)=Cs，三式合并即普通 over，所以这套式子对 SourceOver 也成立（`blend_mode_test` 里有逐位断言）。
+
+**踩过的坑**：`Co` 本身已经含 `as` 因子，不能再乘一次 `ao`。首版乘了，结果透明底上 a=128 的源输出正好掉一半亮度（`0x80C08040 → 0x80402010` 这种形态）。测试里"透明底乘法叠上：源原样保留"这条就是为它留的。
+
+### 10.34.3 不透明底的代数化简（性能的绝大部分来自这一步）
+
+上面那个式子要先反预乘（`Cs = src/as`）——每通道一次运行期除法。实测 **6.3 ns/px**（4K 单线程全屏 Multiply 53 ms），换成 255/x 倒数表也只到 6.3，因为查表本身就是 3 次相关加载。
+
+UI 里 99% 的合成发生在**不透明底**（窗口表面 alpha=255）。此时 `ab=1`：
+
+```
+Co = as·B(Cb,Cs) + (1-as)·Cb       且 Cb 就是 dst 的直通值（不用反预乘）
+```
+
+再把 `as·Cs = 255·sc`（sc 是源的分量原值）代进去，**B 里的 Cs 全部消失**：
+
+| 模式 | 化简后（sc/sa 来自源，cb 来自底） |
+|---|---|
+| Multiply | `Cb·(sc + 255 - sa)/255` |
+| Screen | `[255·sa + inv·Cb - (255-Cb)(sa-sc)]/255` |
+| Add | `[min(255·sa, sa·Cb + 255·sc) + inv·Cb]/255` |
+| Darken | `255·sc <= sa·Cb` 判据，两支都是整数式 |
+| Lighten | 同上取反 |
+| Overlay | 下支 `[2·Cb·sc + inv·Cb]/255`，上支见源码 |
+| HardLight | 判据换成 `255·sc <= 127·sa` |
+| Difference | 两支都是整数式（**这一支中间量会超 65025，故不在 SIMD 内核里**） |
+
+于是**一次除法、一次反预乘都不需要**，只剩 mul/shift：6.3 → **2.0 ns/px**（3.1×）。非不透明底（离屏图层、组透明内部）仍走原始通用式子。
+
+### 10.34.4 SIMD（C2 专用内核）
+
+`src/raster/blend_mode_simd.cpp` + `blend_mode_simd_body.inc`：SSE2 / AVX2 / AVX-512F 三档，覆盖 Multiply / Screen / Add / Darken / Lighten / Overlay / HardLight（Difference 与半透明底回退标量）。
+
+- **逐位一致**的保证：向量表达式与 `channelOpaque` **一字不差**，只有 `/255` 换成魔数 `(x*0x8081)>>23`（在 0..65025 上与整除逐值相等，组透明内核已穷举验证过）。每个中间量的上界都单独核过 ≤ 65025 才敢用这个魔数。
+- **整段 `#pragma GCC target` 分区编译**，不用 per-function `__attribute__((target))`：向量类型作返回值/形参时，只要有一个函数没在对应 ISA 下编译，GCC 就会报 `-Wpsabi`，而那个档位就真的可能算错（首版就是这么踩到的）。
+- 触发条件：`activeLevel()` 有内核 **且** 整行 dst alpha 全 255 **且** 行长是 lane 数整数倍；否则标量。半透明行不做 SIMD —— 那不是热路径，而且要先反预乘，收益小、边界多。
+- `blend_mode_test` 里对每个模式逐档与标量做 1024 px 逐位对照（本机 avx2 通过，avx512 档 SKIP 并打印原因，不静默算过）。
+
+### 10.34.5 实测（`_ab/blend_probe.cpp`）
+
+| 场景 | SourceOver 基线 | + Multiply | 增量 |
+|---|---|---|---|
+| 4K 全屏 单线程 | 3.06 ms | 9.17 ms | **+6.12 ms**（0.73 ns/px） |
+| FHD 全屏 单线程 | 0.40 ms | 2.19 ms | **+1.79 ms**（0.86 ns/px） |
+| 4K 全屏 多线程(20) | 1.61 ms | 2.13 ms | **+0.52 ms**（0.06 ns/px） |
+| 4K 20 条高亮条(1600×24) 多线程 | 0.12 ms | 0.24 ms | **+0.13 ms** |
+
+演进：6.3 ns/px（首版，每通道 idiv）→ 6.3（倒数表，没用）→ 2.0（代数化简）→ **0.73**（AVX2 内核）。增量里还包含"隔离缓冲的那一次重绘"，所以纯合成部分比表里的数字更小。
+
+### 10.34.6 刻意不做（别当 bug）
+
+1. **不改变指令内部的任何像素算法**。隔离缓冲里画的内容与自己直接画到画布上逐位相同（这也是 golden 0 px 的原因）。
+2. **组透明 / 图层内部按"当前合成目标"混**。`beginOpacity` 组内的一条 Multiply 混的是组缓冲，不是背景；`beginLayer` 缓存的图层同理。这是标准隔离语义（CSS `isolation: isolate`），不是实现缺陷。
+3. **组/图层的合成本身始终走 SourceOver**（`BlendMode` 只作用于指令，不作用于组）。
+4. **含混合模式的帧照常走脏区渲染**：每个 tile 自己隔离、自己合成，tile 之间零依赖（与 S7 的屏障型指令不同）。
+5. **gamma 开关不影响 B()**：B 定义在 8 位编码值上（与 Photoshop / PDF 常规实现一致），gamma 只影响指令内部原有的线性混合。同一个模式在两种 gamma 设置下观感一致，这是有意的。
+6. **旋转/斜切、阴影、九宫格、背景模糊** 都能带混合模式（它们只是一条普通指令，走同一个隔离出口），但没有专门优化。
+
+### 10.34.7 未决
+
+- `Difference` 没进 SIMD（中间量 130050 超出魔数有效区间，要么上 64 位 lane，要么接受不一致）——用户量极少，先不做。
+- 混合模式与 `DrawCmd` 体积：新增 1 字节 `BlendMode` 字段，落在原有对齐填充里，结构体没变大。早前记录的"用 union 压掉 16 B（712→752 B）"仍未做，用户未表态。
