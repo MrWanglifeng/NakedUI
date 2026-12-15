@@ -55,6 +55,8 @@ add_library(nakedui STATIC
     src/raster/display_list_canvas.cpp
     src/raster/rasterizer.cpp
     src/raster/resample.cpp
+    src/raster/aniso.cpp
+    src/raster/aniso_simd.cpp
     src/raster/simd.cpp
     src/raster/blend_simd.cpp
     src/graphics/stroke.cpp
@@ -268,6 +270,7 @@ nui_unit_test(gradient_stroke_test  tests/raster/gradient_stroke_test.cpp)
 nui_unit_test(fill_rule_test        tests/raster/fill_rule_test.cpp)
 nui_unit_test(gradient_stops_test    tests/raster/gradient_stops_test.cpp)
 nui_unit_test(image_id_test          tests/raster/image_id_test.cpp)
+nui_unit_test(aniso_test             tests/raster/aniso_test.cpp)
 nui_unit_test(subpixel_test         tests/raster/subpixel_test.cpp)
 nui_unit_test(subpixel_geom_test    tests/raster/subpixel_geom_test.cpp)
 nui_unit_test(dash_width_test       tests/raster/dash_width_test.cpp)
@@ -327,3 +330,4 @@ if(WIN32)
     nui_unit_test(text_render_demo      tests/raster/text_render_demo.cpp)
     nui_unit_test(gdi_nfont_compare     tests/text/gdi_nfont_compare.cpp gdi32 user32)
 endif()
+

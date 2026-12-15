@@ -127,6 +127,7 @@ struct CanvasCaps {
     bool mipmap = false;           // 缩略图 mipmap
     bool subpixel = false;         // 浮点几何坐标（G3）
     bool gradientStroke = false;   // 渐变描边
+    bool anisotropic = false;      // ImageQuality::Anisotropic（I2，斜看时按椭圆足迹采样）
     bool richText = false;         // drawRichText 真排版（false: 退化成逐片段 drawText）
     bool rotatedText = false;      // drawTextRotated 真旋转（false: 退回 drawText）
     bool fillRule = false;         // setFillRule(EvenOdd) 真生效（false: 一律按非零环绕）

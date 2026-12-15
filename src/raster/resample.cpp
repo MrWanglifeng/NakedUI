@@ -17,10 +17,14 @@
 #include "resample.h"
 
 #include "nakedui/core/engine.h"  // effectiveScheduler / engineConfig（I3 行分带并行）
+#include "resample_kernel.h"
 
 #include <algorithm>
 #include <cmath>
 #include <vector>
+
+using nui::resample::kernelSupport;
+using nui::resample::kernelValue;
 
 namespace nui {
 
@@ -31,37 +35,6 @@ inline int clampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi :
 // 目标像素 i 对应的源坐标（源矩形局部、像素中心对齐）
 inline float srcCenter(int i, int dstLen, int srcLen) {
     return (static_cast<float>(i) + 0.5f) * static_cast<float>(srcLen) / static_cast<float>(dstLen) - 0.5f;
-}
-
-float kernelValue(ImageQuality q, float t) {
-    const float at = std::fabs(t);
-    switch (q) {
-    case ImageQuality::Box:
-        return at <= 0.5f ? 1.f : 0.f;
-    case ImageQuality::CatmullRom:
-        // a = -0.5 的 Mitchell-Netravali 三次核：无过冲、边缘干净
-        if (at < 1.f) return (1.5f * at - 2.5f) * at * at + 1.f;
-        if (at < 2.f) return ((-0.5f * at + 2.5f) * at - 4.f) * at + 2.f;
-        return 0.f;
-    case ImageQuality::Lanczos3: {
-        if (at < 1e-6f) return 1.f;
-        if (at >= 3.f) return 0.f;
-        constexpr float kPi = 3.14159265358979323846f;
-        const float pa = kPi * at;
-        return (std::sin(pa) / pa) * (std::sin(pa / 3.f) / (pa / 3.f));
-    }
-    default:
-        return 0.f;
-    }
-}
-
-float kernelSupport(ImageQuality q) {
-    switch (q) {
-    case ImageQuality::Box: return 0.5f;
-    case ImageQuality::CatmullRom: return 2.f;
-    case ImageQuality::Lanczos3: return 3.f;
-    default: return 0.f;
-    }
 }
 
 // 一维 tap 表：第 i 个目标像素取源 [lo[i], lo[i] + count[i]) 这段（可能越界，取样时 clamp）
@@ -129,7 +102,7 @@ void resampleImage(Surface& dst, const ImageData& img, const Rect& srcIn, const 
                    const ClipMask* cm, ImageQuality quality, bool gamma, bool useMip, bool parallel) {
     if (img.empty() || srcIn.isEmpty() || dstIn.isEmpty() || dst.isEmpty()) return;
     if (quality != ImageQuality::Box && quality != ImageQuality::CatmullRom &&
-        quality != ImageQuality::Lanczos3) {
+        quality != ImageQuality::Lanczos3 && quality != ImageQuality::Anisotropic) {
         return;
     }
     const Rect area = dstIn.intersected(dst.safeClip());

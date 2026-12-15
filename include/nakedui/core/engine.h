@@ -70,6 +70,16 @@ struct EngineConfig {
     // 且源矩形是整张图的情况；Nearest/Bilinear 与九宫格切片永远不走 mip。
     bool mipmapDownscale = true;
 
+    // ---- 各向异性采样上限（I2）----
+    // ImageQuality::Anisotropic 时，一个设备像素在源空间里的椭圆足迹被切成多少个主轴样本。
+    // 椭圆长短轴比 = 斜切/透视的"压缩比"，比值多大就需要多少个样本才能不糊。
+    //   1  = 关（退化成"1 个样本 × 次轴一维核"，相当于各向同性）
+    //   4  = 轻度斜切够用
+    //   8  = 默认，覆盖到 1:8 的压缩
+    //   16 = 上限，极端透视；成本同样是 16 倍（内存带宽受限）
+    // 只在显式用了 Anisotropic 档时才生效，默认路径一像素都不碰。
+    int maxAnisotropy = 8;
+
     // 注入外部调度器；为空则使用内建线程池
     TaskScheduler* scheduler = nullptr;
 };

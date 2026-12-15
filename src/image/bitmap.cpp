@@ -248,6 +248,9 @@ Bitmap Bitmap::scaled(int w, int h, ImageQuality q) const {
             return scaled(w, h, Sampling::Nearest);
         case ImageQuality::Bilinear:
             return scaled(w, h, Sampling::Bilinear);
+        // Anisotropic 需要"一个设备像素在源空间里的形状"，而 scaled 只给一个轴对齐目标尺寸，
+        // 没有变换可依据 —— 那就是各向同性，等价于 Lanczos3。
+        // 要真正的各向异性得走 Canvas::drawImage(带变换) 这条路。
         default:
             break;
     }

@@ -87,7 +87,7 @@ int main() {
         const CanvasCaps c = cv.caps();
         const bool allFalse = !c.clipPath && !c.clipRoundCorners && !c.corners && !c.strokeAlign && !c.shadow &&
                               !c.ninePatch && !c.imageXform && !c.imageQuality && !c.mask && !c.blendModes &&
-                              !c.mipmap && !c.subpixel && !c.gradientStroke && !c.rotatedText;
+                              !c.mipmap && !c.subpixel && !c.gradientStroke && !c.rotatedText && !c.anisotropic;
         check(allFalse, "[1] 最小后端的 caps 全为 false");
         check(c.maxGradientStops == nui::kMaxGradientStops, "[1] 最小后端 maxGradientStops == kMaxGradientStops");
     }
@@ -118,7 +118,7 @@ int main() {
         DisplayListCanvas cv(list, Rect(0, 0, 400, 300), 1.f);
         const CanvasCaps c = cv.caps();
         check(c.clipPath && c.clipRoundCorners && c.corners && c.strokeAlign && c.shadow && c.ninePatch &&
-                  c.imageXform && c.imageQuality && c.mask && c.richText && c.rotatedText,
+                  c.imageXform && c.imageQuality && c.mask && c.richText && c.rotatedText && c.anisotropic,
               "[3] DisplayListCanvas 的 true 项");
 
         {

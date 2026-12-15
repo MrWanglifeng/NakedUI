@@ -96,6 +96,7 @@ CanvasCaps DisplayListCanvas::caps() const {
     c.mipmap = false;         // I1 未做
     c.subpixel = true;        // G3：RectF/PointF 几何真的不取整（fillRectSub + 浮点轮廓）
     c.gradientStroke = true;  // C6：四种描边形状 + 任意路径都能带 Brush，旋转也不再退化成中点色
+    c.anisotropic = true;     // I2：Anisotropic 档按椭圆足迹采样（轴对齐时等价 Lanczos3）
     c.fillRule = true;        // G7：fillPath / 路径裁剪按 setFillRule 走奇偶（自交轮廓才看得出区别）
     c.maxGradientStops = kMaxGradientStops;   // brush.h 的 kMaxGradientStops（C4 起 16）
     return c;

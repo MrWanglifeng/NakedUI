@@ -7,6 +7,7 @@
 #include "nakedui/graphics/font.h"
 #include "nakedui/graphics/ninepatch.h"
 #include "graphics/shapes.h"
+#include "aniso.h"
 #include "resample.h"
 #include "simd.h"
 
@@ -2374,14 +2375,24 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
     case CmdType::Image: {
         if (!p.image || p.image->empty()) break;
         if (p.hasXform) {
-            // 任意角度：逆向映射 + 双线性。几何是仿射的，所以逐像素反算本地坐标
-            // 再落到源像素上，边缘精度与轴对齐路径一致（都是 4 邻点双线性）。
-            blitImageQuad(s, *p.image, p.srcRect, p.localRect, p.xform, p.imageAlpha, cm,
-                          p.quality != ImageQuality::Nearest, gamma);
+            if (p.quality == ImageQuality::Anisotropic && engineConfig().maxAnisotropy > 1) {
+                // I2：带旋转/斜切时按椭圆足迹采样。4 邻点双线性在这里等于点抽样，
+                // 斜着缩小的线条就是这样糊成一片的。
+                // maxAnisotropy <= 1 表示"关掉各向异性"：此时椭圆比被夹到 1，
+                // 新路径只会比双线性多花 3 倍时间做出一样的结果 —— 直接走双线性。
+                resampleImageQuadAniso(s, *p.image, p.srcRect, p.localRect, p.xform, p.imageAlpha, cm, gamma,
+                                       engineConfig().maxAnisotropy, engineConfig().mipmapDownscale);
+            } else {
+                // 其余档位：逆向映射 + 双线性。几何是仿射的，所以逐像素反算本地坐标
+                // 再落到源像素上，边缘精度与轴对齐路径一致（都是 4 邻点双线性）。
+                blitImageQuad(s, *p.image, p.srcRect, p.localRect, p.xform, p.imageAlpha, cm,
+                              p.quality != ImageQuality::Nearest, gamma);
+            }
         } else if (p.quality == ImageQuality::Box || p.quality == ImageQuality::CatmullRom ||
-                   p.quality == ImageQuality::Lanczos3) {
+                   p.quality == ImageQuality::Lanczos3 || p.quality == ImageQuality::Anisotropic) {
             // 高质量档：核加权两遍可分离滤波（缩小时核自动加宽，真正抗锯齿）
             // 大比例缩小时先走 mip 链（I1），否则抽头数随缩放比平方增长
+            // Anisotropic 在轴对齐时没有椭圆可言（足迹就是轴对齐矩形），直接走这条，与 Lanczos3 等价
             resampleImage(s, *p.image, p.srcRect, p.rect, p.imageAlpha, cm, p.quality, gamma,
                           engineConfig().mipmapDownscale);
         } else {
