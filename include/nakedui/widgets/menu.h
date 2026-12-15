@@ -4,6 +4,7 @@
 #pragma once
 
 #include "nakedui/core/placement.h"
+#include "nakedui/graphics/icon.h"
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
 
@@ -22,6 +23,10 @@ struct MenuItem {
     // 这一行画不画勾选框：自定义面板最底下那条"清空快速访问栏"是动作不是开关。
     // 放在最后：MenuItem 到处用聚合初始化，插在中间会把后面那个 submenu 顶错位。
     bool showCheck = true;
+    // 行首图标（可选）。**放在最后**，理由同 showCheck：聚合初始化按位置对号。
+    // 一行里只要有任意一条带图标，整个菜单就统一让出一格图标列；
+    // 没有图标的行留空位占着，文字才不会一高一低地错开（宿主不用自己补占位图标）。
+    IconId icon = IconId::None;
 };
 
 class Menu : public Widget {

@@ -11,6 +11,16 @@ namespace nui {
 
 namespace {
 constexpr int kMinWidth = 150;
+// 图标列宽（dp）：16 的图标 + 4 的列间距。整列常显，缺图标的行留空位 ——
+// 一行有图标、一行没有时不腾格子的话，文字会一高一低地左右错开。
+constexpr int kIconColumn = 20;
+constexpr int kIconGlyph = 16;
+
+bool hasIconColumn(const std::vector<MenuItem>& items) {
+    for (const MenuItem& it : items)
+        if (!it.separator && it.icon != IconId::None) return true;
+    return false;
+}
 } // namespace
 
 Menu::Menu(std::vector<MenuItem> items, Widget* parent) : Widget(parent), items_(std::move(items)) {
@@ -69,12 +79,13 @@ Size Menu::sizeHint() const {
     for (const MenuItem& it : items_)
         if (!it.separator && it.checked && it.showCheck) anyCheckedW = true;
     const int checkW = anyCheckedW ? dp(16) : 0;
+    const int iconW = hasIconColumn(items_) ? dp(kIconColumn) : 0;
 
     for (const MenuItem& it : items_) {
         if (it.separator) continue;
         const Size m = measureTextStandalone(it.label, f, s);
         const int extra = it.submenu.empty() ? dp(st.padX + 12) : dp(st.padX + st.arrowRoom + 10);
-        w = std::max(w, m.w + extra + checkW);
+        w = std::max(w, m.w + extra + checkW + iconW);
     }
     w = std::max(w, dp(80));
 
@@ -524,6 +535,8 @@ void Menu::paint(Canvas& c) {
     for (const MenuItem& it : items_)
         if (!it.separator && it.checked && it.showCheck) anyChecked = true;
     const int checkW = anyChecked ? dp(16) : 0;
+    // 图标列：任意一行带图标就整列让位；没图标的行留空，不画占位图（空着就是占位）。
+    const int iconW = hasIconColumn(items_) ? dp(kIconColumn) : 0;
     // 要滚的时候右侧让出一条滚动条通道：行底片、分隔线、文字都收在这条通道左边，
     // 否则滑块会压着文字画（"清单项做窄一点，右侧给滚动条空间"就是这个意思）。
     const bool scrolling = maxScroll() > 0;
@@ -555,7 +568,7 @@ void Menu::paint(Canvas& c) {
         // 勾选框直接调外观层：paintCheckVisual 就是 CheckBox/RadioButton/表格单元格
         // 共用的那个函数。以前这里手画"方块 + 两段线对号"，跟真 CheckBox 的圆角、
         // 边框、hover 提亮、对号几何全是两套，看起来自然不一样。
-        const int textX = dp(st.padX) + checkW;
+        const int textX = dp(st.padX) + checkW + iconW;
         if (it.showCheck && (checkable_ || it.checked)) {
             const CheckStyle cs = resolveCheck(t);
             const int bs = visualDp(c, cs.boxSize);
@@ -567,6 +580,22 @@ void Menu::paint(Canvas& c) {
             vs.hover01 = (hi && en) ? 1.f : 0.f;
             paintCheckVisual(c, Rect(bx, by, bs, bs), t, cs, vs, it.checked ? 1.f : 0.f, false,
                              CheckShape::Box, std::string(), Rect(), 0);
+        }
+
+        // 行首图标：勾选列右侧那一格，垂直居中。没有图标的行什么都不画 ——
+        // 格子已经被 iconW 让出来了，文字位置和带图标的行严格对齐。
+        if (iconW > 0 && it.icon != IconId::None) {
+            const int px = dp(kIconGlyph);
+            const PathRef g = iconPaintGeometry(it.icon, px, std::max(1.f, px / 11.f));
+            if (g) {
+                // 墨迹居中：字形 ink box 常常偏上/偏下，按方框居中会一高一低
+                const Rect ib = g->bounds;
+                const float inkCy = ib.y + static_cast<float>(ib.h) / 2.f;
+                const float cy = static_cast<float>(row.y) + static_cast<float>(row.h) / 2.f;
+                const float ix = static_cast<float>(dp(st.padX) + checkW) +
+                                 (static_cast<float>(px) - ib.w) / 2.f;
+                c.fillPath(g, Point(ix, cy - inkCy), en ? st.arrow : st.textDisabled);
+            }
         }
 
         c.drawText(Rect(textX, row.y, std::max(0, r.w - textX - dp(st.arrowRoom) - sbRoom), row.h), it.label,

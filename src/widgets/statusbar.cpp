@@ -15,6 +15,9 @@ StatusBar::StatusBar(Widget* parent) : Widget(parent) { setCursor(CursorShape::A
 void StatusBar::addWidget(Widget* w, int) {
     if (!w) return;
     if (w->parent() != this) w->setParent(this);
+    // 重新挂回来的部件必须是可见的：宿主"摘下来再按新顺序挂一遍"是最常用的重排手法，
+    // 这边只摘不删，可见性归宿主，不该被上一次摘除留下的 false 把部件永久藏起来。
+    w->setVisible(true);
     left_.push_back(w);
     relayoutSlots();
 }
@@ -22,23 +25,24 @@ void StatusBar::addWidget(Widget* w, int) {
 void StatusBar::addPermanentWidget(Widget* w, int) {
     if (!w) return;
     if (w->parent() != this) w->setParent(this);
+    w->setVisible(true);
     right_.push_back(w);
     relayoutSlots();
 }
 
 void StatusBar::removeWidget(Widget* w) {
     if (!w) return;
+    // 只从槽位列表里摘掉（不设 visible=false）：摘完再挂回去是合法用法，
+    // 这里若顺手把部件藏了，重挂之后就再也不显形 —— 症状是"排完序少了几个按钮"。
     auto it = std::find(left_.begin(), left_.end(), w);
     if (it != left_.end()) {
         left_.erase(it);
-        w->setVisible(false);
         relayoutSlots();
         return;
     }
     it = std::find(right_.begin(), right_.end(), w);
     if (it != right_.end()) {
         right_.erase(it);
-        w->setVisible(false);
         relayoutSlots();
     }
 }

@@ -7286,9 +7286,23 @@ void RibbonBar::openQuickCustomizeAt(const Rect& anchorInWindow) {
         IconId icon = IconId::None;
     };
     std::vector<Cand> cands;
+    auto addCand = [&cands](int id, const std::string& label, IconId icon) {
+        for (const Cand& e : cands)
+            if (e.id == id) return;
+        cands.push_back({id, label, icon});
+    };
+    // 已经躺在 QAT 里的条目放在最前面：▾ 是"自定义快速访问工具栏"，一眼先看到
+    // 当前这条栏里有什么、勾着哪些，想撤掉直接点。它们里面有几条不在页签上
+    //（打开 / 保存 / 打印 …），只遍历页签会漏掉，所以必须从 QAT 自己取一遍。
+    if (quick_) {
+        for (int i = 0; i < quick_->count(); ++i) {
+            const RibbonQuickAccessModel::Item& it = quick_->item(i);
+            addCand(it.id, it.tooltip, it.icon);
+        }
+    }
     for (const RibbonCommand& c : registry_.commands())
-        cands.push_back({c.id, c.text.empty() ? c.tooltip : c.text, c.icon});
-    if (cands.empty()) {
+        addCand(c.id, c.text.empty() ? c.tooltip : c.text, c.icon);
+    if (registry_.commands().empty()) {
         for (int i = 0; i < pageCount(); ++i) {
             RibbonPage* pg = page(i);
             if (!pg) continue;
@@ -7297,10 +7311,7 @@ void RibbonBar::openQuickCustomizeAt(const Rect& anchorInWindow) {
                 if (id < 0) continue;
                 const std::string text = pg->itemTextByIndex(k);
                 if (text.empty()) continue;
-                bool dup = false;
-                for (const Cand& e : cands) dup = dup || e.id == id;
-                if (dup) continue;
-                cands.push_back({id, text, pg->itemIcon(k)});
+                addCand(id, text, pg->itemIcon(k));
             }
         }
     }
@@ -7314,8 +7325,9 @@ void RibbonBar::openQuickCustomizeAt(const Rect& anchorInWindow) {
     } else {
         for (const Cand& c : cands) {
             MenuItem m;
-            m.label = c.label;
+            m.label = c.label.empty() ? std::string("（未命名命令）") : c.label;
             m.id = c.id;
+            m.icon = c.icon;   // 没图标就留 None：整列会统一让位，文字照样对齐
             m.checked = quickIndexById(c.id) >= 0;
             items.push_back(std::move(m));
         }
