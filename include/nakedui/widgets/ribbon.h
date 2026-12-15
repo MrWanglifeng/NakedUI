@@ -119,11 +119,12 @@ public:
     // 从文本派生 KeyTip（ASCII 字母取大写首字母，汉字取整个字）
     static std::string deriveKeyTip(const std::string& text);
     const std::vector<RibbonCommand>& commands() const { return items_; }
-    // 按「分组 → 名称」排好序的 id 列表（空分组排在最后，当中"其他"）。
-    // 命令搜索、快速访问栏的「▾」清单都按它显示 —— 表是命令工厂，界面顺序就跟表走，
-    // 不再"谁先登记谁在前"（那个顺序是调用顺序，看着像随手排的）。
+    // 按名称（text）排好序的 id 列表。命令搜索、快速访问栏「▾」清单的"其余命令"都按它显示。
     // 排序键是字符串字节序（UTF-8 = Unicode 码点序），库内没有 ICU，不做拼音排序。
     std::vector<int> sortedCommandIds() const;
+    // 按「分组 → 名称」排好序的 id 列表（空分组垫底）。只有需要成组展示的地方用它
+    //（自定义对话框左树那种树结构，分组必须连续，否则同名分组会重复出现）。
+    std::vector<int> groupedCommandIds() const;
 
     // 任何一条命令的字段变了都会发（增删改、启停、勾选、改名、换图标、换分组）。
     // RibbonBar 订阅它刷新页与快速访问栏；画廊条目的 commandId 绑定也靠它复活。
