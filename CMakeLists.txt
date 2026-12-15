@@ -62,6 +62,7 @@ add_library(nakedui STATIC
     src/raster/renderer.cpp
     src/raster/shadow.cpp
     src/raster/blur.cpp
+    src/raster/blur_simd.cpp
     src/graphics/shapes.cpp
     src/image/svg.cpp
     src/text/font.cpp
