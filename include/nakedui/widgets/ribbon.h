@@ -578,6 +578,7 @@ private:
     int hoveredChip_ = -1;     // 画廊首屏的第几条
     int hoveredMenu_ = -1;     // SplitButton 的箭头区悬停（项下标；和主体各亮各的）
     int pressed_ = -1;
+    bool pressedSplitArrow_ = false;  // pressed_ 那一下按的是 SplitButton 的箭头区
     int pressedLauncher_ = -1;
     int pressedGroupBtn_ = -1;
     int pressedArrow_ = 0;     // -1 左 / +1 右 / 0 无

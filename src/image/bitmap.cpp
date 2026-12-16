@@ -1,4 +1,4 @@
-// NakedUI - 值语义位图：造图的那一层（解码除外，解码在 png.cpp / bmp.cpp）
+// NakedUI - 值语义位图：造图的那一层（解码在 codec_registry.cpp 与各平台后端）
 //
 // 全部在预乘 BGRA 空间里做：缩放/翻转/裁剪/旋转都不解预乘，只有
 // unpremultiplied()/colorAt() 这种"对外直通"的出口才换算。
@@ -6,6 +6,7 @@
 
 #include "nakedui/core/engine.h"
 #include "nakedui/data/file.h"
+#include "nakedui/graphics/image_codec.h"
 #include "nakedui/graphics/surface.h"
 
 #include "raster/resample.h"
@@ -146,13 +147,9 @@ Bitmap Bitmap::load(const std::string& path) {
 
 Bitmap Bitmap::loadMemory(const uint8_t* data, size_t size) {
     if (!data || size < 8) return Bitmap();
-    ImageRef ref;
-    // 魔数：PNG 89 50 4E 47，BMP 42 4D
-    if (data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) {
-        ref = png::decodePng(data, size);
-    } else if (data[0] == 'B' && data[1] == 'M') {
-        ref = bmp::decodeBmp(data, size);
-    }
+    // 走注册表而不是魔数 if-else：png/bmp 是内核内置后端，JPEG/GIF/TIFF 由平台后端提供
+    // （Windows 是 WIC，macOS 会是 ImageIO）。否则每加一种格式都要改这个函数。
+    const ImageRef ref = decodeImage(data, size);
     if (!ref) return Bitmap();
     Bitmap out;
     out.data_ = std::make_shared<ImageData>(*ref);  // 解码器返回 const 视图，这里拷成可写句柄

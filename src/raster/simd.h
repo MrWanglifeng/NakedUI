@@ -11,8 +11,12 @@
 
 #include <cstdint>
 
-// 有 SIMD 内核可用的架构（内核按 TU 单独编译，不污染全局编译选项）
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+#include "isa_caps.h"
+
+// NUI_X86_SIMD 是历史名字，语义已升级为「x86 且编译器支持按函数打 target 属性」：
+// 它同时是"要不要编宽指令实现"和"dispatch 里能不能调那些实现"的开关。
+// 判断条件全部收在 isa_caps.h，别在这里重写架构判断。
+#if defined(NUI_HAS_X86_SIMD)
 #define NUI_X86_SIMD 1
 #endif
 

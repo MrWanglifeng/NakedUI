@@ -106,6 +106,7 @@ private:
     int selected_ = -1;
     int hovered_ = -1;
     int openSub_ = -1;  // 当前展开子菜单的项下标
+    int pressedItem_ = -1;  // 按下时压住的行（松开还在这一行才激活）
     int scrollY_ = 0;   // 内容纵向滚动（项多到撑不下时才有非零值）
     bool checkable_ = false;
     bool keepOpenOnCheck_ = false;   // 点勾选行不关菜单（自定义清单）

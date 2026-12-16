@@ -120,6 +120,9 @@ void Toolbar::setItemEnabled(int id, bool on) {
     if (i < 0 || items_[static_cast<size_t>(i)].enabled == on) return;
     items_[static_cast<size_t>(i)].enabled = on;
     if (!on && pressed_ == i) pressed_ = -1;
+    // 可用性会改文字/图标颜色，也可能改宽度（禁用态的量宽口径不同）：
+    // 只 update() 的话布局缓存还是旧的，界面上会留着上一次的灰/亮状态。
+    invalidate();
     update();
 }
 
@@ -132,6 +135,7 @@ void Toolbar::setItemChecked(int id, bool on) {
     const int i = indexOfId(id);
     if (i < 0 || items_[static_cast<size_t>(i)].checked == on) return;
     items_[static_cast<size_t>(i)].checked = on;
+    invalidate();
     update();
 }
 
@@ -265,6 +269,13 @@ void Toolbar::setMaxRows(int rows) {
     maxRows_ = rows;
     invalidate();
     updateGeometry();
+    syncWidgets();
+    update();
+}
+
+void Toolbar::setCenterWidgets(bool on) {
+    if (centerWidgets_ == on) return;
+    centerWidgets_ = on;
     syncWidgets();
     update();
 }
@@ -622,7 +633,19 @@ void Toolbar::syncWidgets() {
         if (it.kind != Kind::Widget || !it.widget) continue;
         const bool visible = !hidden_[i] && !rects_[i].isEmpty();
         it.widget->setVisible(visible);
-        if (visible) it.widget->setGeometry(rects_[i]);
+        if (visible) {
+            Rect g = rects_[i];
+            if (centerWidgets_) {
+                // 按控件自己的 sizeHint 高度在格子里居中：工具条高 54dp、输入框高 26dp 时，
+                // 填满会把输入框拉成一根粗柱子
+                const Size hint = it.widget->sizeHint();
+                if (hint.h > 0 && hint.h < g.h) {
+                    g.y += (g.h - hint.h) / 2;
+                    g.h = hint.h;
+                }
+            }
+            it.widget->setGeometry(g);
+        }
     }
 }
 
@@ -732,7 +755,9 @@ void Toolbar::paint(Canvas& c) {
     }
     const int bw = visualStroke(c, s.borderWidth);
     if (s.border.a > 0 && bw > 0) {
-        c.strokeRoundRect(r.adjusted(0, 0, bw, bw), dp(std::max(0, s.radius)), s.border, bw);
+        // 面板描边与按钮底片分开取半径：面板要直角时按钮照样是圆的
+        const int panelR = dp(std::max(0, s.panelRadius >= 0 ? s.panelRadius : s.radius));
+        c.strokeRoundRect(r.adjusted(0, 0, bw, bw), panelR, s.border, bw);
     }
 
     const int radius = dp(std::max(0, s.radius));
@@ -769,19 +794,39 @@ void Toolbar::paint(Canvas& c) {
         }
         if (it.kind == Kind::Widget || it.kind == Kind::Spacer) continue;  // 真控件自己画
 
-        // 3) 按钮底：按下 > 选中 > 悬停，只画一层，避免叠色发脏
+        // 3) 按钮底：hover / 选中先铺满整颗，按下只在上面叠一层。
+        //    下拉按钮的"主体"和"右侧箭头"是两块：按下哪块只叠哪块，另一块保持 hover ——
+        //    以前 press 分支把 hover 整段跳过，一按下去那颗按钮的 hover 观感就没了。
         const bool en = isEnabled() && it.enabled;
-        const bool hov = en && hovered_ == i;
         const bool press = en && pressed_ == i;
+        const bool hov = en && (hovered_ == i || press);
+
         Color bg(0, 0, 0, 0);
-        if (press) {
-            bg = s.bgPressed;
-        } else if (it.checked) {
-            bg = hov ? mixColor(s.bgChecked, s.bgHover, 0.5f) : s.bgChecked;
-        } else if (hov) {
-            bg = s.bgHover;
-        }
+        if (it.checked) bg = hov ? mixColor(s.bgChecked, s.bgHover, 0.5f) : s.bgChecked;
+        else if (hov) bg = s.bgHover;
         if (bg.a > 0) c.fillRoundRect(ir, radius, bg);
+
+        if (press) {
+            Rect hit = ir;
+            if (it.kind == Kind::DropDown) {
+                const Rect ar = dropDownArrowRect(i);
+                const int room = dp(kArrowRoom);
+                if (pressedOnArrow_ && !ar.isEmpty()) {
+                    hit = ar;                       // 箭头自己那一条
+                } else if (orientation_ == Orientation::Horizontal) {
+                    hit.w = std::max(0, hit.w - room);   // 主体不含箭头
+                } else {
+                    hit.h = std::max(0, hit.h - room);
+                }
+            }
+            // 裁到命中区、按整颗的圆角填：轮廓和 hover 底严丝合缝，不会在交界处露出缝隙
+            if (!hit.isEmpty()) {
+                c.save();
+                c.clipRect(hit);
+                c.fillRoundRect(ir, radius, s.bgPressed);
+                c.restore();
+            }
+        }
 
         const Color fg = !en ? s.fgDisabled : (it.checked ? s.fgChecked : s.fg);
         const bool hasIcon = it.icon != IconId::None;
@@ -947,16 +992,19 @@ bool Toolbar::mousePressEvent(MouseEvent& e) {
         return true;
     }
 
-    // 点在箭头上：直接弹菜单，不进入"按下-释放"流程（Qt 也是按下即弹）
+    // 点在下拉箭头上：记成"箭头按下"，松开还在箭头上才弹菜单
+    // （按下即弹会让菜单在按下派发里吃掉松开事件，箭头底色也会卡住）
     const Rect ar = dropDownArrowRect(idx);
     if (!ar.isEmpty() && ar.contains(e.pos())) {
-        pressed_ = -1;
-        openMenu(idx);
+        pressed_ = idx;
+        pressedOnArrow_ = true;
+        update();
         e.accept();
         return true;
     }
 
     pressed_ = idx;
+    pressedOnArrow_ = false;
     update();
     e.accept();
     return true;
@@ -971,11 +1019,18 @@ bool Toolbar::mouseReleaseEvent(MouseEvent& e) {
     }
     const int p = pressed_;
     if (p < 0) return false;
+    const bool onArrow = pressedOnArrow_;
     pressed_ = -1;
+    pressedOnArrow_ = false;
     const int idx = itemAt(e.pos());
     update();
     e.accept();
     if (idx != p) return true;  // 在别处松手：取消
+    if (onArrow) {
+        // 箭头松手才弹；主体松手只走默认动作，不弹菜单
+        if (dropDownArrowRect(p).contains(e.pos())) openMenu(p);
+        return true;
+    }
     activate(p);
     return true;
 }
@@ -1030,7 +1085,15 @@ bool Toolbar::keyPressEvent(KeyEvent& e) {
         return true;
     }
     if (e.key() == Key_Return || e.key() == Key_Space) {
-        if (isButtonLike(current_)) activate(current_);
+        // 键盘没法点箭头：下拉按钮在这一下直接弹菜单，其余按钮照常激活
+        if (isButtonLike(current_)) {
+            if (items_[static_cast<size_t>(current_)].kind == Kind::DropDown &&
+                items_[static_cast<size_t>(current_)].enabled) {
+                openMenu(current_);
+            } else {
+                activate(current_);
+            }
+        }
         e.accept();
         return true;
     }
@@ -1087,7 +1150,9 @@ void Toolbar::activate(int index) {
         return;
     }
     clicked.emit(it.id);
-    if (it.kind == Kind::DropDown) openMenu(index);
+    // 下拉按钮的主体点击**不**弹菜单：菜单归右侧箭头（这是拆分按钮的语义）。
+    // 以前这里顺手 openMenu，于是"点主体执行默认动作"和"弹菜单"同时发生，
+    // 用户看到的是一半动作一半菜单。键盘激活另外走 openMenu（见 keyPressEvent）。
 }
 
 void Toolbar::openMenu(int index) {

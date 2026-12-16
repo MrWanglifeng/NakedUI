@@ -251,6 +251,47 @@ int main() {
         check(le.text() == "😀a", "emoji 组合串正常上屏");
     }
 
+    // ---- 回显掩码（Password / NoEcho）----
+    // 口径：掩码只改"画出来的串"，正文、选区、剪贴板、UTF-16 换算都按原文；
+    // 掩码字符按原码点字节数挑，所以字节索引与码点边界仍然一一对应。
+    {
+        LineEdit le;
+        le.resize(240, 28);
+        le.setText("abc中文");
+        check(le.text() == "abc中文", "Normal：文本原样");
+
+        le.setEchoMode(LineEdit::EchoMode::Password);
+        check(le.echoMode() == LineEdit::EchoMode::Password, "echoMode 切到 Password");
+        check(le.text() == "abc中文", "Password：真实文本不变");
+
+        le.setCaret(3);
+        check(le.caret() == 3, "Password：字节索引仍按原文口径");
+        le.setCaret(6);
+        check(le.caret() == 6, "Password：中文之后仍是第 6 字节");
+        le.selectRange(3, 6);
+        check(le.selectedText() == "中", "Password：按字节选中的正好是「中」");
+
+        le.selectAll();
+        check(le.selectedText() == "abc中文", "Password：选区取的是原文");
+        check(le.lineCount() == 1, "Password：行数正常");
+
+        // 掩码 + 换行：排版走的是掩码串，但不能崩、行数守恒
+        le.setWrap(true);
+        check(le.lineCount() >= 1, "Password+Wrap：行数守恒");
+        le.setWrap(false);
+
+        le.setEchoMode(LineEdit::EchoMode::NoEcho);
+        check(le.text() == "abc中文", "NoEcho：真实文本不变");
+        le.setCaret(3);
+        check(le.caret() == 3, "NoEcho：字节换算正常");
+
+        le.setEchoMode(LineEdit::EchoMode::Normal);
+        check(le.echoMode() == LineEdit::EchoMode::Normal, "切回 Normal");
+        check(le.text() == "abc中文", "切回 Normal 后文本仍完整");
+        le.selectAll();
+        check(le.selectedText() == "abc中文", "切回 Normal 后选区仍正确");
+    }
+
     std::printf("\npass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

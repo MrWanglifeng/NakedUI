@@ -665,7 +665,10 @@ struct ToolbarStyle {
     int padX = 4;        // 首尾留白
     int gap = 2;         // 项与项之间的缝
     int btnPadX = 8;     // 按钮内左右留白
-    int radius = 6;
+    int radius = 6;      // 按钮底片圆角
+    // 底板（"面板"）描边圆角，和按钮分开给：面板常要直角、按钮要圆角。
+    // < 0 → 跟随 radius（老行为；默认值不动，免得改到别的宿主的像素）
+    int panelRadius = -1;
     int iconSize = 16;
     int iconGap = 6;
     int fontSize = 10;
@@ -680,7 +683,8 @@ struct ToolbarStyle {
                bgPressed == o.bgPressed && bgChecked == o.bgChecked && fg == o.fg &&
                fgChecked == o.fgChecked && fgDisabled == o.fgDisabled && focusRing == o.focusRing &&
                height == o.height && padX == o.padX && gap == o.gap && btnPadX == o.btnPadX &&
-               radius == o.radius && iconSize == o.iconSize && iconGap == o.iconGap &&
+               radius == o.radius && panelRadius == o.panelRadius && iconSize == o.iconSize &&
+               iconGap == o.iconGap &&
                fontSize == o.fontSize && borderWidth == o.borderWidth &&
                overflowWidth == o.overflowWidth && textUnderExtra == o.textUnderExtra && shape == o.shape &&
                decor == o.decor;

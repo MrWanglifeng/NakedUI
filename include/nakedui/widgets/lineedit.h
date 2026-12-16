@@ -31,6 +31,19 @@ public:
         update();
     }
 
+    // ---- 回显模式（对齐 QLineEdit::EchoMode 的常用三档）----
+    // 掩码只改"画出来的串"，text_ / 选区 / 剪贴板 / 输入法组合串都还是原文。
+    // 掩码字符按原码点的字节数挑（1/2/3/4 字节各一个），这样显示串与原文字节长度
+    // 逐码点相同 —— 内部所有"字节 ↔ 码点 ↔ 排版"换算都不必为掩码加特例，
+    // 插入符、选区高亮、鼠标命中、水平滚动全都自然对齐。
+    enum class EchoMode {
+        Normal,
+        NoEcho,     // 不显示内容（按码点留白，插入符位置照常）
+        Password,   // 每个码点画一个掩码点
+    };
+    void setEchoMode(EchoMode m);
+    EchoMode echoMode() const { return echo_; }
+
     // 换行：默认单行（滚动条跟着光标走）。开了之后按控件宽度折行，
     // 高度不够就纵向滚 —— 表格的单元格编辑靠它跟"自动换行"保持一致。
     // 行模型是一个度量表：每个码点边界记 (行内 x, 行号)，光标/选区/命中都从它算。
@@ -191,6 +204,7 @@ private:
     int radiusOverride_ = -1;   // <0 = 跟随样式
     bool wrap_ = false;
     bool readOnly_ = false;
+    EchoMode echo_ = EchoMode::Normal;
     bool blink_ = true;
     int blinkTimer_ = 0;
     bool dragging_ = false;

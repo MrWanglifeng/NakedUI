@@ -29,6 +29,15 @@ public:
     // 只让这一块（客户区坐标）失效；整窗失效会把 ps.rcPaint 撑成全窗口
     virtual void invalidateRect(const Rect& clientRect) = 0;
     virtual void* nativeHandle() const = 0;
+    // 拖出：把本地文件交给系统拖放协议。默认 false —— 没实现的平台明确说
+    // "不能拖出"，而不是假装成功让宿主以为文件已经送出去了。
+    virtual bool startFileDrag(const std::vector<std::string>& utf8Paths, unsigned allowedEffects,
+                               unsigned* resultEffect) {
+        (void)utf8Paths;
+        (void)allowedEffects;
+        if (resultEffect) *resultEffect = 0;
+        return false;
+    }
     virtual double scaleFactor() const = 0;
     virtual Point screenPosition() const = 0;
     virtual Rect frameGeometry() const = 0;

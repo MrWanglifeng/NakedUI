@@ -85,6 +85,12 @@ public:
     int maxRows() const { return maxRows_; }
     int rows() const;                  // 当前用到的行数（1 = 单行）
 
+    // 真控件（addWidget 的条目）按自身 sizeHint 高度垂直居中，而不是填满整格。
+    // 默认关 = 老行为（填满）；工具条比控件高很多时（比如 54dp 按钮配 26dp 输入框），
+    // 填满会把输入框拉成一根粗柱子，居中才对。
+    void setCenterWidgets(bool on);
+    bool centerWidgets() const { return centerWidgets_; }
+
     void setStyle(const ToolbarStyle& s);
     void clearStyle();
     bool hasExplicitStyle() const { return hasStyle_; }
@@ -153,6 +159,7 @@ private:
     ButtonStyle buttonStyle_ = ButtonStyle::IconOnly;
     bool overflowEnabled_ = true;
     bool wrapEnabled_ = false;
+    bool centerWidgets_ = false;
     int preferredRows_ = 1;
     int maxRows_ = 0;
     int iconSize_ = 0;
@@ -161,6 +168,10 @@ private:
 
     int hovered_ = -1;
     int pressed_ = -1;
+    // 按下的是下拉按钮的"箭头"还是"主体"：两者的底色分别画，互不牵连。
+    // 箭头按下不立刻弹菜单 —— 等松开还在箭头上才弹，这样按下后拖走可以反悔，
+    // 也和 Windows 的拆分按钮一致。（以前按下即弹，菜单一出来就把藻开事件吃掉了）
+    bool pressedOnArrow_ = false;
     int current_ = -1;     // 键盘当前项（-1 = 没进过键盘导航）
 
     // 布局缓存：宽度/内容/样式任一变化都作废

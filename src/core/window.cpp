@@ -519,6 +519,10 @@ void Window::flushPendingOverlayDeletes() {
     std::vector<Widget*> doomed;
     doomed.swap(pendingDelete_);
     for (Widget* o : doomed) {
+        // 控件可能在自己的鼠标按下里就把自己关了（菜单点项即选就是这条路）。
+        // 那次派发的末尾还会把 accepted 写回 mouseGrab_，于是抓取指向一张待删菜单，
+        // 抬起事件进来时对着已释放对象调虚函数 —— 进程直接退出。删之前先摘干净。
+        if (isSelfOrDescendant(mouseGrab_, o)) mouseGrab_ = nullptr;
         releaseTransient(o);
         delete o;
     }
@@ -923,6 +927,9 @@ bool Window::dropFiles(const std::vector<std::string>& files, const Point& clien
     if (files.empty()) return false;
     if (hasModalOverlay()) return false;   // 模态期间不接新文档
 
+    // 放下之后这次拖放就结束了。平台的 DragLeave 会在其后到，target 已清就没有重复通知。
+    dropTarget_ = nullptr;
+
     Widget* target = childAt(clientPos);
     if (!target) target = this;
 
@@ -939,6 +946,88 @@ bool Window::dropFiles(const std::vector<std::string>& files, const Point& clien
     inEventDispatch_ = false;
     flushPendingOverlayDeletes();
     return accepted;
+}
+
+// 给当前拖放目标补一个 Leave。没目标时什么都不做 —— 它必须是幂等的，
+// 因为平台可能连发两次 Leave（指针滑出控件 + 滑出窗口）。
+void Window::leaveDropTarget() {
+    Widget* target = dropTarget_;
+    dropTarget_ = nullptr;
+    if (!target) return;
+
+    inEventDispatch_ = true;
+    DropEvent ev({}, Point(0, 0), 0, DropPhase::Leave);
+    target->sendEvent(ev);
+    inEventDispatch_ = false;
+    flushPendingOverlayDeletes();
+}
+
+unsigned Window::dragEnter(const std::vector<std::string>& files, const Point& clientPos,
+                           int modifiers, unsigned allowedEffects) {
+    // 任何一轮新的 Enter 都意味着上一轮的悬停目标作废了。
+    // 为什么不在这里发 Leave：OLE 保证 Enter/Leave 配对，补发反而会让控件收到两次 Leave。
+    dropTarget_ = nullptr;
+    if (files.empty() || hasModalOverlay()) return DropEffectNone;
+
+    Widget* target = childAt(clientPos);
+    if (!target) target = this;
+
+    inEventDispatch_ = true;
+    unsigned effect = DropEffectNone;
+    for (Widget* w = target; w != nullptr; w = (w == this ? nullptr : w->parent())) {
+        const Point origin = (w == this) ? Point(0, 0) : offsetWithinWindow(w, this);
+        DropEvent ev(files, Point(clientPos.x - origin.x, clientPos.y - origin.y), modifiers,
+                     DropPhase::Enter, allowedEffects);
+        if (w->sendEvent(ev) || ev.isAccepted()) {
+            dropTarget_ = w;
+            // 控件没显式设 effect 时默认 Copy：绝大多数"拖进来打开"就是复制语义
+            effect = (ev.dropEffect() != DropEffectNone) ? ev.dropEffect() : DropEffectCopy;
+            effect &= allowedEffects;
+            break;
+        }
+    }
+    inEventDispatch_ = false;
+    flushPendingOverlayDeletes();
+    return effect;
+}
+
+unsigned Window::dragOver(const std::vector<std::string>& files, const Point& clientPos,
+                          int modifiers, unsigned allowedEffects) {
+    if (files.empty() || hasModalOverlay()) return DropEffectNone;
+
+    Widget* target = childAt(clientPos);
+    if (!target) target = this;
+
+    // 指针滑到了另一个控件上：旧目标收 Leave，新目标重新走一遍 Enter。
+    // 少了这一步，高亮会一直停在上一个控件上，直到松手才发现不对。
+    if (target != dropTarget_) {
+        leaveDropTarget();
+        return dragEnter(files, clientPos, modifiers, allowedEffects);
+    }
+    if (!dropTarget_) return DropEffectNone;
+
+    const Point origin = (dropTarget_ == this) ? Point(0, 0) : offsetWithinWindow(dropTarget_, this);
+    DropEvent ev(files, Point(clientPos.x - origin.x, clientPos.y - origin.y), modifiers,
+                 DropPhase::Over, allowedEffects);
+
+    inEventDispatch_ = true;
+    dropTarget_->sendEvent(ev);
+    inEventDispatch_ = false;
+    flushPendingOverlayDeletes();
+
+    unsigned effect = (ev.dropEffect() != DropEffectNone) ? ev.dropEffect() : DropEffectCopy;
+    return effect & allowedEffects;
+}
+
+void Window::dragLeave() {
+    leaveDropTarget();
+}
+
+bool Window::startFileDrag(const std::vector<std::string>& utf8Paths, unsigned allowedEffects,
+                           unsigned* resultEffect) {
+    if (resultEffect) *resultEffect = 0;
+    if (utf8Paths.empty() || !impl_) return false;
+    return impl_->startFileDrag(utf8Paths, allowedEffects, resultEffect);
 }
 
 void Window::framePointerLeave() {

@@ -23,6 +23,17 @@ int utf8Len(unsigned char c) {
     return 1;
 }
 
+// 掩码字符按原码点的字节数挑：掩码串因此与原文"逐码点同字节数"，
+// 内部所有字节↔码点换算、排版、命中都不必为掩码单开一条路。
+const char* maskFor(LineEdit::EchoMode mode, int byteLen) {
+    // 1/2/3/4 字节：* / · / • / 空白音符头
+    static const char* const kPassword[5] = {"*", "*", "\xC2\xB7", "\xE2\x80\xA2", "\xF0\x9D\x85\x99"};
+    // 不显示内容时用同样字节数的空白占位：空格 / NBSP / 全角空格 / 空白音符头
+    static const char* const kBlank[5] = {" ", " ", "\xC2\xA0", "\xE3\x80\x80", "\xF0\x9D\x85\x99"};
+    const int k = byteLen < 1 ? 1 : (byteLen > 4 ? 4 : byteLen);
+    return mode == LineEdit::EchoMode::NoEcho ? kBlank[k] : kPassword[k];
+}
+
 uint32_t decodeOne(const std::string& s, size_t i, int len) {
     const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data() + i);
     switch (len) {
@@ -178,8 +189,30 @@ size_t LineEdit::byteOfCp(size_t cp) const {
 size_t LineEdit::displayCaretCp() const { return cpOfByte(displayCaret()); }
 
 std::string LineEdit::displayText() const {
-    if (composition_.empty()) return text_;
-    return text_.substr(0, caret_) + composition_ + text_.substr(caret_);
+    std::string shown = text_;
+    if (echo_ != EchoMode::Normal && !shown.empty()) {
+        std::string masked;
+        masked.reserve(shown.size());
+        size_t i = 0;
+        while (i < shown.size()) {
+            const int len = std::max(1, utf8Len(static_cast<unsigned char>(shown[i])));
+            const size_t end = std::min(shown.size(), i + static_cast<size_t>(len));
+            const char* rep = maskFor(echo_, static_cast<int>(end - i));
+            if (rep) masked.append(rep);
+            i = end;
+        }
+        shown.swap(masked);
+    }
+    if (composition_.empty()) return shown;
+    return shown.substr(0, caret_) + composition_ + shown.substr(caret_);
+}
+
+void LineEdit::setEchoMode(EchoMode m) {
+    if (echo_ == m) return;
+    echo_ = m;
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    update();
 }
 
 // 组合期插入符落在 preedit 内部（IMM32 的 GCS_CURSORPOS 可以指到串中间）

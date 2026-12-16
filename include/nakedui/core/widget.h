@@ -256,7 +256,15 @@ public:
     virtual void focusInEvent() {}
     virtual void focusOutEvent() {}
     virtual void resizeEvent(const Size& oldSize) { (void)oldSize; }
-    // 文件拖入（DropEvent 带文件列表与落点）
+    // 文件拖入：Enter 返回 true 才算"这个控件接收拖放"，之后它才会收到 Over / Leave / Drop。
+    // 默认全拒 —— 不接受拖放的控件不该被迫实现这三个。
+    //
+    // Over 里要做的事只有一件：按落点更新 dropEffect（决定光标是"复制"还是"移动"）。
+    // 这里**每几毫秒就会调一次**，别在里面重排布局或读磁盘。
+    virtual bool dragEnterEvent(DropEvent&) { return false; }
+    virtual bool dragOverEvent(DropEvent&) { return false; }
+    virtual void dragLeaveEvent(DropEvent&) {}
+    // 松手放下（DropEvent 带文件列表与落点）
     virtual bool dropEvent(DropEvent&) { return false; }
     // 窗口换了显示器 / 换 DPI：默认什么都不做，只有需要重算像素量的控件（图层缓存、
     // 图片缩放、字形图集）才覆盖。返回后窗口会重排 + 全量重绘。

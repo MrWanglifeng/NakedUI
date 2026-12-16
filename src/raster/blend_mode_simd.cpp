@@ -13,14 +13,15 @@
 
 #include <cstring>
 
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
-#define NUI_BLEND_X86 1
-#endif
+#include "raster/isa_caps.h"
 
 namespace nui {
 namespace simd {
 
-#if defined(NUI_BLEND_X86)
+// 下面这段靠 #pragma GCC target 分段编宽指令，MSVC 没有对应手段（x64 连 __asm__ 都没有），
+// 所以门禁和别的 SIMD TU 一样看 NUI_HAS_X86_SIMD（架构 + 按函数打 target 的能力），
+// 不再只看"是不是 x86"。
+#if defined(NUI_HAS_X86_SIMD)
 
 #define NUI_BLEND_CAT2(a, b) a##b
 #define NUI_BLEND_CAT(a, b) NUI_BLEND_CAT2(a, b)
@@ -98,7 +99,7 @@ bool blendModeRowLevel(Level lv, BlendMode m, uint32_t* dst, const uint32_t* src
     return false;
 }
 
-#else  // 非 x86：只有标量
+#else  // 非 x86，或编译器没有按函数打 target 的能力：只有标量
 
 int blendModeRowLanes(Level) { return 0; }
 bool blendModeRowSupported(Level, BlendMode) { return false; }

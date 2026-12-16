@@ -3907,11 +3907,12 @@ void RibbonPage::paint(Canvas& c) {
             continue;
         }
 
-        const bool hov = en && hovered_ == i;
+        const bool press = en && pressed_ == i;
+        // 按下时也别把 hover 观感丢掉：hover 底照铺，按下只在它上面叠一层。
+        const bool hov = en && (hovered_ == i || press);
         const Rect menuRect = itemMenuRectAt(i);
         const bool split = it.split && !menuRect.isEmpty();
         const bool arrowHov = split && hov && hoveredMenu_ == i;
-        const bool press = en && pressed_ == i;
 
         // 主体和箭头使用同一个圆角外形，分别裁到自己的命中区。
         const Rect inset = ir.adjusted(dp(1), dp(1), dp(1), dp(1));
@@ -3928,10 +3929,6 @@ void RibbonPage::paint(Canvas& c) {
             c.fillRoundRect(background, cornerRadiusFor(it.kind, ir.h), color);
             if (split) c.restore();
         };
-        Color bg(0, 0, 0, 0);
-        if (press) bg = s.btnBgPressed;
-        else if (it.checked) bg = s.btnBgChecked;
-        else if (hov && !arrowHov) bg = s.btnBgHover;
         if (s.shape) {
             // L5 外观钩子：底板整块交给皮肤函数，库里只画图标与文字。
             // 主题要换"胶囊/描边/渐变/强调条"这类形态时不用改库代码，
@@ -3945,8 +3942,25 @@ void RibbonPage::paint(Canvas& c) {
             vs.checkT = it.checked ? 1.f : 0.f;
             s.shape.call(c, background, vs);
         } else {
+            // 1) hover / 选中底
+            Color bg(0, 0, 0, 0);
+            if (it.checked) bg = s.btnBgChecked;
+            else if (hov && !arrowHov) bg = s.btnBgHover;
             paintBackground(bg, mainRegion);
-            if (arrowHov && !press) paintBackground(s.btnBgHover, menuRect);
+            if (arrowHov) paintBackground(s.btnBgHover, menuRect);
+
+            // 2) 按下：叠在被按的那一段上（主体 / 箭头各管各的）。
+            //    按下时整颗按钮先按 hover 铺满，再叠按下色，于是没被按的另一半仍然亮着。
+            if (press) {
+                if (hov) paintBackground(it.checked ? s.btnBgChecked : s.btnBgHover, ir);
+                const Rect hitRegion = (!split || !pressedSplitArrow_) ? mainRegion : menuRect;
+                if (!hitRegion.isEmpty()) {
+                    c.save();
+                    c.clipRect(hitRegion);
+                    c.fillRoundRect(background, cornerRadiusFor(it.kind, ir.h), s.btnBgPressed);
+                    c.restore();
+                }
+            }
         }
 
         const Color ic = !en ? s.textDisabled : (it.checked ? s.tabIndicator : s.icon);
@@ -4421,6 +4435,7 @@ bool RibbonPage::mousePressEvent(MouseEvent& e) {
         else if (er.contains(p)) tag = -2;                     // 展开
         if (tag != -1) {
             pressed_ = hit;
+            pressedSplitArrow_ = false;
             pressedChip_ = tag;
             update();
             e.accept();
@@ -4431,6 +4446,7 @@ bool RibbonPage::mousePressEvent(MouseEvent& e) {
             const Rect cr = galleryChipRect(hit, k);
             if (!cr.isEmpty() && cr.contains(p)) {
                 pressed_ = hit;
+                pressedSplitArrow_ = false;
                 pressedChip_ = k;
                 update();
                 e.accept();
@@ -4441,13 +4457,24 @@ bool RibbonPage::mousePressEvent(MouseEvent& e) {
     }
     if (hit >= 0 && interactive(hit)) {
         const Item& it = items_[static_cast<size_t>(hit)];
-        // 分裂按钮的箭头区弹菜单，普通下拉的整个按钮弹菜单。
-        if (!it.menu.empty() && (!it.split || itemMenuRectAt(hit).contains(p))) {
+        const Rect arrowRect = itemMenuRectAt(hit);
+        // 分裂按钮（DropButton）：箭头区跟主体各管各的按下态，松手才弹菜单。
+        // 以前箭头是"按下即弹"，手指一抖就弹出一堆菜单，和 Toolbar 的 DropDown 也不一致。
+        if (!it.menu.empty() && it.split && !arrowRect.isEmpty()) {
+            pressed_ = hit;
+            pressedSplitArrow_ = arrowRect.contains(p);
+            update();
+            e.accept();
+            return true;
+        }
+        // 整颗弹菜单的下拉按钮：保持原来的"按下即弹"
+        if (!it.menu.empty()) {
             openItemMenu(hit);
             e.accept();
             return true;
         }
         pressed_ = hit;
+        pressedSplitArrow_ = false;
         update();
         e.accept();
         return true;
@@ -4463,11 +4490,13 @@ bool RibbonPage::mouseReleaseEvent(MouseEvent& e) {
     const int wasLauncher = pressedLauncher_;
     const int wasBtn = pressedGroupBtn_;
     const int wasArrow = pressedArrow_;
+    const bool wasSplitArrow = pressedSplitArrow_;
     pressed_ = -1;
     pressedChip_ = -1;
     pressedLauncher_ = -1;
     pressedGroupBtn_ = -1;
     pressedArrow_ = 0;
+    pressedSplitArrow_ = false;
     update();
 
     if (wasArrow != 0) {
@@ -4494,6 +4523,13 @@ bool RibbonPage::mouseReleaseEvent(MouseEvent& e) {
         return false;
     }
     if (wasPressed >= 0) {
+        // SplitButton 的箭头：只有松手还在箭头里才弹菜单（按下阶段只点灯）
+        if (wasSplitArrow) {
+            const Rect ar = itemMenuRectAt(wasPressed);
+            if (!ar.isEmpty() && ar.contains(p)) openItemMenu(wasPressed);
+            e.accept();
+            return true;
+        }
         if (itemAt(p) == wasPressed) {
             if (items_[static_cast<size_t>(wasPressed)].kind == Kind::Gallery) {
                 if (wasChip == -2) {

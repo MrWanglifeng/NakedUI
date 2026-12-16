@@ -509,8 +509,20 @@ bool Widget::event(Event& e) {
         return keyReleaseEvent(static_cast<KeyEvent&>(e));
     case EventType::CharInput:
         return charInputEvent(static_cast<KeyEvent&>(e));
-    case EventType::Drop:
-        return dropEvent(static_cast<DropEvent&>(e));
+    case EventType::Drop: {
+        // 四个阶段共用一个事件类型，在这里按 phase 分流到各自的虚函数。
+        // 不这么做的话，平台层就得为了拖放再造三个事件类型，业务侧也要多写三套解析。
+        DropEvent& drop = static_cast<DropEvent&>(e);
+        switch (drop.phase()) {
+        case DropPhase::Enter: return dragEnterEvent(drop);
+        case DropPhase::Over: return dragOverEvent(drop);
+        case DropPhase::Leave:
+            dragLeaveEvent(drop);
+            return false;
+        case DropPhase::Drop: return dropEvent(drop);
+        }
+        return false;
+    }
     case EventType::Resize: {
         const auto& r = static_cast<ResizeEvent&>(e);
         resizeEvent(r.oldSize());

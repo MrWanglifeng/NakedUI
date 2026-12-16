@@ -10,78 +10,160 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+# ================================================================ 三层变量：平台 / 编译器 / 指令集
+#
+# 多端支持的地基。三件事必须解耦，否则每加一个平台就要在几百行源文件列表里翻找：
+#   NAKEDUI_PLATFORM  选哪个 src/platform/<name>/ 后端、链哪些系统库、GUI 目标怎么声明
+#   NAKEDUI_COMPILER  告警集、字符集选项，以及**有没有按函数打 target 属性的能力**
+#                     （后者决定宽指令内核能不能编，见 src/raster/isa_caps.h）
+#   NAKEDUI_ISA       编哪些宽指令 TU；内核内部还有一层运行期 CPUID 分发
+#
+# 目前只有 Windows 后端有实现。其余平台在配置阶段就明确报错 ——
+# 宁可"配置失败"，也不要出现"编过了但每帧都崩"的假绿灯。
+
+set(NAKEDUI_PLATFORM "" CACHE STRING "目标平台：windows | macos | linux | android（空 = 自动探测）")
+if(NOT NAKEDUI_PLATFORM)
+    if(WIN32)
+        set(NAKEDUI_PLATFORM windows)
+    elseif(ANDROID)
+        set(NAKEDUI_PLATFORM android)
+    elseif(APPLE)
+        set(NAKEDUI_PLATFORM macos)
+    elseif(UNIX)
+        set(NAKEDUI_PLATFORM linux)
+    else()
+        set(NAKEDUI_PLATFORM unknown)
+    endif()
+endif()
+
+# clang-cl 同时满足 MSVC 与 Clang 两个判断：先摘出来单独归一类，
+# 它走 MSVC 的命令行接口、但拥有 Clang 的 target 属性能力 —— 两类差异都在这里体现。
+set(NAKEDUI_COMPILER "")
+if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(NAKEDUI_COMPILER msvc)
+elseif(MSVC)
+    set(NAKEDUI_COMPILER clangcl)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(NAKEDUI_COMPILER clang)
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(NAKEDUI_COMPILER gcc)
+else()
+    set(NAKEDUI_COMPILER ${CMAKE_CXX_COMPILER_ID})
+endif()
+
+set(NAKEDUI_ISA "")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|x86|i[3-6]86)$")
+    set(NAKEDUI_ISA x86)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
+    set(NAKEDUI_ISA arm64)
+else()
+    set(NAKEDUI_ISA ${CMAKE_SYSTEM_PROCESSOR})
+endif()
+
+message(STATUS "NakedUI: platform=${NAKEDUI_PLATFORM} compiler=${NAKEDUI_COMPILER} isa=${NAKEDUI_ISA}")
+
+# MSVC 原生编译器没有 __attribute__((target))，宽指令内核整段编不出来。
+# 这不是错误：isa_caps.h 会把 NUI_HAS_X86_SIMD 关掉，dispatch 落标量参考，结果仍然逐位正确。
+if(NAKEDUI_COMPILER STREQUAL "msvc" AND NAKEDUI_ISA STREQUAL "x86")
+    message(STATUS "NakedUI: MSVC 无 target 属性 —— SIMD 内核退化为标量（正确但更慢）。"
+                   "要 SIMD 请用 clang-cl 或 MinGW 构建。")
+endif()
+
 # ---------------------------------------------------------------- 自研字体解析库 nkfont
 # nkfont 是主工程里的独立子模块（不是第三方依赖）：只做 TTF/TTC 解析与轮廓展开，
 # 只依赖标准库，不含任何 UI / 平台代码。源码只有这一份——主工程 add_subdirectory 进来
 # 只编静态库；要跑它自己的单测就单独配置：cmake -S nkfont -B build-nfont
 add_subdirectory(nkfont)
 
-# ---------------------------------------------------------------- 静态库
-add_library(nakedui STATIC
+# ---------------------------------------------------------------- 源文件分组
+# 分组只为可读性与"哪个平台的文件该不该进来"，不改变任何编译行为。
+
+set(NUI_SOURCES_CORE
     src/anim/anim.cpp
+    src/anim/easing.cpp
+    src/concurrency/task_graph.cpp
+    src/concurrency/task_queue.cpp
+    src/concurrency/thread_pool.cpp
     src/core/application.cpp
     src/core/dispatch.cpp
     src/core/dirty.cpp
-    src/anim/easing.cpp
     src/core/engine.cpp
-    src/data/file.cpp
-    src/text/glyphs.cpp
     src/core/icon.cpp
-    src/data/json.cpp
     src/core/layout.cpp
-    src/graphics/path.cpp
-    src/graphics/canvas.cpp
     src/core/placement.cpp
-    src/concurrency/task_queue.cpp
-    src/concurrency/task_graph.cpp
-    src/data/string.cpp
-    src/theme/style.cpp
-    src/model/filter_table_model.cpp
-    src/model/table_model.cpp
-    src/model/tree_model.cpp
-    src/model/tree_proxy_model.cpp
-    src/data/sort.cpp
-    src/data/settings.cpp
-    src/theme/theme.cpp
-    src/concurrency/thread_pool.cpp
     src/core/tooltip.cpp
     src/core/widget.cpp
     src/core/window.cpp
+    src/data/file.cpp
+    src/data/json.cpp
+    src/data/settings.cpp
+    src/data/sort.cpp
+    src/data/string.cpp
+    src/model/filter_table_model.cpp
+    src/model/lazy_tree_model.cpp
+    src/model/table_model.cpp
+    src/model/tree_model.cpp
+    src/model/tree_proxy_model.cpp
+    src/theme/style.cpp
+    src/theme/theme.cpp
+)
+
+set(NUI_SOURCES_RENDER
+    src/graphics/canvas.cpp
+    src/graphics/curve_path.cpp
+    src/graphics/mask8.cpp
+    src/graphics/path.cpp
+    src/graphics/shapes.cpp
+    src/graphics/stroke.cpp
+    src/raster/aniso.cpp
+    src/raster/aniso_simd.cpp
+    src/raster/area_coverage.cpp
+    src/raster/blend_mode.cpp
+    src/raster/blend_mode_simd.cpp
+    src/raster/blend_simd.cpp
+    src/raster/blur.cpp
+    src/raster/blur_simd.cpp
+    src/raster/display_list_canvas.cpp
+    src/raster/knockout.cpp
+    src/raster/rasterizer.cpp
+    src/raster/renderer.cpp
+    src/raster/resample.cpp
+    src/raster/shadow.cpp
+    src/raster/simd.cpp
+    src/raster/text_tuning.cpp
+    third_party/agg23/agg_curves.cpp
+    third_party/agg23/agg_vcgen_stroke.cpp
+)
+
+set(NUI_SOURCES_IMAGE_TEXT
     src/image/bitmap.cpp
     src/image/bmp.cpp
+    src/image/codec_registry.cpp
     src/image/image.cpp
     src/image/inflate.cpp
     src/image/png.cpp
-    src/raster/display_list_canvas.cpp
-    src/raster/rasterizer.cpp
-    src/raster/area_coverage.cpp
-    src/raster/resample.cpp
-    src/raster/aniso.cpp
-    src/raster/aniso_simd.cpp
-    src/raster/simd.cpp
-    src/raster/blend_simd.cpp
-    src/graphics/stroke.cpp
-    src/graphics/curve_path.cpp
-    third_party/agg23/agg_curves.cpp
-    third_party/agg23/agg_vcgen_stroke.cpp
-    src/raster/knockout.cpp
-    src/graphics/mask8.cpp
-    src/raster/text_tuning.cpp
-    src/raster/renderer.cpp
-    src/raster/shadow.cpp
-    src/raster/blend_mode.cpp
-    src/raster/blend_mode_simd.cpp
-    src/raster/blur.cpp
-    src/raster/blur_simd.cpp
-    src/graphics/shapes.cpp
     src/image/svg.cpp
     src/text/font.cpp
     src/text/glyph_atlas.cpp
+    src/text/glyphs.cpp
     src/text/ttf_font_engine.cpp
+    # 目录扫描型字体目录：Windows 暂时不用（走注册表更快），但代码是平台无关的，
+    # 各平台都编进来 —— 免得到 mac/Linux 上才发现编不过，也能在本机单测覆盖。
+    src/text/directory_font_catalog.cpp
+)
+
+set(NUI_SOURCES_WIDGETS
+    src/widgets/breadcrumb.cpp
     src/widgets/button.cpp
-    src/widgets/visuals.cpp
     src/widgets/checkbox.cpp
+    src/widgets/chiprow.cpp
+    src/widgets/color/colorpicker.cpp
+    src/widgets/color/colorpicker_editor.cpp
+    src/widgets/color/colorpicker_panel.cpp
     src/widgets/combobox.cpp
+    src/widgets/commandbutton.cpp
+    src/widgets/commandgroup.cpp
+    src/widgets/contentpanel.cpp
     src/widgets/dialog.cpp
     src/widgets/docking/dockarea.cpp
     src/widgets/docking/dockautohide.cpp
@@ -89,53 +171,92 @@ add_library(nakedui STATIC
     src/widgets/docking/dockmanager.cpp
     src/widgets/docking/docktypes.cpp
     src/widgets/docking/dockwidget.cpp
+    src/widgets/expander.cpp
     src/widgets/filterpanel.cpp
     src/widgets/groupbox.cpp
-    src/widgets/expander.cpp
-    src/widgets/contentpanel.cpp
-    src/widgets/segmented.cpp
-    src/widgets/sidebar.cpp
-    src/widgets/commandbutton.cpp
-    src/widgets/commandgroup.cpp
-    src/widgets/statusbar.cpp
-    src/widgets/breadcrumb.cpp
     src/widgets/image.cpp
     src/widgets/label.cpp
-    src/widgets/text/lineedit.cpp
     src/widgets/menu.cpp
     src/widgets/panel.cpp
-    src/widgets/text/plaintextedit.cpp
-    src/widgets/text/plaintextedit_input.cpp
     src/widgets/popover.cpp
-    src/widgets/color/colorpicker.cpp
-    src/widgets/color/colorpicker_panel.cpp
-    src/widgets/color/colorpicker_editor.cpp
     src/widgets/progressbar.cpp
+    src/widgets/ribbon/ribbon.cpp
+    src/widgets/ribbon/ribbonform.cpp
     src/widgets/scroll/scrollarea.cpp
     src/widgets/scroll/scrollbar.cpp
     src/widgets/scroll/scrollview.cpp
+    src/widgets/scroll/virtuallist.cpp
+    src/widgets/segmented.cpp
+    src/widgets/sidebar.cpp
     src/widgets/slider.cpp
     src/widgets/spinbox.cpp
     src/widgets/splitter.cpp
+    src/widgets/statusbar.cpp
     src/widgets/switch.cpp
-    src/widgets/ribbon/ribbon.cpp
-    src/widgets/ribbon/ribbonform.cpp
     src/widgets/table/tableview.cpp
     src/widgets/tabwidget.cpp
+    src/widgets/text/lineedit.cpp
+    src/widgets/text/plaintextedit.cpp
+    src/widgets/text/plaintextedit_input.cpp
     src/widgets/titlebar.cpp
     src/widgets/titlebarbutton.cpp
-    src/widgets/chiprow.cpp
     src/widgets/toast.cpp
     src/widgets/toolbar.cpp
     src/widgets/tree/treeview.cpp
-    src/widgets/tree/treeview_paint.cpp
-    src/widgets/tree/treeview_interaction.cpp
     src/widgets/tree/treeview_cells.cpp
+    src/widgets/tree/treeview_interaction.cpp
+    src/widgets/tree/treeview_paint.cpp
     src/widgets/tree/treeview_state.cpp
-    src/widgets/scroll/virtuallist.cpp
-    # 目录扫描型字体目录：Windows 暂时不用（走注册表更快），但代码是平台无关的，
-    # 各平台都编进来 —— 免得到 mac/Linux 上才发现编不过，也能在本机单测覆盖。
-    src/text/directory_font_catalog.cpp
+    src/widgets/visuals.cpp
+)
+
+# ---------------------------------------------------------------- 平台后端
+# 每个后端必须实现 src/platform/platform.h 里的全部接口。新增平台 = 加一个目录 + 一个分支。
+#
+# 图像解码的后端是可选的：关掉 NAKEDUI_WITH_WIC 后，JPEG/GIF/TIFF 直接报 Unsupported，
+# PNG/BMP 仍由内核自研解码器负责。这样"只想要最小依赖"的宿主能砍掉 ole32/windowscodecs。
+option(NAKEDUI_WITH_WIC "Windows: 用系统 WIC 解 JPEG/GIF/TIFF（零第三方依赖）" ON)
+
+set(NUI_SOURCES_PLATFORM "")
+set(NUI_HAS_PLATFORM_CODECS OFF)
+
+if(NAKEDUI_PLATFORM STREQUAL "windows")
+    list(APPEND NUI_SOURCES_PLATFORM
+        src/platform/win32/screen_target.cpp
+        src/platform/win32/win32_backend.cpp
+        src/platform/win32/win32_drop_target.cpp
+        src/platform/win32/win32_font.cpp
+        src/platform/win32/win32_font_catalog.cpp
+        src/platform/win32/win32_shell_icon.cpp
+        src/platform/win32/win32_uia.cpp
+    )
+    if(NAKEDUI_WITH_WIC)
+        list(APPEND NUI_SOURCES_PLATFORM src/platform/win32/win32_image_codec.cpp)
+        set(NUI_HAS_PLATFORM_CODECS ON)
+    endif()
+elseif(NAKEDUI_PLATFORM STREQUAL "macos")
+    message(FATAL_ERROR
+        "macOS 后端尚未实现。platform.h 的接口已就位，需要新增 src/platform/macos/ 实现它"
+        "（Cocoa 窗口 + CoreText 字体 + ImageIO 图像）。在此之前请在 Windows 上构建。")
+elseif(NAKEDUI_PLATFORM STREQUAL "linux")
+    message(FATAL_ERROR
+        "Linux 后端尚未实现。platform.h 的接口已就位，需要新增 src/platform/linux/ 实现它"
+        "（X11/Wayland 窗口 + FreeType 字体 + libjpeg 图像）。在此之前请在 Windows 上构建。")
+elseif(NAKEDUI_PLATFORM STREQUAL "android")
+    message(FATAL_ERROR
+        "Android 后端尚未实现。需要新增 src/platform/android/ 实现 platform.h，"
+        "外加 JNI 入口与 NativeActivity 宿主。在此之前请在 Windows 上构建。")
+else()
+    message(FATAL_ERROR "未知目标平台：${NAKEDUI_PLATFORM}")
+endif()
+
+# ---------------------------------------------------------------- 静态库
+add_library(nakedui STATIC
+    ${NUI_SOURCES_CORE}
+    ${NUI_SOURCES_RENDER}
+    ${NUI_SOURCES_IMAGE_TEXT}
+    ${NUI_SOURCES_WIDGETS}
+    ${NUI_SOURCES_PLATFORM}
 )
 
 target_include_directories(nakedui
@@ -143,23 +264,24 @@ target_include_directories(nakedui
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-if(WIN32)
-    target_sources(nakedui PRIVATE
-        src/platform/win32/screen_target.cpp
-        src/platform/win32/win32_font.cpp
-        src/platform/win32/win32_font_catalog.cpp
-        src/platform/win32/win32_backend.cpp
-        src/platform/win32/win32_uia.cpp
-    )
+# 平台系统库与宏：只在这里按平台分支，别散到各个 target 里
+if(NAKEDUI_PLATFORM STREQUAL "windows")
     target_compile_definitions(nakedui PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     target_link_libraries(nakedui PUBLIC user32 gdi32 imm32 shell32)
-    target_link_libraries(nakedui PRIVATE uiautomationcore oleaut32)
+    target_link_libraries(nakedui PRIVATE uiautomationcore oleaut32 ole32 windowscodecs)
 endif()
 
 # 字体解析库由内核侧 TtfFontEngine 使用；头文件目录随 PUBLIC 一起带出去
 target_link_libraries(nakedui PRIVATE nkfont)
 
-if(MSVC)
+# codec_registry.cpp 里的 detail::registerPlatformImageCodecs() 需要有实现方：
+# 有平台后端时由后端提供，没有时由注册表自己给一个空实现（否则链接期缺失）。
+if(NUI_HAS_PLATFORM_CODECS)
+    target_compile_definitions(nakedui PRIVATE NAKEDUI_WITH_PLATFORM_CODECS=1)
+endif()
+
+# ---------------------------------------------------------------- 编译器选项
+if(NAKEDUI_COMPILER STREQUAL "msvc" OR NAKEDUI_COMPILER STREQUAL "clangcl")
     # _CRT_SECURE_NO_WARNINGS：库里有 getenv / fopen / _wfopen，MSVC 会按弃用报警。
     # 源码是跨平台写的，不引 *_s 版本；只在 MSVC 侧压掉这组告警。
     target_compile_definitions(nakedui PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -172,27 +294,36 @@ else()
         PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 
+# GUI 目标的声明方式随平台变：Windows 是 WIN32 子系统，macOS 是 bundle，其余无
+if(NAKEDUI_PLATFORM STREQUAL "windows")
+    set(NUI_GUI_TARGET WIN32)
+elseif(NAKEDUI_PLATFORM STREQUAL "macos")
+    set(NUI_GUI_TARGET MACOSX_BUNDLE)
+else()
+    set(NUI_GUI_TARGET "")
+endif()
+
 # ---------------------------------------------------------------- 示例
-add_executable(gallery WIN32 examples/gallery/main.cpp)
+add_executable(gallery ${NUI_GUI_TARGET} examples/gallery/main.cpp)
 target_link_libraries(gallery PRIVATE nakedui)
 target_link_options(gallery PRIVATE -static)
 
 # 工作台示例（统一 demo）：标题栏 + 功能区 + 侧栏 + 停靠区 + 状态条。
 # 原先的 dock_demo / treeview_demo 已合并到这里，单件的演示不再单独出 target。
-add_executable(treeview_demo WIN32 examples/treeview_demo/main.cpp)
+add_executable(treeview_demo ${NUI_GUI_TARGET} examples/treeview_demo/main.cpp)
 target_link_libraries(treeview_demo PRIVATE nakedui)
-if(MSVC)
+if(NAKEDUI_COMPILER STREQUAL "msvc" OR NAKEDUI_COMPILER STREQUAL "clangcl")
     target_compile_options(treeview_demo PRIVATE /utf-8)
-elseif(MINGW)
+else()
     target_link_options(treeview_demo PRIVATE -static)
 endif()
 
 # 命令组示例：专盯 CommandGroup 的三档自动适配 + 组内真 CommandButton 控件
-add_executable(commandgroup_demo WIN32 examples/commandgroup_demo/main.cpp)
+add_executable(commandgroup_demo ${NUI_GUI_TARGET} examples/commandgroup_demo/main.cpp)
 target_link_libraries(commandgroup_demo PRIVATE nakedui)
-if(MSVC)
+if(NAKEDUI_COMPILER STREQUAL "msvc" OR NAKEDUI_COMPILER STREQUAL "clangcl")
     target_compile_options(commandgroup_demo PRIVATE /utf-8)
-elseif(MINGW)
+else()
     target_link_options(commandgroup_demo PRIVATE -static)
 endif()
 
@@ -229,7 +360,7 @@ function(nui_unit_test name src)
     target_link_libraries(${name} PRIVATE nakedui nkfont ${ARGN})
     target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/ut)
-    if(MSVC)
+    if(NAKEDUI_COMPILER STREQUAL "msvc" OR NAKEDUI_COMPILER STREQUAL "clangcl")
         target_compile_options(${name} PRIVATE /W4 /utf-8)
     else()
         target_compile_options(${name} PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -246,7 +377,9 @@ nui_unit_test(task_queue_test       tests/core/task_queue_test.cpp)
 nui_unit_test(task_graph_test       tests/core/task_graph_test.cpp)
 nui_unit_test(tile_band_test        tests/raster/tile_band_test.cpp)
 nui_unit_test(table_model_test      tests/core/table_model_test.cpp)
+nui_unit_test(lazy_tree_model_test  tests/model/lazy_tree_model_test.cpp)
 nui_unit_test(table_range_test      tests/core/table_range_test.cpp)
+nui_unit_test(drop_test             tests/core/drop_test.cpp)
 
 # ---- raster：画布变换 / 裁剪 / 位图 / 亚像素 ----
 nui_unit_test(canvas_xform_test     tests/raster/canvas_xform_test.cpp)
@@ -257,6 +390,7 @@ nui_unit_test(pdf_blend_test        tests/raster/pdf_blend_test.cpp)
 nui_unit_test(mask8_test            tests/raster/mask8_test.cpp)
 nui_unit_test(nested_mask_test      tests/raster/nested_mask_test.cpp)
 nui_unit_test(image_test            tests/raster/image_test.cpp)
+nui_unit_test(codec_test            tests/image/codec_test.cpp)
 nui_unit_test(resample_test         tests/raster/resample_test.cpp)
 nui_unit_test(icon_dpi_test         tests/raster/icon_dpi_test.cpp)
 # 测试要能直接调 simd 分发，所以链接内部实现（simd.cpp 已在静态库里）
@@ -326,7 +460,7 @@ nui_unit_test(plaintext_edit_test   tests/widgets/plaintext_edit_test.cpp)
 nui_unit_test(colorpicker_test      tests/widgets/colorpicker_test.cpp)
 nui_unit_test(groupbox_test         tests/widgets/groupbox_test.cpp)
 nui_unit_test(expander_test         tests/widgets/expander_test.cpp)
-nui_unit_test(commandgroup_test      tests/widgets/commandgroup_test.cpp)
+nui_unit_test(commandgroup_test     tests/widgets/commandgroup_test.cpp)
 
 # 同一套模板的导航类控件（导览条 / 分页控制 / 面包屑 / 侧栏）
 # statusbar_test 已按用户决定删除：唯一一条断言（sizeGrip 右槽按 dp(14) 算）与现行
@@ -335,8 +469,9 @@ foreach(nav_test contentpanel segmented breadcrumb sidebar)
     nui_unit_test(${nav_test}_test tests/widgets/${nav_test}_test.cpp)
 endforeach()
 
-# ---- 平台相关（Windows）：字体引擎 / 字形 / UIA / 旋转 ----
-if(WIN32)
+# ---- 平台相关（Windows）：字体引擎 / 字形 / UIA / 旋转 / Shell 图标 ----
+if(NAKEDUI_PLATFORM STREQUAL "windows")
+    nui_unit_test(shell_icon_test       tests/platform/shell_icon_test.cpp)
     nui_unit_test(treeview_uia_test     tests/core/treeview_uia_test.cpp)
     nui_unit_test(font_engine_test      tests/text/font_engine_test.cpp)
     nui_unit_test(color_glyph_test      tests/text/color_glyph_test.cpp)
@@ -347,4 +482,3 @@ if(WIN32)
     nui_unit_test(text_render_demo      tests/raster/text_render_demo.cpp)
     nui_unit_test(gdi_nfont_compare     tests/text/gdi_nfont_compare.cpp gdi32 user32)
 endif()
-

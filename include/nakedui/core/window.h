@@ -193,6 +193,27 @@ public:
     // 有模态浮层时直接拒绝（模态期间不该能拖进新文档）。返回是否被吃掉。
     bool dropFiles(const std::vector<std::string>& files, const Point& clientPos);
 
+    // ---- 拖动过程（平台回调） ----
+    // 和 dropFiles 同一套冒泡规则，区别在于：Enter 时问"你接不接受"，第一个接受的
+    // 成为本次拖放的目标，之后的 Over / Leave 只发给它 —— 否则每动一像素就要冒泡一次。
+    // 返回值是当前 dropEffect（0 = 不接受，平台层会把光标画成禁止符）。
+    unsigned dragEnter(const std::vector<std::string>& files, const Point& clientPos, int modifiers,
+                       unsigned allowedEffects);
+    unsigned dragOver(const std::vector<std::string>& files, const Point& clientPos, int modifiers,
+                      unsigned allowedEffects);
+    void dragLeave();
+    // 本次拖放的当前目标（没有则为 null）。测试与调试用。
+    Widget* dropTarget() const { return dropTarget_; }
+
+    // ---- 拖出 ----
+    // 把本地文件交给系统拖放（资源管理器、压缩软件、邮件客户端都能接收）。
+    // 会阻塞到用户松手为止 —— 这跟资源管理器自己的行为一致，调用点通常是
+    // 列表控件的"按下并移动超过阈值"处，不要在 Over 这类高频回调里调。
+    // 返回是否真的放置成功（中途取消、按 Esc、没实现拖出的平台都返回 false）。
+    bool startFileDrag(const std::vector<std::string>& utf8Paths,
+                       unsigned allowedEffects = DropEffectCopy,
+                       unsigned* resultEffect = nullptr);
+
     // ---- 脏区（框架内部） ----
     // 客户区坐标：确保某块区域下一帧重画
     void markDirtyClientRect(const Rect& r);
@@ -293,6 +314,11 @@ private:
     std::vector<OverlayPolicy> overlayPolicies_;
     std::vector<Widget*> pendingDelete_;
     bool inEventDispatch_ = false;
+
+    // 本次拖放的目标控件：Enter 时定下来，Over / Leave 只发给它。
+    // 平台的 DragOver 每几十毫秒来一次，每次都从头冒泡问一遍"你接不接受"没有意义。
+    Widget* dropTarget_ = nullptr;
+    void leaveDropTarget();
 
     // 浮层样式：style_ 只在使用方 setOverlayStyle 后有意义；
     // 否则 cachedStyle_ 装按主题算出来的那份（主题一换就作废重算）。

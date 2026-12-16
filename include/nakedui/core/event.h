@@ -186,14 +186,49 @@ private:
     std::string text_;
 };
 
+// 拖放所处的阶段。对齐 OLE IDropTarget 的四个回调，一一对应。
+//
+// 为什么不用"一个 Drop 事件 + 在别处再发悬停回调"：拖动过程中的四次通知
+// 载荷完全一样（同一批文件、同一个位置、同一组修饰键），拆成两套类型只会让
+// 调用方写两遍解析逻辑。用一个带 phase 的事件，dropEvent 里判一下 phase 就行。
+enum class DropPhase {
+    Enter,  // 刚进入目标区域，只发一次
+    Over,   // 在目标上移动，高频（别在这里做重活）
+    Leave,  // 离开，没放下
+    Drop,   // 松手放下了
+};
+
+// 拖放效果位。数值与 Win32 的 DROPEFFECT_* 一致（拷贝 1 / 移动 2 / 链接 4），
+// 平台层直接 cast 即可，不需要维护一张换算表。
+enum DropEffect : unsigned {
+    DropEffectNone = 0,
+    DropEffectCopy = 1,
+    DropEffectMove = 2,
+    DropEffectLink = 4,
+};
+
 // 文件拖入（对齐 Qt 的 dropEvent + QMimeData.urls）。
-// 第一档只覆盖"从资源管理器拖文件进来"：路径是 UTF-8 绝对路径，pos 是**接收控件
-// 自己的局部坐标**（派发时由窗口换算），修饰键是放下那一刻的键盘状态。
+//
+// 覆盖"从资源管理器拖文件进来"的完整过程：Enter → Over* →（Drop | Leave）。
+// 路径是 UTF-8 绝对路径（与 nui::file 一致），pos 是**接收控件自己的局部坐标**
+// （派发时由窗口换算），修饰键是当前键盘状态。
+//
+// 悬停反馈靠 dropEffect：DragOver 阶段把 effect 设成 Copy 还是 Move，
+// 决定用户看到的鼠标是"复制"还是"移动"，也决定松手后源方会不会删原文件。
 class DropEvent : public Event {
 public:
     DropEvent() : Event(EventType::Drop) {}
-    DropEvent(std::vector<std::string> files, const Point& localPos, int modifiers)
-        : Event(EventType::Drop), files_(std::move(files)), pos_(localPos), modifiers_(modifiers) {}
+    DropEvent(std::vector<std::string> files, const Point& localPos, int modifiers,
+              DropPhase phase = DropPhase::Drop,
+              unsigned allowedEffects = DropEffectCopy,
+              unsigned dropEffect = DropEffectNone)
+        : Event(EventType::Drop),
+          files_(std::move(files)),
+          pos_(localPos),
+          modifiers_(modifiers),
+          phase_(phase),
+          allowedEffects_(allowedEffects),
+          dropEffect_(dropEffect) {}
 
     const std::vector<std::string>& files() const { return files_; }
     bool hasFiles() const { return !files_.empty(); }
@@ -202,12 +237,26 @@ public:
     Point pos() const { return pos_; }
     int modifiers() const { return modifiers_; }
 
+    DropPhase phase() const { return phase_; }
+    // 源方愿意接受的效果（可能是 Multiple）
+    unsigned allowedEffects() const { return allowedEffects_; }
+    // 目标方想要的效果。Enter/Over 里设置它，平台层会把它变成鼠标光标。
+    unsigned dropEffect() const { return dropEffect_; }
+    void setDropEffect(unsigned effect) {
+        // 只接受源方允许的效果：源方只给了 Copy，目标偏要 Move，
+        // 平台层会把光标画成禁止符，然后用户松手什么都没发生 —— 这种静默失败最难查。
+        dropEffect_ = effect & (allowedEffects_ | DropEffectNone);
+    }
+
     void setPos(const Point& p) { pos_ = p; }
 
 private:
     std::vector<std::string> files_;
     Point pos_;
     int modifiers_ = NoModifier;
+    DropPhase phase_ = DropPhase::Drop;
+    unsigned allowedEffects_ = DropEffectCopy;
+    unsigned dropEffect_ = DropEffectNone;
 };
 
 // ---------------------------------------------------------------- 结构 / 系统事件

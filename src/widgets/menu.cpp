@@ -408,8 +408,13 @@ bool Menu::mousePressEvent(MouseEvent& e) {
         e.accept();
         return true;
     }
+    // 叶子项：只记下压住的这一行，激活留到松开 —— 与 Windows/Qt 的菜单一致。
+    // 以前在这里直接 activate()，那会在**按下**的派发中途把菜单自己摘掉并挂进
+    // pendingDelete_，而 Window 随后把这张待删菜单写成 mouseGrab_，抬起时对着
+    // 已释放对象调虚函数，进程直接退出。而且"按下即选"也没法反悔。
     if (items_[static_cast<size_t>(i)].submenu.empty()) {
-        activate(i);  // 叶子项：点下即选
+        pressedItem_ = i;
+        update();
     } else {
         openSubmenu(i);
     }
@@ -419,6 +424,13 @@ bool Menu::mousePressEvent(MouseEvent& e) {
 
 bool Menu::mouseReleaseEvent(MouseEvent& e) {
     draggingThumb_ = false;
+    // 松开还在同一行才算选中（按下后拖到别处松手 = 取消）
+    const int hit = pressedItem_;
+    pressedItem_ = -1;
+    update();
+    if (hit >= 0 && e.button() == MouseButton::Left && indexAt(e.pos()) == hit && itemEnabled(hit)) {
+        activate(hit);
+    }
     e.accept();
     return true;
 }

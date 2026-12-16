@@ -17,7 +17,10 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <imm.h>
-#include <shellapi.h>   // DragAcceptFiles / DragQueryFileW（WM_DROPFILES）
+#include <ole2.h>       // OleInitialize / OleUninitialize（OLE 拖放的前置）
+#include <shellapi.h>   // DragAcceptFiles / DragQueryFileW（WM_DROPFILES 降级路径）
+
+#include "win32_drop_target.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -206,6 +209,11 @@ public:
     void invalidate() override;
     void invalidateRect(const Rect& clientRect) override;
     void* nativeHandle() const override { return hwnd_; }
+
+    bool startFileDrag(const std::vector<std::string>& utf8Paths, unsigned allowedEffects,
+                       unsigned* resultEffect) override {
+        return win32drop::beginFileDrag(hwnd_, utf8Paths, allowedEffects, resultEffect);
+    }
     Window* owner() const { return owner_; }   // 跨窗口拖放：HWND → Window*
     double scaleFactor() const override { return scale_; }
     Point screenPosition() const override;
@@ -272,6 +280,8 @@ private:
     Renderer renderer_;
     DisplayList list_;  // 跨帧复用，避免每帧重新分配指令数组
     bool trackingLeave_ = false;
+    // 本窗口是否真的调过 OleInitialize 并成功（成功后析构要配对 OleUninitialize）
+    bool oleInitialized_ = false;
     bool ncTracking_ = false;   // 非客户区（最大化按钮）的 TME_NONCLIENT 已在等离开通知
     wchar_t pendingHighSurrogate_ = 0;
     HIMC savedIme_ = nullptr;
@@ -324,8 +334,20 @@ Win32WindowImpl::Win32WindowImpl(Window* owner) : owner_(owner) {
     hwnd_ = CreateWindowExW(0, kWindowClass, title.c_str(), kInitialStyle, CW_USEDEFAULT,
                             CW_USEDEFAULT, 900, 600, nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (hwnd_) {
-        // 接受"从资源管理器拖文件进来"：不设这个，WM_DROPFILES 根本不会来
+        // 接受"从资源管理器拖文件进来"：不设这个，WM_DROPFILES 根本不会来。
+        // 这条在 OLE 拖放可用时是冗余的，但必须留着 —— 它是 RegisterDragDrop 失败时
+        // 唯一的兜底（没有悬停反馈，至少文件还能拖进来）。
         DragAcceptFiles(hwnd_, TRUE);
+
+        // OLE 拖放的前置：线程必须是 STA。已经有 OLE 时 OleInitialize 返回 S_FALSE，
+        // 这种情况**同样**要配对 OleUninitialize（引用计数），所以用 SUCCEEDED 判。
+        // 失败（线程已被别人初始化成 MTA）就不注册，退化成 WM_DROPFILES。
+        const HRESULT hrOle = ::OleInitialize(nullptr);
+        if (SUCCEEDED(hrOle)) {
+            oleInitialized_ = true;
+            win32drop::install(hwnd_, owner_);  // 失败也不影响其它功能
+        }
+
         const GetDpiForWindowFn getDpi = resolveGetDpiForWindow();
         const UINT dpi = getDpi ? getDpi(hwnd_) : GetDeviceCaps(GetDC(hwnd_), LOGPIXELSX);
         scale_ = static_cast<double>(dpi) / 96.0;
@@ -336,11 +358,20 @@ Win32WindowImpl::Win32WindowImpl(Window* owner) : owner_(owner) {
 
 Win32WindowImpl::~Win32WindowImpl() {
     automation_.reset();
+    if (hwnd_) {
+        // 顺序：先吊销拖放目标，再销毁窗口。反过来的话 RegisterDragDrop 持有的
+        // 那个引用会挂在已销毁的窗口上，进程退出时容易崩在 COM 的清理里。
+        win32drop::uninstall(hwnd_);
+    }
     if (hwnd_ && IsWindow(hwnd_)) {
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
         DestroyWindow(hwnd_);
     }
     hwnd_ = nullptr;
+    if (oleInitialized_) {
+        ::OleUninitialize();
+        oleInitialized_ = false;
+    }
 }
 
 void Win32WindowImpl::setTitle(const std::string& title) {

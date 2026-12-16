@@ -42,10 +42,11 @@
 
 ### 复杂控件
 
-- **`RibbonBar`**：页签条 + 分组 + 大/小项 + 密度三档 + 两种溢出策略（整组折叠 / 滚动档）+ 组折叠弹层 + Quick Access + 画廊 + 双击折叠
+- **`RibbonBar`**：页签条 + 分组 + 大/小项 + 密度三档 + 两种溢出策略（整组折叠 / 滚动档）+ 组折叠弹层 + Quick Access + 画廊 + 双击折叠；SplitButton 的"主体"与"箭头"各自独立按下态，箭头松手才弹菜单
 - **`Dock`**：四边停靠、并页签、十字切分、浮出成独立窗口、自动隐藏侧条、布局快照（JSON）与恢复、跨 HWND 拖拽、`Ctrl+Tab` 切换区域
-- **`TableView`**：104 万行虚拟化、三态排序、值集合筛选与级联、列宽语义对齐 `QHeaderView`、自动行高、列级对齐、格内部件（`CellLayout`）
-- **`Toolbar`**：自绘条目 + `»` 溢出收纳 + 自动换行 + 真控件槽位
+- **`TableView`**：104 万行虚拟化、三态排序、值集合筛选与级联、列宽语义对齐 `QHeaderView`、自动行高、列级对齐、格内部件（`CellLayout`）、横/纵网格线独立开关
+- **`Toolbar`**：自绘条目 + `»` 溢出收纳 + 自动换行 + 真控件槽位；DropDown 主体点击只发 `clicked`、箭头弹菜单，两块按下态互不干扰
+- **`LineEdit`**：回显模式 `Normal / NoEcho / Password`（掩码按原码点字节数替换，正文、选区、剪贴板、输入法全按原文）
 - 模态 `Dialog`（焦点锁定 + Tab 循环）与不挡鼠标的 `Toast`
 
 ![Ribbon 功能区](docs/images/readme-ribbon.png)

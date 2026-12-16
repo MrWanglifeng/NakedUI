@@ -1087,9 +1087,9 @@ Level activeLevel() { return checkedLevel(); }
 void compositePremulRow(uint32_t* dst, const uint32_t* src, int n, uint32_t a) {
     if (n <= 0 || a == 0) return;
     switch (checkedLevel()) {
+#ifdef NUI_USE_X86_SIMD
     case Level::Avx512: compositeAvx512(dst, src, n, a); return;
     case Level::Avx2: compositeAvx2(dst, src, n, a); return;
-#ifdef NUI_USE_X86_SIMD
     case Level::Sse2: compositeSse2(dst, src, n, a); return;
 #endif
     default: break;
@@ -1103,9 +1103,9 @@ void fillRowPremul(uint32_t* dst, int n, uint32_t srgb) {
     // 提前返回能同时挡住非法输入和整块透明蒙层。
     if ((srgb >> 24) == 0) return;
     switch (checkedLevel()) {
+#ifdef NUI_USE_X86_SIMD
     case Level::Avx512: fillAvx512(dst, n, srgb); return;
     case Level::Avx2: fillAvx2(dst, n, srgb); return;
-#ifdef NUI_USE_X86_SIMD
     case Level::Sse2: fillSse2(dst, n, srgb); return;
 #endif
     default: break;
@@ -1116,8 +1116,10 @@ void fillRowPremul(uint32_t* dst, int n, uint32_t srgb) {
 void blendMaskRow(uint32_t* dst, const uint8_t* cov, int n, uint32_t srgb) {
     if (n <= 0 || !cov) return;
     switch (checkedLevel()) {
+#ifdef NUI_USE_X86_SIMD
     case Level::Avx512: blendMaskAvx512(dst, cov, n, srgb); return;
     case Level::Avx2: blendMaskAvx2(dst, cov, n, srgb); return;
+#endif
     // SSE2 档没有内核：缺 pmulld（32 位 lane 乘法），用 16 位 lane 又过不了
     // "一个 u16 里塞两个通道" 的进位问题，硬做反而更慢，留在标量。
     default: break;
@@ -1133,8 +1135,10 @@ void blendMaskRowLayered(uint32_t* dst, const uint8_t* cov, const uint8_t* const
         return;
     }
     switch (checkedLevel()) {
+#ifdef NUI_USE_X86_SIMD
     case Level::Avx512: blendMaskLayeredAvx512(dst, cov, masks, maskCount, n, srgb); return;
     case Level::Avx2: blendMaskLayeredAvx2(dst, cov, masks, maskCount, n, srgb); return;
+#endif
     // SSE2 / 标量档：混合本身就没有 AVX2 内核，调制向量化省下的那点不够抵消
     // 一次缓冲往返，直接走标量参考（结果逐位相同）。
     default: break;
@@ -1145,8 +1149,10 @@ void blendMaskRowLayered(uint32_t* dst, const uint8_t* cov, const uint8_t* const
 void blendSrcRow(uint32_t* dst, const uint32_t* src, const uint8_t* mask, int n) {
     if (n <= 0 || !src) return;
     switch (checkedLevel()) {
+#ifdef NUI_USE_X86_SIMD
     case Level::Avx512: blendSrcAvx512(dst, src, mask, n); return;
     case Level::Avx2: blendSrcAvx2(dst, src, mask, n); return;
+#endif
     // SSE2 档没有 pmulld：这条算式每通道要 3~4 次 32 位乘法，16 位 lane 塞不下
     // （通道间会进位），硬做反而更慢，留在标量。
     default: break;
