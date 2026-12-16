@@ -6,6 +6,11 @@
 
 namespace nui {
 
+enum class RasterAlgorithm : unsigned char {
+    NativeScanline = 0,
+    AreaCoverage = 1,
+};
+
 // 任务调度器抽象：内核只依赖这个接口，线程池可替换成外部实现
 class TaskScheduler {
 public:
@@ -30,6 +35,9 @@ public:
 };
 
 struct EngineConfig {
+    // PDF evaluation can select a deterministic fixed-point area-coverage path.
+    // NativeScanline remains the default for existing UI rendering.
+    RasterAlgorithm rasterAlgorithm = RasterAlgorithm::NativeScanline;
     // 混合是否在线性空间做：sRGB 解码 -> 混合 -> 编码
     // 关：8 位 sRGB 直接混合，最快；开：半透明叠加与抗锯齿边缘过渡正确，边缘/文字慢一些
     // 注意：不透明整段填充两条路径结果相同，只有部分覆盖率像素有差异

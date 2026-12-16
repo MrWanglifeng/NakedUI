@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include "renderer.h"
 #include "blend_mode.h"  // C2：blendRowMode
 #include "blur.h"         // S7 背景模糊：blurRadiusFor / blurPremul3
@@ -53,6 +54,37 @@ struct Hasher {
         for (char c : s) mix(static_cast<uint64_t>(static_cast<unsigned char>(c)));
     }
 };
+
+uint64_t maskHash(const MaskSpec& head) {
+    Hasher h;
+    for (auto* m = &head; m; m = m->parent.get()) {
+        h.mixRect(m->rect);
+        h.mixRect(m->src);
+        h.mix(static_cast<uint64_t>(m->isImage ? 1u : 0u));
+        if (m->isImage) {
+            h.mix(m->image ? m->image->identity() : 0ull);
+        } else {
+            h.mixF32(m->brush.from.x);
+            h.mixF32(m->brush.from.y);
+            h.mixF32(m->brush.to.x);
+            h.mixF32(m->brush.to.y);
+            h.mixF32(m->brush.center.x);
+            h.mixF32(m->brush.center.y);
+            h.mixF32(m->brush.radius);
+            h.mixF32(m->brush.startAngle);
+            h.mixF32(m->brush.endAngle);
+            h.mixI32(static_cast<int>(m->brush.kind));
+            h.mixI32(m->brush.stopCount());
+            for (int i = 0; i < m->brush.stopCount(); ++i) {
+                const GradientStop& st = m->brush.stopAt(i);
+                h.mixF32(st.pos);
+                h.mixU32(st.color.argbValue());
+                h.mixF32(st.mid);
+            }
+        }
+    }
+    return h.h;
+}
 
 uint64_t hashCmd(const DrawCmd& c) {
     Hasher h;
@@ -158,38 +190,14 @@ uint64_t hashCmd(const DrawCmd& c) {
     }
     if (c.type == CmdType::PushOpacity) h.mixF32(c.opacity);
     // 软遮罩（S5）：遮罩内容决定像素，必须参与哈希（否则换遮罩后沿用旧 prim）
-    if (c.mask.valid()) {
-        h.mixRect(c.mask.rect);
-        h.mixRect(c.mask.src);
-        h.mix(static_cast<uint64_t>(c.mask.isImage ? 1u : 0u));
-        if (c.mask.isImage) {
-            h.mix(c.mask.image ? c.mask.image->identity() : 0ull);
-        } else {
-            h.mixF32(c.mask.brush.from.x);
-            h.mixF32(c.mask.brush.from.y);
-            h.mixF32(c.mask.brush.to.x);
-            h.mixF32(c.mask.brush.to.y);
-            h.mixF32(c.mask.brush.center.x);
-            h.mixF32(c.mask.brush.center.y);
-            h.mixF32(c.mask.brush.radius);
-            h.mixF32(c.mask.brush.startAngle);
-            h.mixF32(c.mask.brush.endAngle);
-            h.mixI32(static_cast<int>(c.mask.brush.kind));
-            h.mixI32(c.mask.brush.stopCount());
-            for (int i = 0; i < c.mask.brush.stopCount(); ++i) {
-                const GradientStop& st = c.mask.brush.stopAt(i);
-                h.mixF32(st.pos);
-                h.mixU32(st.color.argbValue());
-                h.mixF32(st.mid);
-            }
-        }
-    }
+    if (c.mask.valid()) h.mix(maskHash(c.mask));
     // 任意路径：形状本体参与哈希（同一份 PathData 换个落点也能正确区分）
     if (c.type == CmdType::FillPath) {
         h.mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.path.get())));
         h.mix(static_cast<uint64_t>(c.path ? c.path->pointCount() : 0));
         // 填充规则决定"洞在哪"，同一份几何换个规则是另一张图（G7）
         h.mixU32(static_cast<uint32_t>(c.fillRule));
+        if (c.independentPaths) h.mixU32(0x42617463u);
     }
     // 位图：源矩形/alpha/采样方式决定像素，三者都要参与。
     // 任意变换的六个分量也必须是哈希的一部分：方形图转 90°/180° 时 AABB 不变，
@@ -255,6 +263,12 @@ uint64_t PathClip::computeFingerprint() const {
 // ---------------------------------------------------------------- 准备阶段
 
 void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) {
+    // Geometry masks baked into cached primitives depend on the selected AA.
+    const auto aa = engineConfig().rasterAlgorithm;
+    if (aa != lastAA_) {
+        hashes_.clear();
+        lastAA_ = aa;
+    }
     const size_t n = list.cmds.size();
     prims_.resize(n);
     prevHashes_.swap(hashes_);
@@ -568,6 +582,7 @@ const Renderer::Layer* Renderer::prepareLayer(const DrawCmd& cmd, PixelFormat fo
     h.mixU32(static_cast<uint32_t>(format));
     // 全局渲染开关也算内容：gamma 变了层里的像素就不对了，必须失效重建
     h.mixU32(gamma ? 1u : 0u);
+    h.mix(static_cast<uint64_t>(engineConfig().rasterAlgorithm));
     for (const DrawCmd& sc : cmd.layer->cmds) h.mix(hashCmd(sc));
     const uint64_t hh = h.h;
 
@@ -756,6 +771,7 @@ void Renderer::buildPrim(const DrawCmd& cmd, Prim& p) {
     p.mask = cmd.mask;
     p.blend = cmd.blend;
     p.fillRule = cmd.fillRule;
+    p.independentPaths = cmd.independentPaths;
     p.contours.clear();
     p.glyphs.clear();
     p.glyphImages.clear();
@@ -1083,42 +1099,8 @@ const Renderer::Mask* Renderer::maskForSpec(const MaskSpec& spec) {
     const Rect& r = spec.rect;
     if (!spec.valid() || r.isEmpty()) return nullptr;
 
-    uint64_t key = 1469598103934665603ull;
-    auto mix = [&key](uint64_t v) {
-        key ^= v;
-        key *= 1099511628211ull;
-    };
-    mix(static_cast<uint64_t>(static_cast<uint32_t>(r.x)) << 32);
-    mix(static_cast<uint64_t>(static_cast<uint32_t>(r.y)));
-    mix(static_cast<uint64_t>(static_cast<uint32_t>(r.w)) << 32);
-    mix(static_cast<uint64_t>(static_cast<uint32_t>(r.h)));
-    mix(spec.isImage ? 0x9E3779B9ull : 0ull);
-    if (spec.isImage) {
-        // 键里必须是 identity()：这张表只存 bits、**不持有 image 的强引用**，
-        // 所以一旦地址被复用（旧图释放、新图落到同一地址），旧键会喂出旧遮罩。
-        // 这里正是 I5 里"裸指针当身份"最真实的翻车点：画面出现幽灵内容，查一周。
-        mix(spec.image ? spec.image->identity() : 0ull);
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.x)) << 32);
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.y)));
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.w)) << 32);
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.src.h)));
-    } else {
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.kind)));
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.stopCount())));
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.from.x * 16.f)));
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.from.y * 16.f)));
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.to.x * 16.f)));
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.to.y * 16.f)));
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.center.x * 16.f)));
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.center.y * 16.f)));
-        mix(static_cast<uint64_t>(static_cast<uint32_t>(spec.brush.radius * 16.f)));
-        for (int i = 0; i < spec.brush.stopCount(); ++i) {
-            const GradientStop& st = spec.brush.stopAt(i);
-            mix(static_cast<uint64_t>(st.color.argbValue()));
-            mix(static_cast<uint64_t>(static_cast<uint32_t>(st.pos * 255.f)));
-            mix(static_cast<uint64_t>(static_cast<uint32_t>(st.mid * 255.f)));
-        }
-    }
+    if (uint64_t(r.w) * r.h > 64u*1024*1024) throw std::length_error("mask too large");
+    const auto key = maskHash(spec);
     auto it = specMasks_.find(key);
     if (it != specMasks_.end()) {
         it->second.frame = frameNo_;
@@ -1184,6 +1166,25 @@ const Renderer::Mask* Renderer::maskForSpec(const MaskSpec& spec) {
         }
     }
 
+    // Combine every ancestor in device space.  A parent outside the current
+    // rectangle contributes zero; this is the required geometric intersection
+    // rather than a resize of one mask into the other.
+    if (spec.parent) {
+        const Mask* pm = maskForSpec(*spec.parent);
+        if (!pm) return nullptr;
+        for (int y = 0; y < r.h; ++y) {
+            uint8_t* row = m.bits.data() + static_cast<size_t>(y) * static_cast<size_t>(r.w);
+            const int py = r.y + y - spec.parent->rect.y;
+            for (int x = 0; x < r.w; ++x) {
+                const int px = r.x + x - spec.parent->rect.x;
+                const uint8_t pv = (px >= 0 && py >= 0 && px < pm->w && py < pm->h)
+                    ? pm->bits[static_cast<size_t>(py) * static_cast<size_t>(pm->w) + static_cast<size_t>(px)]
+                    : 0;
+                row[x] = static_cast<uint8_t>((static_cast<unsigned>(row[x]) * pv + 127u) / 255u);
+            }
+        }
+    }
+
     auto res = specMasks_.emplace(key, std::move(m));
     return &res.first->second;
 }
@@ -1193,7 +1194,9 @@ const Renderer::Mask* Renderer::maskForSpec(const MaskSpec& spec) {
 const Renderer::Mask* Renderer::maskForPath(const PathClip& pc) {
     const Rect& b = pc.bounds;
     if (b.isEmpty()) return nullptr;
-    const uint64_t key = pc.fingerprint ? pc.fingerprint : pc.computeFingerprint();
+    const bool analytic = engineConfig().rasterAlgorithm == RasterAlgorithm::AreaCoverage;
+    const uint64_t key = (pc.fingerprint ? pc.fingerprint : pc.computeFingerprint())
+                       ^ (analytic ? 0xfb6745cdb5859a41ULL : 0);
     auto it = masks_.find(key);
     if (it != masks_.end()) {
         it->second.frame = frameNo_;
@@ -1219,10 +1222,10 @@ const Renderer::Mask* Renderer::maskForPath(const PathClip& pc) {
                 pt = PointF{src.x + ox, src.y + oy};
             }
         }
-        if (layer == &pc) {
-            Rasterizer::coverage(cs, b.w, b.h, m.bits, layer->rule);
-        } else {
-            Rasterizer::coverage(cs, b.w, b.h, tmp, layer->rule);
+        auto& dest = layer == &pc ? m.bits : tmp;
+        if (analytic) areaCoverage(cs, Rect(0,0,b.w,b.h), dest, layer->rule);
+        else Rasterizer::coverage(cs, b.w, b.h, dest, layer->rule);
+        if (layer != &pc) {
             for (size_t i = 0; i < m.bits.size(); ++i)
                 m.bits[i] = static_cast<uint8_t>((m.bits[i] * tmp[i] + 127) / 255);
         }
@@ -1954,6 +1957,7 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
     prepare(list, target.format, gamma);
     // 层必须先落像素，后面的 tile 才可能 blit 到它
     flushPendingLayers(gamma);
+    lastIndexMs_ = 0;
     lastPrepareMs_ = nui::nowMs() - t0 - lastLayerMs_;
 
     int tileSize = cfg.tileSize;
@@ -2028,7 +2032,8 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
     if (pathBinningEnabled_ && regions.size() == 1 && tasks.size() > 1) {
         const double start = nui::nowMs();
         preparePathBins(tasks, regions.front().intersected(targetRect), tileSize);
-        lastPrepareMs_ += nui::nowMs() - start;
+        lastIndexMs_ = nui::nowMs() - start;
+        lastPrepareMs_ += lastIndexMs_;
     } else {
         clearPathBins();
     }
@@ -2127,7 +2132,8 @@ void Renderer::preparePathBins(const std::vector<Rect>& tasks, const Rect& regio
     constexpr size_t maxEntries = 4u * 1024 * 1024;
     if (prims_.size() > maxEntries || region.isEmpty() ||
         std::any_of(prims_.begin(), prims_.end(), [](const Prim& p) {
-            return !p.ready || p.type != CmdType::FillPath;
+            return !p.ready || (p.type != CmdType::FillPath && p.type != CmdType::Image &&
+                                p.type != CmdType::Text && p.type != CmdType::RichText);
         })) return;
     const size_t budget = std::min(maxEntries, prims_.size() * 8);
     // 单个 region 的 tile 按行排列，同一块的水平分片在 tasks 中连续。
@@ -2344,7 +2350,13 @@ void Renderer::drawPrimBlended(const Prim& p, Surface& dst, const Rect& tileClip
     for (int y = 0; y < area.h; ++y) {
         uint32_t* drow = dst.row(area.y + y) + area.x;
         const uint32_t* srow = scratch.data() + static_cast<size_t>(y) * static_cast<size_t>(area.w);
-        blendRowMode(p.blend, drow, srow, area.w);
+        if (dst.format==PixelFormat::RGBA8 && p.blend>=BlendMode::Hue) {
+            auto swapRB=[](uint32_t v) {
+                return (v&0xff00ff00u)|((v&255u)<<16)|((v>>16)&255u);
+            };
+            for (int x=0;x<area.w;++x)
+                drow[x]=swapRB(blendPremulMode(p.blend,swapRB(drow[x]),swapRB(srow[x])));
+        } else blendRowMode(p.blend, drow, srow, area.w);
     }
 }
 
@@ -2637,6 +2649,8 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
         // 必须按非零环绕填（否则粗线自交处会被奇偶规则捅成洞）。
         if (grad) {
             raster.fillGradient(s, p.contours, p.bounds, p.brush, s.format, gamma, cm, p.fillRule);
+        } else if (p.independentPaths) {
+            raster.fillBatch(s,p.contours,brush,cm);
         } else {
             raster.fill(s, p.contours, p.bounds, brush, cm, p.fillRule);
         }
@@ -2768,6 +2782,19 @@ void Renderer::drawPrim(const Prim& p, Surface& s, bool gamma) const {
 
     case CmdType::Image: {
         if (!p.image || p.image->empty()) break;
+        // A serial render or a caller-supplied large tile can expose a full
+        // scan. Bound the visible working set while preserving the original
+        // source map, so every band samples at the same phase.
+        if (s.clip.h>128 && engineConfig().rasterAlgorithm==RasterAlgorithm::AreaCoverage &&
+            uint64_t(p.image->width)*p.image->height>=1024*1024) {
+            const auto area=s.safeClip().intersected(p.bounds);
+            for (int y=area.y;y<area.bottom();y+=128) {
+                Surface band=s;
+                band.clip=Rect(area.x,y,area.w,std::min(128,area.bottom()-y));
+                drawPrim(p,band,gamma);
+            }
+            break;
+        }
         if (p.hasXform) {
             if (p.quality == ImageQuality::Anisotropic && engineConfig().maxAnisotropy > 1) {
                 // I2：带旋转/斜切时按椭圆足迹采样。4 邻点双线性在这里等于点抽样，

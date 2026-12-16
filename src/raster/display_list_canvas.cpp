@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include "display_list_canvas.h"
 
 #include "nakedui/graphics/font.h"
@@ -98,6 +99,9 @@ CanvasCaps DisplayListCanvas::caps() const {
     c.gradientStroke = true;  // C6：四种描边形状 + 任意路径都能带 Brush，旋转也不再退化成中点色
     c.anisotropic = true;     // I2：Anisotropic 档按椭圆足迹采样（轴对齐时等价 Lanczos3）
     c.fillRule = true;        // G7：fillPath / 路径裁剪按 setFillRule 走奇偶（自交轮廓才看得出区别）
+    c.strokeClip = c.pdfBlendModes = c.areaCoverage = true;
+    c.curvePath = true;       // CurvePath 由录制端展平后进入同一套路径光栅化
+    c.nestedMask = true;      // MaskSpec 以不可变 parent 链记录并在渲染端逐层相乘
     c.maxGradientStops = kMaxGradientStops;   // brush.h 的 kMaxGradientStops（C4 起 16）
     return c;
 }
@@ -286,47 +290,64 @@ DrawCmd& DisplayListCanvas::push(CmdType t) {
     c.roundCount = roundCount_;
     for (int i = 0; i < roundCount_ && i < 2; ++i) c.rounds[i] = rounds_[i];
     c.pathClip = pathClip_;
-    if (mask_.valid()) c.mask = mask_;
+    if (mask_.valid()) {
+        c.mask = mask_;
+        for (const auto* m = &c.mask; m; ) {
+            c.clip = c.clip.intersected(m->rect);
+            if (!m->parent) break;
+            m = m->parent.get();
+        }
+    }
     c.blend = blend_;
     return c;
 }
 
 // ---------------------------------------------------------------- 软遮罩（S5）
 
+static std::shared_ptr<const MaskSpec> pushMask(const MaskSpec& current) {
+    if (!current.valid()) return {};
+    size_t n = 0;
+    for (auto* p = &current; p; p = p->parent.get())
+        if (++n >= 64) throw std::length_error("mask nesting limit");
+    return std::make_shared<const MaskSpec>(current);
+}
+
 void DisplayListCanvas::beginMask(const Rect& dst, const Brush& gradient) {
-    if (!gradient.isGradient()) {
-        mask_ = MaskSpec{};
-        return;
-    }
+    if (!gradient.isGradient()) throw std::invalid_argument("expected gradient mask");
     const Rect d = toDevice(dst);
-    if (d.isEmpty()) {
-        mask_ = MaskSpec{};
-        return;
-    }
+    if (d.isEmpty()) throw std::invalid_argument("empty mask destination");
+    auto parent = pushMask(mask_);
     mask_ = MaskSpec{};
+    mask_.parent = std::move(parent);
     mask_.rect = d;
     mask_.brush = gradient.toDevice(m_);
     mask_.isImage = false;
 }
 
 void DisplayListCanvas::beginMask(const ImageRef& alpha, const Rect& src, const Rect& dst) {
-    if (!alpha) {
-        mask_ = MaskSpec{};
-        return;
-    }
+    if (!alpha || alpha->empty() || src.isEmpty() || src.x<0 || src.y<0 ||
+        int64_t(src.x)+src.w>alpha->width || int64_t(src.y)+src.h>alpha->height ||
+        size_t(alpha->width)*alpha->height>alpha->pixels.size())
+        throw std::invalid_argument("invalid image mask source");
     const Rect d = toDevice(dst);
-    if (d.isEmpty()) {
-        mask_ = MaskSpec{};
-        return;
-    }
+    if (d.isEmpty()) throw std::invalid_argument("empty mask destination");
+    auto parent = pushMask(mask_);
     mask_ = MaskSpec{};
+    mask_.parent = std::move(parent);
     mask_.rect = d;
     mask_.image = alpha;
     mask_.src = src;
     mask_.isImage = true;
 }
 
-void DisplayListCanvas::endMask() { mask_ = MaskSpec{}; }
+void DisplayListCanvas::endMask() {
+    if (mask_.parent) {
+        auto previous = *mask_.parent;
+        mask_ = std::move(previous);
+    } else {
+        mask_ = MaskSpec{};
+    }
+}
 // ---------------------------------------------------------------- 图层
 
 bool DisplayListCanvas::beginLayer(int layerId, const Rect& localRect) {
@@ -902,6 +923,15 @@ void DisplayListCanvas::drawPolyline(const Point* pts, int count, const Brush& b
     for (int i = 1; i < count; ++i) drawLine(pts[i - 1], pts[i], b, width);
 }
 
+void DisplayListCanvas::fillStrokeBatch(const PathRef& path, const Color& c) {
+    if (!path || path->empty()) return;
+    if (!m_.isTranslation() || blend_ != BlendMode::SourceOver)
+        return Canvas::fillStrokeBatch(path,c);
+    const auto before=cur_->cmds.size();
+    fillPath(path,Point(),c,FillRule::NonZero);
+    if (before<cur_->cmds.size()) cur_->cmds.back().independentPaths=true;
+}
+
 void DisplayListCanvas::fillPath(const PathRef& path, const Point& at, const Color& c) {
     if (!path || path->empty()) return;
     if (m_.isTranslation()) {
@@ -987,7 +1017,7 @@ void DisplayListCanvas::drawImage(const ImageRef& img, const Rect& src, const Re
     cmd.rect = d;  // 设备目标矩形；带变换时是包围盒，真正的映射看 xform
     cmd.imageAlpha = alpha;
     cmd.quality = quality;
-    if (!m_.isAxisAligned()) {
+    if (!m_.isAxisAligned() || m_.a<0 || m_.d<0) {
         // 90° 整数倍也会换长宽：不带 xform 的画法会把图躺倒/翻错方向
         cmd.localRect = dst;
         cmd.xform = m_;

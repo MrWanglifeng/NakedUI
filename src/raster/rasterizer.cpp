@@ -1,4 +1,5 @@
 #include "rasterizer.h"
+#include "coverage_profile.h"
 
 #include "nakedui/core/engine.h"
 #include "nakedui/core/sort_algos.h"
@@ -759,6 +760,13 @@ void Rasterizer::fill(Surface& s, const Contours& cs, const Rect& boundsHint, co
     const Rect area = boundsHint.intersected(s.safeClip());
     if (area.isEmpty()) return;
 
+    if (engineConfig().rasterAlgorithm == RasterAlgorithm::AreaCoverage) {
+        static thread_local std::vector<uint8_t> fixed;
+        areaCoverage(cs, area, fixed, rule);
+        blitCoverage(s, area.x, area.y, fixed.data(), area.w, area.h, area.w, brush, cm);
+        return;
+    }
+
     static thread_local std::vector<float> cov;
     // 只有"完全不透明的源"才能把实心段直接覆写；半透明源必须逐像素合成
     const bool opaque = brush.alpha >= 0.999f && cm == nullptr;
@@ -809,6 +817,11 @@ void Rasterizer::fillToCoverage(const Contours& cs, const Rect& area, std::vecto
     out.assign(static_cast<size_t>(area.w) * static_cast<size_t>(area.h), 0);
     if (cs.empty()) return;
 
+    if (engineConfig().rasterAlgorithm == RasterAlgorithm::AreaCoverage) {
+        areaCoverage(cs, area, out, rule);
+        return;
+    }
+
     // 轮廓与 area 都用世界坐标，scanContours 的输入与 fill 逐条相同 —— 这是"逐字节一致"
     // 的前提。area 只在这里当"输出窗口"，索引时才减 area.x/area.y。
     // scanContours 的 uniform / maxStart / minEnd / spans 只由边表和 y 行决定，area 只夹
@@ -844,6 +857,20 @@ void Rasterizer::fillGradient(Surface& s, const Contours& cs, const Rect& bounds
     const Rect area = boundsHint.intersected(s.safeClip());
     if (area.isEmpty()) return;
 
+    if (engineConfig().rasterAlgorithm == RasterAlgorithm::AreaCoverage) {
+        static thread_local std::vector<uint8_t> coverage;
+        areaCoverage(cs, area, coverage, rule);
+        for (int y=area.y; y<area.bottom(); ++y) {
+            auto* row = s.row(y);
+            const auto* src = coverage.data() + size_t(y-area.y)*area.w;
+            for (int x=area.x; x<area.right(); ++x) {
+                unsigned a = src[x-area.x];
+                if (cm) a = (a * cm->at(x,y) + 127)/255;
+                if (a) row[x] = blendColor(row[x], sampleGradient(g,x+.5f,y+.5f),a,fmt,gamma);
+            }
+        }
+        return;
+    }
     static const GradLut noLut{};  // gamma 分支不查表，占位用（进 .bss，零成本）
     const bool fast = !gamma;
     const GradLut& lut = fast ? gradLutFor(g, fmt) : noLut;
@@ -900,6 +927,7 @@ void Rasterizer::fillGradient(Surface& s, const Contours& cs, const Rect& bounds
 void Rasterizer::blitCoverage(Surface& s, int x, int y, const uint8_t* cov, int cw, int ch, int covStride,
                              const RasterBrush& brush, const ClipMask* cm) const {
     if (!cov || cw <= 0 || ch <= 0) return;
+    NUI_PROFILE_SCOPE(blitTime, blit);
     const Rect clip = s.safeClip();  // 每块只算一次，循环里不能重复求交
     for (int j = 0; j < ch; ++j) {
         const int dy = y + j;
@@ -912,10 +940,13 @@ void Rasterizer::blitCoverage(Surface& s, int x, int y, const uint8_t* cov, int 
         if (x + cw > clip.right()) x1 = clip.right() - x;
         const int span = x1 - x0;
         if (span <= 0) continue;
+        NUI_PROFILE_ADD(blendPixels, span);
+        NUI_PROFILE_ADD(maskPixels, cm ? span : 0);
         // 无裁剪、无 gamma 时整段交给 SIMD：这条公式（7 次 /255）是字形贴图、
         // 圆角遮罩填充、阴影软边的公共热点，8/16 lane 并行比逐像素省一个数量级。
         // gamma 分支要走线性空间查表，SIMD 版没做，保持标量以免差位。
         if (!cm && !brush.gamma) {
+            NUI_PROFILE_ADD(simdRowPixels, span);
             simd::blendMaskRow(row + x + x0, src + x0, span, brush.srgb);
             continue;
         }
@@ -926,6 +957,7 @@ void Rasterizer::blitCoverage(Surface& s, int x, int y, const uint8_t* cov, int 
         if (cm && !brush.gamma && cm->count > 0 && cm->count <= ClipMask::kMaxLayers) {
             const uint8_t* mrows[ClipMask::kMaxLayers] = {nullptr, nullptr, nullptr, nullptr};
             for (int k = 0; k < cm->count; ++k) mrows[k] = cm->rowBase(dy, k) + (x + x0);
+            NUI_PROFILE_ADD(simdRowPixels, span);
             simd::blendMaskRowLayered(row + x + x0, src + x0, mrows, cm->count, span, brush.srgb);
             continue;
         }
@@ -1355,6 +1387,7 @@ void blitImageQuad(Surface& dst, const ImageData& img, const Rect& srcIn, const 
     Mat2x3 inv;
     if (!xform.invert(inv)) return;   // 退化矩阵（缩放为 0）：什么都不画
 
+    const bool strict = engineConfig().rasterAlgorithm == RasterAlgorithm::AreaCoverage;
     Rect area = xform.mapRectF(localDst).isEmpty()
                     ? Rect()
                     : Rect(static_cast<int>(std::floor(xform.mapRectF(localDst).x)),
@@ -1397,6 +1430,10 @@ void blitImageQuad(Surface& dst, const ImageData& img, const Rect& srcIn, const 
             // 设备 → 本地
             const float lx = inv.a * dx + inv.c * dy + inv.e;
             const float ly = inv.b * dx + inv.d * dy + inv.f;
+            // Clamp sampling taps, never extend a transformed PDF image past
+            // its own half-open footprint (a visible halo on magnified scans).
+            if (strict && (lx < localDst.x || ly < localDst.y ||
+                           lx >= localDst.right() || ly >= localDst.bottom())) continue;
             // 本地 → 源像素（含 0.5 中心采样）
             const float u = (lx - static_cast<float>(localDst.x)) * kx + static_cast<float>(src.x) - 0.5f;
             const float v = (ly - static_cast<float>(localDst.y)) * ky + static_cast<float>(src.y) - 0.5f;

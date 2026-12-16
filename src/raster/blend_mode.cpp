@@ -38,6 +38,7 @@
 #include "raster/simd.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace nui {
 
@@ -77,9 +78,49 @@ inline uint32_t channelB(BlendMode mode, uint32_t cb, uint32_t cs) {
         case BlendMode::Lighten: return std::max(cb, cs);
         case BlendMode::Add: return std::min(255u, cb + cs);
         case BlendMode::Difference: return cb > cs ? cb - cs : cs - cb;
+        case BlendMode::ColorDodge:
+            return cs >= 255u ? 255u : std::min(255u, (cb * 255u + (254u - cs) / 2u) / (255u - cs));
+        case BlendMode::ColorBurn:
+            return cs == 0u ? 0u : 255u - std::min(255u, ((255u - cb) * 255u + cs / 2u) / cs);
+        case BlendMode::SoftLight: {
+            const float b = cb / 255.f, s = cs / 255.f;
+            const float d = b <= .25f ? ((16.f*b-12.f)*b+4.f)*b : std::sqrt(b);
+            const float v = s <= .5f ? b - (1.f-2.f*s)*b*(1.f-b) : b + (2.f*s-1.f)*(d-b);
+            return static_cast<uint32_t>(std::clamp(std::lround(v*255.f), 0l, 255l));
+        }
+        case BlendMode::Exclusion:
+            return std::clamp<int>(static_cast<int>(cb + cs) - static_cast<int>((2u*cb*cs + 127u)/255u), 0, 255);
+        case BlendMode::Hue: case BlendMode::Saturation: case BlendMode::Color: case BlendMode::Luminosity:
+            break;
         case BlendMode::SourceOver: break;
     }
     return cs;
+}
+
+struct RgbF { float r, g, b; };
+float lum(RgbF c) { return .3f*c.r + .59f*c.g + .11f*c.b; }
+float sat(RgbF c) {
+    return std::max({c.r,c.g,c.b}) - std::min({c.r,c.g,c.b});
+}
+RgbF setLum(RgbF c, float l) {
+    const float delta = l-lum(c);
+    c.r+=delta; c.g+=delta; c.b+=delta;
+    const float lo=std::min({c.r,c.g,c.b}), hi=std::max({c.r,c.g,c.b});
+    const float k=lo<0 ? l/(l-lo) : hi>1 ? (1-l)/(hi-l) : 1;
+    return {l+(c.r-l)*k,l+(c.g-l)*k,l+(c.b-l)*k};
+}
+RgbF setSat(RgbF c, float s) {
+    const float range = sat(c);
+    if (range==0) return {};
+    const float low = std::min({c.r,c.g,c.b});
+    const float k = s/range;
+    return {(c.r-low)*k,(c.g-low)*k,(c.b-low)*k};
+}
+RgbF nonSeparable(BlendMode m,RgbF cb,RgbF cs) {
+    if(m==BlendMode::Color) return setLum(cs,lum(cb));
+    if(m==BlendMode::Luminosity) return setLum(cb,lum(cs));
+    if(m==BlendMode::Saturation) return setLum(setSat(cb,sat(cs)),lum(cb));
+    return setLum(setSat(cs,sat(cb)),lum(cb));
 }
 
 // 不透明底（ab = 1）：直接给出**预乘输出分量**（此时 ao = 255，预乘即直通）
@@ -111,7 +152,7 @@ inline uint32_t channelOpaque(BlendMode mode, uint32_t cb, uint32_t sc, uint32_t
             // 分界看 Cs：Cs <= 127 ⟺ 255·sc <= 127·sa
             return (255u * sc <= 127u * sa) ? div255(2u * cb * sc + inv * cb)
                                             : div255(255u * sa - 2u * (255u - cb) * (sa - sc) + inv * cb);
-        case BlendMode::SourceOver: break;
+        default: break; // PDF modes use the straight-color branch in blendOne.
     }
     return div255(255u * sc + inv * cb);
 }
@@ -122,6 +163,27 @@ inline uint32_t blendOne(uint32_t dst, uint32_t src) {
     const uint32_t sa = (src >> 24) & 0xFFu;
     if (sa == 0u) return dst;
     const uint32_t da = (dst >> 24) & 0xFFu;
+    if constexpr (M >= BlendMode::ColorDodge) {
+        if (!da) return src;
+        auto straight = [](uint32_t p, uint32_t a) -> RgbF {
+            return {float((p>>16)&255)/a,float((p>>8)&255)/a,float(p&255)/a};
+        };
+        auto byte = [](float v) { return uint32_t(std::clamp(std::lround(v*255),0l,255l)); };
+        auto base=straight(dst,da), source=straight(src,sa);
+        RgbF mixed;
+        if constexpr (M >= BlendMode::Hue) mixed=nonSeparable(M,base,source);
+        else {
+            auto value = [&](float b,float s) { return channelB(M,byte(b),byte(s))/255.f; };
+            mixed={value(base.r,source.r),value(base.g,source.g),value(base.b,source.b)};
+        }
+        const auto alpha=(sa*255+da*(255-sa)+127)/255;
+        auto compose=[&](int shift,float value) {
+            unsigned sc=(src>>shift)&255, dc=(dst>>shift)&255;
+            unsigned c=div65025(255*(sc*(255-da)+dc*(255-sa))+sa*da*byte(value));
+            return std::min(c,alpha)<<shift;
+        };
+        return (alpha<<24)|compose(16,mixed.r)|compose(8,mixed.g)|compose(0,mixed.b);
+    }
     if (da == 255u) {
         const uint32_t r = channelOpaque(M, dst & 0xFFu, src & 0xFFu, sa);
         const uint32_t g = channelOpaque(M, (dst >> 8) & 0xFFu, (src >> 8) & 0xFFu, sa);
@@ -138,7 +200,7 @@ inline uint32_t blendOne(uint32_t dst, uint32_t src) {
         const uint32_t dc = (dst >> (8 * i)) & 0xFFu;
         const uint32_t Cs = unmul(sc, sa);
         const uint32_t Cb = unmul(dc, da);
-        const uint32_t B = channelB(M, Cb, Cs);
+        uint32_t B = channelB(M, Cb, Cs);
         ch[i] = div65025(sa * (255u - da) * Cs + sa * da * B + (255u - sa) * da * Cb);
     }
     return (outA << 24) | (ch[2] << 16) | (ch[1] << 8) | ch[0];
@@ -164,6 +226,14 @@ uint32_t blendPremulMode(BlendMode mode, uint32_t dst, uint32_t src) {
         case BlendMode::Lighten: return blendOne<BlendMode::Lighten>(dst, src);
         case BlendMode::Add: return blendOne<BlendMode::Add>(dst, src);
         case BlendMode::Difference: return blendOne<BlendMode::Difference>(dst, src);
+        case BlendMode::ColorDodge: return blendOne<BlendMode::ColorDodge>(dst, src);
+        case BlendMode::ColorBurn: return blendOne<BlendMode::ColorBurn>(dst, src);
+        case BlendMode::SoftLight: return blendOne<BlendMode::SoftLight>(dst, src);
+        case BlendMode::Exclusion: return blendOne<BlendMode::Exclusion>(dst, src);
+        case BlendMode::Hue: return blendOne<BlendMode::Hue>(dst, src);
+        case BlendMode::Saturation: return blendOne<BlendMode::Saturation>(dst, src);
+        case BlendMode::Color: return blendOne<BlendMode::Color>(dst, src);
+        case BlendMode::Luminosity: return blendOne<BlendMode::Luminosity>(dst, src);
     }
     return dst;
 }
@@ -199,6 +269,14 @@ void blendRowMode(BlendMode mode, uint32_t* dst, const uint32_t* src, int n) {
         case BlendMode::Lighten: rowKernel<BlendMode::Lighten>(dst, src, n); return;
         case BlendMode::Add: rowKernel<BlendMode::Add>(dst, src, n); return;
         case BlendMode::Difference: rowKernel<BlendMode::Difference>(dst, src, n); return;
+        case BlendMode::ColorDodge: rowKernel<BlendMode::ColorDodge>(dst, src, n); return;
+        case BlendMode::ColorBurn: rowKernel<BlendMode::ColorBurn>(dst, src, n); return;
+        case BlendMode::SoftLight: rowKernel<BlendMode::SoftLight>(dst, src, n); return;
+        case BlendMode::Exclusion: rowKernel<BlendMode::Exclusion>(dst, src, n); return;
+        case BlendMode::Hue: rowKernel<BlendMode::Hue>(dst, src, n); return;
+        case BlendMode::Saturation: rowKernel<BlendMode::Saturation>(dst, src, n); return;
+        case BlendMode::Color: rowKernel<BlendMode::Color>(dst, src, n); return;
+        case BlendMode::Luminosity: rowKernel<BlendMode::Luminosity>(dst, src, n); return;
         case BlendMode::SourceOver: break;  // 函数开头已分流
     }
 }

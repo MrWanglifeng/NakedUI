@@ -23,6 +23,10 @@ public:
     // 这里把基类整组拉回来，调用方写 cv.strokeRoundRect(r, 8, c, 2, StrokeAlign::Inner) 才编得过。
     using Canvas::clipRoundRect;
     using Canvas::fillRoundRect;
+    using Canvas::beginMask;
+    using Canvas::clipPath;
+    using Canvas::strokePath;
+    void fillStrokeBatch(const PathRef& path, const Color& color) override;
     using Canvas::fillPath;      // 带 FillRule 的一次性重载在基类里，别被下面的 override 藏掉
     using Canvas::strokeRect;
     using Canvas::strokeRoundRect;

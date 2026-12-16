@@ -161,6 +161,7 @@ struct DrawCmd {
     // 旋转矩形、环）上**恒写 NonZero** —— 那些轮廓必须按非零环绕填，
     // 奇偶规则会把粗线尖角的自交处捅成洞。
     FillRule fillRule = FillRule::NonZero;
+    bool independentPaths = false;
     // 阴影（type == Shadow）：投影方向 / 模糊 / 外扩 / 内阴影。全部是设备像素
     float shDx = 0.f;
     float shDy = 0.f;
