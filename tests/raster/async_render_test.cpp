@@ -15,6 +15,7 @@
 #include "nakedui/graphics/surface.h"
 #include "raster/display_list_canvas.h"
 #include "raster/renderer.h"
+#include "raster/render_control.h"
 
 #include <cstdio>
 #include <string>
@@ -173,6 +174,30 @@ void testDoubleSubmitDrains() {
     setEngineConfig(EngineConfig{});
 }
 
+bool stopImmediately(const void*) noexcept { return true; }
+
+void testRenderCancellation() {
+    std::printf("\n-- 可选渲染取消 --\n");
+    const int W = 320, H = 240;
+    EngineConfig cfg;
+    cfg.multithreaded = true;
+    cfg.tileSize = 64;
+    setEngineConfig(cfg);
+    Renderer rd;
+    const DisplayList list = makeList(W, H);
+    std::vector<uint32_t> px(static_cast<size_t>(W) * H, 0x11223344u);
+    Surface s = Surface::fromBuffer(px.data(), W, H, W, PixelFormat::BGRA8);
+    {
+        ScopedRenderControl control(RenderControl{nullptr, stopImmediately});
+        rd.render(s, list);
+    }
+    bool unchanged = true;
+    for (uint32_t p : px) unchanged = unchanged && p == 0x11223344u;
+    check(unchanged, "立即取消不提交半成品像素");
+    check(!rd.isRendering(), "取消后 Renderer 已收尾");
+    setEngineConfig(EngineConfig{});
+}
+
 } // namespace
 
 int main() {
@@ -180,6 +205,7 @@ int main() {
     testSubmitMatchesRender();
     testRenderingFlag();
     testDoubleSubmitDrains();
+    testRenderCancellation();
     std::printf("\n%s (%d 项失败)\n", g_fails == 0 ? "ALL PASS" : "FAILED", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

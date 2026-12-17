@@ -7,6 +7,7 @@
 //   真正的排版/建轮廓/查图集只在内容真的变了时才做。
 #pragma once
 #include "nakedui/core/engine.h"
+#include "render_control.h"
 
 #include "nakedui/graphics/display_list.h"
 #include "nakedui/graphics/surface.h"
@@ -92,6 +93,11 @@ public:
     size_t lastTaskCount() const { return lastTasks_; }
     // 评估用。仅对路径、图像及字形混合命令、单个重绘区域、多个任务启用，默认保持 UI 旧路径。
     void setPathBinningEnabled(bool enabled) { pathBinningEnabled_ = enabled; }
+    // Final, non-overlapping task rectangles only. May be called concurrently.
+    // Backdrop passes have a global barrier and are published only as a full frame.
+    void setTileCompleted(std::function<void(const Rect&)> callback) {
+        tileCompleted_ = std::move(callback);
+    }
     bool lastPathBinning() const { return !pathBins_.empty(); }
     size_t lastPathCandidates() const { return pathCandidates_; }
     bool lastParallel() const { return lastParallel_; }
@@ -174,6 +180,7 @@ public:
     }
 
 private:
+    std::function<void(const Rect&)> tileCompleted_;
     struct Layer;
 
     // 圆角裁剪遮罩（按尺寸缓存，8 位覆盖率）
