@@ -15,6 +15,7 @@
 //   · 合成严格走 blitImage 同一套公式（覆盖率 × alpha → blendPremultiplied / blendPremulLinear），
 //     所以"高质量档"和"双线性档"在同尺寸时输出逐位一致。
 #include "resample.h"
+#include "render_control.h"
 
 #include "nakedui/core/engine.h"  // effectiveScheduler / engineConfig（I3 行分带并行）
 #include "resample_kernel.h"
@@ -160,6 +161,7 @@ void resampleImage(Surface& dst, const ImageData& img, const Rect& srcIn, const 
     // 逐行独立：分带并行时各 band 只碰自己的目标行，结果与单线程逐位相同
     const auto doRows = [&](int yBegin, int yEnd) {
         for (int y = yBegin; y < yEnd; ++y) {
+            if (renderStopRequested()) return;
             const int tyi = y - dstIn.y;
             const int ny = ty.tapsAt(tyi);
             const int ys0 = ty.lo[static_cast<size_t>(tyi)];  // 抽头从 ys0 开始，逐个 +1

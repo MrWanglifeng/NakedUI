@@ -305,6 +305,7 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
     std::vector<size_t> openGroups;
 
     for (size_t i = 0; i < n; ++i) {
+        if (renderStopRequested()) return;
         const DrawCmd& cmd = list.cmds[i];
 
         // 组透明标记：没有像素，只维护配对
@@ -427,6 +428,7 @@ void Renderer::prewarmGlyphs(const DisplayList& list) {
 
     std::vector<GlyphKey> keys;
     for (size_t i = 0; i < list.cmds.size(); ++i) {
+        if (renderStopRequested()) return;
         const DrawCmd& cmd = list.cmds[i];
         if (cmd.type != CmdType::Text && cmd.type != CmdType::RichText) continue;
         if (prims_[i].ready && i < prevHashes_.size() && prevHashes_[i] == hashCmd(cmd)) continue;
@@ -1955,6 +1957,12 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
     const bool gamma = cfg.gammaCorrectBlend;
 
     prepare(list, target.format, gamma);
+    if (renderStopRequested()) {
+        clearPathBins();
+        pendingLayers_.clear();
+        rendering_.store(false, std::memory_order_release);
+        return;
+    }
     // 层必须先落像素，后面的 tile 才可能 blit 到它
     flushPendingLayers(gamma);
     lastIndexMs_ = 0;
@@ -2037,6 +2045,11 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
     } else {
         clearPathBins();
     }
+    if (renderStopRequested()) {
+        clearPathBins();
+        rendering_.store(false, std::memory_order_release);
+        return;
+    }
 
     // ---- S7 背景模糊：屏障型指令必须按段串行光栅化 ----
     // 它读的是"已经落盘的内容"，所以前面的指令必须先画完；同一 tile 内的并行、tile 之间的
@@ -2087,13 +2100,18 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
         // target 是调用方的 Surface（契约第 2 条）。
         scheduler->submit(static_cast<int>(tasks.size()), [this, &target, gamma, &tasks](int i) {
             drawTask(target, tasks[i], static_cast<size_t>(i), gamma);
+            if (tileCompleted_ && !renderStopRequested()) tileCompleted_(tasks[i]);
         });
         submitted_ = true;
         return;
     }
 
     lastParallel_ = false;
-    for (size_t i = 0; i < tasks.size(); ++i) drawTask(target, tasks[i], i, gamma);
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        if (renderStopRequested()) break;
+        drawTask(target, tasks[i], i, gamma);
+        if (tileCompleted_ && !renderStopRequested()) tileCompleted_(tasks[i]);
+    }
     lastRasterMs_ = nui::nowMs() - t0 - lastPrepareMs_ - lastLayerMs_;
     rendering_.store(false, std::memory_order_release);
 
@@ -2149,6 +2167,10 @@ void Renderer::preparePathBins(const std::vector<Rect>& tasks, const Rect& regio
     first.push_back(tasks.size());
     pathBins_.resize(tasks.size());
     for (size_t i = 0; i < prims_.size(); ++i) {
+        if (renderStopRequested()) {
+            clearPathBins();
+            return;
+        }
         const Prim& p = prims_[i];
         const Rect b = p.bounds.intersected(p.clip).intersected(region);
         if (b.isEmpty()) continue;
@@ -2196,6 +2218,7 @@ void Renderer::drawTileRange(Surface& target, const Rect& tile, size_t begin, si
     if (end > prims_.size()) end = prims_.size();
 
     for (size_t i = begin; i < end; ++i) {
+        if (renderStopRequested()) return;
         const Prim& p = prims_[i];
         if (!p.ready) continue;
 

@@ -20,6 +20,10 @@
 #include <shellapi.h>
 #include <shlobj.h>   // DROPFILES（MinGW 把它放在这儿，不放在 shellapi.h）
 
+// rpcndr.h defines small as char, shadowing the Ribbon style member.
+#ifdef small
+#undef small
+#endif
 #include "nakedui/core/event.h"
 #include "nakedui/core/window.h"
 

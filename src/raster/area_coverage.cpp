@@ -12,6 +12,7 @@
 #include "rasterizer.h"
 #include "coverage_profile.h"
 #include "nakedui/core/engine.h"
+#include "render_control.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -117,6 +118,7 @@ void areaCoverage(std::span<const std::vector<PointF>> contours, const Rect& are
     const int block = std::max(1, 262144 / area.w);
     const Wide ox = Wide(area.x)*sub;
     for (int start = 0; start < area.h; start += block) {
+        if (renderStopRequested()) return;
         const Wide oy = (Wide(area.y)+start)*sub;
         const int rows = std::min(block, area.h-start);
         NUI_PROFILE_SCOPE(cellTime, edges);
@@ -126,10 +128,12 @@ void areaCoverage(std::span<const std::vector<PointF>> contours, const Rect& are
         if (profile::enabled) profile::stats.scratchBytes = std::max<uint64_t>(
             profile::stats.scratchBytes,cells.capacity()*sizeof(Cell)+out.capacity());
 #endif
+        size_t visited = 0;
         for (const auto& path : contours) {
             if (path.size() < 3) continue;
             Wide x = fixed(path.back().x)-ox, y = fixed(path.back().y)-oy;
             for (const PointF point : path) {
+                if ((visited++ & 255u) == 0 && renderStopRequested()) return;
                 const Wide u = fixed(point.x)-ox, v = fixed(point.y)-oy;
                 edge(cells.data(), area.w, rows, x, y, u, v);
                 x = u;
@@ -138,6 +142,7 @@ void areaCoverage(std::span<const std::vector<PointF>> contours, const Rect& are
         }
         NUI_PROFILE_NEXT(cellTime, sweep);
         for (int y = 0; y < rows; ++y) {
+            if (renderStopRequested()) return;
             const auto* row = cells.data()+size_t(y)*area.w;
             auto* dst = out.data()+size_t(start+y)*area.w;
             Wide cover = 0;
@@ -155,6 +160,7 @@ void Rasterizer::fillBatch(Surface& s, const Contours& cs, const RasterBrush& br
     const bool analytic = engineConfig().rasterAlgorithm == RasterAlgorithm::AreaCoverage;
     static thread_local std::vector<uint8_t> coverage;
     for (size_t first=0, end=0; first<cs.size(); first=end+1) {
+        if (renderStopRequested()) return;
         end=first;
         float l=1.e9f, t=l, r=-l, b=-t;
         while (end<cs.size() && !cs[end].empty()) {
@@ -189,6 +195,7 @@ void Rasterizer::fillBatch(Surface& s, const Contours& cs, const RasterBrush& br
             }
             NUI_PROFILE_NEXT(tinyTime, tinyBlend);
             for (int j=0;j<a.h;++j) {
+                if (renderStopRequested()) return;
                 auto* dst=s.row(y+j)+x;
                 Wide cover=0;
                 for (int i=0;i<a.w;++i) {

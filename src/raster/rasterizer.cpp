@@ -3,6 +3,7 @@
 
 #include "nakedui/core/engine.h"
 #include "nakedui/core/sort_algos.h"
+#include "render_control.h"
 #include "graphics/shapes.h"
 #include "simd.h"
 #include "text_tuning.h"
@@ -160,6 +161,7 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
     for (const auto& c : cs) {
         if (c.size() < 3) continue;
         for (size_t i = 0; i < c.size(); ++i) {
+            if (!(i & 255u) && renderStopRequested()) return;
             const PointF& a = c[i];
             const PointF& b = c[(i + 1) % c.size()];
             if (a.y == b.y) continue;
@@ -182,6 +184,7 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
     int cursor = 0;
 
     for (int y = area.top(); y < area.bottom(); ++y) {
+        if (renderStopRequested()) return;
         const float bandLo = static_cast<float>(y);
         const float bandHi = static_cast<float>(y + 1);
 
@@ -598,6 +601,7 @@ void Rasterizer::fillRectFast(Surface& s, const Rect& r, const RasterBrush& brus
     static thread_local std::vector<uint8_t> covRow;
     const int w = d.width();
     for (int y = d.top(); y < d.bottom(); ++y) {
+        if (renderStopRequested()) return;
         uint32_t* row = s.row(y);
         if (!cm) {
             if (a == 255u) {
@@ -763,6 +767,7 @@ void Rasterizer::fill(Surface& s, const Contours& cs, const Rect& boundsHint, co
     if (engineConfig().rasterAlgorithm == RasterAlgorithm::AreaCoverage) {
         static thread_local std::vector<uint8_t> fixed;
         areaCoverage(cs, area, fixed, rule);
+        if (renderStopRequested()) return;
         blitCoverage(s, area.x, area.y, fixed.data(), area.w, area.h, area.w, brush, cm);
         return;
     }
@@ -861,6 +866,7 @@ void Rasterizer::fillGradient(Surface& s, const Contours& cs, const Rect& bounds
         static thread_local std::vector<uint8_t> coverage;
         areaCoverage(cs, area, coverage, rule);
         for (int y=area.y; y<area.bottom(); ++y) {
+            if (renderStopRequested()) return;
             auto* row = s.row(y);
             const auto* src = coverage.data() + size_t(y-area.y)*area.w;
             for (int x=area.x; x<area.right(); ++x) {
@@ -1089,6 +1095,7 @@ void Rasterizer::fillRectGradient(Surface& s, const Rect& r, const Brush& g, Pix
     const int tplN = d.right() - d.left();
 
     for (int y = d.top(); y < d.bottom(); ++y) {
+        if (renderStopRequested()) return;
         uint32_t* row = s.row(y);
         const float cy = static_cast<float>(y) + 0.5f;
         if (!fast) {
@@ -1142,6 +1149,7 @@ void makeRoundRectMask(int w, int h, float radius, std::vector<uint8_t>& out) {
     const float innerH = hh - r;
 
     for (int y = 0; y < h; ++y) {
+        if (renderStopRequested()) return;
         const float py = static_cast<float>(y) + 0.5f - hh;
         uint8_t* row = out.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
         for (int x = 0; x < w; ++x) {
@@ -1184,6 +1192,7 @@ void blitPremulMasked(Surface& dst, const uint32_t* src, int sw, int sh, const P
     // 多层遮罩先乘成一层（composeMaskRow，与 cm.at() 逐位一致），再交给同一个内核。
     static thread_local std::vector<uint8_t> mrow;
     for (int y = area.top(); y < area.bottom(); ++y) {
+        if (renderStopRequested()) return;
         const uint32_t* srow = src + static_cast<size_t>(y - at.y) * static_cast<size_t>(sw);
         uint32_t* drow = dst.row(y);
         if (!gamma) {
@@ -1211,6 +1220,7 @@ void blitPremul(Surface& dst, const uint32_t* src, int sw, int sh, const Point& 
     // 走同一条数学，保证"缓存后 blit"与"直接画"逐像素一致。
     // 无 gamma 时整行交给 SIMD（masks=nullptr 即覆盖率恒 255），640x480 实测 0.99 -> 0.34 ns/px。
     for (int y = area.top(); y < area.bottom(); ++y) {
+        if (renderStopRequested()) return;
         const uint32_t* srow = src + static_cast<size_t>(y - at.y) * static_cast<size_t>(sw);
         uint32_t* drow = dst.row(y);
         if (!gamma) {
@@ -1231,6 +1241,7 @@ void blitOpaque(Surface& dst, const uint32_t* src, int sw, int sh, const Point& 
     if (area.isEmpty()) return;
     const size_t bytes = static_cast<size_t>(area.w) * sizeof(uint32_t);
     for (int y = area.top(); y < area.bottom(); ++y) {
+        if (renderStopRequested()) return;
         const uint32_t* srow = src + static_cast<size_t>(y - at.y) * static_cast<size_t>(sw) +
                                static_cast<size_t>(area.x - at.x);
         std::memcpy(dst.row(y) + area.left(), srow, bytes);
@@ -1287,6 +1298,7 @@ void blitImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect
     if (exact) {
         // 1:1：直接取样，不做插值（缩放为 1 时双线性结果与原点字节相同，只是更慢）
         for (int y = area.top(); y < area.bottom(); ++y) {
+            if (renderStopRequested()) return;
             const uint32_t* srow = base + static_cast<size_t>(src.y + (y - dstIn.y)) * static_cast<size_t>(img.width);
             uint32_t* drow = dst.row(y);
             for (int x = area.left(); x < area.right(); ++x) composite(drow, x, y, srow[src.x + (x - dstIn.x)]);
@@ -1300,6 +1312,7 @@ void blitImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect
 
     if (!smooth) {
         for (int y = area.top(); y < area.bottom(); ++y) {
+            if (renderStopRequested()) return;
             int iy = src.y + static_cast<int>((static_cast<int64_t>(y - dstIn.y) * stepY) >> 16);
             if (iy > yMax) iy = yMax;
             const uint32_t* srow = base + static_cast<size_t>(iy) * static_cast<size_t>(img.width);
@@ -1332,6 +1345,7 @@ void blitImage(Surface& dst, const ImageData& img, const Rect& srcIn, const Rect
     const bool simdSafe = sx16First64 > -2147483647LL && sx16Last64 < 2147483647LL;
 
     for (int y = area.top(); y < area.bottom(); ++y) {
+        if (renderStopRequested()) return;
         // +0.5 像素的中心采样：源坐标 = src.y + (dy + 0.5) * step - 0.5
         const int32_t sy16 = (src.y << 16) + static_cast<int32_t>(static_cast<int64_t>(y - dstIn.y) * stepY) +
                              (stepY - (1 << 16)) / 2;
@@ -1423,6 +1437,7 @@ void blitImageQuad(Surface& dst, const ImageData& img, const Rect& srcIn, const 
     };
 
     for (int y = area.top(); y < area.bottom(); ++y) {
+        if (renderStopRequested()) return;
         uint32_t* drow = dst.row(y);
         const float dy = static_cast<float>(y) + 0.5f;
         for (int x = area.left(); x < area.right(); ++x) {
