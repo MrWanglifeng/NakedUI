@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 
 namespace nui {
 
@@ -2036,6 +2037,26 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
     }
 
     const std::vector<Rect>& tasks = bands_.empty() ? tiles_ : bands_;
+    taskOrder_.clear();
+    if (!focus_.isEmpty() && tasks.size() > 1) {
+        taskOrder_.resize(tasks.size());
+        std::iota(taskOrder_.begin(), taskOrder_.end(), size_t{0});
+        const Rect focus = focus_;
+        std::stable_sort(taskOrder_.begin(), taskOrder_.end(), [&](size_t a, size_t b) {
+            const bool ah = !tasks[a].intersected(focus).isEmpty();
+            const bool bh = !tasks[b].intersected(focus).isEmpty();
+            if (ah != bh) return ah;
+            if (!ah) return a < b;
+            const auto distance = [&](const Rect& r) {
+                const long long dx = 2LL * r.x + r.w - (2LL * focus.x + focus.w);
+                const long long dy = 2LL * r.y + r.h - (2LL * focus.y + focus.h);
+                return dx * dx + dy * dy;
+            };
+            const auto da = distance(tasks[a]);
+            const auto db = distance(tasks[b]);
+            return da == db ? a < b : da < db;
+        });
+    }
     lastTasks_ = tasks.size();
     if (pathBinningEnabled_ && regions.size() == 1 && tasks.size() > 1) {
         const double start = nui::nowMs();
@@ -2072,7 +2093,9 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
             if (prims_[i].type != CmdType::BackdropBlur || !prims_[i].ready) continue;
             if (canParallel) {
                 scheduler->parallelFor(taskCount, [this, &target, gamma, &tasks, begin, i](int t) {
-                    drawTileRange(target, tasks[t], begin, i, gamma);
+                    const size_t original = taskOrder_.empty() ? static_cast<size_t>(t) :
+                        taskOrder_[static_cast<size_t>(t)];
+                    drawTileRange(target, tasks[original], begin, i, gamma);
                 });
             } else {
                 for (const Rect& t : tasks) drawTileRange(target, t, begin, i, gamma);
@@ -2082,7 +2105,9 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
         }
         if (canParallel) {
             scheduler->parallelFor(taskCount, [this, &target, gamma, &tasks, begin](int t) {
-                drawTileRange(target, tasks[t], begin, prims_.size(), gamma);
+                const size_t original = taskOrder_.empty() ? static_cast<size_t>(t) :
+                    taskOrder_[static_cast<size_t>(t)];
+                drawTileRange(target, tasks[original], begin, prims_.size(), gamma);
             });
         } else {
             for (const Rect& t : tasks) drawTileRange(target, t, begin, prims_.size(), gamma);
@@ -2099,8 +2124,10 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
         // 引用捕获的 target / tasks 必须活到 waitRender —— tasks 指向成员（安全），
         // target 是调用方的 Surface（契约第 2 条）。
         scheduler->submit(static_cast<int>(tasks.size()), [this, &target, gamma, &tasks](int i) {
-            drawTask(target, tasks[i], static_cast<size_t>(i), gamma);
-            if (tileCompleted_ && !renderStopRequested()) tileCompleted_(tasks[i]);
+            const size_t original = taskOrder_.empty() ? static_cast<size_t>(i) :
+                taskOrder_[static_cast<size_t>(i)];
+            drawTask(target, tasks[original], original, gamma);
+            if (tileCompleted_ && !renderStopRequested()) tileCompleted_(tasks[original]);
         });
         submitted_ = true;
         return;
@@ -2109,8 +2136,9 @@ void Renderer::submit(Surface& target, const DisplayList& list, const std::vecto
     lastParallel_ = false;
     for (size_t i = 0; i < tasks.size(); ++i) {
         if (renderStopRequested()) break;
-        drawTask(target, tasks[i], i, gamma);
-        if (tileCompleted_ && !renderStopRequested()) tileCompleted_(tasks[i]);
+        const size_t original = taskOrder_.empty() ? i : taskOrder_[i];
+        drawTask(target, tasks[original], original, gamma);
+        if (tileCompleted_ && !renderStopRequested()) tileCompleted_(tasks[original]);
     }
     lastRasterMs_ = nui::nowMs() - t0 - lastPrepareMs_ - lastLayerMs_;
     rendering_.store(false, std::memory_order_release);
