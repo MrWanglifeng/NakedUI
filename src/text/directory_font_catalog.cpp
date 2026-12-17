@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 
@@ -21,9 +22,38 @@ bool isFontFileExtension(const std::string& ext) {
     return e == ".ttf" || e == ".ttc" || e == ".otf" || e == ".otc";
 }
 
+// 全目录内一律用 UTF-8 交换路径。std::filesystem 在 Windows 上的 std::string 重载按
+// locale 解释（默认 "C"，只认 ASCII），中文用户名（C:\Users\王利峰\...）会直接抛
+// "Illegal byte sequence"；即使不抛，转回 ANSI 也会把非本地区字符变成问号。
+std::string narrowPath(const fs::path& p) {
+#if defined(__cpp_lib_char8_t)
+    const std::u8string u = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u.data()), u.size());
+#else
+    return p.u8string();
+#endif
+}
+
+fs::path widenPath(const std::string& utf8) {
+#if defined(__cpp_lib_char8_t)
+    return fs::path(std::u8string(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+#else
+    return fs::u8path(utf8);
+#endif
+}
+
 std::string envDir(const char* name) {
+#if defined(_WIN32)
+    // getenv 拿到的是 ANSI（GBK）：既转不出 UTF-8，也会让上面的 widenPath 收到非法字节。
+    // 宽字符版本直接按 UTF-16 取，再交给 filesystem 转 UTF-8。
+    const std::wstring wname(name, name + std::strlen(name));
+    const wchar_t* w = _wgetenv(wname.c_str());
+    if (w == nullptr || *w == L'\0') return std::string();
+    return narrowPath(fs::path(std::wstring(w)));
+#else
     const char* v = std::getenv(name);
     return v != nullptr ? std::string(v) : std::string();
+#endif
 }
 
 // nfont 在 Windows 上要宽字符路径，其余平台直接用 UTF-8
@@ -76,7 +106,7 @@ void DirectoryFontCatalog::listFiles() {
     std::error_code ec;
     for (const std::string& root : roots_) {
         if (root.empty()) continue;
-        fs::path p(root);
+        const fs::path p = widenPath(root);
         if (!fs::exists(p, ec)) continue;
         // 深度限制在 6 层：系统字体目录不会更深，避免有人把字体丢在 home 深处时扫到天亮
         fs::recursive_directory_iterator it(p, fs::directory_options::skip_permission_denied, ec);
@@ -91,8 +121,8 @@ void DirectoryFontCatalog::listFiles() {
             }
             std::error_code ecc;
             const fs::directory_entry& entry = *it;
-            if (entry.is_regular_file(ecc) && isFontFileExtension(entry.path().extension().string())) {
-                files_.push_back(entry.path().string());
+            if (entry.is_regular_file(ecc) && isFontFileExtension(narrowPath(entry.path().extension()))) {
+                files_.push_back(narrowPath(entry.path()));
             }
             it.increment(ec);
             if (ec) break;
@@ -110,7 +140,7 @@ const std::vector<std::string>& DirectoryFontCatalog::resolve(const std::string&
     if (!want.empty()) {
         // 一级：文件名前缀命中（Calibri → calibri.ttf / calibrib.ttf / Calibri Bold.ttf）
         for (const std::string& f : files_) {
-            const std::string stem = normalize(fs::path(f).stem().string());
+            const std::string stem = normalize(narrowPath(widenPath(f).stem()));
             if (stem.rfind(want, 0) == 0) hits.push_back(f);
         }
     }

@@ -42,29 +42,200 @@ bool decodePngForGlyph(const uint8_t* data, size_t size, int& w, int& h,
     return true;
 }
 
-// 缺字时的回退链。顺序即优先级，前两个覆盖中文与西文正文，
-// 后三个只负责"符号/emoji 一定有字"——没有它们，emoji 与冷僻符号会画成方框。
-constexpr const char* kFallbackFamilies[] = {"Microsoft YaHei UI", "Segoe UI", "Arial",
-                                             "Segoe UI Symbol",  "Segoe UI Emoji", "Tahoma"};
+// ---- 缺字回退链 ----
+// 不是"列几个西文族碰运气"，而是先按码位判出这段文字属于哪种书写系统（Script），
+// 每种书写系统各有一张有序候选表。这样韩文一定先问 Malgun Gothic、假名先问 Yu Gothic、
+// 繁体先问 JhengHei，不会出现"YaHei 里恰好有个别字形就全用 YaHei 画"的错配。
+enum class Script : uint8_t {
+    Latin,     // 基本拉丁 / 拉丁扩展 / 越南语声调
+    Greek,
+    Cyrillic,
+    Hebrew,
+    Arabic,
+    Indic,     // 天城 / 孟加拉 / 泰米尔 … 统一交给 Nirmala UI 一类的多语种字体
+    Thai,
+    Southeast, // 老挝 / 缅甸 / 高棉
+    Han,       // 简体汉字 + CJK 标点 + 全角形式
+    HanTrad,   // 繁体（JhengHei / MingLiU 的字形才是对的）
+    HanExt,    // 扩展 B 以后（SimSun-ExtB 这类）
+    Kana,      // 平假名 / 片假名 / 半角片假名
+    Hangul,    // 谚文音节 + 字母 + 半角
+    Bopomofo,
+    Tibetan,
+    Math,
+    Symbol,    // 箭头 / 几何 / 制表 / 杂项符号
+    Emoji,
+    Armenian,
+    Georgian,
+    Ethiopic,
+    Cherokee,
+    Mongolian,
+    Yi,
+    Count
+};
 
-// 按码位判断"这串字符更该由谁画"：emoji 直接找 Emoji 字体，别让正文族去抢。
-// 返回的字符串是优先族名（可空 = 走上面的默认顺序）。
-const char* preferredFallbackFor(uint32_t cp) {
-    if ((cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF) || (cp >= 0xFE00 && cp <= 0xFE0F) ||
-        (cp >= 0x1F1E6 && cp <= 0x1F1FF) || cp == 0x200D) {
-        return "Segoe UI Emoji";
+constexpr size_t kScriptCount = static_cast<size_t>(Script::Count);
+
+// 认不出的码位一律当符号处理：符号族覆盖面最宽，最容易命中有字的那个。
+Script scriptOf(uint32_t cp) {
+    // emoji 与符号先判，免得被下面的文字区段吃掉（0x2764 心、0x2600 晴这类既有黑白轮廓
+    // 又有彩色版本，彩色的才是用户期望的那个）
+    if (cp >= 0x1F000) return Script::Emoji;
+    if (cp >= 0x2600 && cp <= 0x27BF) return Script::Emoji;   // 杂项符号 + 装饰符号（含 dingbats）
+    if ((cp >= 0x2200 && cp <= 0x22FF) || (cp >= 0x27C0 && cp <= 0x27EF) ||
+        (cp >= 0x2980 && cp <= 0x2AFF)) {
+        return Script::Math;
     }
-    // 箭头、几何图形、制表符：Segoe UI Symbol 覆盖最全
-    if ((cp >= 0x2190 && cp <= 0x21FF) || (cp >= 0x25A0 && cp <= 0x25FF) || (cp >= 0x2500 && cp <= 0x257F) ||
-        (cp >= 0x2B00 && cp <= 0x2BFF)) {
-        return "Segoe UI Symbol";
+
+    if (cp < 0x0250) return Script::Latin;                     // ASCII / 拉丁扩展 A-B / IPA
+    if (cp >= 0x1D00 && cp <= 0x1D7F) return Script::Latin;    // 语音扩展
+    if (cp >= 0x1E00 && cp <= 0x1EFF) return Script::Latin;    // 拉丁扩展附加（越南语声调）
+    if (cp >= 0x2C60 && cp <= 0x2C7F) return Script::Latin;
+    if (cp >= 0xA720 && cp <= 0xA7FF) return Script::Latin;
+    if ((cp >= 0x0370 && cp <= 0x03FF) || (cp >= 0x1F00 && cp <= 0x1FFF)) return Script::Greek;
+    if ((cp >= 0x0400 && cp <= 0x052F) || (cp >= 0x1C80 && cp <= 0x1C8F) ||
+        (cp >= 0x2DE0 && cp <= 0x2DFF) || (cp >= 0xA640 && cp <= 0xA69F)) {
+        return Script::Cyrillic;
     }
-    if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x3000 && cp <= 0x303F) ||
-        (cp >= 0xFF00 && cp <= 0xFFEF) || (cp >= 0x20000 && cp <= 0x2FA1F)) {
-        return "Microsoft YaHei UI";
+    if ((cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0xFB1D && cp <= 0xFB4F)) return Script::Hebrew;
+    if ((cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) ||
+        (cp >= 0x08A0 && cp <= 0x08FF) || (cp >= 0xFB50 && cp <= 0xFDFF) ||
+        (cp >= 0xFE70 && cp <= 0xFEFF)) {
+        return Script::Arabic;
     }
-    return nullptr;
+    if (cp >= 0x0900 && cp <= 0x0DFF) return Script::Indic;     // 天城 … 僧伽罗
+    if (cp >= 0x0E00 && cp <= 0x0E7F) return Script::Thai;
+    if ((cp >= 0x0E80 && cp <= 0x0EFF) || (cp >= 0x1000 && cp <= 0x109F) ||
+        (cp >= 0x1780 && cp <= 0x17FF)) {
+        return Script::Southeast;
+    }
+    if (cp >= 0x0F00 && cp <= 0x0FFF) return Script::Tibetan;
+    if (cp >= 0x0530 && cp <= 0x058F) return Script::Armenian;
+    if (cp >= 0x10A0 && cp <= 0x10FF) return Script::Georgian;
+    if (cp >= 0x1200 && cp <= 0x139F) return Script::Ethiopic;
+    if (cp >= 0x13A0 && cp <= 0x13FF) return Script::Cherokee;
+    if (cp >= 0x1800 && cp <= 0x18AF) return Script::Mongolian;
+    if (cp >= 0xA000 && cp <= 0xA4CF) return Script::Yi;
+
+    if ((cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0x3130 && cp <= 0x318F) ||
+        (cp >= 0xA960 && cp <= 0xA97F) || (cp >= 0xAC00 && cp <= 0xD7FF) ||
+        (cp >= 0xFFA0 && cp <= 0xFFDC)) {
+        return Script::Hangul;
+    }
+    if ((cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) ||
+        (cp >= 0xFF66 && cp <= 0xFF9F)) {
+        return Script::Kana;
+    }
+    if ((cp >= 0x3100 && cp <= 0x312F) || (cp >= 0x31A0 && cp <= 0x31BF)) return Script::Bopomofo;
+    if (cp >= 0x20000 && cp <= 0x3FFFF) return Script::HanExt;
+    if ((cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x3000 && cp <= 0x303F) ||
+        (cp >= 0xFF00 && cp <= 0xFFEF)) {
+        return Script::Han;
+    }
+    // 箭头 / 几何 / 制表 / 变体选择符 / 竖排形式 / 带圈数字
+    if ((cp >= 0x2190 && cp <= 0x21FF) || (cp >= 0x2460 && cp <= 0x25FF) ||
+        (cp >= 0x2500 && cp <= 0x257F) || (cp >= 0x2B00 && cp <= 0x2BFF) ||
+        (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFE30 && cp <= 0xFE6F) ||
+        (cp >= 0x1F100 && cp <= 0x1F1E5)) {
+        return Script::Symbol;
+    }
+    return Script::Symbol;
 }
+
+// 各书写系统的候选族，顺序即优先级。表尾都挂了覆盖更广的族：前面几个是"字形正确"的
+// 首选，最后一个负责"至少别画方框"。
+#if defined(_WIN32)
+const char* const kLatinChain[] = {"Segoe UI", "Arial", "Tahoma", "Microsoft YaHei UI", nullptr};
+const char* const kGreekChain[] = {"Segoe UI", "Arial", "Times New Roman", "Tahoma", nullptr};
+const char* const kCyrillicChain[] = {"Segoe UI", "Arial", "Times New Roman", "Tahoma", nullptr};
+const char* const kHebrewChain[] = {"Segoe UI", "Gisha", "Arial", "David", "Tahoma", nullptr};
+const char* const kArabicChain[] = {"Segoe UI", "Tahoma", "Arial", "Traditional Arabic", nullptr};
+const char* const kIndicChain[] = {"Nirmala UI", "Mangal", "Arial Unicode MS", "Segoe UI", nullptr};
+const char* const kThaiChain[] = {"Leelawadee UI", "Leelawadee", "Tahoma", nullptr};
+const char* const kSoutheastChain[] = {"Leelawadee UI", "Khmer UI", "Lao UI", "Myanmar Text", "Tahoma", nullptr};
+const char* const kHanChain[] = {"Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "DengXian", "MS Gothic", nullptr};
+const char* const kHanTradChain[] = {"Microsoft JhengHei UI", "Microsoft JhengHei", "MingLiU", "PMingLiU", nullptr};
+const char* const kHanExtChain[] = {"SimSun-ExtB", "MingLiU-ExtB", "Microsoft YaHei UI", "Segoe UI Symbol", nullptr};
+const char* const kKanaChain[] = {"Yu Gothic UI", "Meiryo UI", "Meiryo", "MS Gothic", "MS UI Gothic", nullptr};
+const char* const kHangulChain[] = {"Malgun Gothic", "Gulim", "Dotum", "Batang", "Microsoft YaHei UI", nullptr};
+const char* const kBopomofoChain[] = {"Microsoft JhengHei UI", "MingLiU", "PMingLiU", nullptr};
+const char* const kTibetanChain[] = {"Microsoft Himalaya", "Segoe UI", nullptr};
+const char* const kMathChain[] = {"Cambria Math", "Segoe UI Symbol", "Cambria", nullptr};
+const char* const kSymbolChain[] = {"Segoe UI Symbol", "Segoe UI", "Arial", nullptr};
+const char* const kEmojiChain[] = {"Segoe UI Emoji", "Segoe UI Symbol", nullptr};
+const char* const kArmenianChain[] = {"Sylfaen", "Segoe UI", nullptr};
+const char* const kGeorgianChain[] = {"Sylfaen", "Segoe UI", nullptr};
+const char* const kEthiopicChain[] = {"Ebrima", "Segoe UI", nullptr};
+const char* const kCherokeeChain[] = {"Gadugi", "Segoe UI", nullptr};
+const char* const kMongolianChain[] = {"Mongolian Baiti", "Segoe UI", nullptr};
+const char* const kYiChain[] = {"Microsoft Yi Baiti", "Segoe UI", nullptr};
+#else
+// 其他平台走 Noto 系（Linux 发行版与 macOS 上最可能装齐的一组）；缺了自动往后落。
+const char* const kLatinChain[] = {"Noto Sans", "DejaVu Sans", "Liberation Sans", "Helvetica", nullptr};
+const char* const kGreekChain[] = {"Noto Sans", "DejaVu Sans", "Liberation Sans", nullptr};
+const char* const kCyrillicChain[] = {"Noto Sans", "DejaVu Sans", "Liberation Sans", nullptr};
+const char* const kHebrewChain[] = {"Noto Sans Hebrew", "Noto Sans", "DejaVu Sans", nullptr};
+const char* const kArabicChain[] = {"Noto Sans Arabic", "Noto Naskh Arabic", "DejaVu Sans", nullptr};
+const char* const kIndicChain[] = {"Noto Sans Devanagari", "Noto Sans", "DejaVu Sans", nullptr};
+const char* const kThaiChain[] = {"Noto Sans Thai", "Noto Sans", "DejaVu Sans", nullptr};
+const char* const kSoutheastChain[] = {"Noto Sans Khmer", "Noto Sans Lao", "Noto Sans Myanmar", "Noto Sans", nullptr};
+const char* const kHanChain[] = {"Noto Sans CJK SC", "Source Han Sans SC", "Noto Sans SC", nullptr};
+const char* const kHanTradChain[] = {"Noto Sans CJK TC", "Source Han Sans TC", "Noto Sans TC", nullptr};
+const char* const kHanExtChain[] = {"Noto Sans CJK SC", "Noto Sans SC", "Noto Sans Symbols 2", nullptr};
+const char* const kKanaChain[] = {"Noto Sans CJK JP", "Source Han Sans JP", "Noto Sans JP", nullptr};
+const char* const kHangulChain[] = {"Noto Sans CJK KR", "Source Han Sans KR", "Noto Sans KR", nullptr};
+const char* const kBopomofoChain[] = {"Noto Sans CJK TC", "Noto Sans TC", nullptr};
+const char* const kTibetanChain[] = {"Noto Serif Tibetan", "Noto Sans Tibetan", "Noto Sans", nullptr};
+const char* const kMathChain[] = {"Noto Sans Math", "STIX Two Math", "DejaVu Sans", nullptr};
+const char* const kSymbolChain[] = {"Noto Sans Symbols 2", "Noto Sans Symbols", "DejaVu Sans", nullptr};
+const char* const kEmojiChain[] = {"Noto Color Emoji", "Apple Color Emoji", "Noto Emoji", nullptr};
+const char* const kArmenianChain[] = {"Noto Sans Armenian", "Noto Sans", nullptr};
+const char* const kGeorgianChain[] = {"Noto Sans Georgian", "Noto Sans", nullptr};
+const char* const kEthiopicChain[] = {"Noto Sans Ethiopic", "Noto Sans", nullptr};
+const char* const kCherokeeChain[] = {"Noto Sans Cherokee", "Noto Sans", nullptr};
+const char* const kMongolianChain[] = {"Noto Sans Mongolian", "Noto Sans", nullptr};
+const char* const kYiChain[] = {"Noto Sans Yi", "Noto Sans", nullptr};
+#endif
+
+const char* const* scriptChain(Script s) {
+    switch (s) {
+        case Script::Latin: return kLatinChain;
+        case Script::Greek: return kGreekChain;
+        case Script::Cyrillic: return kCyrillicChain;
+        case Script::Hebrew: return kHebrewChain;
+        case Script::Arabic: return kArabicChain;
+        case Script::Indic: return kIndicChain;
+        case Script::Thai: return kThaiChain;
+        case Script::Southeast: return kSoutheastChain;
+        case Script::Han: return kHanChain;
+        case Script::HanTrad: return kHanTradChain;
+        case Script::HanExt: return kHanExtChain;
+        case Script::Kana: return kKanaChain;
+        case Script::Hangul: return kHangulChain;
+        case Script::Bopomofo: return kBopomofoChain;
+        case Script::Tibetan: return kTibetanChain;
+        case Script::Math: return kMathChain;
+        case Script::Symbol: return kSymbolChain;
+        case Script::Emoji: return kEmojiChain;
+        case Script::Armenian: return kArmenianChain;
+        case Script::Georgian: return kGeorgianChain;
+        case Script::Ethiopic: return kEthiopicChain;
+        case Script::Cherokee: return kCherokeeChain;
+        case Script::Mongolian: return kMongolianChain;
+        case Script::Yi: return kYiChain;
+        case Script::Count: break;
+    }
+    return kSymbolChain;
+}
+
+// 族名写错 / 字体没装时的兜底：只需要"系统里一定有"，与上面的书写系统链无关。
+// 早先这两件事共用同一个数组，结果一个拼错的族名会退到韩文字体上去。
+const char* const kResolveFallbackFamilies[] = {"Segoe UI", "Arial", "Tahoma", "Microsoft YaHei UI", nullptr};
+
+// 回退槽位硬上限：GlyphId 高 8 位最多编 255，留余量防越界。
+// 按需加载下正常文本用不到 20 个，真撞上限只影响"更冷门的语种继续往后找"。
+constexpr size_t kMaxFallbackSlots = 200;
 
 // ---- COLR 扁平化：把 nfont 的 Paint 树/图层表换成"gid 轮廓 + brush + 仿射" ----
 // 所有几何变换（Transform/Rotate/Skew/Scale/Translate）都精确累乘进 A，
@@ -405,8 +576,14 @@ struct FontInstance {
     float emboldenUnits = 0.f;
     int lineHeight = 0;
     int ascent = 0;
-    // 回退字体（按优先级），槽位 1..n 与 Impl::fallbackFaces 一一对应
-    std::vector<std::shared_ptr<nfont::Face>> extraFaces;
+    // 这个实例请求的是不是粗体：回退链按它挑对应字重的 face。
+    // 以前回退一律 resolve(bold=false)，粗体正文里的韩文/日文会突然变细。
+    bool bold = false;
+    // 繁体语境（language = zh-Hant / zh-TW / zh-HK）：汉字优先问 JhengHei/MingLiU，
+    // 否则"繁体"这条链永远轮不到 —— Unicode 里简繁共用同一批码位，只能靠语言判。
+    bool preferTradChinese = false;
+    // 注意：回退字体表在 Impl 上（引擎级唯一权威），实例自己不再存一份。
+    // 存拷贝的话，实例建立之后引擎再按需补进新语种的 face，老实例永远看不到。
     std::unordered_map<uint32_t, GlyphId> glyphCache;
     std::unordered_map<GlyphId, int> advanceCache;
     // 竖排：字高推进与垂直原点（同样按字形缓存，vmtx 查表不便宜）
@@ -493,6 +670,24 @@ std::string shapeKeyOf(FontId id, bool vertical, const uint32_t* cps, std::size_
     return k;
 }
 
+// 繁体语境的判定：BCP-47 里写 zh-Hant / zh-TW / zh-HK / zh-MO 都要认，
+// 也认带下划线的老写法（zh_TW）。别的语言一律按简体风格处理。
+bool wantTradChinese(const std::string& language) {
+    if (language.empty()) return false;
+    std::string k;
+    k.reserve(language.size());
+    for (char c : language) {
+        const char uc = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        if (uc == '_') {
+            k.push_back('-');
+        } else {
+            k.push_back(uc);
+        }
+    }
+    return k.find("hant") != std::string::npos || k.find("zh-tw") != std::string::npos ||
+           k.find("zh-hk") != std::string::npos || k.find("zh-mo") != std::string::npos;
+}
+
 // 综合评分：族名精确命中必须满足，然后偏好 bold/italic 与请求一致的那个 face。
 // 一个 face 对请求族名的匹配分：英文族名与 name 表里的其它写法（含中文名）都算
 int familyScoreOf(const nfont::Face& face, const std::string& requested) {
@@ -529,11 +724,17 @@ struct TtfFontEngine::Impl {
     std::unordered_map<std::string, FontId> instanceKeys;
     std::unordered_map<std::string, std::vector<std::string>> filesByFamily;
     std::unordered_map<std::string, Resolved> resolved;
-    // 回退链与引擎级轮廓缓存
+    // ---- 回退链（引擎级唯一权威，所有实例共用）----
+    // fallbackFaces[n-1] 就是 GlyphId 里的槽位 n。按需追加，所以老实例也能用上新补的语种。
     std::vector<std::shared_ptr<nfont::Face>> fallbackFaces;
-    // 与 fallbackFaces 一一对应的族名：按码位优先找某个族时要用
-    std::vector<std::string> fallbackFamilyNames;
-    bool fallbackResolved = false;
+    // 与 fallbackFaces 一一对应的族名，仅用于诊断输出
+    std::vector<std::string> fallbackNames;
+    // 每 (书写系统, 字重) 一条链：[script*2 + bold]
+    struct ChainState {
+        bool loaded = false;
+        std::vector<uint16_t> slots;   // 1-based，指向 fallbackFaces
+    };
+    std::vector<ChainState> chains = std::vector<ChainState>(kScriptCount * 2);
     nfont::OutlineCache outlineCache{4096};
     std::size_t fallbackHits = 0;
     // face 级缓存：msyh.ttc 有 20MB，同一文件不能按字重反复读
@@ -669,7 +870,10 @@ struct TtfFontEngine::Impl {
         return filesByFamily.emplace(k, std::move(files)).first->second;
     }
 
-    Resolved resolve(const std::string& family, bool bold, bool italic) {
+    // allowFallback=false：只认请求的这个族名，找不到就返回空。
+    // 回退链必须用这个模式 —— 否则"Malgun Gothic 没装"会退到 Segoe UI 被当成韩文字体填进链里，
+    // 既占槽位又打乱顺序（以前那个共用数组就是这么混起来的）。
+    Resolved resolve(const std::string& family, bool bold, bool italic, bool allowFallback = true) {
         const std::string k = keyOf(family, 0, bold, italic);
         auto cached = resolved.find(k);
         if (cached != resolved.end()) return cached->second;
@@ -717,13 +921,13 @@ struct TtfFontEngine::Impl {
         }
 
         // 族名完全对不上（拼错了、字体没装）：退到系统里一定存在的几个族，别让文字整块消失。
-// 只允许退一层：回退族彼此之间再互相回退会无限递归。
+        // 只允许退一层：回退族彼此之间再互相回退会无限递归。
         static thread_local bool inFallbackLookup = false;
-        if (!best.face && !inFallbackLookup) {
+        if (!best.face && allowFallback && !inFallbackLookup) {
             inFallbackLookup = true;
-            for (const char* fallback : kFallbackFamilies) {
-                if (nfont::familyMatchScore(fallback, family) == 100) continue;
-                Impl::Resolved r = resolve(fallback, bold, italic);
+            for (const char* const* p = kResolveFallbackFamilies; *p != nullptr; ++p) {
+                if (nfont::familyMatchScore(*p, family) == 100) continue;
+                Impl::Resolved r = resolve(*p, bold, italic, false);
                 if (r.face) {
                     best = r;
                     break;
@@ -734,6 +938,59 @@ struct TtfFontEngine::Impl {
 
         resolved.emplace(k, best);
         return best;
+    }
+
+    // ---- 回退链的三个动作：懒加载 / 在链内找字 / 槽位取 face ----
+
+    // 某个 (书写系统, 字重) 第一次被问到才去解析它的候选族。
+    // 启动就全解析的话，msyh.ttc / malgun.ttf 这类大文件会白读十几 MB。
+    ChainState& ensureChain(Script s, bool bold) {
+        const size_t idx = static_cast<size_t>(s) * 2 + (bold ? 1u : 0u);
+        ChainState& st = chains[idx];
+        if (st.loaded) return st;
+        st.loaded = true;
+
+        for (const char* const* p = scriptChain(s); *p != nullptr; ++p) {
+            if (fallbackFaces.size() >= kMaxFallbackSlots) break;
+            Resolved r = resolve(*p, bold, false, false);
+            if (!r.face || !r.face->valid()) continue;
+            // 同一个 face 只占一个槽位：Segoe UI 同时出现在 Symbol 和 Latin 链里时不能占两格
+            uint16_t slot = 0;
+            for (size_t i = 0; i < fallbackFaces.size(); ++i) {
+                if (fallbackFaces[i].get() == r.face.get()) {
+                    slot = static_cast<uint16_t>(i + 1);
+                    break;
+                }
+            }
+            if (slot == 0) {
+                fallbackFaces.push_back(r.face);
+                fallbackNames.push_back(*p);
+                slot = static_cast<uint16_t>(fallbackFaces.size());
+            }
+            st.slots.push_back(slot);
+        }
+        return st;
+    }
+
+    // 在一条链里找能画 cp 的 face；skip 是主字体（同一个字体不必再问一次）
+    GlyphId lookupInChain(const ChainState& chain, uint32_t cp, const nfont::Face* skip) {
+        for (uint16_t slot : chain.slots) {
+            if (slot == 0 || slot > fallbackFaces.size()) continue;
+            const nfont::Face* f = fallbackFaces[slot - 1].get();
+            if (!f || f == skip) continue;
+            const uint16_t g = f->glyphIndex(cp);
+            if (g == 0) continue;
+            ++fallbackHits;
+            return encodeGlyph(slot, g);
+        }
+        return 0;
+    }
+
+    // 槽位 → face。8 个量字体度量的地方以前各写一遍同样的三行，统一到这里。
+    const nfont::Face* faceForSlot(GlyphId g) const {
+        const size_t slot = glyphSlot(g);
+        if (slot == 0 || slot > fallbackFaces.size()) return nullptr;
+        return fallbackFaces[slot - 1].get();
     }
 };
 
@@ -798,6 +1055,8 @@ FontId TtfFontEngine::createFont(const FontSpec& spec, float scale) {
     inst->path = resolved.path;
     inst->faceIndex = resolved.index;
     inst->px = static_cast<float>(px);
+    inst->bold = spec.bold;
+    inst->preferTradChinese = wantTradChinese(spec.language);
     inst->script = spec.script;
     inst->language = spec.language;
     inst->features = spec.features;
@@ -845,10 +1104,9 @@ int TtfFontEngine::lineHeight(FontId id) {
 int TtfFontEngine::baselineShift(FontId id, GlyphId glyphId) {
     if (id == 0 || static_cast<size_t>(id) > impl_->instances.size()) return 0;
     const FontInstance& inst = *impl_->instances[static_cast<size_t>(id - 1)];
-    const size_t slot = glyphSlot(glyphId);
-    if (slot == 0 || slot > inst.extraFaces.size()) return 0;  // 主字体字形不需要补偿
-    const nfont::Face* face = inst.extraFaces[slot - 1].get();
-    if (!face || !inst.face) return 0;
+    const nfont::Face* face = impl_->faceForSlot(glyphId);
+    if (!face) return 0;  // 主字体字形不需要补偿
+    if (!inst.face) return 0;
     return static_cast<int>(std::lround(impl_->ascentPx(*face, inst.px) - impl_->ascentPx(*inst.face, inst.px)));
 }
 
@@ -913,39 +1171,40 @@ GlyphId TtfFontEngine::glyph(FontId id, uint32_t codepoint) {
     uint16_t gid = inst.face->glyphIndex(codepoint);
     GlyphId encoded = gid;
     if (gid == 0) {
-        // 主字体缺字：按优先级走回退字体
-        if (!impl_->fallbackResolved) {
-            impl_->fallbackResolved = true;
-            for (const char* fam : kFallbackFamilies) {
-                Impl::Resolved r = impl_->resolve(fam, false, false);
-                if (r.face) {
-                    impl_->fallbackFaces.push_back(r.face);
-                    impl_->fallbackFamilyNames.push_back(fam);
-                }
+        // 主字体缺字：按书写系统走回退链。
+        // 四层，逐层放宽 —— 先信任"这个语种自己的字体"，再退通用符号/emoji，最后兜西文与全表：
+        //   ① 本 script 的候选链（韩文先 Malgun、假名先 Yu Gothic、繁体先 JhengHei）
+        //   ② Symbol：ASCII 之外绝大多数冷僻字符（箭头、几何、制表）都在它这儿
+        //   ③ Emoji：0x2600 段既有黑白轮廓又有彩色版，彩色的才是期望值
+        //   ④ Latin：不少小语种字形被西文字体顺带覆盖
+        // 全部落空时再线性扫一遍已加载的全部 face —— 链里排在后面的族可能仍覆盖它。
+        const Script script0 = scriptOf(codepoint);
+        // Unicode 不区分简繁，汉字只能靠实例的语言标记决定先问哪套字体
+        const Script script = (script0 == Script::Han && inst.preferTradChinese) ? Script::HanTrad : script0;
+        const bool bold = inst.bold;
+        const nfont::Face* primary = inst.face.get();
+
+        encoded = impl_->lookupInChain(impl_->ensureChain(script, bold), codepoint, primary);
+        if (encoded == 0 && script != Script::Symbol) {
+            encoded = impl_->lookupInChain(impl_->ensureChain(Script::Symbol, bold), codepoint, primary);
+        }
+        if (encoded == 0 && script != Script::Emoji) {
+            encoded = impl_->lookupInChain(impl_->ensureChain(Script::Emoji, bold), codepoint, primary);
+        }
+        if (encoded == 0 && script != Script::Latin) {
+            encoded = impl_->lookupInChain(impl_->ensureChain(Script::Latin, bold), codepoint, primary);
+        }
+        if (encoded == 0) {
+            for (size_t i = 0; i < impl_->fallbackFaces.size(); ++i) {
+                const nfont::Face* f = impl_->fallbackFaces[i].get();
+                if (!f || f == primary) continue;
+                const uint16_t fg = f->glyphIndex(codepoint);
+                if (fg == 0) continue;
+                ++impl_->fallbackHits;
+                encoded = encodeGlyph(i + 1, fg);
+                break;
             }
         }
-        if (inst.extraFaces.empty()) inst.extraFaces = impl_->fallbackFaces;
-        // 按码位挑"最该画它的族"先试：emoji 找 Emoji 族、箭头找 Symbol 族、
-        // 汉字找中文族。否则"Arial + emoji"会先命中 Arial 里的黑白轮廓版本。
-        const char* prefer = preferredFallbackFor(codepoint);
-        auto trySlot = [&](size_t i) {
-            const nfont::Face* f = inst.extraFaces[i].get();
-            if (!f || f == inst.face.get()) return false;
-            const uint16_t fg = f->glyphIndex(codepoint);
-            if (fg == 0) return false;
-            encoded = encodeGlyph(i + 1, fg);
-            ++impl_->fallbackHits;
-            return true;
-        };
-        bool hit = false;
-        if (prefer != nullptr) {
-            for (size_t i = 0; i < inst.extraFaces.size() && !hit; ++i) {
-                if (i >= impl_->fallbackFamilyNames.size()) break;
-                if (nfont::familyMatchScore(prefer, impl_->fallbackFamilyNames[i]) < 75) continue;
-                hit = trySlot(i);
-            }
-        }
-        for (size_t i = 0; i < inst.extraFaces.size() && !hit; ++i) hit = trySlot(i);
     }
     inst.glyphCache.emplace(codepoint, encoded);
     return encoded;
@@ -958,10 +1217,9 @@ int TtfFontEngine::advance(FontId id, GlyphId glyphId) {
     auto it = inst.advanceCache.find(glyphId);
     if (it != inst.advanceCache.end()) return it->second;
 
-    const size_t slot = glyphSlot(glyphId);
     const uint16_t gid = glyphIndexInSlot(glyphId);
-    const nfont::Face* face = inst.face.get();
-    if (slot > 0 && slot <= inst.extraFaces.size()) face = inst.extraFaces[slot - 1].get();
+    const nfont::Face* face = impl_->faceForSlot(glyphId);
+    if (!face) face = inst.face.get();   // 槽位 0 = 主字体
     if (!face) return 0;
     const float upem = static_cast<float>(face->metrics().unitsPerEm ? face->metrics().unitsPerEm : 1000);
     const float scale = inst.px / upem;
@@ -974,10 +1232,9 @@ int TtfFontEngine::advance(FontId id, GlyphId glyphId) {
 float TtfFontEngine::advanceF(FontId id, GlyphId glyphId) {
     if (id == 0 || static_cast<size_t>(id) > impl_->instances.size()) return 0.f;
     FontInstance& inst = *impl_->instances[static_cast<size_t>(id - 1)];
-    const size_t slot = glyphSlot(glyphId);
     const uint16_t gid = glyphIndexInSlot(glyphId);
-    const nfont::Face* face = inst.face.get();
-    if (slot > 0 && slot <= inst.extraFaces.size()) face = inst.extraFaces[slot - 1].get();
+    const nfont::Face* face = impl_->faceForSlot(glyphId);
+    if (!face) face = inst.face.get();   // 槽位 0 = 主字体
     if (!face) return 0.f;
     const float upem = static_cast<float>(face->metrics().unitsPerEm ? face->metrics().unitsPerEm : 1000);
     // 不取整：125%/150% 缩放下正是这半像素决定了字距要不要跳一格
@@ -1079,10 +1336,9 @@ int TtfFontEngine::advanceHeight(FontId id, GlyphId glyphId) {
     auto it = inst.advHeightCache.find(glyphId);
     if (it != inst.advHeightCache.end()) return it->second;
 
-    const size_t slot = glyphSlot(glyphId);
     const uint16_t gid = glyphIndexInSlot(glyphId);
-    const nfont::Face* face = inst.face.get();
-    if (slot > 0 && slot <= inst.extraFaces.size()) face = inst.extraFaces[slot - 1].get();
+    const nfont::Face* face = impl_->faceForSlot(glyphId);
+    if (!face) face = inst.face.get();   // 槽位 0 = 主字体
     if (!face) return 0;
     const float upem = static_cast<float>(face->metrics().unitsPerEm ? face->metrics().unitsPerEm : 1000);
     const int adv = static_cast<int>(std::lround(static_cast<double>(face->advanceHeight(gid)) * (inst.px / upem)));
@@ -1096,10 +1352,9 @@ int TtfFontEngine::verticalOrigin(FontId id, GlyphId glyphId) {
     auto it = inst.vOrgCache.find(glyphId);
     if (it != inst.vOrgCache.end()) return it->second;
 
-    const size_t slot = glyphSlot(glyphId);
     const uint16_t gid = glyphIndexInSlot(glyphId);
-    const nfont::Face* face = inst.face.get();
-    if (slot > 0 && slot <= inst.extraFaces.size()) face = inst.extraFaces[slot - 1].get();
+    const nfont::Face* face = impl_->faceForSlot(glyphId);
+    if (!face) face = inst.face.get();   // 槽位 0 = 主字体
     if (!face) return 0;
     const float upem = static_cast<float>(face->metrics().unitsPerEm ? face->metrics().unitsPerEm : 1000);
     const int y = static_cast<int>(std::lround(static_cast<double>(face->verticalOriginY(gid)) * (inst.px / upem)));
@@ -1151,10 +1406,9 @@ bool TtfFontEngine::outline(FontId id, GlyphId glyphId, GlyphOutline& out) {
     if (id == 0 || static_cast<size_t>(id) > impl_->instances.size()) return false;
     FontInstance& inst = *impl_->instances[static_cast<size_t>(id - 1)];
 
-    const size_t slot = glyphSlot(glyphId);
     const uint16_t gid = glyphIndexInSlot(glyphId);
-    const nfont::Face* face = inst.face.get();
-    if (slot > 0 && slot <= inst.extraFaces.size()) face = inst.extraFaces[slot - 1].get();
+    const nfont::Face* face = impl_->faceForSlot(glyphId);
+    if (!face) face = inst.face.get();   // 槽位 0 = 主字体
     if (!face) return false;
 
     // 轮廓按"字体单位"缓存：不同字号共享同一份解析结果，只重算缩放/折线
@@ -1200,10 +1454,9 @@ bool TtfFontEngine::outline(FontId id, GlyphId glyphId, GlyphOutline& out) {
 GlyphImagePtr TtfFontEngine::image(FontId id, GlyphId glyphId, int pixelSize) {
     if (id == 0 || static_cast<size_t>(id) > impl_->instances.size()) return nullptr;
     const FontInstance& inst = *impl_->instances[static_cast<size_t>(id - 1)];
-    const size_t slot = glyphSlot(glyphId);
     const uint16_t gid = glyphIndexInSlot(glyphId);
-    const nfont::Face* face = inst.face.get();
-    if (slot > 0 && slot <= inst.extraFaces.size()) face = inst.extraFaces[slot - 1].get();
+    const nfont::Face* face = impl_->faceForSlot(glyphId);
+    if (!face) face = inst.face.get();   // 槽位 0 = 主字体
     if (!face) return nullptr;
 
     // 先看能力位：绝大多数文本字体没有 sbix/CBDT，早退比走一遍查找便宜得多
@@ -1250,10 +1503,9 @@ std::vector<ColorLayer> TtfFontEngine::colorLayers(FontId id, GlyphId glyphId) {
     std::vector<ColorLayer> out;
     if (id == 0 || static_cast<size_t>(id) > impl_->instances.size()) return out;
     const FontInstance& inst = *impl_->instances[static_cast<size_t>(id - 1)];
-    const size_t slot = glyphSlot(glyphId);
     const uint16_t gid = glyphIndexInSlot(glyphId);
-    const nfont::Face* face = inst.face.get();
-    if (slot > 0 && slot <= inst.extraFaces.size()) face = inst.extraFaces[slot - 1].get();
+    const nfont::Face* face = impl_->faceForSlot(glyphId);
+    if (!face) face = inst.face.get();   // 槽位 0 = 主字体
     if (!face || !face->hasColor()) return out;
 
     const int upem = face->metrics().unitsPerEm ? face->metrics().unitsPerEm : 1000;
@@ -1289,6 +1541,15 @@ std::vector<ColorLayer> TtfFontEngine::colorLayers(FontId id, GlyphId glyphId) {
     }
 
     return out;
+}
+
+std::string TtfFontEngine::glyphSource(FontId id, GlyphId glyphId) const {
+    if (id == 0 || static_cast<size_t>(id) > impl_->instances.size()) return std::string();
+    const FontInstance& inst = *impl_->instances[static_cast<size_t>(id - 1)];
+    const nfont::Face* face = impl_->faceForSlot(glyphId);
+    if (!face) face = inst.face.get();   // 槽位 0 = 主字体
+    if (!face) return std::string();
+    return face->family() + "/" + std::to_string(static_cast<unsigned>(face->metrics().weightClass));
 }
 
 std::size_t TtfFontEngine::fallbackHits() const { return impl_ ? impl_->fallbackHits : 0; }

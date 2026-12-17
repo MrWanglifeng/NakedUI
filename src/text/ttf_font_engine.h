@@ -87,6 +87,10 @@ public:
     // 诊断：当前实例所用字体文件的格式（CFF2 / CID 这类"不支持的格式"看这里）
     FaceFormat format(FontId id) const;
 
+    // 诊断：一个字形最后是由哪个字体画的（族名/字重，如 "Malgun Gothic/700"）。
+    // 槽位 0（主字体）返回主族；GlyphId 无效时返回空。
+    std::string glyphSource(FontId id, GlyphId glyph) const;
+
     // 诊断：回退命中次数 / 轮廓缓存命中率
     std::size_t fallbackHits() const;
     std::size_t outlineCacheHits() const;
