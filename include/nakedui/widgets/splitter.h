@@ -83,6 +83,10 @@ public:
     bool mouseMoveEvent(MouseEvent& e) override;
     bool mouseReleaseEvent(MouseEvent& e) override;
     void resizeEvent(const Size& oldSize) override;
+    // 鼠标离开本控件（移到两侧面板/窗口外）时清掉把手悬停态：
+    // 只在 mouseMoveEvent 里更新 hoverHandle_ 是不够的，移出后收不到移动事件，
+    // 高亮会一直停在 hover 态。
+    void leaveEvent() override;
 
     Signal<int> splitterMoved;  // 拖动结束后发：第几个分隔条动了
 

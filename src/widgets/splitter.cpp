@@ -334,9 +334,26 @@ bool Splitter::mouseReleaseEvent(MouseEvent& e) {
     const int idx = dragHandle_;
     dragHandle_ = -1;
     dragBase_.clear();
+    // 拖动期间不更新 hoverHandle_；松手后按松手位置重新判定，
+    // 否则松在把手外面时高亮会一直留在那根把手上。
+    const int h = handleAt(e.pos());
+    if (h != hoverHandle_) {
+        hoverHandle_ = h;
+        setCursor(h >= 0 ? (orientation_ == Orientation::Horizontal ? CursorShape::SizeWE
+                                                                   : CursorShape::SizeNS)
+                         : CursorShape::Arrow);
+    }
     update();
     splitterMoved.emit(idx);
     return true;
+}
+
+void Splitter::leaveEvent() {
+    // 拖动中不移入：抓着把手拖到面板上时高亮本来就该留着
+    if (dragHandle_ >= 0 || hoverHandle_ < 0) return;
+    hoverHandle_ = -1;
+    setCursor(CursorShape::Arrow);
+    update();
 }
 
 void Splitter::resizeEvent(const Size& oldSize) {
