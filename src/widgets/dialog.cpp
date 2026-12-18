@@ -44,6 +44,11 @@ void Dialog::setTitle(const std::string& t) {
     update();
 }
 
+void Dialog::setIcon(const ImageRef& img) {
+    icon_ = img;
+    update();
+}
+
 void Dialog::setMessage(const std::string& text) {
     message_ = text;
     disposeContent();
@@ -359,8 +364,17 @@ void Dialog::paint(Canvas& c) {
     // 标题
     const Rect head = headerRect();
     c.setFont(titleFont(t));
-    const int titleW = std::max(1, head.w - dp(48) - dp(16));
-    c.drawText(Rect(head.x + dp(16), head.y, titleW, head.h), title_, st.titleText,
+    int titleLeft = head.x + dp(16);
+    if (icon_) {
+        // 标题左侧 dp20 图标，垂直居中；标题整体右移
+        const int iconSide = dp(20);
+        const Rect iconDst(titleLeft, head.y + (head.h - iconSide) / 2, iconSide, iconSide);
+        c.drawImage(icon_, Rect(0, 0, icon_->width, icon_->height), iconDst, 1.f,
+                    ImageQuality::Box);
+        titleLeft += iconSide + dp(8);
+    }
+    const int titleW = std::max(1, head.x + head.w - dp(48) - titleLeft);
+    c.drawText(Rect(titleLeft, head.y, titleW, head.h), title_, st.titleText,
                AlignLeft | AlignVCenter | TextEllipsis | TextClip);
 
     // 右上角关闭键：两条斜线，悬停时垫一层底色

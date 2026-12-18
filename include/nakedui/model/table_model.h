@@ -11,6 +11,7 @@
 #include "nakedui/data/sort.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -287,6 +288,28 @@ public:
     virtual std::string_view headerText(int col) const {
         (void)col;
         return {};
+    }
+
+    // 单元格编辑框矩形：默认盖住整格；名称格要保留左侧图标时返回图标右侧的矩形。
+    virtual Rect cellEditRect(int row, int col, const Rect& cell) const {
+        (void)row;
+        (void)col;
+        return cell;
+    }
+
+    // 单元格编辑框左右内边距（逻辑像素，<0 = 用表格默认的单元格边距）。
+    virtual int cellEditInnerPadding(int row, int col) const {
+        (void)row;
+        (void)col;
+        return -1;
+    }
+
+    // 单元格编辑时末尾不可改动的 UTF-8 字节数（重命名锁定扩展名用）。
+    // 默认 0：整格可编辑。
+    virtual std::size_t cellTextReadOnlySuffix(int row, int col) const {
+        (void)row;
+        (void)col;
+        return 0;
     }
 
     // 写一格。返回 false = 这个 Model 只读（默认）。实现了就自己发 cellChanged。

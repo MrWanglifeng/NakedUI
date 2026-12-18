@@ -25,6 +25,9 @@ struct Theme {
     Color windowBackground = Color::fromHex(0x14161A);
     Color surface = Color::fromHex(0x1C1F24);
     Color surfaceAlt = Color::fromHex(0x23272E);
+    // 下拉面板/菜单/右键弹出层专用底色：落在模糊底图之上，需要比表面更实一点才压得住文字，
+    // 但仍保留一定透光让高斯模糊透出来。默认不透明，主题可改成带 alpha。
+    Color popupSurface = Color::fromHex(0x1E2228);
     Color border = Color::fromHex(0x2E343D);
     Color borderStrong = Color::fromHex(0x3C4450);
     // 窗口最外圈那一像素。无边框窗口的客户区和桌面底色经常撞在一起，

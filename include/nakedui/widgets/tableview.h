@@ -269,6 +269,7 @@ public:
 
 protected:
     void paintContent(Canvas& c, const Rect& view) override;
+    int scrollBarTopInset() const override;
     void onScrollChanged() override;
     void onViewportResized() override;
     int wheelStep() const override;

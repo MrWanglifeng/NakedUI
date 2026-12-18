@@ -51,6 +51,8 @@ public:
     Size sizeHint() const override { return wantedSize(0); }
     Size minimumSizeHint() const override { return sizeHint(); }
     bool acceptsFocus() const override { return true; }
+    bool usesBackdropBlur() const override { return true; }
+    int overlayCornerRadius() const override { return dp(style_.radius); }
 
     void paint(Canvas& c) override {
         const Rect r = rect();

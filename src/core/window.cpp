@@ -58,6 +58,11 @@ void Window::setTitle(const std::string& title) {
     if (impl_) impl_->setTitle(title_);
 }
 
+void Window::setIcon(const ImageRef& icon) {
+    icon_ = icon;
+    if (impl_) impl_->setIcon(icon_);
+}
+
 void Window::show() {
     if (!impl_) return;
     shown_ = true;
@@ -153,7 +158,33 @@ void Window::startDrag() {
 }
 
 void Window::toggleMaximize() {
+    if (!resizable_ || !maximizable_) return;
     if (impl_) impl_->toggleMaximize();
+}
+
+void Window::setResizable(bool on) {
+    resizable_ = on;
+    if (impl_) impl_->setResizable(on);
+}
+
+void Window::setMaximizable(bool on) {
+    maximizable_ = on;
+    if (impl_) impl_->setMaximizable(on);
+}
+
+void Window::setTitleBarDoubleClickEnabled(bool on) {
+    titleBarDoubleClick_ = on;
+    if (impl_) impl_->setTitleBarDoubleClickEnabled(on);
+}
+
+void Window::setAcrylicBackdrop(bool on, float opacity) {
+    if (impl_) impl_->setAcrylicBackdrop(on, opacity);
+}
+
+void Window::setBackdropBlur(bool on, float radiusDp, float tintOpacity) {
+    backdropBlur_ = on;
+    backdropTint_ = tintOpacity;
+    if (impl_) impl_->setBackdropBlur(on, radiusDp, tintOpacity);
 }
 
 bool Window::isMaximized() const { return impl_ && impl_->isMaximized(); }
@@ -531,12 +562,51 @@ void Window::flushPendingOverlayDeletes() {
 void Window::paintOverlays(Canvas& canvas) {
     for (Widget* o : overlayWidgets_) {
         if (!o || !o->isVisible()) continue;
+        const Rect r = o->geometry();
+        const int overlayRadius = std::max(0, o->overlayCornerRadius());
         canvas.save();
-        canvas.translate(o->geometry().x, o->geometry().y);
+        // 下拉面板 / 菜单 / 右键弹出层：先把窗口的模糊底图裁到浮层矩形里铺一层，
+        // 再压深色蒙版，浮层自己的半透明 popupSurface 叠在上面 —— 看起来就是一块
+        // 毛玻璃面板，而不是直接透出底下密密麻麻的文字。
+        // 浮层圆角面板必须连模糊底图和蒙版一起圆角裁剪，否则圆角外侧会露出方形直角。
+        if (o->usesBackdropBlur()) {
+            const auto clipOverlay = [&]() {
+                if (overlayRadius > 0) canvas.clipRoundRect(r, overlayRadius);
+                else canvas.clipRect(r);
+            };
+            bool drew = false;
+            if (backdropBlur_ && impl_) {
+                if (ImageRef img = impl_->backdropImage()) {
+                    const Rect scr = impl_->backdropScreenRect();
+                    const Point org = impl_->screenPosition();
+                    if (scr.w > 0 && scr.h > 0) {
+                        canvas.save();
+                        clipOverlay();
+                        const Rect dst(scr.x - org.x, scr.y - org.y, scr.w, scr.h);
+                        canvas.drawImage(img, Rect(0, 0, img->width, img->height), dst, 1.f,
+                                         ImageQuality::Bilinear);
+                        const int tint = std::clamp(static_cast<int>((backdropTint_ + 0.18f) * 255.f + 0.5f), 0, 255);
+                        canvas.fillRect(r, Color(10, 12, 16, tint));
+                        canvas.restore();
+                        drew = true;
+                    }
+                }
+            }
+            if (!drew) {
+                // 非毛玻璃窗口（没有底图可采样）：至少压一层深色底，别让底下的内容透上来
+                canvas.save();
+                clipOverlay();
+                canvas.fillRect(r, Color(10, 12, 16, 0xD0));
+                canvas.restore();
+            }
+        }
+        canvas.translate(r.x, r.y);
         // 裁剪框要按浮层自己声明的阴影外扩量放大，否则外投影被整圈裁掉，
         // 只剩圆角缺口处的多层叠加 —— 那就是角上的黑三角。
-        // 浮层只在自己的矩形内绘制：越界内容既没有脏区保障，也不该出现
-        canvas.clipRect(o->rect());
+        // 浮层只在自己的矩形内绘制：越界内容既没有脏区保障，也不该出现。
+        // 圆角浮层再用圆角掩膜裁一次整棵内容树，避免圆角外出现直角边缘。
+        if (overlayRadius > 0) canvas.clipRoundRect(o->rect(), overlayRadius);
+        else canvas.clipRect(o->rect());
         o->paintTree(canvas);
         canvas.restore();
     }
@@ -587,7 +657,25 @@ void Window::framePaint(Canvas& canvas, const Size& clientSize) {
     // 背景
     canvas.save();
     canvas.clipRect(full);
-    canvas.fillRect(full, theme().windowBackground);
+    bool drewBackdrop = false;
+    if (backdropBlur_ && impl_) {
+        if (ImageRef img = impl_->backdropImage()) {
+            // 底图是整屏模糊图：按屏幕坐标把它对齐到当前窗口位置（窗口移动时自然跟手）
+            const Rect scr = impl_->backdropScreenRect();
+            const Point org = impl_->screenPosition();
+            if (scr.w > 0 && scr.h > 0) {
+                const Rect dst(scr.x - org.x, scr.y - org.y, scr.w, scr.h);
+                canvas.drawImage(img, Rect(0, 0, img->width, img->height), dst, 1.f, ImageQuality::Bilinear);
+                drewBackdrop = true;
+            }
+        }
+    }
+    if (drewBackdrop) {
+        const int a = std::clamp(static_cast<int>(backdropTint_ * 255.f + 0.5f), 0, 255);
+        canvas.fillRect(full, Color(10, 12, 16, a));
+    } else {
+        canvas.fillRect(full, theme().windowBackground);
+    }
     canvas.restore();
 
     // 主树 + 浮层
@@ -611,19 +699,17 @@ void Window::framePaint(Canvas& canvas, const Size& clientSize) {
         canvas.strokeRect(full, edge, 1);
     }
     if (frameBorder_ == detail::WindowFrameBorder::Client && !isMaximized() && clientSize.w > 4 && clientSize.h > 4) {
+        // 系统原生边框已生效（Win11 DWMWA_BORDER_COLOR）：它贴着窗口最外圈画，颜色也已
+        // 同步成 windowFrame，不再自己内缩一圈，否则会在边缘内侧多出一条双线。
+        if (impl_ && impl_->hasNativeFrameBorder()) return;
         const int w = clientSize.w;
         const int h = clientSize.h;
-        // DWM 的可见边框被 clamp 到 1 个逻辑像素，永远盖在客户区最外圈（涂的是窗口底色）。
-        // 所以自绘的线要往里让出这段：125% 让 1px，150%/200% 让 2px。
-        // 线本身固定 1 个物理像素（画布坐标不缩放），跨屏拖窗口粗细不变。
-        const int inset = std::max(1, static_cast<int>(scaleFactor() + 0.5f));
-        if (w <= inset * 2 + 4 || h <= inset * 2 + 4) return;
-        // 用圆角环而不是四条直角边：四条边在四角各断一截，DWM 的圆角切口上就没线了。
-        // 半径取 8dp，和 DWM 自己那圈圆角同档。
+        // 老系统回退：贴窗口最外圈画 1 物理像素圆角描边（strokeRoundRect 是内描边，
+        // Rect(0,0,w,h) 正好落在 [0,1) 像素上，不再向内缩进留出一圈底色像素）。
         const int radius = std::min(8, std::min(w, h) / 4);
         canvas.save();
         canvas.clipRect(full);
-        canvas.strokeRoundRect(Rect(inset, inset, w - inset * 2, h - inset * 2), radius, edge, 1);
+        canvas.strokeRoundRect(Rect(0, 0, w, h), radius, edge, 1);
         canvas.restore();
     }
 }

@@ -53,6 +53,34 @@ Color pixelColor(const ImageData& img, int x, int y) {
     return Color(un((p >> 16) & 0xFFu), un((p >> 8) & 0xFFu), un(p & 0xFFu), static_cast<uint8_t>(a));
 }
 
+ImageRef grayscaleImage(const ImageRef& img) {
+    if (!img || img->empty()) return nullptr;
+    auto out = std::make_shared<ImageData>();
+    out->width = img->width;
+    out->height = img->height;
+    const size_t n = img->pixels.size();
+    out->pixels.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t p = img->pixels[i];
+        const uint32_t a = (p >> 24) & 0xFFu;
+        if (a == 0) {
+            out->pixels[i] = 0;
+            continue;
+        }
+        // 解预乘到直通
+        const auto un = [a](uint32_t v) { return (v * 255u + a / 2u) / a; };
+        const uint32_t r = un((p >> 16) & 0xFFu);
+        const uint32_t g = un((p >> 8) & 0xFFu);
+        const uint32_t b = un(p & 0xFFu);
+        // 亮度（Rec.601）
+        const uint32_t y = (299u * r + 587u * g + 114u * b) / 1000u;
+        // 重新预乘：三通道取同一灰度
+        const uint32_t pm = (y * a + 127u) / 255u;
+        out->pixels[i] = (a << 24) | (pm << 16) | (pm << 8) | pm;
+    }
+    return out;
+}
+
 ImageRef makeSolidImage(int w, int h, const Color& c) {
     if (w <= 0 || h <= 0) return nullptr;
     auto img = std::make_shared<ImageData>();

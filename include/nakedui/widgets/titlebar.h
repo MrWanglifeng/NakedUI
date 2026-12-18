@@ -4,6 +4,8 @@
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
 #include "nakedui/graphics/icon.h"
+#include "nakedui/graphics/image.h"
+#include "nakedui/widgets/image.h"
 
 #include <string>
 #include <vector>
@@ -73,6 +75,11 @@ public:
     // 与窗口按钮那一侧相反，库侧统一按这个口径排）
     void addTrailingWidget(Widget* w, int index = -1);
     void removeSlotWidget(Widget* w);
+
+    // 应用图标：在 leading 最前面插一个固定 dp20 的图片控件；空 ImageRef 等价 clearIcon。
+    void setIcon(const ImageRef& img);
+    void clearIcon();
+    ImageRef icon() const { return icon_; }
     const std::vector<Widget*>& leadingWidgets() const { return leading_; }
     const std::vector<Widget*>& trailingWidgets() const { return trailing_; }
 
@@ -129,6 +136,9 @@ private:
     Btn pressed_ = Btn::None;
     std::vector<Widget*> leading_;
     std::vector<Widget*> trailing_;
+    // 应用图标控件（setIcon 懒建，clearIcon 销毁），始终在 leading 最前
+    Image* iconWidget_ = nullptr;
+    ImageRef icon_;
     // paint 里每次都会重报给平台层，用成员复用避免每帧分配
     std::vector<Rect> interactiveScratch_;
 

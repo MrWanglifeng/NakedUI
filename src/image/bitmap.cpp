@@ -139,6 +139,13 @@ Bitmap Bitmap::fromBuffer(int w, int h, int strideBytes, const void* pixels) {
     return out;
 }
 
+Bitmap Bitmap::fromImage(const ImageRef& img) {
+    Bitmap out;
+    // 共享同一份只读像素；任何写操作前 mutablePixels/detach 都会因 use_count>1 而复制。
+    out.data_ = std::const_pointer_cast<ImageData>(img);
+    return out;
+}
+
 Bitmap Bitmap::load(const std::string& path) {
     const std::string blob = file::readAll(path);
     if (blob.empty()) return Bitmap();

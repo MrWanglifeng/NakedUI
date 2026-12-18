@@ -13,6 +13,7 @@
 #pragma once
 
 #include "nakedui/graphics/icon.h"
+#include "nakedui/graphics/image.h"
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
 #include "nakedui/widgets/menu.h"
@@ -56,6 +57,9 @@ public:
     std::string itemText(int id) const;
     void setItemIcon(int id, IconId icon);
     IconId itemIcon(int id) const;
+    // 位图图标（非 SVG）：非空优先于矢量；传空 ImageRef 清除，回到矢量 icon
+    void setItemBitmapIcon(int id, const ImageRef& bitmap);
+    ImageRef itemBitmapIcon(int id) const;
     void setItemToolTip(int id, const std::string& tip);
     void setDropDownItems(int id, std::vector<MenuItem> items);
     bool hasDropDown(int id) const;
@@ -136,6 +140,8 @@ private:
         bool checked = false;
         Widget* widget = nullptr;
         std::vector<MenuItem> menu;
+        // 位图图标（PNG 等，非 SVG）：非空时优先于矢量 icon 绘制
+        ImageRef bitmapIcon;
     };
 
     int indexOfId(int id) const;

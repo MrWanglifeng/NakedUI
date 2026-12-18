@@ -3,6 +3,7 @@
 
 #include "widget.h"
 #include "dirty.h"
+#include "nakedui/graphics/image.h"
 #include "nakedui/theme/style.h"
 
 #include <functional>
@@ -32,6 +33,11 @@ public:
 
     void setTitle(const std::string& title);
 
+    // 窗口图标：转发到平台层（Win32 走 WM_SETICON，影响任务栏/标题栏/Alt+Tab）。
+    // 空 ImageRef 表示清除，回到系统默认。
+    void setIcon(const ImageRef& icon);
+    ImageRef icon() const { return icon_; }
+
     // 用户关窗（Alt+F4 / 系统菜单 / close()）都会发一次，先发信号再真正销毁。
     // 浮窗靠它把自己的区域停回主容器，不用每帧轮询 isShown()。
     Signal<> aboutToClose;
@@ -55,6 +61,27 @@ public:
     Rect frameGeometry() const;  // global coordinates in physical pixels
     void setMinimumWindowSize(const Size& logicalSize) { minimumWindowSize_ = logicalSize; }
     Size minimumWindowSize() const { return minimumWindowSize_; }
+
+    // ---- 固定窗口 / 禁用标题栏双击 ----
+    // setResizable(false)：去掉四周可拖拽边框，窗口尺寸固定（程序内部 resize() 仍可用）。
+    // setMaximizable(false)：禁止最大化（按钮、双击标题栏、系统菜单/快捷方式）。
+    // setTitleBarDoubleClickEnabled(false)：只禁用标题栏双击，不影响拖动。
+    void setResizable(bool on);
+    bool isResizable() const { return resizable_; }
+    void setMaximizable(bool on);
+    bool isMaximizable() const { return maximizable_; }
+    void setTitleBarDoubleClickEnabled(bool on);
+    bool isTitleBarDoubleClickEnabled() const { return titleBarDoubleClick_; }
+
+    // ---- 毛玻璃（Windows 11 Acrylic）----
+    // 打开后窗口使用系统 Acrylic 背景模糊，并以 opacity 整体半透明呈现。
+    // Win10/不支持 SYSTEMBACKDROP_TYPE 的系统上自动退化为“整体半透明”，不会失败。
+    void setAcrylicBackdrop(bool on, float opacity = 0.88f);
+
+    // ---- 高斯模糊毛玻璃背景 ----
+    // 抓取窗口背后的桌面，降采样后用三次盒式模糊近似高斯，再以 tintOpacity 的深色底
+    // 压暗作为窗口背景。配合半透明主题表面即可得到真正的“毛玻璃”效果。
+    void setBackdropBlur(bool on, float radiusDp = 28.f, float tintOpacity = 0.60f);
 
     void* nativeHandle() const;
     float scaleFactor() const override;
@@ -262,6 +289,11 @@ protected:
 
 private:
     Size minimumWindowSize_{360, 260};
+    bool resizable_ = true;
+    bool maximizable_ = true;
+    bool titleBarDoubleClick_ = true;
+    bool backdropBlur_ = false;
+    float backdropTint_ = 0.60f;
     detail::WindowFrameBorder frameBorder_ = detail::WindowFrameBorder::Client;
     Widget* dispatchMouseTo(Widget* target, const Point& windowPos, MouseAction action, MouseButton button, int buttons,
                             int wheelDelta, int modifiers);
@@ -287,6 +319,7 @@ private:
 
     std::unique_ptr<detail::WindowImpl> impl_;
     std::string title_;
+    ImageRef icon_;
     bool shown_ = false;
     bool closing_ = false;
     bool frameless_ = true;   // 本库默认自绘窗口：后端从 CreateWindow 那一刻就用无边框样式

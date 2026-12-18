@@ -249,6 +249,41 @@ void TitleBar::removeSlotWidget(Widget* w) {
     update();
 }
 
+void TitleBar::setIcon(const ImageRef& img) {
+    if (!img) {
+        clearIcon();
+        return;
+    }
+    icon_ = img;
+    if (!iconWidget_) {
+        iconWidget_ = new Image(img, this);
+        iconWidget_->setFit(ImageFit::Contain);
+        iconWidget_->setFixedSize(Size(dp(20), dp(20)));
+        leading_.insert(leading_.begin(), iconWidget_);
+        layoutSlots();
+    } else {
+        iconWidget_->setImage(img);
+    }
+    updateGeometry();
+    update();
+}
+
+void TitleBar::clearIcon() {
+    if (iconWidget_) {
+        if (auto it = std::find(leading_.begin(), leading_.end(), iconWidget_);
+            it != leading_.end()) {
+            leading_.erase(it);
+        }
+        if (iconWidget_->parent() == this) releaseChild(iconWidget_);
+        delete iconWidget_;
+        iconWidget_ = nullptr;
+        layoutSlots();
+    }
+    icon_ = nullptr;
+    updateGeometry();
+    update();
+}
+
 TitleBarButton* TitleBar::addTextButton(IconId icon, const std::string& text,
                                        const std::string& tip, bool leading) {
     auto* b = new TitleBarButton(icon, text, tip, this);

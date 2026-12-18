@@ -42,6 +42,8 @@ public:
     void paint(Canvas& c) override;
     bool keyPressEvent(KeyEvent& e) override;
     bool acceptsFocus() const override { return true; }
+    bool usesBackdropBlur() const override { return true; }
+    int overlayCornerRadius() const override { return dp(style().radius); }
     void overlayClosing() override;
     void resizeEvent(const Size& oldSize) override;
 

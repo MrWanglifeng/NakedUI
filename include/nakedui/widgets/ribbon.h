@@ -19,6 +19,7 @@
 #pragma once
 
 #include "nakedui/graphics/icon.h"
+#include "nakedui/graphics/image.h"
 #include "nakedui/theme/style.h"
 #include "nakedui/core/timer.h"
 #include "nakedui/core/widget.h"
@@ -47,6 +48,8 @@ struct RibbonGalleryEntry {
     // C11：绑到命令注册表里的哪条命令。非 0 时文字/图标/勾选/可用状态以注册表为准
     // （`text`/`icon` 变成首次显示的兜底值），改注册表这里就跟着变。
     int commandId = 0;
+    // 位图图标（非 SVG）：非空时优先于矢量 icon
+    ImageRef bitmapIcon;
 };
 
 // ---------------------------------------------------------------- 命令注册表
@@ -69,6 +72,8 @@ struct RibbonCommand {
     IconId icon = IconId::None;
     bool enabled = true;
     bool checked = false;
+    // 位图图标（非 SVG）：非空时优先于矢量 icon
+    ImageRef bitmapIcon;
 };
 
 class RibbonCommandRegistry {
@@ -94,6 +99,8 @@ public:
     bool setChecked(int id, bool on);
     bool setText(int id, const std::string& text);
     bool setIcon(int id, IconId icon);
+    // 位图图标（非 SVG）：非空优先于矢量；传空清除
+    bool setBitmapIcon(int id, const ImageRef& bitmap);
     // 元数据：分组 / 角色白名单 / 种类（都返回是否找到了这条命令）
     bool setCategory(int id, const std::string& category);
     bool setRoles(int id, std::vector<std::string> roles);
@@ -272,6 +279,8 @@ public:
     // 点条目翻转的是注册表里的 checked（表变了会发 changed，RibbonBar 负责整页刷新）。
     void setGalleryCommandId(int itemIndex, int entryId, int commandId);
     int galleryCommandId(int itemIndex, int entryId) const;
+    // 位图图标（非 SVG）：非空优先于矢量
+    void setGalleryEntryBitmapIcon(int itemIndex, int entryId, const ImageRef& bitmap);
 
     // ---- 命令注册表（可选）----
     // 设了表以后用 addCommand：文本 / 图标 / 勾选 / 可用状态都从表里取，
@@ -356,6 +365,9 @@ public:
     // 按项下标直接取（命令面板 / 外部枚举用，不必先知道 id）
     std::string itemTextByIndex(int index) const;
     IconId itemIcon(int index) const;
+    // 位图图标（非 SVG）：非空优先于矢量；传空清除，回到矢量 icon
+    void setItemBitmapIcon(int id, const ImageRef& bitmap);
+    ImageRef itemBitmapIcon(int index) const;
     int itemIdByIndex(int index) const;
     bool itemCheckedByIndex(int index) const;
     CheckState itemCheckStateByIndex(int index) const;
@@ -478,6 +490,8 @@ private:
         mutable std::string wrapL2;
         mutable int wrapW = -1;
         mutable int wrapLineH = -1;
+        // 位图图标（非 SVG）：非空时优先于矢量 icon
+        ImageRef bitmapIcon;
     };
     struct Group {
         std::string title;
@@ -676,6 +690,8 @@ public:
         IconId icon = IconId::None;
         std::string tooltip;
         bool checked = false;
+        // 位图图标（非 SVG）：非空时优先于矢量 icon
+        ImageRef bitmapIcon;
     };
 
     // 返回按钮下标；id 已经存在时不再追加，返回已有下标（同 id 不重复）
@@ -693,6 +709,8 @@ public:
     bool setChecked(int id, bool on);
     bool isChecked(int id) const;
     bool setIcon(int id, IconId icon);
+    // 位图图标（非 SVG）：非空优先于矢量；传空清除
+    bool setBitmapIcon(int id, const ImageRef& bitmap);
     bool setTooltip(int id, const std::string& text);
     bool move(int from, int to);
     const std::vector<Item>& items() const { return items_; }

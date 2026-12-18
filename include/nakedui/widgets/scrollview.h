@@ -82,6 +82,9 @@ public:
 
     // 视口（扣掉滚动条后的区域），本地坐标
     Rect viewport() const;
+    // 本地坐标点是否落在滚动条捕捉带里（浮层/常驻两条都算，含表头避让）。
+    // 派生类自己处理鼠标时要先问一下，否则压在滚动条上的拖动会被当成内容拖拽。
+    bool barZoneContains(const Point& localPos) const;
 
     Point childOffset() const override { return Point(-scrollX_, contentTopInset() - scrollY_); }
     bool acceptsFocus() const override { return true; }
@@ -118,6 +121,8 @@ public:
 protected:
     // 固定表头占据的设备像素。滚动内容与子控件都从这个位置开始。
     virtual int contentTopInset() const { return 0; }
+    // 竖向滚动条顶部避让的高度（Table 里让滚动条从表头下边框开始，不压表头）
+    virtual int scrollBarTopInset() const { return 0; }
     // 视口内录制。canvas 已平移到内容坐标并裁剪到 view；view 是内容坐标里的可见区
     virtual void paintContent(Canvas& c, const Rect& view) = 0;
     // 命中测试（内容坐标）；返回 nullptr 表示落到视口本身

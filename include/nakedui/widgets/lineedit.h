@@ -53,6 +53,14 @@ public:
     // 文本左右内边距（逻辑像素，默认 8）。表格编辑框用它对齐单元格的 12dp 内边距
     void setInnerPadding(int logicalPx);
     int innerPaddingLogical() const { return innerPadLogical_; }
+    // 额外的左侧缩进（逻辑像素，默认 0）：表格名称格编辑时给左边的图标留位置
+    void setLeftInset(int logicalPx);
+    int leftInsetLogical() const { return leftInsetLogical_; }
+
+    // 末尾只读后缀（UTF-8 字节数，默认 0）：用于重命名时锁定扩展名，
+    // 光标/选区/删除/粘贴都不会越过可编辑区，全选也只选基本名。
+    void setReadOnlySuffix(size_t byteCount);
+    size_t readOnlySuffix() const { return readOnlySuffix_; }
 
     // 圆角覆盖（逻辑像素，<0 = 用样式里的半径）。
     // 表格的格内编辑框要直角：它盖在格子上，圆角会跟网格线、格子边界打架。
@@ -188,6 +196,10 @@ private:
     // 换行后一共几行（单行模式恒为 1）。诊断/测试用，也方便调用方按行排高度
     void resizeEvent(const Size& oldSize) override;
     int innerPadding() const;
+    int leftPadding() const;
+    int rightPadding() const;
+    size_t editableEnd() const;
+    size_t clampEditable(size_t byte) const;
     Rect textArea() const;
 
     std::string text_;
@@ -201,6 +213,8 @@ private:
     int scrollX_ = 0;
     int scrollY_ = 0;          // 只有换行模式会用到：纵向滚到第几行
     int innerPadLogical_ = 6;
+    int leftInsetLogical_ = 0;
+    size_t readOnlySuffix_ = 0;
     int radiusOverride_ = -1;   // <0 = 跟随样式
     bool wrap_ = false;
     bool readOnly_ = false;

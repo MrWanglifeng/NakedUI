@@ -103,6 +103,8 @@ using ImageRef = std::shared_ptr<const ImageData>;
 
 // 直通 RGBA（解预乘），用于取色、灰化、调试
 Color pixelColor(const ImageData& img, int x, int y);
+// 去饱和（灰度）副本：保留原 alpha，尺寸不变。用于禁用态位图。空图返回 nullptr。
+ImageRef grayscaleImage(const ImageRef& img);
 // 生成一张纯色图（占位符 / 单测素材）
 ImageRef makeSolidImage(int w, int h, const Color& c);
 
@@ -158,6 +160,10 @@ public:
     // 从一段"预乘 BGRA"内存拷一份。strideBytes <= 0 表示行紧凑（w*4）。
     // pdfium 的 FPDFBitmap_BGRA 缓冲区直接喂进来即可（它已经是预乘）。
     static Bitmap fromBuffer(int w, int h, int strideBytes, const void* pixels);
+
+    // 从共享只读视图构造：内部共享同一份像素（不拷贝），首次写操作前自动 detach，
+    // 不会改动原 ImageRef。用来把手上的 ImageRef 接进 scaled/cropped 等造图流程。
+    static Bitmap fromImage(const ImageRef& img);
 
     // 按内容（魔数）识别 PNG / BMP，失败返回空图。解码器不抛异常、不打日志。
     static Bitmap load(const std::string& path);

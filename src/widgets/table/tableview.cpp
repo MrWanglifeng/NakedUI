@@ -132,9 +132,8 @@ std::size_t findText(std::string_view hay, std::string_view needle, bool matchCa
 
 TableView::TableView(Widget* parent) : ScrollView(parent) {
     // 焦点不用自己抢：ScrollView::acceptsFocus 已经是 true，Window 点击时会派发
-    // 表格默认：浮层条（不占视口、压在内容上、平时收窄隐藏）+ 两轴都 AsNeeded。
-    // 横条只在列宽合计真超过视口时出现；窗口缩小、内容再宽，条子也在控件内，挤不掉。
-    setBarPlacement(ScrollView::BarPlacement::Overlay);
+    // 表格默认：预留条，像 TreeView 一样常驻细条；悬停边缘带变宽，拖动滑块用主题色。
+    setBarPlacement(ScrollView::BarPlacement::Reserved);
     setScrollBarPolicy(ScrollView::BarPolicy::AsNeeded);
     syncMetrics();
 }
@@ -602,6 +601,8 @@ int TableView::headerHeight() const {
     return std::min(headerH_, std::max(1, vp - 1));   // 表头不许把表体挤成 0
 }
 
+int TableView::scrollBarTopInset() const { return headerHeight(); }
+
 int TableView::bodyHeight() const { return std::max(1, viewport().h - headerHeight()); }
 
 int TableView::rowHeightAt(int row) const {
@@ -990,6 +991,12 @@ void TableView::paintContent(Canvas& c, const Rect& view) {
     const int first = firstVisibleRow();
     const int last = lastVisibleRow();
     if (rows > 0 && first >= 0 && last >= first && firstCol >= 0) {
+        // 表体行必须裁到表头下边框以下：表头底色是半透明的，不裁的话
+        // 滚到表头底下的行会从表头里透出来，和列名叠在一起。
+        if (hh > 0) {
+            c.save();
+            c.clipRect(Rect(view.x, view.y + hh, view.w, std::max(0, view.h - hh)));
+        }
         // 字体一帧设一次：setFont 会打断文本图元的分批
         c.setFont(FontSpec{t.fontFamily, t.fontNormal, false, false});
         for (int r = first; r <= last; ++r) {
@@ -998,6 +1005,7 @@ void TableView::paintContent(Canvas& c, const Rect& view) {
             paintRow(c, r, rr, firstCol, lastCol);
             ++paintedRows_;
         }
+        if (hh > 0) c.restore();
     }
 
     if (hh > 0 && firstCol >= 0) {
@@ -1063,8 +1071,9 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
         // 否则和 hover 抢眼（hover 是 controlHover，斑马是它的 35% 混合）
         c.fillRect(band, s.rowAlt);
     }
-    // hover 只染当前这一格：整行铺色会让人以为选中了整行
-    if (hov && hoverCol_ >= firstCol && hoverCol_ <= lastCol) {
+    // 行底已由 rowShape 整行铺过 hover 底色时不再给当前格叠第二层
+    //（两层半透明同色相叠会让鼠标所在格明显更暗，整行看起来深浅不一）
+    if (hov && !s.rowShape && hoverCol_ >= firstCol && hoverCol_ <= lastCol) {
         const Rect hc(columnXOf(widths_, hoverCol_), rr.y, columnWidth(hoverCol_), rr.h);
         c.fillRect(hc, s.rowHover);
     }
@@ -1946,6 +1955,12 @@ bool TableView::beginEdit(int row, int col) {
     editRow_ = row;
     editCol_ = col;
     editor_->setText(std::string(model_->cellText(row, col)));
+    // 模型可指定编辑框矩形（名称格从图标右侧开始）和左右内边距
+    const int innerPad = model_->cellEditInnerPadding(row, col);
+    editor_->setInnerPadding(innerPad >= 0 ? innerPad : kCellPadX);
+    editor_->setLeftInset(0);
+    editor_->setReadOnlySuffix(model_->cellTextReadOnlySuffix(row, col));
+    editor_->clearUndoHistory();   // 编辑框复用：别把上一格的撤销栈带进来
     editor_->selectAll();
     editor_->setVisible(true);
     positionEditor();
@@ -1958,9 +1973,9 @@ bool TableView::beginEdit(int row, int col) {
 void TableView::positionEditor() {
     if (!editor_ || editRow_ < 0) return;
     // 内容坐标：ScrollView 的 childOffset 会把子控件按滚动量平移，这里不用自己减。
-    // 编辑框严格盖住格子：留 inset 会在格线边露出一条缝，看着像"没居中"。
+    // 编辑框默认盖住格子；模型可返回自定义矩形（名称格保留图标、从图标右侧开始）。
     const Rect cr = cellRect(editRow_, editCol_);
-    editor_->setGeometry(cr);
+    editor_->setGeometry(model_ ? model_->cellEditRect(editRow_, editCol_, cr) : cr);
 }
 
 void TableView::destroyEditor() {

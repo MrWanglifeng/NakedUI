@@ -249,6 +249,14 @@ bool RibbonCommandRegistry::setIcon(int id, IconId icon) {
     return true;
 }
 
+bool RibbonCommandRegistry::setBitmapIcon(int id, const ImageRef& bitmap) {
+    RibbonCommand* c = find(id);
+    if (!c || c->bitmapIcon == bitmap) return false;
+    c->bitmapIcon = bitmap;
+    changed.emit();
+    return true;
+}
+
 bool RibbonCommandRegistry::setCategory(int id, const std::string& category) {
     RibbonCommand* c = find(id);
     if (!c || c->category == category) return false;
@@ -421,6 +429,7 @@ public:
         bool checked = false;
         bool enabled = true;
         std::string section;
+        ImageRef bitmapIcon;
     };
 
     RibbonChipPopup(std::string title, std::vector<Entry> entries, int columns)
@@ -502,13 +511,20 @@ public:
             else if (hot) c.fillRoundRect(cell.r, chipRadius, s.chipBgHover);
             const Color fg = e.enabled ? s.text : s.textDisabled;
             int left = cell.r.x + dp(kChipPadX);
-            if (e.icon != IconId::None && iconPx > 0) {
-                const PathRef g = iconPaintGeometry(e.icon, iconPx, std::max(1.f, iconPx / 10.f));
-                if (g) {
-                    c.fillPath(g,
-                               Point(static_cast<float>(left),
-                                     static_cast<float>(cell.r.y + (cell.r.h - iconPx) / 2)),
-                               e.enabled ? (e.checked ? s.tabIndicator : s.icon) : s.textDisabled);
+            if ((e.icon != IconId::None || static_cast<bool>(e.bitmapIcon)) && iconPx > 0) {
+                if (e.bitmapIcon) {
+                    const ImageRef draw = e.enabled ? e.bitmapIcon : grayscaleImage(e.bitmapIcon);
+                    const Rect dst(left, cell.r.y + (cell.r.h - iconPx) / 2, iconPx, iconPx);
+                    c.drawImage(draw, Rect(0, 0, draw->width, draw->height), dst, 1.f,
+                                ImageQuality::Box);
+                } else {
+                    const PathRef g = iconPaintGeometry(e.icon, iconPx, std::max(1.f, iconPx / 10.f));
+                    if (g) {
+                        c.fillPath(g,
+                                   Point(static_cast<float>(left),
+                                         static_cast<float>(cell.r.y + (cell.r.h - iconPx) / 2)),
+                                   e.enabled ? (e.checked ? s.tabIndicator : s.icon) : s.textDisabled);
+                    }
                 }
                 left += iconPx + iconGap;
             }
@@ -691,6 +707,7 @@ public:
         bool field = false;
         Widget* widget = nullptr;
         std::string hint;
+        ImageRef bitmapIcon;
     };
 
     RibbonGroupPanel(std::string title, std::vector<Entry> entries, int wantWidth)
@@ -815,7 +832,15 @@ public:
                                      CheckShape::Box, std::string(), Rect(), 0);
                     return;
                 }
-                if (e.icon == IconId::None || px <= 0 || boxW <= 0 || boxH <= 0) return;
+                if (px <= 0 || boxW <= 0 || boxH <= 0) return;
+                if (e.icon == IconId::None && !e.bitmapIcon) return;
+                if (e.bitmapIcon) {
+                    const ImageRef draw = e.enabled ? e.bitmapIcon : grayscaleImage(e.bitmapIcon);
+                    const Rect dst(left + (boxW - px) / 2, top + (boxH - px) / 2, px, px);
+                    c.drawImage(draw, Rect(0, 0, draw->width, draw->height), dst, 1.f,
+                                ImageQuality::Box);
+                    return;
+                }
                 const PathRef g = iconPaintGeometry(e.icon, px, std::max(1.f, px / 10.f));
                 if (!g) return;
                 c.fillPath(g, Point(static_cast<float>(left + (boxW - px) / 2),
@@ -1642,9 +1667,11 @@ void RibbonPage::refreshCommands() {
         }
         const RibbonCommand* c = registry_->find(it.id);
         if (!c) continue;
-        if (it.text != c->text || it.icon != c->icon || it.enabled != c->enabled || it.checked != c->checked) {
+        if (it.text != c->text || it.icon != c->icon || it.enabled != c->enabled ||
+            it.checked != c->checked || it.bitmapIcon != c->bitmapIcon) {
             it.text = c->text;
             it.icon = c->icon;
+            it.bitmapIcon = c->bitmapIcon;
             it.enabled = c->enabled;
             it.checked = c->checked;
             changed = true;
@@ -2268,6 +2295,19 @@ std::string RibbonPage::itemTextByIndex(int index) const {
 IconId RibbonPage::itemIcon(int index) const {
     if (index < 0 || index >= itemCount()) return IconId::None;
     return items_[static_cast<size_t>(index)].icon;
+}
+
+void RibbonPage::setItemBitmapIcon(int id, const ImageRef& bitmap) {
+    const int i = indexOfId(id);
+    if (i < 0) return;
+    items_[static_cast<size_t>(i)].bitmapIcon = bitmap;
+    invalidate();
+    update();
+}
+
+ImageRef RibbonPage::itemBitmapIcon(int index) const {
+    if (index < 0 || index >= itemCount()) return ImageRef{};
+    return items_[static_cast<size_t>(index)].bitmapIcon;
 }
 
 int RibbonPage::itemIdByIndex(int index) const {
@@ -3840,14 +3880,26 @@ void RibbonPage::paint(Canvas& c) {
                 const int chipTotal = chipIcon + (chipTextH > 0 ? capGap : 0) + chipTextH;
                 const int top = cr.y + std::max(0, (cr.h - chipTotal) / 2) + dp(1);
                 const Color ic = eChk ? s.tabIndicator : ((en && eOn) ? s.icon : s.textDisabled);
-                if (eIcon != IconId::None && chipIcon > 0) {
-                    // 图标：横向上按墨迹居中（跟大按钮同一个口径），纵向居中在图标框里
-                    const PathRef gp = iconPaintGeometry(eIcon, chipIcon, std::max(1.f, chipIcon / 12.f));
-                    if (gp) {
-                        const Rect b = gp->bounds;
-                        const float cx = static_cast<float>(cr.x + (cr.w - b.w) / 2) - static_cast<float>(b.x);
-                        const float cy = static_cast<float>(top + (chipIcon - b.h) / 2);
-                        c.fillPath(gp, Point(cx, cy), ic);
+                // 位图：命令注册表里的优先，否则用条目自带
+                ImageRef eBitmap = e.bitmapIcon;
+                if (const RibbonCommand* gc = galleryCommand(e)) {
+                    if (gc->bitmapIcon) eBitmap = gc->bitmapIcon;
+                }
+                if ((eIcon != IconId::None || static_cast<bool>(eBitmap)) && chipIcon > 0) {
+                    if (eBitmap) {
+                        const ImageRef draw = eOn ? eBitmap : grayscaleImage(eBitmap);
+                        const Rect dst(cr.x + (cr.w - chipIcon) / 2, top, chipIcon, chipIcon);
+                        c.drawImage(draw, Rect(0, 0, draw->width, draw->height), dst, 1.f,
+                                    ImageQuality::Box);
+                    } else {
+                        // 矢量：横向上按墨迹居中（跟大按钮同一个口径），纵向居中在图标框里
+                        const PathRef gp = iconPaintGeometry(eIcon, chipIcon, std::max(1.f, chipIcon / 12.f));
+                        if (gp) {
+                            const Rect b = gp->bounds;
+                            const float cx = static_cast<float>(cr.x + (cr.w - b.w) / 2) - static_cast<float>(b.x);
+                            const float cy = static_cast<float>(top + (chipIcon - b.h) / 2);
+                            c.fillPath(gp, Point(cx, cy), ic);
+                        }
                     }
                 }
                 if (!eText.empty() && chipTextH > 0) {
@@ -3964,7 +4016,7 @@ void RibbonPage::paint(Canvas& c) {
         }
 
         const Color ic = !en ? s.textDisabled : (it.checked ? s.tabIndicator : s.icon);
-        const bool hasIcon = it.icon != IconId::None;
+        const bool hasIcon = it.icon != IconId::None || static_cast<bool>(it.bitmapIcon);
 
         // 图标在给定盒子里双向居中（盒宽、盒高分开传：大项要横向占满、纵向只占 iconLarge）
         auto drawIcon = [&](int left, int top, int boxW, int boxH, int px) {
@@ -3993,6 +4045,14 @@ void RibbonPage::paint(Canvas& c) {
                 return;
             }
             if (!hasIcon) return;
+            if (it.bitmapIcon) {
+                // 位图优先：缩放进 px 格、居中；禁用态画去饱和副本
+                const ImageRef draw = en ? it.bitmapIcon : grayscaleImage(it.bitmapIcon);
+                const Rect dst(left + (boxW - px) / 2, top + (boxH - px) / 2, px, px);
+                c.drawImage(draw, Rect(0, 0, draw->width, draw->height), dst, 1.f,
+                            ImageQuality::Box);
+                return;
+            }
             const PathRef g2 = iconPaintGeometry(it.icon, px, std::max(1.f, px / 12.f));
             if (!g2) return;
             // 纵向按"墨迹包围盒"居中，不按 24 网格：每个图标的上下留白并不一样
@@ -4715,6 +4775,17 @@ bool RibbonPage::galleryEntryEnabled(int itemIndex, int entryId) const {
     return false;
 }
 
+void RibbonPage::setGalleryEntryBitmapIcon(int itemIndex, int entryId, const ImageRef& bitmap) {
+    if (itemIndex < 0 || itemIndex >= itemCount()) return;
+    Item& it = items_[static_cast<size_t>(itemIndex)];
+    if (it.kind != Kind::Gallery) return;
+    for (RibbonGalleryEntry& e : it.entries) {
+        if (e.id != entryId) continue;
+        e.bitmapIcon = bitmap;
+        update();
+    }
+}
+
 bool RibbonPage::galleryEntryChecked(int itemIndex, int entryId) const {
     if (itemIndex < 0 || itemIndex >= itemCount()) return false;
     const Item& it = items_[static_cast<size_t>(itemIndex)];
@@ -4816,6 +4887,7 @@ void RibbonPage::openGroupPanel(int group) {
         ge.id = it.id;
         ge.text = !it.text.empty() ? it.text : it.tooltip;
         ge.icon = it.icon;
+        ge.bitmapIcon = it.bitmapIcon;
         ge.kind = isLarge(fitKind(it)) && !forceSmall() ? 1 : (isMedium(fitKind(it)) && !forceSmall() ? 2 : 3);
         ge.checked = it.checked;
         ge.enabled = it.enabled;
@@ -4858,6 +4930,10 @@ void RibbonPage::openGallery(int index) {
         ce.id = e.id;
         ce.text = galleryEntryText(e);
         ce.icon = galleryEntryIcon(e);
+        ce.bitmapIcon = e.bitmapIcon;
+        if (const RibbonCommand* gc = galleryCommand(e)) {
+            if (gc->bitmapIcon) ce.bitmapIcon = gc->bitmapIcon;
+        }
         ce.checked = galleryEntryIsChecked(e);
         ce.enabled = galleryEntryIsEnabled(e);
         ce.section = e.section;
@@ -6246,15 +6322,22 @@ void RibbonBar::paint(Canvas& c) {
         if (press) c.fillRoundRect(r, radius, s.btnBgPressed);
         else if (q.checked) c.fillRoundRect(r, radius, s.btnBgChecked);
         else if (hot) c.fillRoundRect(r, radius, s.btnBgHover);
-        if (q.icon == IconId::None || qatIconPx <= 0) continue;
-        const PathRef g = iconPaintGeometry(q.icon, qatIconPx, std::max(1.f, qatIconPx / 10.f));
-        if (!g) continue;
-        const Rect ib = g->bounds;
-        const float inkCy = ib.y + static_cast<float>(ib.h) / 2.f;
-        const float cy = static_cast<float>(r.y) + static_cast<float>(r.h) / 2.f;
-        c.fillPath(g,
-                   Point(static_cast<float>(r.x + (r.w - qatIconPx) / 2), cy - inkCy),
-                   q.checked ? s.tabIndicator : (press ? s.tabTextSelected : (hot ? s.text : s.icon)));
+        if ((q.icon == IconId::None && !q.bitmapIcon) || qatIconPx <= 0) continue;
+        if (q.bitmapIcon) {
+            const Rect dst(r.x + (r.w - qatIconPx) / 2, r.y + (r.h - qatIconPx) / 2,
+                           qatIconPx, qatIconPx);
+            c.drawImage(q.bitmapIcon, Rect(0, 0, q.bitmapIcon->width, q.bitmapIcon->height),
+                        dst, 1.f, ImageQuality::Box);
+        } else {
+            const PathRef g = iconPaintGeometry(q.icon, qatIconPx, std::max(1.f, qatIconPx / 10.f));
+            if (!g) continue;
+            const Rect ib = g->bounds;
+            const float inkCy = ib.y + static_cast<float>(ib.h) / 2.f;
+            const float cy = static_cast<float>(r.y) + static_cast<float>(r.h) / 2.f;
+            c.fillPath(g,
+                       Point(static_cast<float>(r.x + (r.w - qatIconPx) / 2), cy - inkCy),
+                       q.checked ? s.tabIndicator : (press ? s.tabTextSelected : (hot ? s.text : s.icon)));
+        }
     }
 
     // QAT 溢出「⋯」：放不下的项收在这里
@@ -6666,6 +6749,7 @@ public:
         std::string shortcut;
         IconId icon = IconId::None;
         bool enabled = true;
+        ImageRef bitmapIcon;
     };
 
     explicit RibbonCommandPalette(std::vector<Row> rows) : rows_(std::move(rows)) {
@@ -6824,14 +6908,21 @@ public:
             const Rect rr(padX(), searchRect().bottom() + dp(2) + i * rowH, std::max(0, width() - padX() * 2), rowH);
             if (idx == cursor_ && s.chipBgHover.a > 0) c.fillRoundRect(rr, dp(4), s.chipBgHover);
             int left = rr.x + dp(6);
-            if (r.icon != IconId::None && iconPx > 0) {
-                const PathRef g = iconPaintGeometry(r.icon, iconPx, std::max(1.f, iconPx / 10.f));
-                if (g) {
-                    const Rect ib = g->bounds;
-                    c.fillPath(g, Point(static_cast<float>(left),
-                                        static_cast<float>(rr.y) + static_cast<float>(rr.h) / 2.f -
-                                            (ib.y + static_cast<float>(ib.h) / 2.f)),
-                               r.enabled ? s.icon : s.textDisabled);
+            if ((r.icon != IconId::None || static_cast<bool>(r.bitmapIcon)) && iconPx > 0) {
+                if (r.bitmapIcon) {
+                    const ImageRef draw = r.enabled ? r.bitmapIcon : grayscaleImage(r.bitmapIcon);
+                    const Rect dst(left, rr.y + (rr.h - iconPx) / 2, iconPx, iconPx);
+                    c.drawImage(draw, Rect(0, 0, draw->width, draw->height), dst, 1.f,
+                                ImageQuality::Box);
+                } else {
+                    const PathRef g = iconPaintGeometry(r.icon, iconPx, std::max(1.f, iconPx / 10.f));
+                    if (g) {
+                        const Rect ib = g->bounds;
+                        c.fillPath(g, Point(static_cast<float>(left),
+                                            static_cast<float>(rr.y) + static_cast<float>(rr.h) / 2.f -
+                                                (ib.y + static_cast<float>(ib.h) / 2.f)),
+                                   r.enabled ? s.icon : s.textDisabled);
+                    }
                 }
                 left += iconPx + dp(6);
             }
@@ -7064,6 +7155,7 @@ void RibbonBar::openCommandPaletteAt(const Rect& anchorInWindow) {
         r.category = cmd->category;
         r.shortcut = cmd->shortcut;
         r.icon = cmd->icon;
+        r.bitmapIcon = cmd->bitmapIcon;
         r.enabled = cmd->enabled;
         rows.push_back(std::move(r));
     }
@@ -9214,7 +9306,7 @@ int RibbonQuickAccessModel::add(int id, IconId icon, const std::string& tooltip,
         changed.emit();
         return static_cast<int>(i);
     }
-    items_.push_back(Item{id, icon, tooltip, checked});
+    items_.push_back(Item{id, icon, tooltip, checked, {}});
     changed.emit();
     return static_cast<int>(items_.size()) - 1;
 }
@@ -9282,6 +9374,17 @@ bool RibbonQuickAccessModel::setIcon(int id, IconId icon) {
     return false;
 }
 
+bool RibbonQuickAccessModel::setBitmapIcon(int id, const ImageRef& bitmap) {
+    for (Item& it : items_) {
+        if (it.id != id) continue;
+        if (it.bitmapIcon == bitmap) return false;
+        it.bitmapIcon = bitmap;
+        changed.emit();
+        return true;
+    }
+    return false;
+}
+
 bool RibbonQuickAccessModel::setTooltip(int id, const std::string& text) {
     for (Item& it : items_) {
         if (it.id != id) continue;
@@ -9311,6 +9414,10 @@ void RibbonQuickAccessModel::syncFromRegistry(const RibbonCommandRegistry& reg) 
         const std::string name = c->text.empty() ? c->tooltip : c->text;
         if (it.icon != c->icon) {
             it.icon = c->icon;
+            any = true;
+        }
+        if (it.bitmapIcon != c->bitmapIcon) {
+            it.bitmapIcon = c->bitmapIcon;
             any = true;
         }
         if (it.tooltip != name) {
@@ -9553,11 +9660,19 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
     const RibbonStyle& s = resolveRibbon(theme(), RibbonDensity::Normal);
     // 图标一档固定（PipeUI _iconExtent），不再按按钮边长折比例
     const int iconPx = iconSide();
-    auto paintCell = [&](const Rect& r, int idx, bool checked, IconId icon) {
+    auto paintCell = [&](const Rect& r, int idx, bool checked, IconId icon,
+                         ImageRef bitmap = nullptr) {
         const int radius = std::max(dp(2), std::min(r.w, r.h) * 14 / 100);
         if (pressed_ == idx) c.fillRoundRect(r, radius, s.btnBgPressed);
         else if (checked) c.fillRoundRect(r, radius, s.btnBgChecked);
         else if (hovered_ == idx) c.fillRoundRect(r, radius, s.btnBgHover);
+        if (bitmap) {
+            const Rect dst(r.x + (r.w - iconPx) / 2, r.y + (r.h - iconPx) / 2,
+                           iconPx, iconPx);
+            c.drawImage(bitmap, Rect(0, 0, bitmap->width, bitmap->height), dst, 1.f,
+                        ImageQuality::Box);
+            return;
+        }
         if (icon == IconId::None) return;
         const PathRef g = iconPaintGeometry(icon, iconPx, std::max(1.f, iconPx / 10.f));
         if (!g) return;
@@ -9571,7 +9686,7 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
     const int n = visibleCount();
     for (int i = 0; i < n; ++i) {
         const RibbonQuickAccessModel::Item& q = model_->item(i);
-        paintCell(itemRect(i), i, q.checked, q.icon);
+        paintCell(itemRect(i), i, q.checked, q.icon, q.bitmapIcon);
     }
     const Rect o = overflowRect();
     if (!o.isEmpty()) {

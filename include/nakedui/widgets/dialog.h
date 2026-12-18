@@ -21,6 +21,7 @@
 
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
+#include "nakedui/graphics/image.h"
 
 #include <functional>
 #include <string>
@@ -40,6 +41,10 @@ public:
 
     void setTitle(const std::string& t);
     const std::string& title() const { return title_; }
+
+    // 标题栏图标：画在 header 标题左侧（dp20）；空 ImageRef 清除，标题回到原位。
+    void setIcon(const ImageRef& img);
+    ImageRef icon() const { return icon_; }
 
     // 浮层样式：不设就跟所在窗口的 overlayStyle() 走（Window::setOverlayStyle 能一块窗口一起换皮）
     void setStyle(const OverlayStyle& s);
@@ -117,6 +122,7 @@ private:
 
     Window* owner_ = nullptr;
     std::string title_;
+    ImageRef icon_;
     std::string message_;
     Widget* content_ = nullptr;   // 自定义正文（owned；走滚动时由 ScrollArea 持有）
     ScrollArea* bodyScrollHost_ = nullptr;   // 正文滚动宿主（bodyScroll_ 为 true 且正文是控件时才有）

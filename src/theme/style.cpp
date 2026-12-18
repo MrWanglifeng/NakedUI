@@ -142,7 +142,7 @@ ComboStyle resolveCombo(const Theme& t) {
     s.placeholder = t.textDisabled;
     s.arrow = t.textSecondary;
     s.focusRing = t.focusRing;
-    s.popupBg = t.surfaceAlt;
+    s.popupBg = t.popupSurface;
     s.popupBorder = t.borderStrong;
     s.itemHover = t.controlHover;
     s.itemText = t.textPrimary;
@@ -229,7 +229,7 @@ RibbonStyle resolveRibbon(const Theme& t, RibbonDensity density, float scale, in
     s.contentSideMargin = 10;            // 卡片左右留白（PipeUI RibbonAppearance 默认 10）
     s.popupGap = 4;
     s.popupIcon = 16;
-    s.popupBg = t.surfaceAlt;
+    s.popupBg = t.popupSurface;
     s.popupBorder = t.border;
     s.chipBgHover = t.controlHover;
 
@@ -586,8 +586,8 @@ TitleBarStyle resolveTitleBar(const Theme& t) {
 
 MenuStyle resolveMenu(const Theme& t) {
     MenuStyle s;
-    s.background = t.surfaceAlt;
-    s.border = t.border;
+    s.background = t.popupSurface;
+    s.border = t.borderStrong;
     s.separator = t.border;
     s.itemHover = t.controlHover;
     s.text = t.textPrimary;

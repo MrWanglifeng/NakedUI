@@ -2,6 +2,7 @@
 #pragma once
 
 #include "nakedui/graphics/geometry.h"
+#include "nakedui/graphics/image.h"
 
 #include <string>
 #include <vector>
@@ -19,6 +20,8 @@ public:
     virtual ~WindowImpl() = default;
 
     virtual void setTitle(const std::string& title) = 0;
+    // 窗口图标：默认空实现，不支持的平台（非 Win32）不用改也能编译。
+    virtual void setIcon(const ImageRef& icon) { (void)icon; }
     virtual void show() = 0;
     virtual void hide() = 0;
     virtual void close() = 0;
@@ -56,6 +59,21 @@ public:
     virtual void toggleMaximize() = 0;
     virtual bool isMaximized() const = 0;
     virtual void minimize() = 0;
+    // 固定窗口 / 禁止最大化 / 禁用标题栏双击（默认空实现，Win32 后端实现）
+    virtual void setResizable(bool on) { (void)on; }
+    virtual void setMaximizable(bool on) { (void)on; }
+    virtual void setTitleBarDoubleClickEnabled(bool on) { (void)on; }
+    // 毛玻璃背景 + 整体半透明
+    virtual void setAcrylicBackdrop(bool on, float opacity) { (void)on; (void)opacity; }
+    // 高斯模糊背景：抓取窗口背后的桌面，降采样+三次盒式模糊后作为窗口底图
+    virtual void setBackdropBlur(bool on, float radiusDp, float tintOpacity) {
+        (void)on;
+        (void)radiusDp;
+        (void)tintOpacity;
+    }
+    virtual ImageRef backdropImage() const { return nullptr; }
+    // 模糊底图覆盖的屏幕矩形（物理像素，虚拟屏幕坐标）
+    virtual Rect backdropScreenRect() const { return Rect(); }
     // 自绘标题栏把三个按钮的位置告诉平台层（客户区坐标）。
     // 平台层在 WM_NCHITTEST 里把它们报成 HTREDUCE / HTZOOM / HTCLOSE——
     // Windows 11 的 Snap Layouts（悬停最大化按钮弹出的贴靠布局）只认这个返回值。

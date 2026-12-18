@@ -80,7 +80,7 @@ void LineEdit::setText(const std::string& text) {
     if (text_ == text) return;
     pushUndoSnapshot(false);   // 程序化 setText 也算一个可撤销的编辑点
     text_ = text;
-    caret_ = std::min(caret_, text_.size());
+    caret_ = clampEditable(std::min(caret_, text_.size()));
     anchorByte_ = caret_;
     selBegin_ = selEnd_ = caret_;
     composition_.clear();
@@ -93,8 +93,28 @@ void LineEdit::setText(const std::string& text) {
     textChanged.emit(text_);
 }
 
+size_t LineEdit::editableEnd() const {
+    return text_.size() > readOnlySuffix_ ? text_.size() - readOnlySuffix_ : 0;
+}
+
+size_t LineEdit::clampEditable(size_t byte) const {
+    return std::min(byte, editableEnd());
+}
+
+void LineEdit::setReadOnlySuffix(size_t byteCount) {
+    readOnlySuffix_ = std::min(byteCount, text_.size());
+    const size_t limit = editableEnd();
+    caret_ = std::min(caret_, limit);
+    anchorByte_ = std::min(anchorByte_, limit);
+    selBegin_ = std::min(selBegin_, limit);
+    selEnd_ = std::min(selEnd_, limit);
+    if (selBegin_ > selEnd_) selBegin_ = selEnd_;
+    ensureCaretVisible();
+    update();
+}
+
 void LineEdit::setCaret(size_t byteIndex) {
-    caret_ = std::min(byteIndex, text_.size());
+    caret_ = clampEditable(byteIndex);
     anchorByte_ = caret_;
     selBegin_ = selEnd_ = caret_;
     ensureCaretVisible();
@@ -104,20 +124,22 @@ void LineEdit::setCaret(size_t byteIndex) {
 
 void LineEdit::selectAll() {
     selBegin_ = 0;
-    selEnd_ = text_.size();
+    selEnd_ = editableEnd();
     caret_ = selEnd_;
+    anchorByte_ = selBegin_;
     ensureCaretVisible();
     update();
 }
 
 void LineEdit::clearSelection() {
+    caret_ = clampEditable(caret_);
     selBegin_ = selEnd_ = caret_;
     anchorByte_ = caret_;
 }
 
 void LineEdit::selectRange(size_t from, size_t to) {
-    selBegin_ = std::min(std::min(from, to), text_.size());
-    selEnd_ = std::min(std::max(from, to), text_.size());
+    selBegin_ = clampEditable(std::min(from, to));
+    selEnd_ = clampEditable(std::max(from, to));
     caret_ = selEnd_;
     anchorByte_ = selBegin_;
     ensureCaretVisible();
@@ -347,6 +369,16 @@ size_t LineEdit::byteAtX(int px) const {
     return std::min(byteOfCp(static_cast<size_t>(cp)), text_.size());
 }
 
+int LineEdit::leftPadding() const {
+    const int maxPad = std::max(0, (rect().w - dp(4)) / 2);
+    return std::min(dp(innerPadLogical_ + leftInsetLogical_), maxPad);
+}
+
+int LineEdit::rightPadding() const {
+    const int maxPad = std::max(0, (rect().w - dp(4)) / 2);
+    return std::min(dp(innerPadLogical_), maxPad);
+}
+
 int LineEdit::innerPadding() const {
     // 换行/窄控件时别让内边距把文字区吃成 0：至少留 dp(4) 的书写宽度
     const int pad = std::min(dp(innerPadLogical_), std::max(0, (rect().w - dp(4)) / 2));
@@ -354,10 +386,9 @@ int LineEdit::innerPadding() const {
 }
 
 Rect LineEdit::textArea() const {
-    const int pad = innerPadding();
-    // adjusted() 的右/下是"从右/下边往里收"，不是相对量：以前写成 -pad，
-    // 等于"x 右移 pad、宽度不变"，换行按 rect.w 算 → 文字右端溢出、被自己裁掉。
-    return rect().adjusted(pad, 0, pad, 0);
+    const int lp = leftPadding();
+    const int rp = rightPadding();
+    return Rect(rect().x + lp, rect().y, std::max(0, rect().w - lp - rp), rect().h);
 }
 
 void LineEdit::setWrap(bool on) {
@@ -373,6 +404,15 @@ void LineEdit::setInnerPadding(int logicalPx) {
     logicalPx = std::max(0, logicalPx);
     if (logicalPx == innerPadLogical_) return;
     innerPadLogical_ = logicalPx;
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    update();
+}
+
+void LineEdit::setLeftInset(int logicalPx) {
+    logicalPx = std::max(0, logicalPx);
+    if (logicalPx == leftInsetLogical_) return;
+    leftInsetLogical_ = logicalPx;
     metricsDirty_ = true;
     ensureCaretVisible();
     update();
@@ -483,12 +523,17 @@ void LineEdit::moveLine(int delta, bool extend) {
 }
 
 void LineEdit::replaceSelection(const std::string& s, bool mergeTyping) {
-    if (s.empty() && !hasSelection()) return;   // 空插入又没选区：不产生编辑，也不占一帧撤销
+    const size_t limit = editableEnd();
+    size_t from = std::min(selBegin_, limit);
+    size_t to = std::min(selEnd_, limit);
+    if (from > to) std::swap(from, to);
+    if (s.empty() && from == to) return;   // 空插入又没选区：不产生编辑，也不占一帧撤销
     pushUndoSnapshot(mergeTyping);
-    if (hasSelection()) {
-        text_.erase(selBegin_, selEnd_ - selBegin_);
-        caret_ = selBegin_;
-        selBegin_ = selEnd_ = caret_;
+    if (from < to) {
+        text_.erase(from, to - from);
+        caret_ = from;
+    } else {
+        caret_ = std::min(caret_, limit);
     }
     text_.insert(caret_, s);
     caret_ += s.size();
@@ -519,7 +564,7 @@ void LineEdit::pushUndoSnapshot(bool mergeTyping) {
 
 void LineEdit::restoreSnapshot(const EditSnapshot& s) {
     text_ = s.text;
-    const size_t n = text_.size();
+    const size_t n = editableEnd();
     caret_ = std::min(s.caret, n);
     selBegin_ = std::min(s.selBegin, n);
     selEnd_ = std::min(s.selEnd, n);
@@ -565,9 +610,13 @@ void LineEdit::clearUndoHistory() {
 
 void LineEdit::deleteSelection() {
     if (!hasSelection()) return;
+    const size_t limit = editableEnd();
+    const size_t from = std::min(selBegin_, limit);
+    const size_t to = std::min(selEnd_, limit);
+    if (from >= to) return;
     pushUndoSnapshot(false);
-    text_.erase(selBegin_, selEnd_ - selBegin_);
-    caret_ = selBegin_;
+    text_.erase(from, to - from);
+    caret_ = from;
     anchorByte_ = caret_;
     selBegin_ = selEnd_ = caret_;
     metricsDirty_ = true;
@@ -582,6 +631,7 @@ void LineEdit::backspace() {
         deleteSelection();
         return;
     }
+    caret_ = clampEditable(caret_);
     if (caret_ == 0) return;
     pushUndoSnapshot(false);
     const size_t from = prevBoundary(text_, caret_);
@@ -602,9 +652,12 @@ void LineEdit::deleteForward() {
         deleteSelection();
         return;
     }
-    if (caret_ >= text_.size()) return;
+    const size_t limit = editableEnd();
+    caret_ = std::min(caret_, limit);
+    if (caret_ >= limit) return;
+    const size_t to = std::min(nextBoundary(text_, caret_), limit);
+    if (to <= caret_) return;
     pushUndoSnapshot(false);
-    const size_t to = nextBoundary(text_, caret_);
     text_.erase(caret_, to - caret_);
     metricsDirty_ = true;
     ensureCaretVisible();
@@ -614,11 +667,13 @@ void LineEdit::deleteForward() {
 }
 
 void LineEdit::moveCaret(size_t byteIndex, bool extend) {
-    if (extend && selBegin_ == selEnd_) anchorByte_ = caret_;
-    caret_ = std::min(byteIndex, text_.size());
+    if (extend && selBegin_ == selEnd_) anchorByte_ = clampEditable(caret_);
+    caret_ = clampEditable(byteIndex);
     if (extend) {
-        selBegin_ = std::min(anchorByte_, caret_);
-        selEnd_ = std::max(anchorByte_, caret_);
+        const size_t anchor = clampEditable(anchorByte_);
+        anchorByte_ = anchor;
+        selBegin_ = std::min(anchor, caret_);
+        selEnd_ = std::max(anchor, caret_);
     } else {
         anchorByte_ = caret_;
         selBegin_ = selEnd_ = caret_;
@@ -629,9 +684,10 @@ void LineEdit::moveCaret(size_t byteIndex, bool extend) {
 }
 
 void LineEdit::moveBy(int dir, bool extend, bool byWord) {
-    size_t target = caret_;
+    const size_t limit = editableEnd();
+    size_t target = std::min(caret_, limit);
     if (byWord && dir < 0) {
-        size_t i = caret_;
+        size_t i = target;
         while (i > 0) {  // 先跳过左侧的非词字符
             const size_t p = prevBoundary(text_, i);
             if (isWordChar(decodeOne(text_, p, utf8Len(static_cast<unsigned char>(text_[p]))))) break;
@@ -644,18 +700,19 @@ void LineEdit::moveBy(int dir, bool extend, bool byWord) {
         }
         target = i;
     } else if (byWord) {
-        size_t i = caret_;
-        while (i < text_.size()) {
+        size_t i = target;
+        while (i < limit) {
             if (isWordChar(decodeOne(text_, i, utf8Len(static_cast<unsigned char>(text_[i]))))) break;
             i = nextBoundary(text_, i);
         }
-        while (i < text_.size()) {
+        while (i < limit) {
             if (!isWordChar(decodeOne(text_, i, utf8Len(static_cast<unsigned char>(text_[i]))))) break;
             i = nextBoundary(text_, i);
         }
-        target = i;
+        target = std::min(i, limit);
     } else {
-        target = dir < 0 ? prevBoundary(text_, caret_) : nextBoundary(text_, caret_);
+        target = dir < 0 ? prevBoundary(text_, target) : nextBoundary(text_, target);
+        target = std::min(target, limit);
     }
     moveCaret(target, extend);
 }
@@ -794,8 +851,9 @@ bool LineEdit::mousePressEvent(MouseEvent& e) {
     if (!rect().contains(e.pos())) return false;
     setFocus();
     const Rect area = textArea();
-    caret_ = byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area));
+    caret_ = clampEditable(byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area)));
     if ((e.modifiers() & ShiftModifier) != 0) {
+        anchorByte_ = clampEditable(anchorByte_);
         selBegin_ = std::min(anchorByte_, caret_);
         selEnd_ = std::max(anchorByte_, caret_);
     } else {
@@ -822,9 +880,10 @@ bool LineEdit::mouseReleaseEvent(MouseEvent& e) {
 bool LineEdit::mouseMoveEvent(MouseEvent& e) {
     if (!dragging_) return false;
     const Rect area = textArea();
-    const size_t at = byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area));
+    const size_t at = clampEditable(byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area)));
     if (at != caret_) {
         caret_ = at;
+        anchorByte_ = clampEditable(anchorByte_);
         selBegin_ = std::min(anchorByte_, caret_);
         selEnd_ = std::max(anchorByte_, caret_);
         ensureCaretVisible();
@@ -838,7 +897,8 @@ bool LineEdit::mouseMoveEvent(MouseEvent& e) {
 bool LineEdit::mouseDoubleClickEvent(MouseEvent& e) {
     if (e.button() != MouseButton::Left) return false;
     const Rect area = textArea();
-    const size_t at = byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area));
+    const size_t limit = editableEnd();
+    const size_t at = clampEditable(byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area)));
     size_t a = at;
     size_t b = at;
     while (a > 0) {
@@ -846,10 +906,11 @@ bool LineEdit::mouseDoubleClickEvent(MouseEvent& e) {
         if (!isWordChar(decodeOne(text_, p, utf8Len(static_cast<unsigned char>(text_[p]))))) break;
         a = p;
     }
-    while (b < text_.size()) {
+    while (b < limit) {
         if (!isWordChar(decodeOne(text_, b, utf8Len(static_cast<unsigned char>(text_[b]))))) break;
         b = nextBoundary(text_, b);
     }
+    b = std::min(b, limit);
     selBegin_ = a;
     selEnd_ = b;
     caret_ = b;

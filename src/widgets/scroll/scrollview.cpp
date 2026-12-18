@@ -104,6 +104,12 @@ Rect ScrollView::viewport() const {
     return Rect(0, top, std::max(1, w), std::max(1, h));
 }
 
+bool ScrollView::barZoneContains(const Point& localPos) const {
+    ScrollView* self = const_cast<ScrollView*>(this);
+    self->layoutBars();  // 命中不能靠上一帧的几何
+    return hitBarZone(localPos);
+}
+
 int ScrollView::maximumScrollY() const { return std::max(0, contentSize().h - viewport().h); }
 
 int ScrollView::maximumScrollX() const { return std::max(0, contentSize().w - viewport().w); }
@@ -210,8 +216,10 @@ void ScrollView::layoutBars() {
     // 竖条：是否出现完全由策略 + 内容高度决定，不看内容宽度 —— 内容再宽也挤不掉它
     v_.setVisible(barNeeded(true));
     v_.setRange(cs.h, vp.h);
-    v_.layout(Rect(width() - res - m, vp.y + m, res, std::max(1, height() - vp.y - m * 2)),
-              Rect(width() - zoneW, vp.y, zoneW, height() - vp.y));
+    // 表头等固定区不归滚动条占：从它下边框开始排
+    const int barTop = vp.y + scrollBarTopInset();
+    v_.layout(Rect(width() - res - m, barTop + m, res, std::max(1, height() - barTop - m * 2)),
+              Rect(width() - zoneW, barTop, zoneW, std::max(1, height() - barTop)));
 
     // 横条右端要让开竖条：预留模式空出 res + margin，浮层只空出 bw
     const int vReserve = v_.visible ? res + (placement_ == BarPlacement::Reserved ? m : dpOf(*this, 2)) : 0;

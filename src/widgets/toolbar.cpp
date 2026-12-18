@@ -170,6 +170,19 @@ IconId Toolbar::itemIcon(int id) const {
     return i >= 0 ? items_[static_cast<size_t>(i)].icon : IconId::None;
 }
 
+void Toolbar::setItemBitmapIcon(int id, const ImageRef& bitmap) {
+    const int i = indexOfId(id);
+    if (i < 0) return;
+    items_[static_cast<size_t>(i)].bitmapIcon = bitmap;
+    invalidate();
+    update();
+}
+
+ImageRef Toolbar::itemBitmapIcon(int id) const {
+    const int i = indexOfId(id);
+    return i >= 0 ? items_[static_cast<size_t>(i)].bitmapIcon : ImageRef{};
+}
+
 void Toolbar::setItemToolTip(int id, const std::string& tip) {
     const int i = indexOfId(id);
     if (i < 0) return;
@@ -366,7 +379,7 @@ int Toolbar::naturalLength(int index) const {
     const int pad = dp(std::max(0, s.btnPadX)) * 2;
     const int icon = currentIconSize();
     const int tw = textWidth(index);
-    const bool hasIcon = it.icon != IconId::None;
+    const bool hasIcon = it.icon != IconId::None || static_cast<bool>(it.bitmapIcon);
     int content = 0;
     switch (buttonStyle_) {
     case ButtonStyle::IconOnly:
@@ -829,7 +842,7 @@ void Toolbar::paint(Canvas& c) {
         }
 
         const Color fg = !en ? s.fgDisabled : (it.checked ? s.fgChecked : s.fg);
-        const bool hasIcon = it.icon != IconId::None;
+        const bool hasIcon = it.icon != IconId::None || static_cast<bool>(it.bitmapIcon);
         // 注意 Rect::adjusted(l,t,r,b) 的 r/b 是"从右边/下边减掉多少"，收边要传正数；
         // 传 -padX 会把右边撑出去 padX，内容区等于没缩，图标于是整体右偏一个 padX。
         Rect content = ir.adjusted(padX, 0, padX, 0);
@@ -842,6 +855,14 @@ void Toolbar::paint(Canvas& c) {
 
         auto drawIcon = [&](const Rect& at, int px) {
             if (!hasIcon || px <= 0) return;
+            if (it.bitmapIcon) {
+                // 位图优先：缩放到 px 格、居中；禁用态画去饱和副本
+                const Rect dst(at.x + (at.w - px) / 2, at.y + (at.h - px) / 2, px, px);
+                const ImageRef draw = en ? it.bitmapIcon : grayscaleImage(it.bitmapIcon);
+                c.drawImage(draw, Rect(0, 0, draw->width, draw->height), dst, 1.f,
+                            ImageQuality::Box);
+                return;
+            }
             if (const PathRef g = iconPaintGeometry(it.icon, px, std::max(1.f, px / 12.f))) {
                 c.fillPath(g, Point(static_cast<float>(at.x + (at.w - px) / 2),
                                     static_cast<float>(at.y + (at.h - px) / 2)),

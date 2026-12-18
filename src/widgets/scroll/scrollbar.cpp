@@ -176,7 +176,8 @@ void ScrollBar::paint(Canvas& c, const Theme& t) const {
                                              (active ? s.thumbAlphaHoverGain : s.thumbAlphaIdleGain) * k);
     if (thumbA > 255) thumbA = 255;
     if (trackA > 0) c.fillRoundRect(track, radius, s.track.withAlpha(trackA));
-    c.fillRoundRect(bar, radius, (active ? s.thumbHover : s.thumb).withAlpha(thumbA));
+    // 悬停/进入边缘带只加宽提亮，压住并拖动滑块时才换成主题色
+    c.fillRoundRect(bar, radius, (dragging_ ? s.thumbHover : s.thumb).withAlpha(thumbA));
 }
 
 bool ScrollBar::press(const Point& p) {

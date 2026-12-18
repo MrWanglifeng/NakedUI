@@ -46,6 +46,7 @@ public:
     Size sizeHint() const override;
     Size minimumSizeHint() const override { return sizeHint(); }
     bool acceptsFocus() const override { return true; }
+    bool usesBackdropBlur() const override { return true; }
 
     // 显式样式覆盖（菜单是浮层，换主题时要靠 Application::setTheme 单独通知）
     // 每一行都摆一个勾选框（未勾选也画空框）—— 自定义快速访问栏这类"清单"用它，

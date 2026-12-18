@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -221,6 +222,7 @@ public:
     ~Win32WindowImpl() override;
 
     void setTitle(const std::string& title) override;
+    void setIcon(const ImageRef& icon) override;
     void show() override;
     void hide() override;
     void close() override;
@@ -255,6 +257,13 @@ public:
     void toggleMaximize() override;
     bool isMaximized() const override { return hwnd_ && IsZoomed(hwnd_) != FALSE; }
     void minimize() override;
+    void setResizable(bool on) override;
+    void setMaximizable(bool on) override;
+    void setTitleBarDoubleClickEnabled(bool on) override;
+    void setAcrylicBackdrop(bool on, float opacity) override;
+    void setBackdropBlur(bool on, float radiusDp, float tintOpacity) override;
+    ImageRef backdropImage() const override { return backdropImage_; }
+    Rect backdropScreenRect() const override { return backdropScreenRect_; }
     void setCaptionButtonRects(const Rect& minimize, const Rect& maximize, const Rect& close) override {
         capMin_ = minimize;
         capMax_ = maximize;
@@ -289,6 +298,14 @@ private:
     void syncIme();
     // 换屏检测：比对 MonitorFromWindow。force=true 时无条件上报（启动时用）。
     void notifyMonitorChanged(bool force);
+    // 固定窗口/禁止最大化时同步 GWL_STYLE 并刷新非客户区
+    void applyWindowCapabilities();
+    // 应用 Acrylic 背景与整体透明度
+    void applyAcrylic();
+    void applyAccentBlur();
+    // 抓取窗口背后的桌面 → 降采样 → 三次盒式模糊，生成高斯模糊底图
+    void captureBackdrop();
+    static constexpr UINT_PTR kBackdropTimerId = 0x4E5A;
 
     Window* owner_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -319,6 +336,18 @@ private:
     static constexpr DWORD kInitialStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 
     bool frameless_ = true;
+    bool resizable_ = true;
+    bool maximizable_ = true;
+    bool titleBarDoubleClick_ = true;
+    bool acrylic_ = false;
+    float acrylicOpacity_ = 0.88f;
+    bool backdropBlur_ = false;
+    float backdropRadiusDp_ = 28.f;
+    float backdropTintOpacity_ = 0.60f;
+    ImageRef backdropImage_;
+    Rect backdropScreenRect_;
+    Point lastBackdropOrigin_{INT_MIN, INT_MIN};
+    size_t lastBackdropHash_ = 0;
     WindowFrameBorder frameBorder_ = WindowFrameBorder::Client;
     bool nativeBorderApplied_ = false;
     Color lastFrameColor_{};
@@ -332,6 +361,10 @@ private:
     // 标题栏插槽里的可交互控件（客户区坐标）→ HTCLIENT。
     // 这些矩形必须从 caption 区里挖出来，否则子控件的鼠标消息全被 HTCAPTION 吃掉。
     std::vector<Rect> capInteractive_;
+
+    // 窗口图标缓存（setIcon 生成，析构/重复设置时销毁）
+    HICON bigIcon_ = nullptr;
+    HICON smallIcon_ = nullptr;
 };
 
 void ensureWindowClass() {
@@ -389,6 +422,10 @@ Win32WindowImpl::~Win32WindowImpl() {
         DestroyWindow(hwnd_);
     }
     hwnd_ = nullptr;
+    if (bigIcon_) DestroyIcon(bigIcon_);
+    if (smallIcon_) DestroyIcon(smallIcon_);
+    bigIcon_ = nullptr;
+    smallIcon_ = nullptr;
     if (oleInitialized_) {
         ::OleUninitialize();
         oleInitialized_ = false;
@@ -398,6 +435,88 @@ Win32WindowImpl::~Win32WindowImpl() {
 void Win32WindowImpl::setTitle(const std::string& title) {
     if (hwnd_) SetWindowTextW(hwnd_, toWide(title).c_str());
 }
+
+// 预乘 BGRA(0xAARRGGBB) → 直通 BGRA(0xAARRGGBB)。HICON 的 32bpp 色图要直通值。
+static uint32_t unpremulBgra(uint32_t p) {
+    const uint32_t a = (p >> 24) & 0xffu;
+    if (a == 0) return 0;
+    if (a == 255) return p;
+    const uint32_t r = (p >> 16) & 0xffu;
+    const uint32_t g = (p >> 8) & 0xffu;
+    const uint32_t b = p & 0xffu;
+    const auto straight = [a](uint32_t c) -> uint32_t {
+        return std::min(255u, (c * 255u + a / 2u) / a);
+    };
+    return (a << 24) | (straight(r) << 16) | (straight(g) << 8) | straight(b);
+}
+
+// 把 ImageRef 缩放到 px×px（物理像素，Box 采样）并生成 HICON。失败返回 nullptr。
+static HICON makeIconFromImage(const ImageRef& img, int px) {
+    if (!img || px <= 0) return nullptr;
+    const Bitmap scaled = Bitmap::fromImage(img).scaled(px, px, ImageQuality::Box);
+    if (!scaled.valid()) return nullptr;
+
+    // 32 位 top-down DIB，填直通 BGRA
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = px;
+    bmi.bmiHeader.biHeight = -px;   // 负数 = top-down，直接按行顺序填
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hbmColor = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hbmColor) return nullptr;
+    auto* dst = static_cast<uint32_t*>(bits);
+    const uint32_t* src = scaled.pixels();
+    const size_t count = static_cast<size_t>(px) * px;
+    for (size_t i = 0; i < count; ++i) dst[i] = unpremulBgra(src[i]);
+
+    // 单色 AND 掩码：全 0（视为不透明），实际透明度交给 32bpp 的 alpha 通道
+    std::vector<BYTE> maskBuf((count + 7u) / 8u, 0);
+    HBITMAP hbmMask = CreateBitmap(px, px, 1, 1, maskBuf.data());
+
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmMask = hbmMask;
+    ii.hbmColor = hbmColor;
+    HICON icon = CreateIconIndirect(&ii);
+    DeleteObject(hbmColor);
+    if (hbmMask) DeleteObject(hbmMask);
+    return icon;
+}
+
+void Win32WindowImpl::setIcon(const ImageRef& icon) {
+    if (!hwnd_) return;
+    // 当前 DPI 下的大/小图标目标尺寸（物理像素）
+    UINT dpi = 96;
+    if (const GetDpiForWindowFn getDpi = resolveGetDpiForWindow()) dpi = getDpi(hwnd_);
+    int bigPx = GetSystemMetrics(SM_CXICON);
+    int smallPx = GetSystemMetrics(SM_CXSMICON);
+    if (dpi != 96) {
+        bigPx = static_cast<int>(std::lround(bigPx * dpi / 96.0));
+        smallPx = static_cast<int>(std::lround(smallPx * dpi / 96.0));
+    }
+
+    HICON newBig = nullptr;
+    HICON newSmall = nullptr;
+    if (icon) {
+        newBig = makeIconFromImage(icon, bigPx);
+        newSmall = makeIconFromImage(icon, smallPx);
+        if (newBig) SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(newBig));
+        if (newSmall) SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(newSmall));
+    } else {
+        // 清除：传 0 让窗口回到系统默认图标
+        SendMessageW(hwnd_, WM_SETICON, ICON_BIG, 0);
+        SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, 0);
+    }
+
+    if (bigIcon_) DestroyIcon(bigIcon_);
+    if (smallIcon_) DestroyIcon(smallIcon_);
+    bigIcon_ = newBig;
+    smallIcon_ = newSmall;
+}
+
 
 void Win32WindowImpl::show() {
     if (!hwnd_) return;
@@ -409,6 +528,7 @@ void Win32WindowImpl::show() {
     applyDwmChrome();
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (backdropBlur_) captureBackdrop();
     UpdateWindow(hwnd_);
 }
 
@@ -512,8 +632,9 @@ void Win32WindowImpl::setFrameBorder(WindowFrameBorder border) {
 }
 
 Color Win32WindowImpl::frameThemeColor() const {
-    const Theme& t = owner_->theme();
-    return frameBorder_ == WindowFrameBorder::Native ? t.windowFrame : t.windowBackground;
+    // 系统边框（DWMWA_BORDER_COLOR）永远取窗口描边色：客户区自绘边框已让到窗口边缘，
+    // 若这里仍用窗口底色，最外圈就会被系统涂成底色，看起来像"边框没到边缘、外面还有一圈"。
+    return owner_->theme().windowFrame;
 }
 
 // 初始化、显示和激活窗口时都重申 DWM 外观。
@@ -545,7 +666,32 @@ void Win32WindowImpl::applyDwmChrome() {
         borderColor = RGB(lastFrameColor_.r, lastFrameColor_.g, lastFrameColor_.b);
     }
     const HRESULT borderResult = setAttr(hwnd_, kBorderColor, &borderColor, sizeof(borderColor));
-    nativeBorderApplied_ = frameBorder_ == WindowFrameBorder::Native && SUCCEEDED(borderResult);
+    // Client 边框也交给系统最外圈绘制：只有系统属性不可用（老系统）时才回退到窗口自绘。
+    nativeBorderApplied_ = frameBorder_ != WindowFrameBorder::None && SUCCEEDED(borderResult);
+
+    if (acrylic_) {
+        // Windows 11 Acrylic：DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW (3)
+        const DWORD kSystemBackdropType = 38;
+        const DWORD kUseImmersiveDarkMode = 20;
+        const int acrylicBackdrop = 3;
+        const BOOL darkMode = TRUE;
+        setAttr(hwnd_, kUseImmersiveDarkMode, &darkMode, sizeof(darkMode));
+        const HRESULT backdropResult = setAttr(hwnd_, kSystemBackdropType, &acrylicBackdrop, sizeof(acrylicBackdrop));
+        if (SUCCEEDED(backdropResult)) {
+            // 让系统背景材质铺到整个客户区（否则只在标题栏/边框后面）
+            using DwmExtendFrameFn = HRESULT(WINAPI*)(HWND, const RECT*);
+            static DwmExtendFrameFn extend = []() -> DwmExtendFrameFn {
+                HMODULE lib = LoadLibraryW(L"dwmapi.dll");
+                if (!lib) return nullptr;
+                void* proc = reinterpret_cast<void*>(GetProcAddress(lib, "DwmExtendFrameIntoClientArea"));
+                return reinterpret_cast<DwmExtendFrameFn>(proc);
+            }();
+            if (extend) {
+                const RECT margins{-1, -1, -1, -1};
+                extend(hwnd_, &margins);
+            }
+        }
+    }
 }
 
 void Win32WindowImpl::ensureClientMatchesWindow() {
@@ -589,6 +735,9 @@ void Win32WindowImpl::setFrameless(bool on) {
     } else {
         style |= WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     }
+    // 固定窗口：去掉可拖拽边框与最大化盒；setFrameless 在 show() 会重新执行，所以每次都要按当前能力裁剪
+    if (!resizable_) style &= ~WS_THICKFRAME;
+    if (!resizable_ || !maximizable_) style &= ~WS_MAXIMIZEBOX;
 
     if (style != oldStyle) {
         SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
@@ -618,11 +767,282 @@ void Win32WindowImpl::startSystemMove() {
 
 void Win32WindowImpl::toggleMaximize() {
     if (!hwnd_) return;
+    if (!resizable_ || !maximizable_) return;
     ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
 }
 
 void Win32WindowImpl::minimize() {
     if (hwnd_) ShowWindow(hwnd_, SW_MINIMIZE);
+}
+
+void Win32WindowImpl::applyWindowCapabilities() {
+    if (!hwnd_) return;
+    LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+    if (resizable_) style |= WS_THICKFRAME;
+    else style &= ~WS_THICKFRAME;
+    if (resizable_ && maximizable_) style |= WS_MAXIMIZEBOX;
+    else style &= ~WS_MAXIMIZEBOX;
+    SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+void Win32WindowImpl::setResizable(bool on) {
+    if (resizable_ == on) return;
+    resizable_ = on;
+    applyWindowCapabilities();
+}
+
+void Win32WindowImpl::setMaximizable(bool on) {
+    if (maximizable_ == on) return;
+    maximizable_ = on;
+    applyWindowCapabilities();
+}
+
+void Win32WindowImpl::setTitleBarDoubleClickEnabled(bool on) {
+    titleBarDoubleClick_ = on;
+}
+
+void Win32WindowImpl::setAcrylicBackdrop(bool on, float opacity) {
+    acrylic_ = on;
+    acrylicOpacity_ = std::clamp(opacity, 0.25f, 1.f);
+    applyAcrylic();
+}
+
+void Win32WindowImpl::applyAcrylic() {
+    if (!hwnd_) return;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    if (acrylic_) {
+        if (!(ex & WS_EX_LAYERED)) {
+            ex |= WS_EX_LAYERED;
+            SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+        }
+        const int a = std::clamp(static_cast<int>(acrylicOpacity_ * 255.f + 0.5f), 30, 255);
+        SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(a), LWA_ALPHA);
+    } else if (ex & WS_EX_LAYERED) {
+        ex &= ~static_cast<LONG_PTR>(WS_EX_LAYERED);
+        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+    }
+    applyDwmChrome();
+    if (acrylic_) applyAccentBlur();
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+// Win10/11 通用的背景模糊（SetWindowCompositionAttribute）：与 WS_EX_LAYERED 整窗 alpha
+// 配合，即使系统不支持 DWMWA_SYSTEMBACKDROP_TYPE 也能得到毛玻璃效果。
+void Win32WindowImpl::setBackdropBlur(bool on, float radiusDp, float tintOpacity) {
+    if (!hwnd_) return;
+    backdropBlur_ = on;
+    backdropRadiusDp_ = radiusDp;
+    backdropTintOpacity_ = tintOpacity;
+    if (on) {
+        // 整屏抓一次后缓存，移动窗口时只需平移采样，不必每次重抓；300ms 刷新一次桌面变化
+        SetTimer(hwnd_, kBackdropTimerId, 300, nullptr);
+        if (IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) captureBackdrop();
+    } else {
+        KillTimer(hwnd_, kBackdropTimerId);
+        backdropImage_.reset();
+        lastBackdropHash_ = 0;
+        if (owner_) owner_->invalidateAll();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void Win32WindowImpl::captureBackdrop() {
+    if (!hwnd_ || !backdropBlur_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return;
+    // 截取整个虚拟屏幕（多屏时是全部屏幕并集）作为模糊底图：
+    //  · 整屏统一做高斯模糊，窗口边缘不会出现“只在窗内模糊”的截断感
+    //  · 窗口移动/缩放时底图已包含整屏背景，只需按窗口位置平移裁剪，实时跟手
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw < 8 || vh < 8) return;
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) return;
+    HDC mem = CreateCompatibleDC(screen);
+    if (!mem) {
+        ReleaseDC(nullptr, screen);
+        return;
+    }
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = vw;
+    bmi.bmiHeader.biHeight = -vh;  // 自上而下
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        return;
+    }
+    HGDIOBJ oldBmp = SelectObject(mem, dib);
+
+    // 抓屏瞬间把本窗口从捕获流里排除，抓完立刻恢复，避免影响用户截屏
+    using SetAffinityFn = BOOL(WINAPI*)(HWND, DWORD);
+    static SetAffinityFn setAffinity = []() -> SetAffinityFn {
+        HMODULE lib = LoadLibraryW(L"user32.dll");
+        if (!lib) return nullptr;
+        void* proc = reinterpret_cast<void*>(GetProcAddress(lib, "SetWindowDisplayAffinity"));
+        return reinterpret_cast<SetAffinityFn>(proc);
+    }();
+    const bool excluded = setAffinity && setAffinity(hwnd_, 0x00000011u /* WDA_EXCLUDEFROMCAPTURE */);
+    BitBlt(mem, 0, 0, vw, vh, screen, vx, vy, SRCCOPY);
+    if (excluded) setAffinity(hwnd_, 0x00000000u /* WDA_NONE */);
+
+    SelectObject(mem, oldBmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+
+    // 降采样到 1/8，再做三次盒式模糊（高斯近似）；放大时由双线性插值补回平滑
+    constexpr int kDown = 8;
+    const int sw = std::max(1, (vw + kDown - 1) / kDown);
+    const int sh = std::max(1, (vh + kDown - 1) / kDown);
+    std::vector<uint32_t> small(static_cast<size_t>(sw) * sh, 0xFF000000u);
+    const uint32_t* src = static_cast<const uint32_t*>(bits);
+    for (int sy = 0; sy < sh; ++sy) {
+        const int y0 = sy * kDown;
+        const int y1 = std::min(vh, y0 + kDown);
+        for (int sx = 0; sx < sw; ++sx) {
+            const int x0 = sx * kDown;
+            const int x1 = std::min(vw, x0 + kDown);
+            uint64_t r = 0, g = 0, b = 0;
+            int n = 0;
+            for (int y = y0; y < y1; ++y) {
+                const uint32_t* row = src + static_cast<size_t>(y) * vw;
+                for (int x = x0; x < x1; ++x) {
+                    const uint32_t p = row[x];
+                    b += p & 0xFFu;
+                    g += (p >> 8) & 0xFFu;
+                    r += (p >> 16) & 0xFFu;
+                    ++n;
+                }
+            }
+            if (n > 0) {
+                const uint32_t R = static_cast<uint32_t>(r / n);
+                const uint32_t G = static_cast<uint32_t>(g / n);
+                const uint32_t B = static_cast<uint32_t>(b / n);
+                small[static_cast<size_t>(sy) * sw + sx] = 0xFF000000u | (R << 16) | (G << 8) | B;
+            }
+        }
+    }
+    // 降采样完成后再释放 DIB（像素指针 src 指向 DIB 内存）
+    DeleteObject(dib);
+
+    // 三次盒式模糊近似高斯
+    const int radius = std::clamp(
+        static_cast<int>(std::lround(backdropRadiusDp_ * scale_ / kDown)), 1, 32);
+    std::vector<uint32_t> tmp(small.size());
+    auto boxPassH = [&](const std::vector<uint32_t>& in, std::vector<uint32_t>& out, int r) {
+        for (int y = 0; y < sh; ++y) {
+            const uint32_t* row = in.data() + static_cast<size_t>(y) * sw;
+            uint32_t* dst = out.data() + static_cast<size_t>(y) * sw;
+            int sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+            for (int x = 0; x <= std::min(sw - 1, r); ++x) {
+                const uint32_t p = row[x];
+                sumB += p & 0xFF; sumG += (p >> 8) & 0xFF; sumR += (p >> 16) & 0xFF;
+                ++cnt;
+            }
+            for (int x = 0; x < sw; ++x) {
+                dst[x] = 0xFF000000u | (static_cast<uint32_t>(sumR / cnt) << 16) |
+                         (static_cast<uint32_t>(sumG / cnt) << 8) | static_cast<uint32_t>(sumB / cnt);
+                const int add = x + r + 1;
+                if (add < sw) {
+                    const uint32_t p = row[add];
+                    sumB += p & 0xFF; sumG += (p >> 8) & 0xFF; sumR += (p >> 16) & 0xFF;
+                    ++cnt;
+                }
+                const int rem = x - r;
+                if (rem >= 0) {
+                    const uint32_t p = row[rem];
+                    sumB -= p & 0xFF; sumG -= (p >> 8) & 0xFF; sumR -= (p >> 16) & 0xFF;
+                    --cnt;
+                }
+            }
+        }
+    };
+    auto boxPassV = [&](const std::vector<uint32_t>& in, std::vector<uint32_t>& out, int r) {
+        for (int x = 0; x < sw; ++x) {
+            int sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+            for (int y = 0; y <= std::min(sh - 1, r); ++y) {
+                const uint32_t p = in[static_cast<size_t>(y) * sw + x];
+                sumB += p & 0xFF; sumG += (p >> 8) & 0xFF; sumR += (p >> 16) & 0xFF;
+                ++cnt;
+            }
+            for (int y = 0; y < sh; ++y) {
+                out[static_cast<size_t>(y) * sw + x] =
+                    0xFF000000u | (static_cast<uint32_t>(sumR / cnt) << 16) |
+                    (static_cast<uint32_t>(sumG / cnt) << 8) | static_cast<uint32_t>(sumB / cnt);
+                const int add = y + r + 1;
+                if (add < sh) {
+                    const uint32_t p = in[static_cast<size_t>(add) * sw + x];
+                    sumB += p & 0xFF; sumG += (p >> 8) & 0xFF; sumR += (p >> 16) & 0xFF;
+                    ++cnt;
+                }
+                const int rem = y - r;
+                if (rem >= 0) {
+                    const uint32_t p = in[static_cast<size_t>(rem) * sw + x];
+                    sumB -= p & 0xFF; sumG -= (p >> 8) & 0xFF; sumR -= (p >> 16) & 0xFF;
+                    --cnt;
+                }
+            }
+        }
+    };
+    for (int pass = 0; pass < 3; ++pass) {
+        boxPassH(small, tmp, radius);
+        boxPassV(tmp, small, radius);
+    }
+
+    size_t hash = 1469598103934665603ull;
+    for (uint32_t p : small) hash = (hash ^ p) * 1099511628211ull;
+    if (hash == lastBackdropHash_ && backdropImage_) return;
+    lastBackdropHash_ = hash;
+
+    auto img = std::make_shared<ImageData>();
+    img->width = sw;
+    img->height = sh;
+    img->pixels = std::move(small);
+    backdropImage_ = std::move(img);
+    backdropScreenRect_ = Rect(vx, vy, vw, vh);
+    if (owner_) {
+        owner_->invalidateAll();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void Win32WindowImpl::applyAccentBlur() {
+    if (!hwnd_) return;
+    using SetWindowCompositionAttributeFn = BOOL(WINAPI*)(HWND, void*);
+    static SetWindowCompositionAttributeFn setComposition = []() -> SetWindowCompositionAttributeFn {
+        HMODULE lib = LoadLibraryW(L"user32.dll");
+        if (!lib) return nullptr;
+        void* proc = reinterpret_cast<void*>(GetProcAddress(lib, "SetWindowCompositionAttribute"));
+        return reinterpret_cast<SetWindowCompositionAttributeFn>(proc);
+    }();
+    if (!setComposition) return;
+    struct AccentPolicy {
+        int AccentState;
+        int AccentFlags;
+        DWORD GradientColor;
+        int AnimationId;
+    };
+    struct WcaData {
+        DWORD Attribute;
+        void* Data;
+        SIZE_T SizeOfData;
+    };
+    AccentPolicy policy{};
+    policy.AccentState = 4;          // ACCENT_ENABLE_ACRYLICBLURBEHIND
+    policy.AccentFlags = 2;          // draw all borders
+    policy.GradientColor = 0x9914110F;  // AABBGGRR：深色底（主题 0x0F1114），alpha 0x99
+    WcaData data{19 /*WCA_ACCENT_POLICY*/, &policy, sizeof(policy)};
+    setComposition(hwnd_, &data);
 }
 
 void Win32WindowImpl::invalidateRect(const Rect& r) {
@@ -844,7 +1264,9 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         // 唯一的开关（系统只认这一个 hit code）。按下仍然由自己处理（见
         // WM_NCLBUTTONDOWN 分支），悬停也靠转发 WM_NCMOUSEMOVE 回到客户区绘制路径，
         // 所以不会退回"按钮慢半拍"的老问题。最小化与关闭继续报 HTCLIENT。
-        if (hitRect(self->capMax_)) return HTMAXBUTTON;
+        if (hitRect(self->capMax_)) {
+            return (self->resizable_ && self->maximizable_) ? HTMAXBUTTON : HTCLIENT;
+        }
         if (hitRect(self->capMin_) || hitRect(self->capClose_)) return HTCLIENT;
 
         // 插槽里的控件是普通客户区控件，必须报 HTCLIENT 抢在 HTCAPTION 前面。
@@ -859,7 +1281,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         // 它只会一路返回 HTCLIENT —— 窗口就再也拖不动大小了（实测确认）。
         // 宽度取 SM_CXSIZEFRAME + SM_CXPADDEDBORDER，和系统原生窗口的手感一致。
         // 放在按钮/插槽之后：三个窗口按钮贴着右上角，不能让缩放区把它们吃掉。
-        if (!IsZoomed(hwnd)) {
+        if (self->resizable_ && !IsZoomed(hwnd)) {
             const int fw = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
             const int fh = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
             RECT crc{};
@@ -909,16 +1331,22 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         // 动作仍归自己：交给 DefWindowProc 会由内核再最大化一次，和自绘标题栏
         // 的按钮逻辑各干一遍（表现为图标状态与时序都对不上）。
         if ((wp & 0xFFFF) == HTMAXBUTTON) {
-            if (self->owner_) self->owner_->toggleMaximize();
+            if (self->resizable_ && self->maximizable_ && self->owner_)
+                self->owner_->toggleMaximize();
             return 0;
         }
         break;   // 其余非客户区：拖动、缩放、双击最大化交给系统
     }
-    case WM_NCLBUTTONDBLCLK:
+    case WM_NCLBUTTONDBLCLK: {
+        if (self->owner_) self->owner_->dismissAllOverlays();
+        // 固定窗口 / 禁止最大化 / 明确禁用标题栏双击：吞掉双击，避免 DefWindowProc 最大化或还原。
+        if (!self->resizable_ || !self->maximizable_ || !self->titleBarDoubleClick_) return 0;
+        break;   // 交给 DefWindowProc：双击最大化
+    }
     case WM_NCRBUTTONDOWN:
     case WM_NCMBUTTONDOWN: {
         if (self->owner_) self->owner_->dismissAllOverlays();
-        break;   // 交给 DefWindowProc：拖动、缩放、双击最大化全在那边
+        break;   // 交给 DefWindowProc：拖动、缩放全在那边
     }
 
     // 最大化按钮变成非客户区后，客户区的 WM_MOUSEMOVE 在它上面就不再来了，
@@ -1003,6 +1431,19 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             InvalidateRect(hwnd, nullptr, FALSE);
             if (self->frameless_) PostMessageW(hwnd, WM_APP + 9, 0, 0);
         }
+        return 0;
+    }
+
+    case WM_TIMER: {
+        if (wp == self->kBackdropTimerId && self->backdropBlur_) {
+            self->captureBackdrop();
+            return 0;
+        }
+        break;
+    }
+
+    case WM_APP + 13: {
+        if (self->backdropBlur_) self->captureBackdrop();
         return 0;
     }
 
@@ -1253,6 +1694,15 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     // 拖动/跨屏移动：只做一次 HMONITOR 比较，别的什么都不干
     case WM_WINDOWPOSCHANGED: {
         self->notifyMonitorChanged(false);
+        // 底图按整屏坐标对齐：窗口一移动就要重画，否则客户区里仍是旧位置的模糊背景
+        if (self->backdropBlur_ && self->owner_ && self->backdropImage_) {
+            const Point org = self->screenPosition();
+            if (org.x != self->lastBackdropOrigin_.x || org.y != self->lastBackdropOrigin_.y) {
+                self->lastBackdropOrigin_ = org;
+                self->owner_->invalidateAll();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
         break;
     }
 
