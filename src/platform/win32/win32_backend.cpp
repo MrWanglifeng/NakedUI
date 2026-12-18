@@ -23,10 +23,13 @@
 #include "win32_drop_target.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <functional>
+#include <fstream>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -56,8 +59,26 @@ std::unordered_map<UINT_PTR, TimerEntry> g_timers;
 UINT_PTR g_nextTimerId = 1;
 HWND g_messageWindow = nullptr;
 bool g_quitting = false;
+// Only WM_QUIT supplies an exit code. A posted callback may call quit()
+// when the last message in the outer pump is an unrelated input event.
+int g_exitCode = 0;
 bool g_initialized = false;
 double g_primaryScale = 1.0;
+std::once_flag g_presentTraceOnce;
+std::unique_ptr<std::ofstream> g_presentTrace;
+
+std::ofstream* presentTraceStream() {
+    std::call_once(g_presentTraceOnce, [] {
+        std::array<char, 32768> path{};
+        const DWORD n = GetEnvironmentVariableA("NAKEDUI_PRESENT_TRACE", path.data(),
+                                                static_cast<DWORD>(path.size()));
+        if (n && n < path.size()) {
+            auto stream = std::make_unique<std::ofstream>(path.data(), std::ios::app);
+            if (*stream) g_presentTrace = std::move(stream);
+        }
+    });
+    return g_presentTrace.get();
+}
 // 字体引擎二选一：默认 GDI，环境变量 NAKEDUI_FONT_ENGINE=ttf 切到自研 TTF 引擎。
 // 两个引擎都留在树里，随时可以切回去做 A/B 对比。
 std::unique_ptr<FontEngine> g_fontEngine;
@@ -262,7 +283,7 @@ public:
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
 private:
-    void paintWith(HDC dc);
+    void paintWith(HDC dc, bool externalPrint = false);
     Color frameThemeColor() const;
     // 焦点在"要输入法的控件"上就打开 IME，离开了就把上下文摘掉（否则打字会被输入法吞走）
     void syncIme();
@@ -623,7 +644,7 @@ Point Win32WindowImpl::screenPosition() const {
     return Point(pt.x, pt.y);
 }
 
-void Win32WindowImpl::paintWith(HDC dc) {
+void Win32WindowImpl::paintWith(HDC dc, bool externalPrint) {
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     const int w = rc.right;
@@ -650,6 +671,9 @@ void Win32WindowImpl::paintWith(HDC dc) {
     Surface surface = target_.surface();
     list_.clear();
     DisplayListCanvas canvas(list_, Rect(0, 0, w, h), static_cast<float>(scale_));
+    auto* trace = externalPrint ? nullptr : presentTraceStream();
+    LARGE_INTEGER before{};
+    if (trace) QueryPerformanceCounter(&before);
     owner_->framePaint(canvas, Size(w, h));
     renderer_.render(surface, list_, regions);
 
@@ -657,6 +681,18 @@ void Win32WindowImpl::paintWith(HDC dc) {
         target_.present(dc, w, h);
     } else {
         target_.present(dc, regions);
+    }
+    if (trace) {
+        LARGE_INTEGER after{};
+        QueryPerformanceCounter(&after);
+        const auto write = [&](const Rect& r) {
+            *trace << before.QuadPart << ',' << after.QuadPart << ','
+                   << reinterpret_cast<std::uintptr_t>(hwnd_) << ','
+                   << r.x << ',' << r.y << ',' << r.w << ',' << r.h << '\n';
+        };
+        if (full) write(Rect(0, 0, w, h));
+        else for (const auto& r : regions) write(r);
+        trace->flush();
     }
     owner_->endFrame();
     syncIme();
@@ -920,7 +956,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             self->owner_->markDirtyClientRect(Rect::fromLTRB(ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right,
                                                              ps.rcPaint.bottom));
         }
-        self->paintWith(dc);
+        self->paintWith(dc, false);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -931,7 +967,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case WM_PRINTCLIENT: {
         if (!wp) return 0;
         self->owner_->invalidateAll();
-        self->paintWith(reinterpret_cast<HDC>(wp));
+        self->paintWith(reinterpret_cast<HDC>(wp), true);
         return 0;
     }
 
@@ -1359,6 +1395,7 @@ int platformExec() {
         bool quit = false;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
+                g_exitCode = static_cast<int>(msg.wParam);
                 quit = true;
                 break;
             }
@@ -1387,7 +1424,9 @@ int platformExec() {
     }
     g_animating = false;
     g_quitting = false;
-    return static_cast<int>(msg.wParam);
+    const int code = g_exitCode;
+    g_exitCode = 0;
+    return code;
 }
 
 void platformQuit() {
@@ -1426,6 +1465,7 @@ void platformProcessEvents() {
     MSG msg{};
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) {
+            g_exitCode = static_cast<int>(msg.wParam);
             g_quitting = true;
             break;
         }

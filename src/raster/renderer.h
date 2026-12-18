@@ -93,6 +93,9 @@ public:
     size_t lastTaskCount() const { return lastTasks_; }
     // 评估用。仅对路径、图像及字形混合命令、单个重绘区域、多个任务启用，默认保持 UI 旧路径。
     void setPathBinningEnabled(bool enabled) { pathBinningEnabled_ = enabled; }
+    // Prioritize tasks intersecting this page-device rectangle for the next frame.
+    // Task geometry and path-bin indices remain unchanged.
+    void setFocus(Rect focus) { focus_ = focus; }
     // Final, non-overlapping task rectangles only. May be called concurrently.
     // Backdrop passes have a global barrier and are published only as a full frame.
     void setTileCompleted(std::function<void(const Rect&)> callback) {
@@ -369,6 +372,8 @@ private:
     std::vector<Rect> tiles_;
     // M1：本帧实际派发的任务（tile，或 tile 内切出的水平 band）。tiles_ 只做计数/回归用。
     std::vector<Rect> bands_;
+    std::vector<size_t> taskOrder_;
+    Rect focus_{};
     RasterAlgorithm lastAA_ = RasterAlgorithm::NativeScanline;
     bool pathBinningEnabled_ = false;
     size_t pathCandidates_ = 0;
