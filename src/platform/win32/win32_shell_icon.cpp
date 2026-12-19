@@ -5,6 +5,7 @@
 //   2. 分两层缓存、按 iIcon 索引去重 —— 几千个 .dll 在系统图像列表里是同一个索引，
 //      按路径缓存会全 miss。WinSxS 那 25000 个目录就是 19 秒的实测数字。
 #include "nakedui/platform/shell_icon.h"
+#include "platform/platform.h"
 
 #if defined(_WIN32)
 
@@ -18,6 +19,7 @@
 #include <windows.h>
 #include <shellapi.h>        // SHGetFileInfoW / SHGetImageList / SHIL_*
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <commoncontrols.h>  // IImageList
 
 #include <cctype>
@@ -31,6 +33,68 @@
 #include <vector>
 
 namespace nui {
+
+namespace {
+std::wstring utf8ToWide(std::string_view s);
+}
+
+namespace detail {
+
+std::vector<std::string> platformDriveRoots() {
+    const DWORD drives = GetLogicalDrives();
+    std::vector<std::string> roots;
+    for (int index = 0; index < 26; ++index) {
+        if ((drives & (1u << index)) == 0) continue;
+        std::string root = "A:\\";
+        root[0] = static_cast<char>('A' + index);
+        roots.push_back(std::move(root));
+    }
+    return roots;
+}
+
+bool platformRecyclePath(const std::string& path) {
+    // SHCreateItemFromParsingName 只接受原生绝对路径。
+    const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                          static_cast<int>(path.size()), nullptr, 0);
+    if (chars <= 0) return false;
+    std::wstring wide(static_cast<size_t>(chars), L'\0');
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                            static_cast<int>(path.size()), wide.data(), chars)) return false;
+
+    // 不向没有可用回收站的卷提交删除操作，尤其是 UNC 共享和映射的网络磁盘。
+    wchar_t volume[MAX_PATH]{};
+    SHQUERYRBINFO bin{};
+    bin.cbSize = sizeof(bin);
+    if (!GetVolumePathNameW(wide.c_str(), volume, MAX_PATH) || GetDriveTypeW(volume) == DRIVE_REMOTE ||
+        FAILED(SHQueryRecycleBinW(volume, &bin))) return false;
+
+    IShellItem* item = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(wide.c_str(), nullptr, IID_PPV_ARGS(&item)))) return false;
+    constexpr CLSID fileOperation = {0x3ad05575, 0x8857, 0x4850,
+                                     {0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09}};
+    IFileOperation* operation = nullptr;
+    const HRESULT creation = CoCreateInstance(fileOperation, nullptr, CLSCTX_INPROC_SERVER,
+                                               IID_PPV_ARGS(&operation));
+    BOOL aborted = TRUE;
+    const bool ok = SUCCEEDED(creation) &&
+        SUCCEEDED(operation->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_NO_UI | FOFX_EARLYFAILURE)) &&
+        SUCCEEDED(operation->DeleteItem(item, nullptr)) &&
+        SUCCEEDED(operation->PerformOperations()) &&
+        SUCCEEDED(operation->GetAnyOperationsAborted(&aborted)) && !aborted;
+    if (operation) operation->Release();
+    item->Release();
+    return ok;
+}
+
+bool platformRenamePath(const std::string& from, const std::string& to) {
+    const auto source = utf8ToWide(from);
+    const auto destination = utf8ToWide(to);
+    return !source.empty() && !destination.empty() &&
+        MoveFileW(source.c_str(), destination.c_str()) != FALSE;
+}
+
+} // namespace detail
+
 namespace {
 
 // MinGW 的 commoncontrols.h 有完整 IImageList，但没有导出 IID_IImageList 这个常量。

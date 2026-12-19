@@ -3,6 +3,7 @@
 
 #include "nakedui/anim/anim.h"
 #include "nakedui/core/color_util.h"
+#include "motion_util.h"
 
 namespace nui {
 
@@ -61,9 +62,13 @@ void Button::ensureStyle() const {
 // hover 过渡：只动一个浮点系数，不重算任何颜色表
 void Button::animateHoverTo(float target) {
     hover01_ = hover01_ < 0.f ? 0.f : (hover01_ > 1.f ? 1.f : hover01_);
-    if (hover01_ == target) return;
     const ButtonStyle& s = style();
-    anim::tween(&hover01_, hover01_, target, s.hover.ms, s.hover.ease)->attach(this)->start();
+    anim::transition(this, hover01_, target, s.hover.ms, s.hover.ease);
+}
+
+void Button::animatePressTo(float target) {
+    const ButtonStyle& s = style();
+    detail::animateTo01(this, press01_, target, s.press);
 }
 
 Size Button::sizeHint() const {
@@ -82,13 +87,31 @@ Size Button::minimumSizeHint() const {
     return Size(dp(s.padX * 2 + 20), dp(theme().controlHeight));
 }
 
+bool Button::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const float strength = std::max(hover01_ * 0.45f, press01_ * 0.85f);
+    if (strength <= 0.001f) return false;
+    const ButtonStyle& s = style();
+    const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(
+        rect(), s.radius, s.borderWidth, s.borderWidth > 0 && s.border.a > 0, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 void Button::paint(Canvas& c) {
     VisualState st;
-    st.enabled = isEnabled();
-    st.hovered = hovered_;
-    st.pressed = pressed_;
-    st.focused = hasFocus() && focusVisible();
-    st.hover01 = hover01_;
+    const bool en = isEnabled();
+    st.enabled = en;
+    st.hovered = hovered_ && en;
+    st.pressed = pressed_ && en;
+    st.focused = hasFocus() && focusVisible() && en;
+    st.hover01 = en ? hover01_ : 0.f;
+    st.press01 = en ? press01_ : 0.f;
     paintButtonVisual(c, rect(), theme(), style(), st, text_, fontSize_);
 }
 
@@ -97,6 +120,7 @@ bool Button::mousePressEvent(MouseEvent& e) {
     if (e.button() != MouseButton::Left) return false;
     if (!rect().contains(e.pos())) return false;
     pressed_ = true;
+    animatePressTo(1.f);
     update();
     e.accept();
     return true;
@@ -105,6 +129,7 @@ bool Button::mousePressEvent(MouseEvent& e) {
 bool Button::mouseReleaseEvent(MouseEvent& e) {
     if (!pressed_) return false;
     pressed_ = false;
+    animatePressTo(0.f);
     // 按住拖出按钮再松手：鼠标这次没有回到控件上，hover 必须在这里收掉，
     // 否则按钮会一直亮着（leaveEvent 在按住状态下不一定送得到）。
     const bool inside = isEnabled() && rect().contains(e.pos());
@@ -119,7 +144,7 @@ bool Button::mouseReleaseEvent(MouseEvent& e) {
 }
 
 bool Button::mouseMoveEvent(MouseEvent& e) {
-    if (!pressed_) return false;
+    if (!isEnabled() || !pressed_) return false;
     const bool inside = rect().contains(e.pos());
     if (inside != hovered_) {
         hovered_ = inside;
@@ -141,7 +166,8 @@ bool Button::keyPressEvent(KeyEvent& e) {
 }
 
 void Button::enterEvent() {
-    hovered_ = true;
+    hovered_ = isEnabled();
+    if (!hovered_) return;
     animateHoverTo(1.f);
     update();
 }

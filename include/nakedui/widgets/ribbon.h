@@ -35,6 +35,7 @@ class Dialog;
 
 class RibbonBar;
 class RibbonChipPopup;
+class RibbonCollapsedPreview;
 class LineEdit;
 
 // 画廊（RibbonGallery）的一个条目：首屏一条、展开网格里一个格子。
@@ -91,6 +92,7 @@ public:
                      RibbonCommandKind kind = RibbonCommandKind::Button);
     void remove(int id);
     void clear();
+    void replaceFrom(const RibbonCommandRegistry& source);
     int count() const { return static_cast<int>(items_.size()); }
     bool contains(int id) const { return find(id) != nullptr; }
     const RibbonCommand* find(int id) const;
@@ -110,7 +112,7 @@ public:
     int setEnabledForCategory(const std::string& category, bool on);
 
     // 当前角色：空 = 不做角色过滤。roles 为空的命令对所有角色可见。
-    void setRole(const std::string& role) { role_ = role; }
+    void setRole(const std::string& role);
     const std::string& role() const { return role_; }
     bool visibleForRole(const RibbonCommand& cmd) const;
 
@@ -427,8 +429,11 @@ public:
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
     const RibbonMetrics& metrics() const;
+    int shadowExtent() const override { return dp(10); }
+    bool focusGlow(FocusGlowSpec& out) const override;
 
     void paint(Canvas& c) override;
+    bool animate(double dtMs) override;
     // 浮层：本页的条目、以及各命令组里的真按钮，KeyTip 徽标都在这里**最后**画一遍。
     // 组的绘制有自己的裁剪区，画在组里就浮不到组上方；页面这一层不受那个裁剪。
     // 注意：子控件是被父级用 paintTreeCulled 递归画的（paintTree 只在自己是根时走），
@@ -470,6 +475,11 @@ private:
         int visible = 0;                           // Gallery：首屏条数（0 = 自动，最多 6）
         int columns = 0;                           // Gallery：展开网格列数（0 = 4）
         int baseFirst = 0;                         // Gallery：首屏第一条的下标（导轨上/下翻页用）
+        // Gallery 首屏翻页动画：<0 表示静止；动画中 baseFirst 已是目标首项，绘制按下面的
+        // 起止首项在格子间横向滑动（对齐 PipeUI RibbonGallery::_pageAnimation）。
+        int pageAnimFrom = 0;
+        int pageAnimTo = 0;
+        float pageAnimMs = -1.f;
         bool checkBox = false;                     // 勾选项（RibbonCheckBox）
         bool hidden = false;                       // 布局覆盖：隐藏（不占位、不画、不可点）
         std::vector<MenuItem> menu;                // 非空 = 下拉按钮
@@ -561,6 +571,8 @@ private:
     IconId galleryEntryIcon(const RibbonGalleryEntry& e) const;
     std::string galleryEntryText(const RibbonGalleryEntry& e) const;
     void scrollBy(int px);
+    void applyScrollOffset(int px);
+    int scrollMax() const;
     int scrollStep() const;                 // 翻页步长 = 半个可视区
 
     std::vector<Item> items_;
@@ -584,8 +596,15 @@ private:
     std::string keyTipFilter_;
     Cursor cursor_;               // 键盘光标（项 / 折叠组）
     mutable int scrollOffset_ = 0;
+    mutable int scrollTarget_ = 0;
+    mutable int scrollFrom_ = 0;
+    mutable float scrollAnimMs_ = -1.f;   // <0 表示没有滚动动画在跑
 
     int hovered_ = -1;         // 项下标；-2 = 右端「」；-3 = 左箭头；-4 = 右箭头
+    float hover01_ = 0.f;      // 当前悬停项 hover 淡入系数（RibbonStyle.hover）
+    float press01_ = 0.f;      // 当前按下项按下/回弹过渡系数
+    int lastHovered_ = -1;     // 移出后保留最后悬停项，hover 光晕才能淡出
+    int lastPressed_ = -1;     // 松开后保留最后按下项，按下光晕才能淡出
     int hoveredGroup_ = -1;
     int hoveredLauncher_ = -1;
     int hoveredGroupBtn_ = -1; // 折叠组的组名按钮
@@ -761,6 +780,8 @@ public:
     bool mouseReleaseEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
     void leaveEvent() override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
 private:
     int side() const;
@@ -776,6 +797,15 @@ private:
     int hoveredOverflow_ = -1;
     bool hoveredCustomize_ = false;
     bool pressedCustomize_ = false;
+    float hover01_ = 0.f;
+    float press01_ = 0.f;
+    int lastHoverKind_ = 0;   // 1 项 / 2 溢出 / 3 自定义
+    int lastHoverIndex_ = -1;
+    int pressKind_ = 0;
+    int pressIndex_ = -1;
+    int lastPressKind_ = 0;
+    int lastPressIndex_ = -1;
+    Rect glowRect(int kind, int index) const;
 };
 
 // 命令搜索按钮（PipeUI 的 RibbonCommandSearchButton）：一个放大镜方按钮。
@@ -804,6 +834,8 @@ public:
     bool mouseMoveEvent(MouseEvent& e) override;
     void enterEvent() override;
     void leaveEvent() override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
     Signal<> clicked;
 
@@ -812,6 +844,8 @@ private:
     int iconDp_ = 0;
     bool hovered_ = false;
     bool pressed_ = false;
+    float hover01_ = 0.f;
+    float press01_ = 0.f;
     std::string tooltip_ = "搜索命令";
 };
 
@@ -1087,6 +1121,7 @@ public:
     Size minimumSizeHint() const override;
 
     void paint(Canvas& c) override;
+    bool animate(double dtMs) override;
     void resizeEvent(const Size& oldSize) override;
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseReleaseEvent(MouseEvent& e) override;
@@ -1098,6 +1133,8 @@ public:
     bool charInputEvent(KeyEvent& e) override;
     void focusInEvent() override;
     void focusOutEvent() override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
     bool acceptsFocus() const override { return true; }
 
     Signal<int> currentChanged;
@@ -1148,6 +1185,12 @@ private:
     void announceHeight();   // 高度真的变了才发 ribbonHeightChanged
     void updateTabHover(int index);
     void updateQuickHover(int index);
+    // 页签条动效（与 TabWidget 同一套口径：选中底条滑动 + hover 下划线由中心展开）
+    Rect tabIndicatorRectFor(const Rect& tabR) const;
+    Rect tabSelectedRect() const;
+    Rect tabSelectedIndicatorRect() const;
+    void snapTabAnim();
+    void startTabHoverAnim(int index);
     void moveCurrent(int dir);
     void openCommandPalette();   // 页签行右端放大镜：带输入框的命令搜索
     void openCommandPaletteAt(const Rect& anchorInWindow);   // 锚点由宿主给（标题栏那一枚用）
@@ -1180,6 +1223,13 @@ private:
     RibbonOverflowMode overflow_ = RibbonOverflowMode::AutoCollapse;
     bool showTitles_ = true;
     int hovered_ = -1;
+    // 页签条动效状态（与 TabWidget 同名字段同语义）
+    float tabIndProgress_ = 1.f;
+    Rect tabSelFrom_;
+    Rect tabSelTo_;
+    int tabSelFadeFrom_ = -1;
+    int tabHoverAnim_ = -1;
+    float tabHoverProgress_ = 0.f;
     int pressed_ = -1;
     int hoveredQuick_ = -1;
     int pressedQuick_ = -1;
@@ -1255,6 +1305,31 @@ private:
     // KeyTip 的字符输入：焦点不在功能区上时也要能接（frameCharInput 只发给焦点控件，
     // 点一下空白把焦点交还窗口之后，字符就到不了这里 —— 所以走窗口级按键监听兜一层）
     bool feedKeyTipChar(const std::string& text);
+
+    // ---- 整条折叠动画 / 折叠态浮层预览（对齐 PipeUI RibbonBar）----
+    int pageHeightFull() const;             // 展开态页面高度（折叠动画与浮层预览共用）
+    void finishCollapseAnimation();
+    void openCollapsePreview(int index, bool activated);
+    void closeCollapsePreview(bool animated);
+    void closeCollapsePreviewNow();
+    void onPreviewDetached();               // 浮层销毁/收场时把页还回 RibbonBar
+    void checkPreviewPointer();             // 预览期间轮询光标：离开页签行 + 浮层后延时收起
+    void requestClosePreview();
+    float collapseProgress_ = 1.f;          // 1 = 完全展开，0 = 完全折叠
+    float collapseFrom_ = 1.f;
+    float collapseTarget_ = 1.f;
+    float collapseAnimMs_ = -1.f;           // <0 = 没在动画
+    int expandedPageHeight_ = 0;            // 最近一次展开态的页面高度
+    RibbonCollapsedPreview* previewOverlay_ = nullptr;
+    RibbonPage* previewPage_ = nullptr;
+    int previewIndex_ = -1;
+    bool previewActivated_ = false;
+    bool previewClosing_ = false;
+    int previewClickConn_ = 0;
+    int previewPressToken_ = 0;
+    Timer previewOpenTimer_;
+    Timer previewCloseTimer_;
+    Timer previewPollTimer_;
 
     mutable RibbonStyle style_;
     mutable bool styleDirty_ = true;

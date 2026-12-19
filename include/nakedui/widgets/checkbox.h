@@ -45,6 +45,8 @@ public:
     void notifyStyleChanged() override;
 
     bool acceptsFocus() const override { return true; }
+    int shadowExtent() const override { return dp(10); }
+    bool focusGlow(FocusGlowSpec& out) const override;
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
@@ -79,7 +81,9 @@ protected:
     bool pressed_ = false;
     int fontSize_ = 0;
     float hover01_ = 0.f;
+    float press01_ = 0.f;   // 按下/松开光晕过渡（CheckStyle.press）
     float check01_ = 0.f;
+    void animatePressTo(float target);
 
 private:
     void animateHoverTo(float target);

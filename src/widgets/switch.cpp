@@ -2,6 +2,7 @@
 #include "nakedui/core/visual.h"
 
 #include "nakedui/anim/anim.h"
+#include "nakedui/core/window.h"
 
 #include <algorithm>
 
@@ -21,10 +22,18 @@ void Switch::setText(const std::string& text) {
 void Switch::setChecked(bool on) {
     if (checked_ == on) return;
     checked_ = on;
-    // 程序设置直接落位：回填数据时不该有一串滑块在滑。
-    // 先摘掉在飞的 tween，否则它下一帧会把 knob01_ 又写回旧目标。
-    anim::cancelFor(this);
-    knob01_ = on ? 1.f : 0.f;
+    const float target = on ? 1.f : 0.f;
+    if (knob01_ == target) {
+        update();
+        return;
+    }
+    // 程序入口也走默认动画（窗口已显示时才播；构造/回填尚未上屏时直接落位）。
+    anim::stopTransition(this, &knob01_);
+    if (window() && window()->isShown() && isVisible() && motionEnabled()) {
+        animateKnobTo(target);
+    } else {
+        knob01_ = target;
+    }
     update();
 }
 
@@ -87,6 +96,34 @@ void Switch::animateKnobTo(float target) {
     anim::tween(&knob01_, knob01_, target, style().knobMove.ms, style().knobMove.ease)->attach(this)->start();
 }
 
+void Switch::animatePressTo(float target) {
+    if (press01_ == target) return;
+    anim::tween(&press01_, press01_, target, style().press.ms, style().press.ease)->attach(this)->start();
+}
+
+bool Switch::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const float strength = std::max(hover01_ * 0.45f, press01_ * 0.85f);
+    if (strength <= 0.001f) return false;
+    const SwitchStyle& s = style();
+    const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+    const Rect tr = trackRect();
+    if (tr.isEmpty()) return false;
+
+    // 与 paintSwitchVisual 同一套滑块几何：光晕跟的是滑块而不是整条轨道。
+    const int inset = dp(std::max(0, s.knobInset));
+    const int d = std::max(2, tr.h - inset * 2);
+    const float on = std::min(1.f, std::max(0.f, knob01_));
+    const int xOff = static_cast<int>((tr.w - inset * 2 - d) * on + 0.5f);
+    const Rect knob(tr.x + inset + xOff, tr.y + inset, d, d);
+    out.rect = knob;
+    out.radius = std::max(1, static_cast<int>(std::lround(static_cast<float>(d) * 0.5f / std::max(0.01f, scaleFactor()))));
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 // ------------------------------------------------------------------ 几何
 
 Rect Switch::trackRect() const {
@@ -139,11 +176,12 @@ void Switch::paint(Canvas& c) {
     if (tr.isEmpty()) return;
 
     VisualState st;
-    st.enabled = isEnabled();
-    st.hovered = hover01_ > 0.001f;
-    st.hover01 = hover01_;
-    st.pressed = pressed_;
-    st.focused = hasFocus() && focusVisible();
+    const bool en = isEnabled();
+    st.enabled = en;
+    st.hovered = en && hover01_ > 0.001f;
+    st.hover01 = en ? hover01_ : 0.f;
+    st.pressed = pressed_ && en;
+    st.focused = hasFocus() && focusVisible() && en;
 
     paintSwitchVisual(c, tr, theme(), s, st, knob01_, text_, labelRect(), fontSize_);
 }
@@ -155,6 +193,7 @@ bool Switch::mousePressEvent(MouseEvent& e) {
     if (e.button() != MouseButton::Left) return false;
     if (!rect().contains(e.pos())) return false;
     pressed_ = true;
+    animatePressTo(1.f);
     update();
     e.accept();
     return true;
@@ -163,6 +202,7 @@ bool Switch::mousePressEvent(MouseEvent& e) {
 bool Switch::mouseReleaseEvent(MouseEvent& e) {
     if (!pressed_) return false;
     pressed_ = false;
+    animatePressTo(0.f);
     update();
     if (isEnabled() && rect().contains(e.pos())) toggle();
     e.accept();
@@ -170,7 +210,7 @@ bool Switch::mouseReleaseEvent(MouseEvent& e) {
 }
 
 bool Switch::mouseMoveEvent(MouseEvent& e) {
-    if (!pressed_) return false;
+    if (!isEnabled() || !pressed_) return false;
     const bool inside = rect().contains(e.pos());
     if (inside != hovered_) {
         hovered_ = inside;
@@ -192,7 +232,8 @@ bool Switch::keyPressEvent(KeyEvent& e) {
 }
 
 void Switch::enterEvent() {
-    hovered_ = true;
+    hovered_ = isEnabled();
+    if (!hovered_) return;
     animateHoverTo(1.f);
     update();
 }

@@ -50,6 +50,7 @@ struct ButtonStyle {
     int fontPt = 10;
     bool bold = false;
     Motion hover{90, ease::outCubic()};  // 悬停淡入（时长 + 曲线）
+    Motion press{60, ease::outCubic()};  // 按下/回弹过渡
 
     // ---- 自定义入口（都可空；不设就是内置外观）----
     // brush：hasBrush 为真时用它填充（渐变 / 纯色），替掉 bg 的单色
@@ -64,7 +65,7 @@ struct ButtonStyle {
         return bg == o.bg && bgHover == o.bgHover && bgPressed == o.bgPressed && fg == o.fg && border == o.border &&
                focusRing == o.focusRing && radius == o.radius && padX == o.padX && padY == o.padY &&
                borderWidth == o.borderWidth && fontPt == o.fontPt && bold == o.bold && hover == o.hover &&
-               hasBrush == o.hasBrush && brush == o.brush && shape == o.shape && decor == o.decor;
+               press == o.press && hasBrush == o.hasBrush && brush == o.brush && shape == o.shape && decor == o.decor;
     }
     bool operator!=(const ButtonStyle& o) const { return !(*this == o); }
 };
@@ -106,6 +107,7 @@ struct LineEditStyle {
     int borderWidth = 1;
     int fontPt = 10;
     int caretBlinkMs = 530;
+    Motion focus{150, ease::outCubic()};   // 焦点边框过渡
     // 纯文本编辑器的行号栏（LineEdit 不用这两项，输入框这一族共用结构，就不再多造一种 Style）
     Color gutterBg;
     Color gutterText;
@@ -114,7 +116,7 @@ struct LineEditStyle {
         return bg == o.bg && border == o.border && borderFocus == o.borderFocus && text == o.text &&
                placeholder == o.placeholder && selection == o.selection && caret == o.caret && radius == o.radius &&
                padX == o.padX && padY == o.padY && borderWidth == o.borderWidth && fontPt == o.fontPt &&
-               caretBlinkMs == o.caretBlinkMs && gutterBg == o.gutterBg && gutterText == o.gutterText;
+               caretBlinkMs == o.caretBlinkMs && focus == o.focus && gutterBg == o.gutterBg && gutterText == o.gutterText;
     }
 };
 
@@ -125,18 +127,23 @@ struct SliderStyle {
     Color track;
     Color filled;
     Color knob;
+    Color knobHover;      // 悬停时滑块外圈颜色（默认向 accent 轻混一档）
     Color disabled;
     Color focusRing;
     int trackHeight = 5;
     int knobRadius = 9;
     int ringWidth = 1;
     int knobInset = 3;    // 旋钮内圈收缩量（dp）
+    Motion hover{90, ease::outCubic()};   // 滑块 hover 变色
+    Motion press{90, ease::outCubic()};   // 拖动/按下时滑块放大过渡
     VisualPaint decor;    // 轨道画完后追加（刻度、色带、气泡）
 
     bool operator==(const SliderStyle& o) const {
-        return track == o.track && filled == o.filled && knob == o.knob && disabled == o.disabled &&
+        return track == o.track && filled == o.filled && knob == o.knob && knobHover == o.knobHover &&
+               disabled == o.disabled &&
                focusRing == o.focusRing && trackHeight == o.trackHeight && knobRadius == o.knobRadius &&
-               ringWidth == o.ringWidth && knobInset == o.knobInset && decor == o.decor;
+               ringWidth == o.ringWidth && knobInset == o.knobInset && hover == o.hover && press == o.press &&
+               decor == o.decor;
     }
 };
 
@@ -162,12 +169,13 @@ struct CheckStyle {
     Color mark;         // 勾 / 圆点
     Color markDisabled;
     Color focusRing;
-    int boxSize = 14;   // 逻辑像素
+    int boxSize = 18;   // 逻辑像素（默认尺寸稍大，视觉上与文字行高和 PipeUI 图标尺度更匹配）
     int radius = 3;     // 方框圆角（单选框不用）
     int gap = 8;        // 盒子与文字间距
     int fontPt = 10;
     int borderWidth = 1;
     Motion hover{90, ease::outCubic()};
+    Motion press{70, ease::outCubic()};  // 按下/松开光晕过渡
     Motion check{120, ease::outCubic()};  // 勾出现的过渡
 
     bool operator==(const CheckStyle& o) const {
@@ -176,7 +184,7 @@ struct CheckStyle {
                boxBorderChecked == o.boxBorderChecked && boxBgChecked == o.boxBgChecked && mark == o.mark &&
                markDisabled == o.markDisabled && focusRing == o.focusRing && boxSize == o.boxSize &&
                radius == o.radius && gap == o.gap && fontPt == o.fontPt && borderWidth == o.borderWidth &&
-               hover == o.hover && check == o.check;
+               hover == o.hover && press == o.press && check == o.check;
     }
     bool operator!=(const CheckStyle& o) const { return !(*this == o); }
 };
@@ -207,6 +215,9 @@ struct ComboStyle {
     int fontPt = 10;
     int popupPadY = 4;    // 列表上下内边距
     Motion hover{90, ease::outCubic()};
+    Motion focus{150, ease::outCubic()};          // 焦点边框/外圈光晕过渡
+    Motion arrowFlip{160, ease::outCubic()};      // 下拉箭头翻转
+    Motion itemHoverMotion{90, ease::outCubic()}; // 列表项 hover 渐变
     VisualPaint shape;    // 接管下拉按钮底板
     VisualPaint decor;    // 内容画完后追加
 
@@ -218,7 +229,8 @@ struct ComboStyle {
                itemTextCurrent == o.itemTextCurrent && itemTextDisabled == o.itemTextDisabled &&
                radius == o.radius && padX == o.padX && arrowArea == o.arrowArea && rowHeight == o.rowHeight &&
                borderWidth == o.borderWidth && fontPt == o.fontPt && popupPadY == o.popupPadY &&
-               hover == o.hover && shape == o.shape && decor == o.decor;
+               hover == o.hover && focus == o.focus && arrowFlip == o.arrowFlip && itemHoverMotion == o.itemHoverMotion &&
+               shape == o.shape && decor == o.decor;
     }
     bool operator!=(const ComboStyle& o) const { return !(*this == o); }
 };
@@ -314,6 +326,13 @@ struct RibbonStyle {
     Color tabCloseIdle;        // 页签关闭 × 常态：tabText @200
     Color placeholder;         // 弹层输入框占位字：text @110
     Color searchIcon;          // 页签条搜索图标：text @185
+    // ---- 动效：Ribbon 内交互/翻页统一从这里取 ----
+    Motion hover{90, ease::outCubic()};                 // 按钮、QAT、关闭叉等 hover 渐变
+    Motion tabHover{140, ease::outCubic()};             // 页签 hover 下划线展开
+    Motion tabIndicatorMotion{200, ease::inOutCubic()};       // 选中页签底部指示条滑动
+    Motion pageScroll{180, ease::outCubic()};           // 功能区横向翻页
+    Motion galleryPage{180, ease::outCubic()};          // 画廊首屏翻页
+    Motion popup{140, ease::outCubic()};                // 组折叠/溢出面板展开
     // 外观钩子（L5：对象与外观分离）。留空即走库内默认绘制，像素完全不变。
     //   shape —— 接管 ribbon 项的**底板**（常态 / hover / 按下 / 选中 的填充、描边、焦点环）。
     //            VisualState 里：enabled / hovered / pressed / checkT（=选中）。
@@ -358,7 +377,10 @@ struct RibbonStyle {
                splitSeparatorDisabled == o.splitSeparatorDisabled &&
                scrollArrowHot == o.scrollArrowHot && scrollArrowIdle == o.scrollArrowIdle &&
                tabCloseIdle == o.tabCloseIdle && placeholder == o.placeholder &&
-               searchIcon == o.searchIcon && shape == o.shape && decor == o.decor &&
+               searchIcon == o.searchIcon && hover == o.hover && tabHover == o.tabHover &&
+               tabIndicatorMotion == o.tabIndicatorMotion && pageScroll == o.pageScroll &&
+               galleryPage == o.galleryPage && popup == o.popup &&
+               shape == o.shape && decor == o.decor &&
                pageShape == o.pageShape && groupShape == o.groupShape && groupDecor == o.groupDecor &&
                popupShape == o.popupShape;
     }
@@ -465,6 +487,7 @@ struct CommandButtonStyle {
     int radius = 5;
     int borderWidth = 1;
     Motion hover{90, ease::outCubic()};
+    Motion press{60, ease::outCubic()};
 
     // 三档几何（L2「分档外观」落在这一层，换档不改任何绘制代码）
     CommandButtonMetrics large;
@@ -490,7 +513,7 @@ struct CommandButtonStyle {
                fgChecked == o.fgChecked && fgDisabled == o.fgDisabled && icon == o.icon &&
                iconHover == o.iconHover && iconChecked == o.iconChecked && iconDisabled == o.iconDisabled &&
                focusRing == o.focusRing && radius == o.radius && borderWidth == o.borderWidth &&
-               hover == o.hover && large == o.large && medium == o.medium && small == o.small &&
+               hover == o.hover && press == o.press && large == o.large && medium == o.medium && small == o.small &&
                hasBrush == o.hasBrush && brush == o.brush && shape == o.shape && decor == o.decor;
     }
     bool operator!=(const CommandButtonStyle& o) const { return !(*this == o); }
@@ -517,6 +540,7 @@ struct CommandGroupStyle {
     int arrowRadius = 4;           // 箭头底片圆角
     Motion hover{90, Easing{}};    // 箭头悬停/底片渐显（和 CommandButton.hover 同口径）
     Motion scroll{160, Easing{}};  // 翻页滑动：ms = 0 时直接落位（不滑）
+    Motion pillMotion{220, ease::inOutCubic()};  // 选中滑块在按钮间滑动
     VisualPaint shape;             // 组底板（默认不画）
     VisualPaint decor;
 
@@ -526,6 +550,7 @@ struct CommandGroupStyle {
                arrowHover == o.arrowHover && arrowBgHover == o.arrowBgHover &&
                arrowBgPressed == o.arrowBgPressed && separatorWidth == o.separatorWidth &&
                arrowExtent == o.arrowExtent && arrowRadius == o.arrowRadius && hover == o.hover && scroll == o.scroll &&
+               pillMotion == o.pillMotion &&
                radius == o.radius && spacing == o.spacing && separatorInset == o.separatorInset &&
                arrowIconPx == o.arrowIconPx && shape == o.shape && decor == o.decor;
     }
@@ -567,6 +592,9 @@ struct TabStyle {
     int indicatorInset = 6;
     int borderWidth = 1;
     int fontPt = 10;
+    Motion hover{140, ease::outCubic()};        // hover 下划线展开
+    Motion indicatorMotion{200, ease::inOutCubic()};  // 选中指示条滑动
+    Motion close{90, ease::outCubic()};         // 关闭按钮 hover
     VisualPaint shape;       // 接管整条标签条底板（渐变条、图片底）
     VisualPaint decor;       // 标签条画完后追加
 
@@ -581,6 +609,7 @@ struct TabStyle {
                closeRoom == o.closeRoom && closePx == o.closePx && radius == o.radius &&
                hoverInset == o.hoverInset && indicatorHeight == o.indicatorHeight &&
                indicatorInset == o.indicatorInset && borderWidth == o.borderWidth && fontPt == o.fontPt &&
+               hover == o.hover && indicatorMotion == o.indicatorMotion && close == o.close &&
                shape == o.shape && decor == o.decor;
     }
     bool operator!=(const TabStyle& o) const { return !(*this == o); }
@@ -604,6 +633,7 @@ struct ProgressStyle {
     int stripeWidth = 8;     // 条纹宽度（dp，斜向条纹的横向周期里实心那部分）
     int stripeGap = 8;       // 条纹间隔
     int indeterminateMs = 1100;  // 条纹走完一个周期的时长
+    Motion value{180, ease::outCubic()};  // 确定进度数值变化过渡
     VisualPaint decor;       // 条画完后追加（刻度线、分段刻度）
 
     bool operator==(const ProgressStyle& o) const {
@@ -611,7 +641,7 @@ struct ProgressStyle {
                text == o.text && textDisabled == o.textDisabled && thickness == o.thickness &&
                radius == o.radius && borderWidth == o.borderWidth && fontPt == o.fontPt &&
                textGap == o.textGap && stripeWidth == o.stripeWidth && stripeGap == o.stripeGap &&
-               indeterminateMs == o.indeterminateMs && decor == o.decor;
+               indeterminateMs == o.indeterminateMs && value == o.value && decor == o.decor;
     }
     bool operator!=(const ProgressStyle& o) const { return !(*this == o); }
 };
@@ -634,6 +664,7 @@ struct SwitchStyle {
     int fontPt = 10;
     int borderWidth = 1;
     Motion hover{90, ease::outCubic()};
+    Motion press{70, ease::outCubic()};      // 按下/松开光晕过渡
     Motion knobMove{140, ease::outCubic()};  // 滑块滑过去的动效（knob 是颜色，别混）
     VisualPaint decor;
 
@@ -643,7 +674,7 @@ struct SwitchStyle {
                textDisabled == o.textDisabled && focusRing == o.focusRing &&
                trackWidth == o.trackWidth && trackHeight == o.trackHeight && knobInset == o.knobInset &&
                gap == o.gap && fontPt == o.fontPt && borderWidth == o.borderWidth &&
-               hover == o.hover && knobMove == o.knobMove && decor == o.decor;
+               hover == o.hover && press == o.press && knobMove == o.knobMove && decor == o.decor;
     }
     bool operator!=(const SwitchStyle& o) const { return !(*this == o); }
 };
@@ -675,6 +706,8 @@ struct ToolbarStyle {
     int borderWidth = 1;
     int overflowWidth = 22;   // 末尾"更多"按钮的宽度
     int textUnderExtra = 14;  // TextUnderIcon 时多出来的高度（图标 + 文字两行）
+    Motion hover{90, ease::outCubic()};
+    Motion press{60, ease::outCubic()};
     VisualPaint shape;        // 接管整条底板
     VisualPaint decor;        // 底板画完后追加
 
@@ -686,7 +719,8 @@ struct ToolbarStyle {
                radius == o.radius && panelRadius == o.panelRadius && iconSize == o.iconSize &&
                iconGap == o.iconGap &&
                fontSize == o.fontSize && borderWidth == o.borderWidth &&
-               overflowWidth == o.overflowWidth && textUnderExtra == o.textUnderExtra && shape == o.shape &&
+               overflowWidth == o.overflowWidth && textUnderExtra == o.textUnderExtra &&
+               hover == o.hover && press == o.press && shape == o.shape &&
                decor == o.decor;
     }
     bool operator!=(const ToolbarStyle& o) const { return !(*this == o); }
@@ -706,12 +740,15 @@ struct TitleBarStyle {
     Color buttonGlyphActive;
     int height = 34;
     int fontPt = 10;
+    Motion hover{90, ease::outCubic()};
+    Motion press{60, ease::outCubic()};
 
     bool operator==(const TitleBarStyle& o) const {
         return background == o.background && border == o.border && title == o.title &&
                buttonHover == o.buttonHover && buttonPressed == o.buttonPressed && closeHover == o.closeHover &&
                closePressed == o.closePressed && buttonGlyph == o.buttonGlyph &&
-               buttonGlyphActive == o.buttonGlyphActive && height == o.height && fontPt == o.fontPt;
+               buttonGlyphActive == o.buttonGlyphActive && height == o.height && fontPt == o.fontPt &&
+               hover == o.hover && press == o.press;
     }
 };
 
@@ -731,19 +768,23 @@ struct MenuStyle {
     int padX = 12;
     int arrowRoom = 22;
     int fontPt = 10;
+    Motion hover{90, ease::outCubic()};  // 菜单项 hover 渐变
 
     bool operator==(const MenuStyle& o) const {
         return background == o.background && border == o.border && separator == o.separator && itemHover == o.itemHover &&
                text == o.text && textDisabled == o.textDisabled && arrow == o.arrow && check == o.check &&
                radius == o.radius && borderWidth == o.borderWidth && rowHeight == o.rowHeight && padX == o.padX &&
-               arrowRoom == o.arrowRoom && fontPt == o.fontPt;
+               arrowRoom == o.arrowRoom && fontPt == o.fontPt && hover == o.hover;
     }
 };
 
 // 分组框的两种外观。共用一套 token，只换底板/标题区的取色与排布：
 //   Frame —— 只有一圈描边，标题在框内左上，底板透明（能叠在任意背景上）
 //   Card  —— 卡片：底板 + 顶部标题带 + 左侧强调条 + 外框（原 CardGroupBox 的样子）
-enum class GroupBoxLook { Frame, Card };
+//   Flat  —— 平铺行：没有底板/描边/强调条，只有一行标题（字号加粗、行高固定），
+//            内容和标题同属一张更大的底板上。PipeUI 手风琴的段标题就是这个形状：
+//            一列段共用一块底板，靠通长分割线分层，而不是每个段各自一张卡。
+enum class GroupBoxLook { Frame, Card, Flat };
 
 // 分组框：标题条 + 内容区。标题带高度不在这里 —— 它取决于字体行高，
 // 由控件按实测行高算出来（样式只给上下留白）。
@@ -751,7 +792,10 @@ struct GroupBoxStyle {
     Color background = Color(0, 0, 0, 0);      // 卡片底；Frame 下透明
     Color bandBackground = Color(0, 0, 0, 0);  // 顶部标题带；仅 Card 用
     Color border;
-    Color title;
+    Color title;          // 常态标题 / 段图标色
+    Color titleHover = Color(0, 0, 0, 0);    // Flat 行 hover 时标题 / 图标提亮色；透明 = 不提亮
+    Color headerHover = Color(0, 0, 0, 0);   // Flat 行 hover 填充（实色，按 hover01 淡入）；透明 = 走旧混色
+    Color headerPressed = Color(0, 0, 0, 0); // Flat 行按下填充；透明 = 同 hover
     Color accent;         // 左侧强调条；仅 Card 用
     int radius = 8;
     int borderWidth = 1;
@@ -763,15 +807,22 @@ struct GroupBoxStyle {
     int titleGap = 6;     // Frame：标题与内容之间（dp）
     int fontPt = 10;
     bool titleBold = true;
+    Motion hover{90, ease::outCubic()};           // 标题 hover 渐变
+    Motion expand{210, ease::outCubic()};         // 展开
+    Motion collapse{140, ease::inQuad()};         // 收起
+    Motion chevron{180, ease::outCubic()};        // 箭头旋转
     // 接管整块底板（异形卡片、图片底）。设了它，内置底板整段跳过，标题照画。
     VisualPaint shape;
 
     bool operator==(const GroupBoxStyle& o) const {
         return background == o.background && bandBackground == o.bandBackground && border == o.border &&
-               title == o.title && accent == o.accent && radius == o.radius && borderWidth == o.borderWidth &&
+               title == o.title && titleHover == o.titleHover && headerHover == o.headerHover &&
+               headerPressed == o.headerPressed &&
+               accent == o.accent && radius == o.radius && borderWidth == o.borderWidth &&
                contentPad == o.contentPad && titlePadX == o.titlePadX && bandPadY == o.bandPadY &&
                accentWidth == o.accentWidth && accentGap == o.accentGap && titleGap == o.titleGap &&
-               fontPt == o.fontPt && titleBold == o.titleBold && shape == o.shape;
+               fontPt == o.fontPt && titleBold == o.titleBold && hover == o.hover &&
+               expand == o.expand && collapse == o.collapse && chevron == o.chevron && shape == o.shape;
     }
     bool operator!=(const GroupBoxStyle& o) const { return !(*this == o); }
 };
@@ -815,6 +866,8 @@ struct SegmentedStyle {
     int padX = 10;        // 段内左右留白
     int fontPt = 10;
     int borderWidth = 1;
+    Motion hover{90, ease::outCubic()};          // 未选中段 hover 渐变
+    Motion thumbMotion{220, ease::inOutCubic()};       // 滑块滑动
     VisualPaint decor;    // 滑块画完后追加
 
     bool operator==(const SegmentedStyle& o) const {
@@ -825,7 +878,8 @@ struct SegmentedStyle {
                textDisabled == o.textDisabled &&
                focusRing == o.focusRing && height == o.height && padding == o.padding &&
                radius == o.radius && thumbRadius == o.thumbRadius && padX == o.padX &&
-               fontPt == o.fontPt && borderWidth == o.borderWidth && decor == o.decor;
+               fontPt == o.fontPt && borderWidth == o.borderWidth && hover == o.hover && thumbMotion == o.thumbMotion &&
+               decor == o.decor;
     }
     bool operator!=(const SegmentedStyle& o) const { return !(*this == o); }
 };
@@ -847,13 +901,14 @@ struct BreadcrumbStyle {
     int iconSize = 12;    // 箭头尺寸
     int radius = 4;       // 段悬停底圆角
     int overflowWidth = 22;  // "…" 段宽度
+    Motion hover{90, ease::outCubic()};
 
     bool operator==(const BreadcrumbStyle& o) const {
         return text == o.text && textHover == o.textHover && textCurrent == o.textCurrent &&
                textDisabled == o.textDisabled && bgHover == o.bgHover && bgPressed == o.bgPressed &&
                separator == o.separator && focusRing == o.focusRing && height == o.height &&
                padX == o.padX && gap == o.gap && fontSize == o.fontSize && iconSize == o.iconSize &&
-               radius == o.radius && overflowWidth == o.overflowWidth;
+               radius == o.radius && overflowWidth == o.overflowWidth && hover == o.hover;
     }
     bool operator!=(const BreadcrumbStyle& o) const { return !(*this == o); }
 };
@@ -913,6 +968,7 @@ struct SidebarStyle {
     int gripRadius = 3;
     // 收起 / 展开（时长与曲线都进主题口径）
     Motion collapse{240, ease::outCubic()};
+    Motion hover{90, ease::outCubic()};       // 按钮/关闭键/抓手 hover 渐变
     VisualPaint shape;        // 接管整个侧栏底板
     VisualPaint decor;        // 画完后追加
 
@@ -928,7 +984,7 @@ struct SidebarStyle {
                gripDotSize == o.gripDotSize && gripDotGap == o.gripDotGap &&
                gripTrackWidth == o.gripTrackWidth && gripTrackPadY == o.gripTrackPadY &&
                gripRadius == o.gripRadius &&
-               collapse == o.collapse && shape == o.shape && decor == o.decor;
+               collapse == o.collapse && hover == o.hover && shape == o.shape && decor == o.decor;
     }
     bool operator!=(const SidebarStyle& o) const { return !(*this == o); }
 };
@@ -950,6 +1006,7 @@ struct FilterPanelStyle {
     Color barThumb;
     Color barThumbActive;
     int barWidth = 4;
+    Motion hover{90, ease::outCubic()};  // 筛选行 hover 渐变
     VisualPaint shape;
     VisualPaint decor;
 
@@ -958,7 +1015,7 @@ struct FilterPanelStyle {
                text == o.text && textMuted == o.textMuted && rowHover == o.rowHover &&
                rowHoverRadius == o.rowHoverRadius && accent == o.accent && accentText == o.accentText &&
                barTrack == o.barTrack && barThumb == o.barThumb && barThumbActive == o.barThumbActive &&
-               barWidth == o.barWidth && shape == o.shape && decor == o.decor;
+               barWidth == o.barWidth && hover == o.hover && shape == o.shape && decor == o.decor;
     }
     bool operator!=(const FilterPanelStyle& o) const { return !(*this == o); }
 };
@@ -981,6 +1038,7 @@ struct ScrollBarStyle {
     int thumbAlphaHoverGain = 95;
     // 显形动画：一条 Motion 就是全部（以前是 revealMs + easing 两行）
     Motion reveal{130, ease::outCubic()};
+    Motion hover{90, ease::outCubic()};   // 悬停加粗/变色过渡
     // 滑块最短长度（逻辑像素）：太短就抓不住了
     int minThumb = 26;
 
@@ -990,7 +1048,7 @@ struct ScrollBarStyle {
                thumbAlphaOverlayIdle == o.thumbAlphaOverlayIdle &&
                thumbAlphaOverlayActive == o.thumbAlphaOverlayActive &&
                thumbAlphaBase == o.thumbAlphaBase && thumbAlphaIdleGain == o.thumbAlphaIdleGain &&
-               thumbAlphaHoverGain == o.thumbAlphaHoverGain && reveal == o.reveal &&
+               thumbAlphaHoverGain == o.thumbAlphaHoverGain && reveal == o.reveal && hover == o.hover &&
                minThumb == o.minThumb;
     }
     bool operator!=(const ScrollBarStyle& o) const { return !(*this == o); }
@@ -1018,6 +1076,9 @@ struct SpinBoxStyle {
     int arrowH = 2;
     int heightLog = -1;     // -1 = 用主题 controlHeight
     int minWidth = 44;
+    Motion hover{90, ease::outCubic()};   // 上下按钮 hover
+    Motion press{60, ease::outCubic()};   // 上下按钮按下
+    Motion focus{150, ease::outCubic()};  // 焦点边框过渡
     VisualPaint shape;      // 接管整框（背景+边框+焦点环）
     VisualPaint decor;      // 画完箭头后追加
 
@@ -1029,6 +1090,7 @@ struct SpinBoxStyle {
                radiusLog == o.radiusLog && arrowColW == o.arrowColW &&
                arrowColPad == o.arrowColPad && arrowPadY == o.arrowPadY && arrowW == o.arrowW &&
                arrowH == o.arrowH && heightLog == o.heightLog && minWidth == o.minWidth &&
+               hover == o.hover && press == o.press && focus == o.focus &&
                shape == o.shape && decor == o.decor;
     }
     bool operator!=(const SpinBoxStyle& o) const { return !(*this == o); }
@@ -1061,6 +1123,7 @@ struct SplitterStyle {
     int dotGap = 6;
     int dotCount = 3;        // 抓握点个数（1..5，奇数更好看）
     bool showGrip = true;
+    Motion hover{90, ease::outCubic()};
     VisualPaint shape;       // 接管拖动条（背景+抓握点一起画）
     VisualPaint decor;
 
@@ -1068,7 +1131,7 @@ struct SplitterStyle {
         return handleIdle == o.handleIdle && handleHover == o.handleHover &&
                gripIdle == o.gripIdle && gripHover == o.gripHover &&
                handleLogical == o.handleLogical && dotSize == o.dotSize && dotGap == o.dotGap &&
-               dotCount == o.dotCount && showGrip == o.showGrip && shape == o.shape &&
+               dotCount == o.dotCount && showGrip == o.showGrip && hover == o.hover && shape == o.shape &&
                decor == o.decor;
     }
     bool operator!=(const SplitterStyle& o) const { return !(*this == o); }
@@ -1102,6 +1165,9 @@ struct ItemViewStyle {
     // 文字
     Color text;
     Color textDisabled;
+    Motion hover{90, ease::outCubic()};        // 行 hover 渐变
+    Motion selection{140, ease::outCubic()};   // 选中态过渡
+    Motion sort{140, ease::outCubic()};        // 排序箭头过渡
     VisualPaint headerShape;
     VisualPaint rowShape;
     VisualPaint decor;
@@ -1112,7 +1178,8 @@ struct ItemViewStyle {
                sortArrow == o.sortArrow && rowBg == o.rowBg && rowAlt == o.rowAlt &&
                rowHover == o.rowHover && rowSelected == o.rowSelected &&
                rowCurrent == o.rowCurrent && gridLine == o.gridLine && text == o.text &&
-               textDisabled == o.textDisabled && headerShape == o.headerShape &&
+               textDisabled == o.textDisabled && hover == o.hover && selection == o.selection &&
+               sort == o.sort && headerShape == o.headerShape &&
                rowShape == o.rowShape && decor == o.decor;
     }
     bool operator!=(const ItemViewStyle& o) const { return !(*this == o); }
@@ -1149,6 +1216,9 @@ struct TreeViewStyle {
     Color dropLine;
     Color rubberBg;
     Color rubberBorder;
+    Motion hover{90, ease::outCubic()};
+    Motion expand{180, ease::outCubic()};      // 节点展开/箭头旋转
+    Motion drop{120, ease::outCubic()};        // 拖放提示过渡
     VisualPaint headerShape;   // 接管表头底板
     VisualPaint rowShape;      // 接管单行底板（选中/悬停状态已填进 VisualState）
     VisualPaint decor;         // 整表画完追加
@@ -1162,7 +1232,8 @@ struct TreeViewStyle {
                text == o.text && textDisabled == o.textDisabled && chevron == o.chevron &&
                chevronSelected == o.chevronSelected && treeLine == o.treeLine && dropBg == o.dropBg &&
                dropBorder == o.dropBorder && dropLine == o.dropLine && rubberBg == o.rubberBg &&
-               rubberBorder == o.rubberBorder && headerShape == o.headerShape &&
+               rubberBorder == o.rubberBorder && hover == o.hover && expand == o.expand && drop == o.drop &&
+               headerShape == o.headerShape &&
                rowShape == o.rowShape && decor == o.decor;
     }
     bool operator!=(const TreeViewStyle& o) const { return !(*this == o); }
@@ -1196,6 +1267,9 @@ struct TableViewStyle {
     Color badge;
     Color badgeDisabled;
     Color badgeText;
+    Motion hover{90, ease::outCubic()};
+    Motion sort{140, ease::outCubic()};
+    Motion selection{140, ease::outCubic()};
     VisualPaint headerShape;   // 接管表头底板
     VisualPaint rowShape;      // 接管单行底板
     VisualPaint decor;         // 整表画完追加
@@ -1209,6 +1283,7 @@ struct TableViewStyle {
                rowHover == o.rowHover && cellSelected == o.cellSelected && gridLine == o.gridLine &&
                text == o.text && textDisabled == o.textDisabled && dot == o.dot && badge == o.badge &&
                badgeDisabled == o.badgeDisabled && badgeText == o.badgeText &&
+               hover == o.hover && sort == o.sort && selection == o.selection &&
                headerShape == o.headerShape && rowShape == o.rowShape && decor == o.decor;
     }
     bool operator!=(const TableViewStyle& o) const { return !(*this == o); }
@@ -1220,6 +1295,9 @@ struct TableViewStyle {
 struct DockStyle {
     // 停靠区动效：自动隐藏滑出（原来写死 140ms 线性）
     Motion flyout{140, Easing{}};
+    Motion hover{90, ease::outCubic()};
+    Motion tab{200, ease::inOutCubic()};
+    Motion drop{140, ease::outCubic()};
     // 区域框架（DockArea 底板）
     Color frameBg;
     Color frameBorder;
@@ -1230,6 +1308,7 @@ struct DockStyle {
     Color titleDivider;        // 页签之间的竖线
     Color titleBottomLine;     // 标题带下沿
     Color tabHover;
+    Color tabIndicator;        // 活动页签底部色条
     Color tabText;
     Color tabTextActive;
     Color tabIcon;
@@ -1290,7 +1369,8 @@ struct DockStyle {
         return frameBg == o.frameBg && frameBorder == o.frameBorder && frameRadius == o.frameRadius &&
                frameBorderWidth == o.frameBorderWidth && titleBg == o.titleBg &&
                titleDivider == o.titleDivider && titleBottomLine == o.titleBottomLine &&
-               tabHover == o.tabHover && tabText == o.tabText && tabTextActive == o.tabTextActive &&
+               tabHover == o.tabHover && tabIndicator == o.tabIndicator && tabText == o.tabText &&
+               tabTextActive == o.tabTextActive &&
                tabIcon == o.tabIcon && tabIconActive == o.tabIconActive && buttonHover == o.buttonHover &&
                buttonCloseHover == o.buttonCloseHover && buttonGlyph == o.buttonGlyph &&
                buttonGlyphOnClose == o.buttonGlyphOnClose && scrollArrow == o.scrollArrow &&
@@ -1307,6 +1387,7 @@ struct DockStyle {
                emptyBg == o.emptyBg && emptyText == o.emptyText && floatTitleBg == o.floatTitleBg &&
                floatTitleText == o.floatTitleText && floatBorder == o.floatBorder &&
                floatButtonHover == o.floatButtonHover && windowBg == o.windowBg &&
+               hover == o.hover && tab == o.tab && drop == o.drop &&
                frameShape == o.frameShape && titleShape == o.titleShape && railShape == o.railShape &&
                previewShape == o.previewShape && decor == o.decor;
     }
@@ -1325,6 +1406,10 @@ struct OverlayStyle {
     // 卡片本体
     Color cardBg;
     Color cardBorder;
+    // 对话框专用两级底（PipeUI FramelessWindow：正文 main1、标题栏 main2 偏移一档）。
+    // alpha 为 0 时对话框退回 cardBg / dialogBg（toast 等仍用 cardBg，不受影响）。
+    Color dialogBg = Color(0, 0, 0, 0);
+    Color dialogHeaderBg = Color(0, 0, 0, 0);
     Color text;        // 主文本
     Color textMuted;   // 次级文本（对话框正文用）
     int borderWidth = 1;
@@ -1341,8 +1426,10 @@ struct OverlayStyle {
     int shadowDx = 0;   // dp
     int shadowDy = 2;   // dp
 
-    // 入场：卡片从 96% 放大到 100% + 遮罩淡入（原来写死 140ms 线性）
-    Motion enter{140, Easing{}};
+    Motion enter{180, ease::outCubic()};
+    Motion leave{140, Easing{}};
+    int dialogShadowBlur = 12;
+    int dialogBackdropBlur = 0;
 
     // ---- Dialog ----
     Color scrim;  // 整窗压暗
@@ -1377,7 +1464,8 @@ struct OverlayStyle {
     VisualPaint decor;
 
     bool operator==(const OverlayStyle& o) const {
-        return cardBg == o.cardBg && cardBorder == o.cardBorder && text == o.text &&
+        return cardBg == o.cardBg && cardBorder == o.cardBorder && dialogBg == o.dialogBg &&
+               dialogHeaderBg == o.dialogHeaderBg && text == o.text &&
                textMuted == o.textMuted && borderWidth == o.borderWidth &&
                dialogRadius == o.dialogRadius && tooltipRadius == o.tooltipRadius &&
                toastRadius == o.toastRadius && shadow == o.shadow && shadowPad == o.shadowPad &&
@@ -1386,7 +1474,8 @@ struct OverlayStyle {
                closeGlyphHover == o.closeGlyphHover && headerLine == o.headerLine &&
                footerLine == o.footerLine && footerSeparator == o.footerSeparator &&
                footerSepPad == o.footerSepPad && toastBorder == o.toastBorder &&
-               toastShadow == o.toastShadow && enter == o.enter &&
+               toastShadow == o.toastShadow && enter == o.enter && leave == o.leave &&
+               dialogShadowBlur == o.dialogShadowBlur && dialogBackdropBlur == o.dialogBackdropBlur &&
                toastIn == o.toastIn && toastOut == o.toastOut &&
                toastInfo == o.toastInfo &&
                toastSuccess == o.toastSuccess && toastWarning == o.toastWarning &&

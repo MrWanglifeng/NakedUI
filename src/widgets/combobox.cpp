@@ -7,12 +7,43 @@
 #include "nakedui/graphics/icon.h"
 #include "nakedui/core/placement.h"
 #include "nakedui/core/window.h"
+#include "nakedui/widgets/lineedit.h"
+#include "motion_util.h"
 
 #include <algorithm>
+#include <cctype>
 #include <functional>
 #include <utility>
 
 namespace nui {
+
+namespace {
+
+// 忽略大小写的子串匹配。只对 ASCII 折叠大小写 —— UTF-8 多字节的字节值都 >= 0x80，
+// 不会被 tolower 碰到，中文就是逐字节精确匹配，正好是想要的口径。
+bool containsFold(const std::string& haystack, const std::string& needle) {
+    if (needle.empty()) return true;
+    if (needle.size() > haystack.size()) return false;
+    const auto fold = [](char c) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        return u < 0x80 ? static_cast<char>(std::tolower(u)) : c;
+    };
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        std::size_t k = 0;
+        for (; k < needle.size(); ++k) {
+            if (fold(haystack[i + k]) != fold(needle[k])) break;
+        }
+        if (k == needle.size()) return true;
+    }
+    return false;
+}
+
+bool equalsFold(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    return containsFold(a, b);
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------- 下拉列表（浮层）
 //
@@ -54,6 +85,25 @@ public:
     bool usesBackdropBlur() const override { return true; }
     int overlayCornerRadius() const override { return dp(style_.radius); }
 
+    bool focusGlow(FocusGlowSpec& out) const override {
+        if (!isVisible() || !isEnabled()) return false;
+        if (hovered_ < 0 || hovered_ >= static_cast<int>(items_.size())) return false;
+        const float strength = std::max(hover01_ * 0.45f, pressed_ ? 0.85f : 0.f);
+        if (strength <= 0.001f) return false;
+        const Color glow = style_.focusRing.a > 0 ? style_.focusRing : theme().focusRing;
+        if (glow.a <= 0) return false;
+        const Rect r = rect();
+        const int padY = dp(style_.popupPadY);
+        const Rect row(r.x, r.y + padY + hovered_ * rowH_ - offsetY_, r.w, rowH_);
+        const Rect target = row.adjusted(dp(2), dp(1), dp(2), dp(1));
+        if (target.isEmpty()) return false;
+        out.rect = target;
+        out.radius = 3;
+        out.color = glow;
+        out.strength = std::min(strength, 0.95f);
+        return true;
+    }
+
     void paint(Canvas& c) override {
         const Rect r = rect();
         const int radius = dp(style_.radius);
@@ -74,7 +124,11 @@ public:
             const Rect row(r.x, r.y + padY + i * rowH_ - offsetY_, r.w, rowH_);
             if (row.bottom() < r.y || row.y > r.bottom()) continue;
             // adjusted() 的右/下是“从右/下边往里收”的正数，左右各收 2、上下各收 1 都写正数。
-            if (i == hovered_) c.fillRoundRect(row.adjusted(dp(2), dp(1), dp(2), dp(1)), dp(3), style_.itemHover);
+            if (i == hovered_) {
+                const Color& hb = style_.itemHover;
+                c.fillRoundRect(row.adjusted(dp(2), dp(1), dp(2), dp(1)), dp(3),
+                                detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_));
+            }
             const bool cur = (i == current_);
             const Color fg = cur ? style_.itemTextCurrent : style_.itemText;
             c.drawText(Rect(row.x + dp(style_.padX), row.y, row.w - dp(style_.padX * 2), row.h), items_[size_t(i)],
@@ -107,6 +161,7 @@ public:
         const int i = indexAt(e.pos());
         if (i >= 0 && i != hovered_) {
             hovered_ = i;
+            detail::fadeIn01(this, hover01_, style_.itemHoverMotion);
             update();
         }
         e.accept();
@@ -116,6 +171,7 @@ public:
     bool mousePressEvent(MouseEvent& e) override {
         if (e.button() == MouseButton::Left) {
             pressed_ = true;
+            update();
             e.accept();
             return true;
         }
@@ -125,6 +181,7 @@ public:
     bool mouseReleaseEvent(MouseEvent& e) override {
         if (!pressed_) return false;
         pressed_ = false;
+        update();
         const int i = indexAt(e.pos());
         if (i >= 0) {
             if (onPick) onPick(i);
@@ -195,6 +252,29 @@ public:
         if (onClosed) onClosed();
     }
 
+    // 可输入模式：焦点在编辑框上，上下键由它转过来挪高亮行
+    void stepHover(int delta) {
+        const int n = static_cast<int>(items_.size());
+        if (n == 0) return;
+        hovered_ = std::max(0, std::min(n - 1, hovered_ + delta));
+        ensureVisible(hovered_);
+        update();
+    }
+
+    void pickHovered() {
+        if (hovered_ >= 0 && onPick) onPick(hovered_);
+    }
+
+    // 可输入模式边打边过滤：候选在原地换一批，不重建浮层（重建会闪、会丢焦点）
+    void resetItems(std::vector<std::string> items, int current) {
+        items_ = std::move(items);
+        current_ = current;
+        hovered_ = current >= 0 ? current : 0;
+        offsetY_ = 0;
+        ensureVisible(hovered_);
+        update();
+    }
+
     std::function<void(int)> onPick;
     std::function<void()> onDismiss;
     std::function<void()> onClosed;
@@ -233,11 +313,58 @@ private:
     int fontPt_ = 10;
     int maxRows_ = 0;
     int hovered_ = 0;
+    float hover01_ = 1.f;   // 列表项 hover 渐入系数（ComboStyle.itemHoverMotion）
     int offsetY_ = 0;
     bool pressed_ = false;
 };
 
 // ---------------------------------------------------------------- ComboBox
+
+// 可输入模式里的那枚编辑框。它自己不画壳（底色/描边全透明，由 ComboBox 的底板负责），
+// 只把四个"导航键"还回去 —— 其余按键、字符输入、输入法组合串全按 LineEdit 走。
+class ComboEdit : public LineEdit {
+public:
+    explicit ComboEdit(ComboBox* owner) : LineEdit(owner), owner_(owner) {}
+
+    void focusInEvent() override {
+        LineEdit::focusInEvent();
+        if (owner_) detail::animate01(owner_, owner_->focus01_, true, owner_->style().focus);
+    }
+    void focusOutEvent() override {
+        LineEdit::focusOutEvent();
+        if (owner_) detail::animate01(owner_, owner_->focus01_, false, owner_->style().focus);
+    }
+
+    bool keyPressEvent(KeyEvent& e) override {
+        switch (e.key()) {
+        case Key_Down:
+            owner_->stepPopup(1);
+            e.accept();
+            return true;
+        case Key_Up:
+            owner_->stepPopup(-1);
+            e.accept();
+            return true;
+        case Key_Return:
+                owner_->commitEdit();
+                e.accept();
+                return true;
+        case Key_Escape:
+            if (owner_->isPopupOpen()) {
+                owner_->closePopup();
+                e.accept();
+                return true;
+            }
+            return false;
+        default:
+            break;
+        }
+        return LineEdit::keyPressEvent(e);
+    }
+
+private:
+    ComboBox* owner_ = nullptr;
+};
 
 ComboBox::ComboBox(Widget* parent) : Widget(parent) { setCursor(CursorShape::Hand); }
 
@@ -266,16 +393,230 @@ void ComboBox::setCurrentIndex(int index) {
     const int i = (index < 0 || index >= n) ? (n > 0 ? (index < 0 ? -1 : n - 1) : -1) : index;
     if (current_ == i) return;
     current_ = i;
+    syncEditFromIndex();
     update();
 }
 
 std::string ComboBox::currentText() const {
+    // 可输入模式以编辑框为准：用户可能输入了列表外的值，那才是当前值
+    if (editable_ && edit_) return edit_->text();
     if (current_ >= 0 && current_ < static_cast<int>(items_.size())) return items_[size_t(current_)];
     return std::string();
 }
 
+LineEdit* ComboBox::lineEdit() const { return edit_; }
+
+void ComboBox::ensureEdit() {
+    if (edit_) return;
+    auto* ed = new ComboEdit(this);
+    edit_ = ed;
+    ed->setInnerPadding(0);
+    ed->setLeftInset(0);
+    ed->setCornerRadius(0);
+    ed->textChanged.connect([this](const std::string& t) {
+        if (!editable_ || settingText_) return;
+        // 键入的值可能对不上任何项：current_ 跟着失效，currentText() 仍返回文本框里的内容
+        int matched = -1;
+        for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+            if (equalsFold(items_[size_t(i)], t)) {
+                matched = i;
+                break;
+            }
+        }
+        if (matched != current_) {
+            current_ = matched;
+            currentIndexChanged.emit(current_);   // 打字也是用户改选择，宿主照常收到通知
+            update();
+        }
+        textChanged.emit(t);
+        // 边打边过滤：浮层开着就换一批候选，没开就为这次输入弹出来
+        if (popup_) refreshPopup();
+        else if (!t.empty()) openPopup();
+        update();
+    });
+    applyEditStyle();
+}
+
+void ComboBox::applyEditStyle() {
+    if (!edit_) return;
+    const ComboStyle& s = style();
+    LineEditStyle es = edit_->style();   // 先从主题解析一份，再按下拉框的口径覆盖
+    es.bg = Color(0, 0, 0, 0);           // 壳由 ComboBox 的底板负责，编辑框只画文字
+    es.border = Color(0, 0, 0, 0);
+    es.borderFocus = Color(0, 0, 0, 0);
+    es.borderWidth = 0;
+    es.radius = 0;
+    es.padX = 0;
+    es.padY = 0;
+    es.text = s.text;
+    es.placeholder = s.placeholder;
+    es.caret = s.text;
+    es.fontPt = fontSize_ > 0 ? fontSize_ : s.fontPt;
+    edit_->setStyle(es);
+}
+
+void ComboBox::layoutEdit() {
+    if (!edit_) return;
+    const ComboStyle& s = style();
+    const Rect r = rect();
+    const int inset = std::max(1, dp(s.borderWidth));
+    const int left = r.x + dp(s.padX);
+    const int right = r.right() - dp(s.arrowArea);   // 右侧让给箭头
+    edit_->setGeometry(Rect(left, r.y + inset, std::max(0, right - left),
+                            std::max(0, r.h - inset * 2)));
+}
+
+void ComboBox::setEditable(bool on) {
+    if (on == editable_) return;
+    if (on) {
+        ensureEdit();
+        editable_ = true;
+        edit_->setVisible(true);
+        applyEditStyle();
+        syncEditFromIndex();
+        layoutEdit();
+    } else {
+        editable_ = false;
+        closePopup();
+        if (edit_) edit_->setVisible(false);
+    }
+    updateGeometry();
+    update();
+}
+
+void ComboBox::setCurrentText(const std::string& text) {
+    if (!editable_) {
+        for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+            if (items_[size_t(i)] == text) {
+                setCurrentIndex(i);
+                return;
+            }
+        }
+        return;
+    }
+    ensureEdit();
+    settingText_ = true;
+    edit_->setText(text);
+    edit_->setCaret(text.size());
+    settingText_ = false;
+    current_ = -1;
+    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+        if (equalsFold(items_[size_t(i)], text)) {
+            current_ = i;
+            break;
+        }
+    }
+    textChanged.emit(text);
+    update();
+}
+
+void ComboBox::syncEditFromIndex() {
+    if (!edit_) return;
+    settingText_ = true;
+    const bool ok = current_ >= 0 && current_ < static_cast<int>(items_.size());
+    edit_->setText(ok ? items_[size_t(current_)] : std::string());
+    edit_->setCaret(edit_->text().size());
+    settingText_ = false;
+}
+
+void ComboBox::buildPopupItems(std::vector<std::string>& shown, std::vector<int>& ids) const {
+    shown.clear();
+    ids.clear();
+    const std::string needle = (editable_ && edit_) ? edit_->text() : std::string();
+    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+        if (needle.empty() || containsFold(items_[size_t(i)], needle)) {
+            shown.push_back(items_[size_t(i)]);
+            ids.push_back(i);
+        }
+    }
+    // 一个字都没对上就退回整张列表：候选只是辅助，不该因为打了半个词就变空
+    if (shown.empty()) {
+        for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+            shown.push_back(items_[size_t(i)]);
+            ids.push_back(i);
+        }
+    }
+}
+
+void ComboBox::stepPopup(int delta) {
+    if (!popup_) {
+        openPopup();   // 第一次按上下键先把候选弹出来
+        return;
+    }
+    popup_->stepHover(delta);
+}
+
+void ComboBox::commitEdit() {
+    if (popup_) {
+        popup_->pickHovered();
+        return;
+    }
+    // 浮层没开：文本正好等于某一项就认成一次选择，否则保留自由输入
+    if (edit_) {
+        const std::string t = edit_->text();
+        for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+            if (!equalsFold(items_[size_t(i)], t)) continue;
+            if (current_ != i) {
+                current_ = i;
+                currentIndexChanged.emit(current_);
+            }
+            break;
+        }
+    }
+    activated.emit();
+    returnPressed.emit();
+}
+
+void ComboBox::setFontSize(int pointSize) {
+    if (pointSize == fontSize_) return;
+    fontSize_ = pointSize;
+    applyEditStyle();
+    layoutEdit();
+    updateGeometry();
+    update();
+}
+
+void ComboBox::setGeometry(const Rect& r) {
+    Widget::setGeometry(r);
+    layoutEdit();
+}
+
+void ComboBox::setEnabled(bool on) {
+    Widget::setEnabled(on);
+    if (edit_) edit_->setEnabled(on);   // 编辑框是子控件，禁用态要跟着走
+}
+
+bool ComboBox::focusGlow(FocusGlowSpec& out) const {
+    const float strength = std::max(focus01_, hover01_ * .36f);
+    if (!isVisible() || !isEnabled() || strength <= 0.001f) return false;
+    const ComboStyle& s = style();
+    if (s.borderFocus.a <= 0) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(rect(), s.radius, 0, false, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = s.borderFocus;
+    out.strength = strength;
+    return true;
+}
+
+void ComboBox::focusInEvent() {
+    // 可输入模式：焦点属于编辑框 —— 光标要闪在那里，键盘也得打进那里
+    if (editable_ && edit_) {
+        edit_->setFocus();
+        return;
+    }
+    detail::animate01(this, focus01_, true, style().focus);
+    update();
+}
+
+void ComboBox::focusOutEvent() {
+    detail::animate01(this, focus01_, popup_ != nullptr, style().focus);
+    update();
+}
+
 void ComboBox::setPlaceholder(const std::string& text) {
     placeholder_ = text;
+    if (edit_) edit_->setPlaceholder(text);
     update();
 }
 
@@ -286,6 +627,7 @@ void ComboBox::applyIndex(int index, bool fromUser) {
         return;
     }
     current_ = index;
+    syncEditFromIndex();
     update();
     if (fromUser) {
         currentIndexChanged.emit(current_);
@@ -297,6 +639,8 @@ void ComboBox::setStyle(const ComboStyle& s) {
     style_ = s;
     hasStyle_ = true;
     styleDirty_ = false;
+    applyEditStyle();
+    layoutEdit();
     update();
 }
 
@@ -304,11 +648,14 @@ void ComboBox::clearStyle() {
     if (!hasStyle_) return;
     hasStyle_ = false;
     styleDirty_ = true;
+    applyEditStyle();
+    layoutEdit();
     update();
 }
 
 void ComboBox::notifyStyleChanged() {
     styleDirty_ = true;
+    applyEditStyle();   // 换肤后编辑框要跟着换一套字色/字号
     Widget::notifyStyleChanged();
 }
 
@@ -344,11 +691,37 @@ void ComboBox::paint(Canvas& c) {
     VisualState st;
     st.enabled = isEnabled();
     st.hovered = hovered_;
-    st.focused = hasFocus();
+    // 可输入模式下焦点在编辑框上：外框得按"有焦点"画，否则看着像失焦的死控件
+    st.focused = popup_ || hasFocus() || (editable_ && edit_ && edit_->hasFocus());
     st.hover01 = hover01_;
+    if (editable_ && edit_) {
+        // 文字（含 placeholder/选区/光标）由编辑框自己画，这里只出底板和箭头
+        paintComboVisual(c, rect(), theme(), style(), st, std::string(), false, popup_ != nullptr, fontSize_, arrow01_);
+        return;
+    }
     const bool hasValue = current_ >= 0 && current_ < static_cast<int>(items_.size());
     const std::string& label = hasValue ? items_[size_t(current_)] : placeholder_;
-    paintComboVisual(c, rect(), theme(), style(), st, label, hasValue, popup_ != nullptr, fontSize_);
+    paintComboVisual(c, rect(), theme(), style(), st, label, hasValue, popup_ != nullptr, fontSize_, arrow01_);
+}
+
+void ComboBox::tweenArrow(float target, int durationMs) {
+    if (arrow01_ == target) {
+        update();
+        return;
+    }
+    if (!motionEnabled() || durationMs <= 0) {
+        arrow01_ = target;
+        update();
+        return;
+    }
+    const Motion m = style().arrowFlip;
+    if (!motionEnabled() || m.ms <= 0) {
+        arrow01_ = target;
+        update();
+        return;
+    }
+    anim::tween(&arrow01_, arrow01_, target, durationMs > 0 ? durationMs : m.ms, m.ease)
+        ->attach(this)->start();
 }
 
 bool ComboBox::mousePressEvent(MouseEvent& e) {
@@ -415,20 +788,15 @@ bool ComboBox::keyPressEvent(KeyEvent& e) {
 }
 
 void ComboBox::enterEvent() {
-    hovered_ = true;
-    if (hover01_ != 1.f) {
-        const ComboStyle& s = style();
-        anim::tween(&hover01_, hover01_, 1.f, s.hover.ms, s.hover.ease)->attach(this)->start();
-    }
+    hovered_ = isEnabled();
+    if (!hovered_) return;
+    detail::animate01(this, hover01_, true, style().hover);
     update();
 }
 
 void ComboBox::leaveEvent() {
     hovered_ = false;
-    if (hover01_ != 0.f) {
-        const ComboStyle& s = style();
-        anim::tween(&hover01_, hover01_, 0.f, s.hover.ms, s.hover.ease)->attach(this)->start();
-    }
+    detail::animate01(this, hover01_, false, style().hover);
     update();
 }
 
@@ -437,11 +805,26 @@ void ComboBox::openPopup() {
     Window* w = window();
     if (!w) return;
 
+    // 可输入模式：候选按编辑框里的文本过滤，选中后要映射回 items_ 的下标
+    std::vector<std::string> shown;
+    std::vector<int> ids;
+    buildPopupItems(shown, ids);
+    if (shown.empty()) return;
+    int cur = -1;
+    for (int i = 0; i < static_cast<int>(ids.size()); ++i) {
+        if (ids[i] == current_) {
+            cur = i;
+            break;
+        }
+    }
+
     const ComboStyle& s = style();
-    auto* p = new ComboPopup(items_, current_, s, dp(s.rowHeight), fontSize_ > 0 ? fontSize_ : s.fontPt, maxVisible_);
+    auto* p = new ComboPopup(shown, cur, s, dp(s.rowHeight), fontSize_ > 0 ? fontSize_ : s.fontPt, maxVisible_);
+    popupIds_ = std::move(ids);
     popup_ = p;
     p->onPick = [this](int i) {
-        applyIndex(i, true);
+        const int idx = (i >= 0 && i < static_cast<int>(popupIds_.size())) ? popupIds_[size_t(i)] : -1;
+        if (idx >= 0) applyIndex(idx, true);
         closePopup();
     };
     p->onDismiss = [this]() { closePopup(); };
@@ -453,9 +836,11 @@ void ComboBox::openPopup() {
             popup_ = nullptr;
             lastDismiss_ = std::chrono::steady_clock::now();
             if (Window* win = window()) {
-            setFocusVisible(false);   // 鼠标点开的下拉，不要焦点环
-            win->setFocusWidget(this);
-        }
+                setFocusVisible(false);   // 鼠标点开的下拉，不要焦点环
+                // 可输入模式把焦点还给编辑框：关掉候选之后用户接着打字是常态
+                win->setFocusWidget(editable_ && edit_ ? static_cast<Widget*>(edit_) : this);
+            }
+            tweenArrow(0.f, std::max(140, theme().motionNormalMs));
             update();
         }
     };
@@ -465,6 +850,38 @@ void ComboBox::openPopup() {
         placeOverlay(windowRect(), want, Size(w->width(), w->height()), Placement::Below, dp(4));
     p->setGeometry(Rect(pr.pos.x, pr.pos.y, want.w, want.h));
     w->addOverlay(p, Window::OverlayPolicy::DismissOnOutsideClick);
+    // 浮层默认会抢焦点；可输入模式不能让它拿走，否则后续按键就打不进编辑框了
+    if (editable_ && edit_) edit_->setFocus();
+    tweenArrow(1.f, std::max(140, theme().motionNormalMs));
+    update();
+}
+
+void ComboBox::refreshPopup() {
+    if (!popup_) return;
+    std::vector<std::string> shown;
+    std::vector<int> ids;
+    buildPopupItems(shown, ids);
+    if (shown.empty()) {
+        closePopup();
+        return;
+    }
+    int cur = -1;
+    for (int i = 0; i < static_cast<int>(ids.size()); ++i) {
+        if (ids[i] == current_) {
+            cur = i;
+            break;
+        }
+    }
+    popupIds_ = std::move(ids);
+    popup_->resetItems(std::move(shown), cur);
+
+    // 行数变了，浮层高度也要跟着变（否则最后一行会被自己裁掉或空一大块）
+    Window* w = window();
+    if (!w) return;
+    const Size want = popup_->wantedSize(width());
+    const PlacementResult pr =
+        placeOverlay(windowRect(), want, Size(w->width(), w->height()), Placement::Below, dp(4));
+    popup_->setGeometry(Rect(pr.pos.x, pr.pos.y, want.w, want.h));
     update();
 }
 
@@ -472,7 +889,13 @@ void ComboBox::closePopup() {
     if (!popup_) return;
     ComboPopup* p = popup_;
     popup_ = nullptr;
-    if (Window* w = window()) w->closeOverlay(p);
+    if (Window* w = window()) {
+        const bool restore = w->focusWidget() == p;
+        w->closeOverlay(p);
+        if (restore && !w->focusWidget()) setFocus();
+    }
+    detail::animate01(this, focus01_, hasFocus() || (edit_ && edit_->hasFocus()), style().focus);
+    tweenArrow(0.f, std::max(140, theme().motionNormalMs));
     update();
 }
 

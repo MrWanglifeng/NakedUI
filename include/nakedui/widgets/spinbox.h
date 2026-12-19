@@ -67,6 +67,8 @@ public:
 
     // 焦点在内部编辑框上（Tab 直接进编辑态）
     bool acceptsFocus() const override { return false; }
+    int shadowExtent() const override { return dp(10); }
+    bool focusGlow(FocusGlowSpec& out) const override;
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
@@ -128,6 +130,9 @@ private:
     int fontSize_ = 0;
     int hoverBtn_ = 0;    // 光标压在哪个箭头上
     int pressedBtn_ = 0;  // 按住的箭头（拖出去也不改）
+    float hover01_ = 0.f;   // 箭头 hover 渐入系数
+    float press01_ = 0.f;   // 箭头按下渐入系数
+    float focus01_ = 0.f;   // 焦点边框渐入系数
     int repeatTimer_ = 0;
     int repeatTicks_ = 0;
     SpinBoxStyle style_;

@@ -47,6 +47,7 @@ public:
     Size minimumSizeHint() const override { return sizeHint(); }
     bool acceptsFocus() const override { return true; }
     bool usesBackdropBlur() const override { return true; }
+    int overlayCornerRadius() const override { return dp(style().radius); }
 
     // 显式样式覆盖（菜单是浮层，换主题时要靠 Application::setTheme 单独通知）
     // 每一行都摆一个勾选框（未勾选也画空框）—— 自定义快速访问栏这类"清单"用它，
@@ -62,8 +63,9 @@ public:
     // 滚动位置 / 可滚范围：给宿主脚本和单测读，别自己算（轨道几何是菜单内部的）
     int scrollOffset() const { return scrollY_; }
     int scrollRange() const { return maxScroll(); }
-    // 可见滑块的几何（悬停会加宽）：单测和宿主都能读到"看得见的滑块在哪"
-    Rect scrollThumbRect() const;
+    // 内容溢出时在菜单上、下两端显示的滚动箭头（不再画滚动条）
+    bool scrollArrowsVisible() const { return maxScroll() > 0; }
+    Rect scrollArrowRect(bool up) const;
 
     void setStyle(const MenuStyle& s);
     const MenuStyle& style() const;
@@ -72,6 +74,7 @@ public:
     void paint(Canvas& c) override;
     // 菜单有外投影：告诉窗口把浮层裁剪框放大，否则阴影被整圈切掉、角上留黑三角
     int shadowExtent() const override;
+    bool focusGlow(FocusGlowSpec& out) const override;
     // 项数超过窗口高度时，菜单自己滚（PipeUI 的下拉也这样：不撑出屏幕，超了滚）
     bool wheelEvent(MouseEvent& e) override;
     bool mousePressEvent(MouseEvent& e) override;
@@ -81,13 +84,19 @@ public:
     void leaveEvent() override;
     // 窗口强制关闭浮层（Esc / 点外部）之前回调：把焦点还给打开它的控件
     void overlayClosing() override;
+    // 浮层已经从窗口摘掉之后回调：打开者可以在这里复位自己的瞬时状态
+    void overlayClosed() override;
 
     // 叶子项被点中 / 回车确认
     Signal<int> triggered;
+    // 菜单彻底关闭（选完 / Esc / 点外部）后发一次
+    Signal<> closed;
 
 private:
     int rowHeight() const;
-    int maxScroll() const;                 // 内容高 - 可视高（>= 0）
+    bool overflowing() const;
+    int scrollInset() const;
+    int maxScroll() const;                 // 内容高 + 上下箭头带 - 可视高（>= 0）
     void ensureRowVisible(int index);      // 键盘/悬停走到看不见的行时把它滚进来
     int indexAt(const Point& localPos) const;
     Rect rowRect(int index) const;
@@ -100,20 +109,20 @@ private:
     Menu* childMenu() const;  // 当前开着的子菜单（在窗口浮层里找）
     Menu* parentMenu() const { return parentMenu_; }
     void reachable(int dir);
-    Rect scrollTrackRect() const;
-    int scrollFromThumbY(int thumbY) const;
 
     std::vector<MenuItem> items_;
     int selected_ = -1;
     int hovered_ = -1;
+    int lastHovered_ = -1;  // 淡出期间保留最后一个发光项
+    float hover01_ = 0.f;   // 鼠标悬停项渐入系数（MenuStyle.hover）
     int openSub_ = -1;  // 当前展开子菜单的项下标
     int pressedItem_ = -1;  // 按下时压住的行（松开还在这一行才激活）
     int scrollY_ = 0;   // 内容纵向滚动（项多到撑不下时才有非零值）
     bool checkable_ = false;
     bool keepOpenOnCheck_ = false;   // 点勾选行不关菜单（自定义清单）
-    bool draggingThumb_ = false;   // 正在拖滚动条滑块
-    bool hoverScroll_ = false;     // 鼠标压在滚动条击区上（滑块加宽）
-    int dragOffsetY_ = 0;          // 按下点相对滑块顶的偏移
+    bool draggingThumb_ = false;   // 保留字段：滚动条拖拽已移除（改用上下箭头按钮）
+    int hoverArrow_ = -1;          // 0 上箭头 / 1 下箭头 / -1 无
+    int dragOffsetY_ = 0;
     Menu* parentMenu_ = nullptr;
     Widget* anchor_ = nullptr;   // 打开它的控件（关掉时把焦点还回去）
     Widget* prevFocus_ = nullptr;  // 打开前的焦点

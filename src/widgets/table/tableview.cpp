@@ -6,6 +6,7 @@
 #include "nakedui/widgets/filterpanel.h"
 #include "nakedui/widgets/lineedit.h"
 #include "nakedui/core/window.h"
+#include "../motion_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -132,8 +133,8 @@ std::size_t findText(std::string_view hay, std::string_view needle, bool matchCa
 
 TableView::TableView(Widget* parent) : ScrollView(parent) {
     // 焦点不用自己抢：ScrollView::acceptsFocus 已经是 true，Window 点击时会派发
-    // 表格默认：预留条，像 TreeView 一样常驻细条；悬停边缘带变宽，拖动滑块用主题色。
-    setBarPlacement(ScrollView::BarPlacement::Reserved);
+    // 表格默认：浮层滚动条（不占视口/列宽，静止半透明，鼠标进入边缘带加宽加深）。
+    setBarPlacement(ScrollView::BarPlacement::Overlay);
     setScrollBarPolicy(ScrollView::BarPolicy::AsNeeded);
     syncMetrics();
 }
@@ -967,6 +968,112 @@ void TableView::updateHeaderBand() {
     update(Rect(0, 0, std::max(1, viewport().w), hh));
 }
 
+void TableView::setHeaderHoverCol(int col) {
+    if (headerHoverCol_ == col) return;
+    headerHoverCol_ = col;
+    if (col >= 0) {
+        lastHeaderHoverCol_ = col;
+        detail::fadeIn01(this, headerHover01_, style().hover);
+    } else {
+        detail::animate01(this, headerHover01_, false, style().hover);
+    }
+    updateHeaderBand();
+}
+
+bool TableView::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled() || !model_) return false;
+    const Theme& t = theme();
+    const Color glow = t.focusRing;
+    if (glow.a <= 0) return false;
+    const int sx = scrollX();
+    const int sy = scrollY();
+
+    struct Candidate {
+        bool ok = false;
+        Rect rect;
+        int radius = 0;
+        float strength = 0.f;
+    };
+    auto partCandidate = [&](int row, int col, int id, float strength) -> Candidate {
+        Candidate cand;
+        if (row < 0 || col < 0 || id == 0 || strength <= 0.001f) return cand;
+        const int rows = model_->rowCount();
+        const int cols = model_->columnCount();
+        if (row >= rows || col >= cols) return cand;
+        const Rect cell = cellRect(row, col);
+        CellLayout lay;
+        if (!buildCellLayout(row, col, cell, lay)) return cand;
+        for (int i = 0; i < lay.count(); ++i) {
+            if (lay.node(i).id != id) continue;
+            Rect abs = lay.absoluteRect(i).translated(cell.x, cell.y);
+            if (abs.isEmpty()) break;
+            const CellKind kind = lay.node(i).kind;
+            if (kind == CellKind::Check) {
+                const int side = std::min(abs.w, abs.h);
+                abs = Rect(abs.x, abs.y + (abs.h - side) / 2, side, side);
+                cand.radius = resolveCheck(t).radius;
+            } else if (kind == CellKind::Button) {
+                cand.radius = resolveButton(t, ButtonVariant::Secondary).radius;
+            } else {
+                break;
+            }
+            abs = abs.translated(-sx, -sy);
+            if (abs.intersected(rect()).isEmpty()) break;
+            cand.ok = true;
+            cand.rect = abs;
+            cand.strength = std::min(strength, 0.95f);
+            break;
+        }
+        return cand;
+    };
+
+    Candidate best;
+    const bool pressOn = pressPartRow_ >= 0 && pressPartId_ != 0;
+    const int pr = pressOn ? pressPartRow_ : lastPressPartRow_;
+    const int pc = pressOn ? pressPartCol_ : lastPressPartCol_;
+    const int pid = pressOn ? pressPartId_ : lastPressPartId_;
+    Candidate pressing = partCandidate(pr, pc, pid, pressPart01_ * 0.85f);
+    if (pressing.ok && pressing.strength > 0.001f) best = pressing;
+
+    const bool hoverOn = hoverPartRow_ >= 0 && hoverPartId_ != 0;
+    const int hr = hoverOn ? hoverPartRow_ : lastHoverPartRow_;
+    const int hc = hoverOn ? hoverPartCol_ : lastHoverPartCol_;
+    const int hid = hoverOn ? hoverPartId_ : lastHoverPartId_;
+    Candidate hovering = partCandidate(hr, hc, hid, hoverPart01_ * 0.45f);
+    if (hovering.ok && hovering.strength > 0.001f &&
+        (!best.ok || hovering.strength > best.strength ||
+         (hovering.rect.x == best.rect.x && hovering.rect.y == best.rect.y))) {
+        if (best.ok && hovering.rect.x == best.rect.x && hovering.rect.y == best.rect.y)
+            hovering.strength = std::max(hovering.strength, best.strength);
+        best = hovering;
+    }
+
+    if (!best.ok || best.strength <= 0.001f) {
+        const bool headerOn = headerHoverCol_ >= 0;
+        const int col = headerOn ? headerHoverCol_ : lastHeaderHoverCol_;
+        const float hs = headerHover01_ * 0.45f;
+        if (col >= 0 && col < model_->columnCount() && hs > 0.001f) {
+            const Rect cell(columnXOf(widths_, col), sy, columnWidth(col), headerHeight());
+            const Rect fr = funnelRect(cell);
+            const int pad = dp(4);
+            const Rect target = Rect(fr.x - pad, fr.y - pad, fr.w + pad * 2, fr.h + pad * 2).translated(-sx, -sy);
+            if (!target.isEmpty() && !target.intersected(rect()).isEmpty()) {
+                best.ok = true;
+                best.rect = target;
+                best.radius = 4;
+                best.strength = std::min(hs, 0.95f);
+            }
+        }
+    }
+
+    if (!best.ok || best.strength <= 0.001f || best.rect.isEmpty()) return false;
+    out.rect = best.rect;
+    out.radius = std::max(0, best.radius);
+    out.color = glow;
+    out.strength = best.strength;
+    return true;
+}
+
 void TableView::updateRow(int row) {
     if (row < 0) return;
     const int y = rowTop(row) - scrollY();  // 内容坐标 -> 控件局部坐标
@@ -1061,7 +1168,7 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
         vs.enabled = isEnabled();
         vs.hovered = hov;
         vs.focused = rowSel && hasFocus();
-        vs.hover01 = hov ? 1.f : 0.f;
+        vs.hover01 = hov ? hover01_ : 0.f;
         vs.checkT = rowSel ? 1.f : 0.f;
         s.rowShape.call(c, band, vs);
     } else if (rowSel) {
@@ -1075,7 +1182,8 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
     //（两层半透明同色相叠会让鼠标所在格明显更暗，整行看起来深浅不一）
     if (hov && !s.rowShape && hoverCol_ >= firstCol && hoverCol_ <= lastCol) {
         const Rect hc(columnXOf(widths_, hoverCol_), rr.y, columnWidth(hoverCol_), rr.h);
-        c.fillRect(hc, s.rowHover);
+        const Color& hb = s.rowHover;
+        c.fillRect(hc, detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_));
     }
 
     CellState st;
@@ -1199,11 +1307,18 @@ void TableView::paintCellNode(Canvas& c, const CellLayout& lay, int index, const
     const TableViewStyle& ts = style();
     VisualState st;
     st.enabled = isEnabled() && (n.flags & CellEnabled) != 0;
-    const bool hov = n.id != 0 && row == hoverPartRow_ && col == hoverPartCol_ && n.id == hoverPartId_;
-    const bool prs = n.id != 0 && row == pressPartRow_ && col == pressPartCol_ && n.id == pressPartId_;
+    const bool hovActive = n.id != 0 && row == hoverPartRow_ && col == hoverPartCol_ && n.id == hoverPartId_;
+    const bool hovFading = !hovActive && hoverPartRow_ < 0 && hoverPart01_ > 0.001f && n.id != 0 &&
+                           row == lastHoverPartRow_ && col == lastHoverPartCol_ && n.id == lastHoverPartId_;
+    const bool hov = hovActive || hovFading;
+    const bool prsActive = n.id != 0 && row == pressPartRow_ && col == pressPartCol_ && n.id == pressPartId_;
+    const bool prsFading = !prsActive && pressPartId_ == 0 && pressPart01_ > 0.001f && n.id != 0 &&
+                           row == lastPressPartRow_ && col == lastPressPartCol_ && n.id == lastPressPartId_;
+    const bool prs = prsActive || prsFading;
     st.hovered = hov;
-    st.pressed = prs;
-    st.hover01 = hov ? 1.f : 0.f;
+    st.pressed = prs || pressPart01_ > 0.001f;
+    st.hover01 = hov ? hoverPart01_ : 0.f;
+    st.press01 = st.pressed ? pressPart01_ : 0.f;
 
     switch (n.kind) {
     case CellKind::Label:
@@ -1222,7 +1337,14 @@ void TableView::paintCellNode(Canvas& c, const CellLayout& lay, int index, const
         const CheckStyle cs = resolveCheck(t);
         const int side = std::min(abs.w, abs.h);
         const Rect box(abs.x, abs.y + (abs.h - side) / 2, side, side);
-        paintCheckVisual(c, box, t, cs, st, (n.flags & CellChecked) ? 1.f : 0.f,
+        // 格内勾选框是绘制节点（不是实体 CheckBox）：自己维护过渡系数，
+        // 初次出现直接取当前值，之后勾选/取消用 selection 时长淡入淡出。
+        const std::uint64_t key = (static_cast<std::uint64_t>(row) << 40) ^
+                                  (static_cast<std::uint64_t>(col) << 24) ^ static_cast<std::uint64_t>(n.id);
+        const float want = (n.flags & CellChecked) ? 1.f : 0.f;
+        auto [it, inserted] = checkAnim01_.try_emplace(key, want);
+        if (!inserted) detail::animateTo01(this, it->second, want, ts.selection);
+        paintCheckVisual(c, box, t, cs, st, it->second,
                          (n.flags & CellIndeterminate) != 0, CheckShape::Box, std::string(), Rect(), 0);
         break;
     }
@@ -1492,6 +1614,8 @@ void TableView::onScrollChanged() {
     hover_ = -1;
     hoverCol_ = -1;
     hoverPartRow_ = hoverPartCol_ = -1;
+    hoverPart01_ = 0.f;
+    pressPart01_ = 0.f;
     // 大表懒量：滚到新的一段，顺手把这一段的行高量出来（只量视口附近，不是全表）
     if (lazyRows_ && model_ && !recomputingRows_) {
         recomputingRows_ = true;
@@ -1564,12 +1688,15 @@ bool TableView::mousePressEvent(MouseEvent& e) {
                 const int node = hitCellNode(lay, Point(lp.x + scrollX() - cell.x, lp.y + scrollY() - cell.y));
                 if (node >= 0) {
                     setSelectedRow(row, false);
-                    pressPartRow_ = row;
-                    pressPartCol_ = c0;
-                    pressPartId_ = lay.node(node).id;
-                    hoverPartRow_ = row;
-                    hoverPartCol_ = c0;
-                    hoverPartId_ = lay.node(node).id;
+                    pressPartRow_ = lastPressPartRow_ = row;
+                    pressPartCol_ = lastPressPartCol_ = c0;
+                    pressPartId_ = lastPressPartId_ = lay.node(node).id;
+                    hoverPartRow_ = lastHoverPartRow_ = row;
+                    hoverPartCol_ = lastHoverPartCol_ = c0;
+                    hoverPartId_ = lastHoverPartId_ = lay.node(node).id;
+                    hoverPart01_ = pressPart01_ = 0.f;
+                    detail::animateTo01(this, hoverPart01_, 1.f, style().hover);
+                    detail::animateTo01(this, pressPart01_, 1.f, style().hover);
                     updateRow(row);
                     e.accept();
                     return true;
@@ -1598,8 +1725,12 @@ bool TableView::mouseReleaseEvent(MouseEvent& e) {
         const int pr = pressPartRow_;
         const int pc = pressPartCol_;
         const std::uint16_t pid = pressPartId_;
+        lastPressPartRow_ = pr;
+        lastPressPartCol_ = pc;
+        lastPressPartId_ = pid;
         pressPartRow_ = pressPartCol_ = -1;
         pressPartId_ = 0;
+        detail::animate01(this, pressPart01_, false, style().hover);
         bool same = false;
         if (e.button() == MouseButton::Left) {
             const Point lp = e.pos();
@@ -1674,11 +1805,10 @@ bool TableView::mouseMoveEvent(MouseEvent& e) {
         setCursor(onFunnel ? CursorShape::Hand
                            : (columnEdgeAt(e.pos().x) >= 0 ? CursorShape::SizeWE : CursorShape::Arrow));
         // 漏斗悬停：只给那一枚图标垫底，表头其余部分不动
-        const int oldFunnel = headerHoverCol_;
-        headerHoverCol_ = funnelCol;
-        if (oldFunnel != headerHoverCol_) updateHeaderBand();
+        setHeaderHoverCol(funnelCol);
         const int old = hover_;
         const int oldCol = hoverCol_;
+        if (old >= 0) detail::animate01(this, hover01_, false, style().hover);
         hover_ = -1;
         hoverCol_ = -1;
         updateRow(old);
@@ -1688,14 +1818,17 @@ bool TableView::mouseMoveEvent(MouseEvent& e) {
     }
     if (cursor() != CursorShape::Arrow && cursor() != CursorShape::Hand) setCursor(CursorShape::Arrow);
     if (headerHoverCol_ >= 0) {   // 离开表头：漏斗的悬停底要收回去
-        headerHoverCol_ = -1;
-        updateHeaderBand();
+        setHeaderHoverCol(-1);
     }
 
     const int row = rowAtLocal(e.pos().y);
     const int col = row >= 0 ? columnIndexAt(e.pos().x + scrollX()) : -1;
     if (row != hover_ || col != hoverCol_) {
         const int old = hover_;
+        if (row != hover_) {
+            if (row >= 0) detail::fadeIn01(this, hover01_, style().hover);
+            else detail::animate01(this, hover01_, false, style().hover);
+        }
         hover_ = row;
         hoverCol_ = col;
         updateRow(old);
@@ -1724,9 +1857,20 @@ bool TableView::mouseMoveEvent(MouseEvent& e) {
     }
     if (pr != hoverPartRow_ || pc != hoverPartCol_ || pid != hoverPartId_) {
         const int oldRow = hoverPartRow_;
+        const int oldCol = hoverPartCol_;
+        const int oldId = hoverPartId_;
         hoverPartRow_ = pr;
         hoverPartCol_ = pc;
         hoverPartId_ = pid;
+        if (pr >= 0) {
+            // 从旧节点切到新节点：新节点从 0 淡入；旧节点直接消失（不留脏 hover 底）
+            lastHoverPartRow_ = pr;
+            lastHoverPartCol_ = pc;
+            lastHoverPartId_ = pid;
+            if (pr != oldRow || pc != oldCol || pid != oldId) detail::fadeIn01(this, hoverPart01_, style().hover);
+        } else {
+            detail::animate01(this, hoverPart01_, false, style().hover);
+        }
         if (oldRow >= 0) updateRow(oldRow);
         if (pr >= 0) updateRow(pr);
         setCursor(pr >= 0 ? CursorShape::Hand : CursorShape::Arrow);
@@ -1740,13 +1884,13 @@ void TableView::clearPartHover() {
     hoverPartRow_ = hoverPartCol_ = -1;
     hoverPartId_ = 0;
     updateRow(r);
+    detail::animate01(this, hoverPart01_, false, style().hover);
 }
 
 void TableView::leaveEvent() {
     ScrollView::leaveEvent();
     if (headerHoverCol_ >= 0) {
-        headerHoverCol_ = -1;
-        updateHeaderBand();
+        setHeaderHoverCol(-1);
     }
     const int old = hover_;
     hover_ = -1;

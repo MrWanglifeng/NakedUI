@@ -45,7 +45,10 @@ public:
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
     bool mouseReleaseEvent(MouseEvent& e) override;
+    void enterEvent() override;
     void leaveEvent() override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
     Signal<> clicked;   // 点完才发（与 QAbstractButton::clicked 一致）
 
@@ -59,6 +62,8 @@ private:
     int gapDp_ = 6;
     bool hover_ = false;
     bool pressed_ = false;
+    float hover01_ = 0.f;
+    float press01_ = 0.f;
 };
 
 } // namespace nui

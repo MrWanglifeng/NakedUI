@@ -89,6 +89,8 @@ public:
     void scrollToBottom();
 
     bool acceptsFocus() const override { return true; }
+    int shadowExtent() const override { return dp(10); }
+    bool focusGlow(FocusGlowSpec& out) const override;
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
     void paint(Canvas& c) override;
@@ -285,6 +287,8 @@ private:
     mutable LineEditStyle style_;
     mutable bool styleDirty_ = true;
     bool hasStyle_ = false;
+    float hover01_ = 0.f;
+    float focus01_ = 0.f;   // 焦点边框/光晕过渡（LineEditStyle.focus）
 };
 
 } // namespace nui

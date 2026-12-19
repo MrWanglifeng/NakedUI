@@ -33,9 +33,11 @@ class Button;
 class Window;
 class ScrollArea;
 
-class Dialog : public Widget {
+enum class DialogPresentation { Overlay, NativeWindow };
+
+class Dialog : public Widget, private EventFilter {
 public:
-    // owner 用来取客户区尺寸并挂成 Modal 浮层；传 nullptr 时第一次 open(w) 再补。
+    // owner 提供模态范围。未指定时使用当前父控件所在的窗口。
     explicit Dialog(Window* owner = nullptr, const std::string& title = std::string());
     ~Dialog() override;
 
@@ -78,6 +80,7 @@ public:
     // 底部按钮：从右往左排（第一个加的在最左）。variant 用 ButtonVariant。
     // onClick 可为空；非空时先回调，再以该按钮序号当结果码关闭。
     void addButton(const std::string& text, ButtonVariant variant, std::function<void()> onClick = {});
+    void addButton(const std::string& text, ButtonVariant variant, std::function<void()> onClick, bool closeOnClick);
     int buttonCount() const { return static_cast<int>(buttons_.size()); }
     Button* buttonAt(int index) const;          // 越界返回 nullptr
     void setButtonEnabled(int index, bool on);  // 「应用」无改动时置灰用
@@ -95,22 +98,36 @@ public:
     void setDefaultButton(int index) { defaultButton_ = index; }
     int defaultButton() const { return defaultButton_; }
 
-    void open();          // 挂成模态浮层并播入场
+    // Opt in before opening. Message and confirmation dialogs keep their fixed size.
+    void setWindowResizable(bool on) { resizable_ = on; }
+    void setReverseButtonOrder(bool on) { reverseButtons_ = on; layoutChildren(); }
+    void open();
+    void open(DialogPresentation presentation);
+    DialogPresentation presentation() const { return presentation_; }
+    Window* nativeDialogWindow() const { return nativeHost_; }
     void close(int result = -1);
 
     Signal<int> finished;  // 关闭后发一次（含结果码）
 
     // ---- Widget ----
     bool acceptsFocus() const override { return true; }
+    Widget* childAt(const Point& pos) const override;
     void paint(Canvas& c) override;
     void resizeEvent(const Size& oldSize) override;
+    void notifyStyleChanged() override;
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
+    bool wheelEvent(MouseEvent& e) override;
     bool keyPressEvent(KeyEvent& e) override;
     bool animate(double dtMs) override;
     void overlayClosing() override;
+    void overlayClosed() override;
 
 private:
+    bool eventFilter(Widget& target, Event& event) override;
+    bool openNative();
+    int preferredCardHeight(int width) const;
+    void finishClose();
     void layoutChildren();
     void disposeContent();      // 只处理旧正文（含滚动宿主），不碰新内容
     void hostContent();         // 按 bodyScroll_ 决定正文直接挂卡片还是挂 ScrollArea
@@ -119,8 +136,13 @@ private:
     Rect bodyRect() const;
     Rect footerRect() const;
     Rect closeButtonRect() const;
+    int messageHeight(int width) const;
+    bool scrollMessage(int delta);
 
     Window* owner_ = nullptr;
+    Guard ownerLife_;
+    Window* nativeHost_ = nullptr;
+    DialogPresentation presentation_ = DialogPresentation::Overlay;
     std::string title_;
     ImageRef icon_;
     std::string message_;
@@ -131,15 +153,19 @@ private:
     int bodyMinH_ = 0;            // 0 = 按内容
     bool bodyScroll_ = false;
     std::vector<Button*> buttons_;
-    std::vector<std::function<void()>> actions_;
     int result_ = -1;
     int defaultButton_ = -1;
     bool closesOnEscape_ = true;
     bool closing_ = false;
+    bool finished_ = false;
 
-    // 入场进度 0..1：scrim 淡入 + 卡片从 96% 放大到 100%
-    float enter01_ = 0.f;
+    // 进退场共用淡入进度，卡片与子控件的几何位置始终一致。
+    float visibility_ = 0.f;
+    float exitOpacity_ = 0.f;
+    bool resizable_ = false;
+    bool reverseButtons_ = false;
     bool hoverClose_ = false;
+    int messageScroll_ = 0;
 
     OverlayStyle style_;
     bool hasStyle_ = false;
@@ -153,6 +179,7 @@ struct MessageDialogOptions {
     std::string title = "提示";
     std::string message;
     std::string okText = "知道了";
+    DialogPresentation presentation = DialogPresentation::Overlay;
 };
 Dialog* showMessageDialog(Window* owner, const MessageDialogOptions& opt);
 
@@ -160,5 +187,8 @@ Dialog* showMessageDialog(Window* owner, const MessageDialogOptions& opt);
 Dialog* showConfirmDialog(Window* owner, const std::string& title, const std::string& message,
                           std::function<void()> onConfirm, const std::string& okText = "确定",
                           const std::string& cancelText = "取消");
+Dialog* showConfirmDialog(Window* owner, const std::string& title, const std::string& message,
+                          std::function<void()> onConfirm, DialogPresentation presentation,
+                          const std::string& okText = "确定", const std::string& cancelText = "取消");
 
 }  // namespace nui

@@ -6,6 +6,7 @@
 //   * 点标题带切换，点内容区不切换；空格 / 回车切换，左收右展；禁用态一律不响应；
 //   * AccordionMenu 默认一次只展开一段（首段默认展开），-1 = 全收，关掉 autoCollapse 可多开。
 #include "platform/win32/win32_font_catalog.h"
+#include "nakedui/anim/anim.h"
 #include "nakedui/core/application.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/core/layout.h"
@@ -36,6 +37,34 @@ void check(bool ok, const std::string& name) {
 
 void checkInt(const std::string& name, int got, int want) {
     check(got == want, name + " = " + std::to_string(got) + "（期望 " + std::to_string(want) + "）");
+}
+
+void testMotion() {
+    Widget owner;
+    float value = 0.f;
+    int completed = 0;
+    anim::tween(&value, 0.f, 1.f, 100)->attach(&owner)->setDelay(30)->start();
+    anim::tickAll(45);
+    check(value > 0.149f && value < 0.151f, "一次跨过延迟只消耗该帧剩余时间");
+    anim::transition(&owner, value, 0.f, 80);
+    check(anim::activeCount() == 1, "反向切换替换原过渡");
+    anim::tickAll(80);
+    check(value == 0.f && anim::activeCount() == 0, "反向过渡准确收尾");
+
+    auto* cancelled = new Widget();
+    float other = 0.f;
+    anim::tween(&value, 0.f, 1.f, 10)->attach(&owner)->setLoopCount(3)->onFinished([&] {
+        ++completed;
+        delete cancelled;
+    })->start();
+    anim::tween(&other, 0.f, 1.f, 40)->attach(cancelled)->onFinished([&] { ++completed; })->start();
+    anim::finishAll();
+    check(value == 1.f && other == 0.f && completed == 1 && anim::activeCount() == 0,
+          "结束回调可取消后续动画，有限循环直接到终点");
+
+    owner.setMotionEnabled(false);
+    anim::transition(&owner, value, 0.f, 100);
+    check(value == 0.f && anim::activeCount() == 0, "局部关闭动效即时落位");
 }
 
 void clickTitle(Expander& ex, int y) {
@@ -221,7 +250,8 @@ void testAccordion() {
     checkInt("首段默认展开", acc.expandedSection(), 0);
     check(acc.section(0) && acc.section(0)->isExpanded(), "首段 Expander 展开");
     check(acc.section(1) && !acc.section(1)->isExpanded(), "第二段默认收起");
-    check(acc.section(1)->look() == GroupBoxLook::Card, "段默认 Card");
+    // 段默认是平铺行（PipeUI 手风琴）：一列段共用一块底板，标题靠行底色 + 分割线分层
+    check(acc.section(1)->look() == GroupBoxLook::Flat, "段默认 Flat");
     check(acc.section(3) == nullptr, "越界返回 nullptr");
     check(acc.sectionTitle(b) == "输出", "sectionTitle");
 
@@ -394,25 +424,30 @@ void testDensityAndRail() {
     AccordionMenu acc;
     acc.addSection("一");
     acc.addSection("二");
-    const int autoBand = acc.section(0)->headerHeightPx();
+    const int normalBand = acc.section(0)->headerHeightPx();
 
+    // 数字照 PipeUI metricsFor：标题 30/36/42、段间距 2/3/4、图标 15/17/19、留白 6/8/10
     acc.setDensity(AccordionMenu::Density::Compact);
-    checkInt("Compact 标题带高度", acc.section(0)->headerHeightPx(), acc.dp(28));
-    checkInt("Compact 内容留白", acc.section(0)->contentPadding(), 8);
-    checkInt("Compact 段间距", acc.sectionSpacing(), 4);
-    checkInt("Compact 图标尺寸", acc.sectionIconSize(), 14);
+    checkInt("Compact 标题带高度", acc.section(0)->headerHeightPx(), acc.dp(30));
+    checkInt("Compact 内容留白", acc.section(0)->contentPadding(), 6);
+    checkInt("Compact 段间距", acc.sectionSpacing(), 2);
+    checkInt("Compact 图标尺寸", acc.sectionIconSize(), 15);
+    checkInt("Compact 子项缩进", acc.section(0)->contentIndent(), 12);
 
     acc.setDensity(AccordionMenu::Density::Comfortable);
     checkInt("Comfortable 标题带高度", acc.section(0)->headerHeightPx(), acc.dp(42));
-    checkInt("Comfortable 内容留白", acc.section(0)->contentPadding(), 14);
-    checkInt("Comfortable 段间距", acc.sectionSpacing(), 12);
-    checkInt("Comfortable 图标尺寸", acc.sectionIconSize(), 18);
-    check(acc.section(0)->headerIconSize() == 18, "Comfortable 把图标尺寸同步给段");
+    checkInt("Comfortable 内容留白", acc.section(0)->contentPadding(), 10);
+    checkInt("Comfortable 段间距", acc.sectionSpacing(), 4);
+    checkInt("Comfortable 图标尺寸", acc.sectionIconSize(), 19);
+    check(acc.section(0)->headerIconSize() == 19, "Comfortable 把图标尺寸同步给段");
+    checkInt("Comfortable 子项缩进", acc.section(0)->contentIndent(), 16);
 
     acc.setDensity(AccordionMenu::Density::Normal);
-    checkInt("Normal 回到自动标题带", acc.section(0)->headerHeightPx(), autoBand);
-    checkInt("Normal 内容留白", acc.section(0)->contentPadding(), 10);
-    checkInt("Normal 段间距", acc.sectionSpacing(), 8);
+    checkInt("Normal 标题带高度", acc.section(0)->headerHeightPx(), acc.dp(36));
+    checkInt("Normal 与初值一致", acc.section(0)->headerHeightPx(), normalBand);
+    checkInt("Normal 内容留白", acc.section(0)->contentPadding(), 8);
+    checkInt("Normal 段间距", acc.sectionSpacing(), 3);
+    checkInt("Normal 子项缩进", acc.section(0)->contentIndent(), 14);
     check(acc.density() == AccordionMenu::Density::Normal, "density 读回 Normal");
     checkInt("切密度后展开段不变", acc.expandedSection(), 0);
 
@@ -449,7 +484,7 @@ void testDensityAndRail() {
 
     check(!rail.isCollapsed(), "默认展开态");
     check(rail.railWidth() > 0 && rail.railWidth() < 60, "窄轨宽度是个窄条");
-    checkInt("窄轨宽度 = 图标 + 留白", rail.railWidth(), rail.dp(14) + rail.dp(12));
+    checkInt("窄轨宽度 = 图标 + 留白", rail.railWidth(), rail.dp(17) + rail.dp(12));
 
     rail.setCollapsed(true);
     check(rail.isCollapsed(), "setCollapsed(true) 生效");
@@ -497,6 +532,7 @@ int main() {
     testContent();
     testDensityAndRail();
     testIconAndClamp();
+    testMotion();
 
     std::printf("\npass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

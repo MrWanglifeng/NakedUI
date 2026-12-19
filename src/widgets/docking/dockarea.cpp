@@ -8,6 +8,7 @@
 #include "nakedui/widgets/dockwidget.h"
 #include "nakedui/core/window.h"
 #include "dockpaint.h"
+#include "../motion_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -30,6 +31,10 @@ constexpr int kTabRightPadding = 12;
 constexpr int kTabIconSize = 14;
 constexpr int kTabIconGap = 6;
 constexpr int kScrollArrowWidth = 18;
+// 工作区页签自带的关闭键（仅工作区精简页签样式使用，普通 Dock 页签保持原样）
+constexpr int kTabCloseSize = 16;
+constexpr int kTabCloseGap = 4;
+constexpr int kTabCloseMargin = 5;
 
 FontSpec tabFont(const Theme& t, bool active) {
     FontSpec f;
@@ -57,9 +62,12 @@ struct TitleButtons {
 TitleButtons titleButtonsFor(const DockArea* area) {
     TitleButtons b;
     if (!area) return b;
+    DockManager* m = area->manager();
+    // 工作区是不可拖出/不浮动的固定区域：标题带上不出现任何按钮，
+    // 关闭入口只放在各个文档页签上（只关闭该页签本身）。
+    if (m && m->isWorkspaceTabBarStyle()) return b;
     DockWidget* cur = area->currentDock();
     if (!cur) return b;
-    DockManager* m = area->manager();
     // 区域级覆盖优先（工作区文档页签默认常显），没设过就按当前页的能力位走
     b.close = area->closeButtonVisible().value_or(cur->hasFeature(DockFeature::Closable));
     if (m && m->isDockAreaAutoHidden(area)) {
@@ -139,6 +147,12 @@ void drawTitleGlyph(Canvas& c, DockTitleButton b, const Rect& r, const Color& fg
     detail::paintDockButtonIcon(c, id, r, fg);
 }
 
+Rect lerpRect(const Rect& a, const Rect& b, float t) {
+    t = std::clamp(t, 0.f, 1.f);
+    auto mix = [t](int x, int y) { return static_cast<int>(std::lround(x + (y - x) * t)); };
+    return Rect(mix(a.x, b.x), mix(a.y, b.y), std::max(1, mix(a.w, b.w)), mix(a.h, b.h));
+}
+
 }  // namespace
 
 void detail::paintDockButtonIcon(Canvas& c, IconId id, const Rect& r, Color fg) {
@@ -158,18 +172,51 @@ DockTitleBar::DockTitleBar(DockArea* area) : area_(area) {
     setToolTip("拖动标题带可移动；拖动页签可换位置");
 }
 
+bool DockTitleBar::workspaceTabStyle() const {
+    return area_ && area_->manager() && area_->manager()->isWorkspaceTabBarStyle();
+}
+
 std::vector<int> DockTitleBar::naturalTabWidths() const {
     std::vector<int> out;
     if (!area_) return out;
     const Theme& t = theme();
+    const bool ws = workspaceTabStyle();
     for (DockWidget* d : area_->docks()) {
         const FontSpec f = tabFont(t, false);
         const int textW = d ? measureTextStandalone(d->title(), f, scaleFactor(), -1, 0).w : 0;
         const int iconWidth = d && d->icon() != 0 ? dp(kTabIconSize) + dp(kTabIconGap) : 0;
-        const int padding = dp(kTabLeftPadding) + dp(kTabRightPadding);
+        int padding = dp(kTabLeftPadding) + dp(kTabRightPadding);
+        if (ws) padding += dp(kTabCloseSize) + dp(kTabCloseGap);
         out.push_back(std::clamp(textW + iconWidth + padding, dp(kTabMin), dp(kTabMax)));
     }
     return out;
+}
+
+Rect DockTitleBar::tabCloseRect(int index) const {
+    if (!workspaceTabStyle() || !area_) return Rect();
+    const int n = area_->count();
+    if (index < 0 || index >= n || dragTab_ >= 0) return Rect();
+    const TabLayout lay = layoutTabs();
+    if (index >= static_cast<int>(lay.rects.size())) return Rect();
+    const Rect r = lay.rects[static_cast<size_t>(index)];
+    if (r.isEmpty()) return Rect();
+    const std::vector<int> natural = naturalTabWidths();
+    // 被页签条右边界截断的半枚页签不显示关闭键，避免点到被裁掉一半的叉
+    if (index < static_cast<int>(natural.size()) && r.w < natural[static_cast<size_t>(index)]) return Rect();
+    const int sz = std::min(dp(kTabCloseSize), std::max(0, r.h - dp(6)));
+    if (sz <= 0 || r.w < sz + dp(8)) return Rect();
+    return Rect(r.right() - dp(kTabCloseMargin) - sz, r.y + (r.h - sz) / 2, sz, sz);
+}
+
+int DockTitleBar::tabCloseAt(const Point& p) const {
+    if (!workspaceTabStyle() || !area_) return -1;
+    const TabLayout lay = layoutTabs();
+    for (int slot : lay.order) {
+        if (slot < 0) continue;
+        const Rect cr = tabCloseRect(slot);
+        if (!cr.isEmpty() && cr.contains(p)) return slot;
+    }
+    return -1;
 }
 
 // 排布规则（对齐 PipeUI PipeTabBar 的滚动键）：
@@ -299,7 +346,7 @@ void DockTitleBar::ensureTabVisible(int index) {
 Rect DockTitleBar::tabStripRect() const {
     int buttons = 0;
     if (area_) buttons = titleButtonsFor(area_).count() * dp(kButtonWidth);
-    buttons += static_cast<int>(customButtons_.size()) * dp(kButtonWidth);
+    if (!workspaceTabStyle()) buttons += static_cast<int>(customButtons_.size()) * dp(kButtonWidth);
     return Rect(0, 0, std::max(0, width() - buttons), height());
 }
 
@@ -345,15 +392,44 @@ void DockTitleBar::setDragState(int dragged, int insert) {
     }
     const int clamp = std::clamp(insert < 0 ? dragged : insert, 0, area_->count());
     if (dragTab_ == dragged && dragInsert_ == clamp) return;
+    auto before = layoutTabs().rects;
+    if (reflow01_ < 0.999f && reflowFrom_.size() == before.size()) {
+        for (size_t i = 0; i < before.size(); ++i) {
+            if (!before[i].isEmpty() && !reflowFrom_[i].isEmpty())
+                before[i] = lerpRect(reflowFrom_[i], before[i], reflow01_);
+        }
+    }
     dragTab_ = dragged;
     dragInsert_ = clamp;
+    // 其余页签从当前画面位置滑到让位后的新位置，而不是瞬移。
+    reflowFrom_ = std::move(before);
+    reflow01_ = 0.f;
+    detail::animateTo01(this, reflow01_, 1.f, detail::dockStyleOf(*this).tab);
     update();
 }
 
 void DockTitleBar::clearDragState() {
     if (dragTab_ < 0 && dragInsert_ < 0) return;
+    auto before = layoutTabs().rects;
+    if (reflow01_ < 0.999f && reflowFrom_.size() == before.size()) {
+        for (size_t i = 0; i < before.size(); ++i) {
+            if (!before[i].isEmpty() && !reflowFrom_[i].isEmpty())
+                before[i] = lerpRect(reflowFrom_[i], before[i], reflow01_);
+        }
+    }
     dragTab_ = -1;
     dragInsert_ = -1;
+    reflowFrom_ = std::move(before);
+    reflow01_ = 0.f;
+    detail::animateTo01(this, reflow01_, 1.f, detail::dockStyleOf(*this).tab);
+    update();
+}
+
+void DockTitleBar::beginTabSwitch(const Rect& from) {
+    if (from.isEmpty()) return;
+    activeFrom_ = from;
+    activeAnim_ = 0.f;
+    detail::animateTo01(this, activeAnim_, 1.f, detail::dockStyleOf(*this).tab);
     update();
 }
 
@@ -437,12 +513,15 @@ void DockTitleBar::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
     const int slot = dp(kButtonWidth);
     const int buttonHeight = std::min(dp(24), height());
-    int x = width() - (titleButtonsFor(area_).count() + static_cast<int>(customButtons_.size())) * slot;
+    const bool ws = workspaceTabStyle();
+    int x = width() - (titleButtonsFor(area_).count() + (ws ? 0 : static_cast<int>(customButtons_.size()))) * slot;
     for (Widget* button : customButtons_) {
+        if (!button) continue;
         button->setGeometry(Rect(x, (height() - buttonHeight) / 2, slot, buttonHeight));
-        x += slot;
+        button->setVisible(!ws);
+        if (!ws) x += slot;
     }
-    ensureTabVisible(area_->currentIndex());
+    ensureTabVisible(area_ ? area_->currentIndex() : -1);
 }
 
 Size DockTitleBar::sizeHint() const { return Size(dp(240), dp(kTitleBarHeight)); }
@@ -452,6 +531,7 @@ Size DockTitleBar::minimumSizeHint() const { return Size(dp(80), dp(kTitleBarHei
 void DockTitleBar::paint(Canvas& c) {
     const Theme& t = theme();
     const DockStyle& ds = detail::dockStyleOf(*this);
+    const bool barOnly = area_ && area_->manager() && area_->manager()->isWorkspaceTabBarStyle();
     c.save();
     if (area_ && !area_->windowContent_ && area_->contentMargin_ >= kFrameRadius) {
         // 只裁标题带上沿的圆角，底部的分隔线横跨整条标题带。
@@ -470,32 +550,68 @@ void DockTitleBar::paint(Canvas& c) {
     // 页签
     if (area_) {
         const TabLayout lay = layoutTabs();
+        const auto shownRect = [&](int idx, const Rect& cur) -> Rect {
+            if (reflow01_ >= 0.999f || idx < 0 || idx >= static_cast<int>(reflowFrom_.size()))
+                return cur;
+            const Rect& from = reflowFrom_[static_cast<size_t>(idx)];
+            if (from.isEmpty() || cur.isEmpty()) return cur;
+            return lerpRect(from, cur, reflow01_);
+        };
         for (int k = 0; k < static_cast<int>(lay.order.size()); ++k) {
             const int slot = lay.order[static_cast<size_t>(k)];
-            const Rect r = slot < 0 ? lay.rects[static_cast<size_t>(dragTab_)]
+            const bool isSlot = slot < 0;
+            const int i = isSlot ? dragTab_ : slot;
+            if (i < 0) continue;
+            const Rect cur = isSlot ? lay.rects[static_cast<size_t>(dragTab_)]
                                     : lay.rects[static_cast<size_t>(slot)];
+            const Rect r = shownRect(i, cur);
             if (r.isEmpty()) continue;
-            if (slot < 0) {
-                // 占位拖动：这一格是"松手之后落在这里"的空槽。铺一层很淡的强调色 +
-                // 一圈描边，和"活动页签"（实心 surface）区分开；落点那条分割线
-                // 由 paintTabInsertion 画在槽的左沿。
+            const bool active = !isSlot && (i == area_->currentIndex());
+            const bool hover = !isSlot && (i == hoverTab_);
+            if (isSlot) {
+                // 占位拖动：铺一层很淡的落点填充；工作区精简样式不画边框。
                 c.fillRoundRect(r, kFrameRadius, ds.dropSlotFill);
-                c.strokeRoundRect(r, kFrameRadius, ds.dropSlotEdge, std::max(1, dp(1)));
-                continue;
-            }
-            const int i = slot;
-            const bool active = (i == area_->currentIndex());
-            const bool hover = (i == hoverTab_);
-            if (active) {
-                c.fillRoundRect(r, kFrameRadius, ds.frameBg);
-                c.fillRect(Rect(r.x, r.y + r.h / 2, r.w, (r.h + 1) / 2), ds.frameBg);
+                if (!barOnly) c.strokeRoundRect(r, kFrameRadius, ds.dropSlotEdge, std::max(1, dp(1)));
+            } else if (barOnly) {
+                // 工作区页签：不铺点击/悬停底色，也不画边框，只保留底部色条。
+                if (active || hover) {
+                    Rect barR = r;
+                    if (active && activeAnim_ < 0.999f && !activeFrom_.isEmpty())
+                        barR = lerpRect(activeFrom_, r, activeAnim_);
+                    const int ih = std::max(1, dp(2));
+                    const int inset = dp(8);
+                    const int bw = std::max(0, barR.w - inset * 2);
+                    if (bw > 0) {
+                        Color bc = ds.tabIndicator;
+                        if (!active) {
+                            const Color& th = ds.tabHover;
+                            bc = detail::mix01(Color(th.r, th.g, th.b, 0), th, tabHover01_);
+                        }
+                        c.fillRoundRect(Rect(barR.x + inset, barR.y + barR.h - ih - dp(2), bw, ih),
+                                        std::max(1, ih / 2), bc);
+                    }
+                }
+            } else if (active) {
+                // 普通 Dock 页签保持完整状态样式：活动底板 + hover 底色。
+                Rect activeRect = r;
+                if (activeAnim_ < 0.999f && !activeFrom_.isEmpty())
+                    activeRect = lerpRect(activeFrom_, r, activeAnim_);
+                c.fillRoundRect(activeRect, kFrameRadius, ds.frameBg);
+                c.fillRect(Rect(activeRect.x, activeRect.y + activeRect.h / 2, activeRect.w,
+                                (activeRect.h + 1) / 2), ds.frameBg);
             } else if (hover) {
-                c.fillRect(r, ds.tabHover);
+                // 普通 Dock 页签的 hover 底色与 focusGlow 共用同一几何（圆角同活动页签）。
+                const SurfaceGeometry g = makeSurfaceGeometry(r, kFrameRadius, 0, false, c.scaleFactor());
+                const Color& th = ds.tabHover;
+                c.fillRoundRect(g.fill, g.fillRadius,
+                                detail::mix01(Color(th.r, th.g, th.b, 0), th, tabHover01_));
             }
-            if (k > lay.first) c.fillRect(Rect(r.x, r.y + dp(8), 1, r.h - dp(16)), ds.titleDivider);
+            if (!barOnly && !isSlot && k > lay.first)
+                c.fillRect(Rect(r.x, r.y + dp(8), 1, r.h - dp(16)), ds.titleDivider);
 
             DockWidget* d = area_->dockAt(i);
-            Rect label = r.adjusted(dp(kTabLeftPadding), 0, dp(kTabRightPadding), 1);
+            Rect label = r.adjusted(dp(kTabLeftPadding), 0,
+                                    dp(kTabRightPadding) + (barOnly ? dp(kTabCloseSize) + dp(kTabCloseGap) : 0), 1);
             const int side = dp(kTabIconSize);
             const int iconWidth = side + dp(kTabIconGap);
             if (d && d->icon() != 0 && label.w >= iconWidth + dp(8) && label.h >= side) {
@@ -511,6 +627,17 @@ void DockTitleBar::paint(Canvas& c) {
                 c.drawText(label, d->title(), active ? ds.tabTextActive : ds.tabText,
                            AlignLeft | AlignVCenter | TextEllipsis | TextClip);
             }
+            // 工作区页签内关闭键：只关闭该页签本身，不提供区域级关闭/浮动入口。
+            if (barOnly && !isSlot && d && reflow01_ >= 0.999f) {
+                const Rect cr = tabCloseRect(i);
+                if (!cr.isEmpty()) {
+                    const bool closeHover = isEnabled() && hoverTabClose_ == i;
+                    if (closeHover) c.fillRoundRect(cr, dp(4), ds.buttonCloseHover);
+                    const Color cc = closeHover ? ds.buttonGlyphOnClose
+                                                : (active ? ds.tabTextActive : ds.tabText);
+                    detail::paintDockButtonIcon(c, IconId::Close, cr, cc);
+                }
+            }
         }
 
         // 溢出时的滚动键：左「‹」右「›」，滚到头那侧变暗
@@ -522,9 +649,12 @@ void DockTitleBar::paint(Canvas& c) {
                 const Rect ar = scrollRect(right);
                 if (ar.isEmpty()) continue;
                 const bool enabled = right ? canScrollRight() : (scroll_ > 0);
-                if ((right ? 1 : -1) == hoverArrow_ && enabled) {
-                    c.fillRoundRect(Rect(ar.x + dp(2), ar.y + dp(4), ar.w - dp(4), ar.h - dp(8)),
-                                    std::max(1, dp(t.radiusSmall)), ds.scrollArrowHover);
+                if (isEnabled() && (right ? 1 : -1) == hoverArrow_ && enabled) {
+                    const Rect arBase(ar.x + dp(2), ar.y + dp(4), std::max(1, ar.w - dp(4)),
+                                      std::max(1, ar.h - dp(8)));
+                    const SurfaceGeometry g =
+                        makeSurfaceGeometry(arBase, theme().radiusSmall, 0, false, c.scaleFactor());
+                    c.fillRoundRect(g.fill, g.fillRadius, ds.scrollArrowHover);
                 }
                 const Color fg = enabled ? ds.scrollArrow : ds.scrollArrowDisabled;
                 const Point ctr(ar.x + ar.w / 2, ar.y + ar.h / 2);
@@ -547,23 +677,81 @@ void DockTitleBar::paint(Canvas& c) {
         const DockTitleButton b = order[i];
         const Rect r = buttonRect(b);
         if (r.isEmpty()) continue;
-        const bool hovered = (b == hoverButton_);
+        const bool hovered = isEnabled() && (b == hoverButton_);
         if (hovered) {
-            const Rect fill(r.x + dp(1), r.y + dp(1), std::max(1, r.w - dp(2)), std::max(1, r.h - dp(2)));
-            const int radius = static_cast<int>(std::min(fill.w, fill.h) * 0.22f + 0.5f);
-            c.fillRoundRect(fill, radius, b == DockTitleButton::Close ? ds.buttonCloseHover : ds.buttonHover);
+            // 与 focusGlow 共用 SurfaceGeometry：底色 / 边框 / 光晕同一矩形与圆角。
+            const SurfaceGeometry g = makeSurfaceGeometry(r, ds.frameRadius, 0, false, c.scaleFactor());
+            const Color full = b == DockTitleButton::Close ? ds.buttonCloseHover : ds.buttonHover;
+            c.fillRoundRect(g.fill, g.fillRadius,
+                            detail::mix01(Color(full.r, full.g, full.b, 0), full, buttonHover01_));
         }
         const Color fg = (hovered && b == DockTitleButton::Close) ? ds.buttonGlyphOnClose : ds.buttonGlyph;
         drawTitleGlyph(c, b, r, fg);
     }
 
-    // 底边分隔线
-    c.fillRect(Rect(0, height() - 1, width(), 1), ds.titleBottomLine);
+    // 底边分隔线：仅普通 Dock 页签保留；工作区精简样式只保留色条。
+    if (!barOnly) c.fillRect(Rect(0, height() - 1, width(), 1), ds.titleBottomLine);
     c.restore();
 }
 
+bool DockTitleBar::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const Color glow = theme().focusRing;
+    if (glow.a <= 0) return false;
+    Rect target;
+    int radius = 4;
+    float strength = 0.f;
+    const DockStyle& ds = detail::dockStyleOf(*this);
+    if (hoverButton_ != DockTitleButton::None) {
+        const Rect r = buttonRect(hoverButton_);
+        if (!r.isEmpty()) {
+            const SurfaceGeometry g = makeSurfaceGeometry(r, ds.frameRadius, 0, false, scaleFactor());
+            target = g.outer;
+            radius = g.glowRadius;
+            strength = std::max(buttonHover01_, 0.f) * 0.45f;
+        }
+    }
+    if (target.isEmpty() && hoverArrow_ != 0 && area_) {
+        const Rect ar = scrollRect(hoverArrow_ > 0);
+        if (!ar.isEmpty()) {
+            const Rect arBase(ar.x + dp(2), ar.y + dp(4), std::max(1, ar.w - dp(4)),
+                              std::max(1, ar.h - dp(8)));
+            const SurfaceGeometry g =
+                makeSurfaceGeometry(arBase, theme().radiusSmall, 0, false, scaleFactor());
+            target = g.outer;
+            radius = g.glowRadius;
+            strength = 0.45f;
+        }
+    }
+    if (target.isEmpty() && hoverTab_ >= 0 && area_) {
+        const Rect tr = tabRect(hoverTab_);
+        if (!tr.isEmpty()) {
+            const bool barOnly = area_->manager() && area_->manager()->isWorkspaceTabBarStyle();
+            if (barOnly) {
+                const int ih = std::max(1, dp(2));
+                const int inset = dp(8);
+                const Rect barBase(tr.x + inset, tr.y + tr.h - ih - dp(2), std::max(1, tr.w - inset * 2), ih);
+                const SurfaceGeometry g = makeSurfaceGeometry(barBase, std::max(1, ih / 2), 0, false, scaleFactor());
+                target = g.outer;
+                radius = g.glowRadius;
+            } else {
+                const SurfaceGeometry g = makeSurfaceGeometry(tr, kFrameRadius, 0, false, scaleFactor());
+                target = g.outer;
+                radius = g.glowRadius;
+            }
+            strength = std::max(tabHover01_, 0.f) * 0.45f;
+        }
+    }
+    if (target.isEmpty() || strength <= 0.001f) return false;
+    out.rect = target;
+    out.radius = radius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 bool DockTitleBar::mousePressEvent(MouseEvent& e) {
-    if (!area_) return false;
+    if (!area_ || !isEnabled()) return false;
 
     // 右键点页签：弹面板菜单。PipeUI 的 dock 没有这枚"≡"键，入口挂在这里，
     // 能力不丢、标题带上也不多一枚键。
@@ -580,6 +768,15 @@ bool DockTitleBar::mousePressEvent(MouseEvent& e) {
         return false;
     }
     if (e.button() != MouseButton::Left) return false;
+    // 工作区页签内的关闭键：优先于选中/拖动命中，只关闭对应页签。
+    if (const int closeTab = tabCloseAt(e.pos()); closeTab >= 0) {
+        hoverTabClose_ = -1;
+        hoverTab_ = -1;
+        e.accept();
+        if (DockWidget* d = area_->dockAt(closeTab)) d->close();
+        update();
+        return true;
+    }
     if (auto* manager = area_->manager(); manager && !manager->isDragging()) dragToManager_ = false;
     e.accept();
 
@@ -644,6 +841,12 @@ bool DockTitleBar::mousePressEvent(MouseEvent& e) {
 bool DockTitleBar::mouseMoveEvent(MouseEvent& e) {
     if (!area_) return false;
 
+    // 禁用态整条标题带不接受悬停反馈（按钮、滚动键、页签都不亮，也不发顶层光晕）。
+    if (!isEnabled()) {
+        if (hoverTab_ != -1 || hoverButton_ != DockTitleButton::None || hoverArrow_ != 0) leaveEvent();
+        return false;
+    }
+
     if (dragToManager_) {
         if (auto* manager = area_->manager(); manager && manager->isDragging()) {
             manager->updateDockDrag(e.globalPos());
@@ -673,14 +876,21 @@ bool DockTitleBar::mouseMoveEvent(MouseEvent& e) {
     }
 
     // 悬停反馈
+    const int closeTab = tabCloseAt(e.pos());
+    const int prevCloseTab = hoverTabClose_;
+    if (closeTab != hoverTabClose_) {
+        hoverTabClose_ = closeTab;
+        update();
+    }
     const DockTitleButton b = buttonAt(e.pos());
     const int tab = b == DockTitleButton::None ? tabAt(e.pos()) : -1;
     int arrow = 0;
     if (b == DockTitleButton::None && tab < 0 && scrollNeeded()) {
         for (int side = 0; side < 2; ++side) {
             const bool right = side == 1;
+            const bool can = right ? canScrollRight() : (scroll_ > 0);
             const Rect ar = scrollRect(right);
-            if (!ar.isEmpty() && ar.contains(e.pos())) arrow = right ? 1 : -1;
+            if (can && !ar.isEmpty() && ar.contains(e.pos())) arrow = right ? 1 : -1;
         }
     }
     if (arrow != hoverArrow_) {
@@ -689,6 +899,8 @@ bool DockTitleBar::mouseMoveEvent(MouseEvent& e) {
     }
     if (b != hoverButton_) {
         hoverButton_ = b;
+        if (b != DockTitleButton::None) detail::fadeIn01(this, buttonHover01_, detail::dockStyleOf(*this).hover);
+        else detail::animate01(this, buttonHover01_, false, detail::dockStyleOf(*this).hover);
         // 工具提示与 PipeUI 一致：自动隐藏 / 浮动 / 关闭 / 停靠回主窗
         switch (b) {
         case DockTitleButton::AutoHide: setToolTip("自动隐藏"); break;
@@ -696,7 +908,9 @@ bool DockTitleBar::mouseMoveEvent(MouseEvent& e) {
         case DockTitleButton::Close: setToolTip("关闭"); break;
         case DockTitleButton::Dock: setToolTip("停靠回主窗口"); break;
         default:
-            if (tab >= 0) {
+            if (closeTab >= 0) {
+                setToolTip("关闭");
+            } else if (tab >= 0) {
                 if (DockWidget* d = area_->dockAt(tab)) setToolTip(d->title());
             } else {
                 setToolTip("拖动标题带可移动；拖动页签可换位置");
@@ -707,6 +921,8 @@ bool DockTitleBar::mouseMoveEvent(MouseEvent& e) {
     }
     if (tab != hoverTab_) {
         hoverTab_ = tab;
+        if (tab >= 0) detail::fadeIn01(this, tabHover01_, detail::dockStyleOf(*this).tab);
+        else detail::animate01(this, tabHover01_, false, detail::dockStyleOf(*this).tab);
         // 和 PipeUI 一样：悬停页签就把全名交给 tooltip（被省略号截断时全靠它）
         if (tab >= 0) {
             if (DockWidget* d = area_->dockAt(tab)) setToolTip(d->title());
@@ -715,7 +931,15 @@ bool DockTitleBar::mouseMoveEvent(MouseEvent& e) {
         }
         update();
     }
-    return b != DockTitleButton::None || tab >= 0 || arrow != 0;
+    if (closeTab != prevCloseTab) {
+        if (closeTab >= 0) setToolTip("关闭");
+        else if (tab >= 0) {
+            if (DockWidget* d = area_->dockAt(tab)) setToolTip(d->title());
+        } else {
+            setToolTip("拖动标题带可移动；拖动页签可换位置");
+        }
+    }
+    return b != DockTitleButton::None || tab >= 0 || arrow != 0 || closeTab >= 0;
 }
 
 bool DockTitleBar::mouseReleaseEvent(MouseEvent& e) {
@@ -733,9 +957,11 @@ bool DockTitleBar::mouseReleaseEvent(MouseEvent& e) {
 }
 
 bool DockTitleBar::mouseDoubleClickEvent(MouseEvent& e) {
-    if (!area_) return false;
+    if (!area_ || !isEnabled()) return false;
     if (buttonAt(e.pos()) != DockTitleButton::None) return false;
     if (tabAt(e.pos()) >= 0) return false;
+    // 工作区是不可拖出/浮动/最大化的固定区域：双击标题带空白不做任何动作。
+    if (workspaceTabStyle()) return false;
     // 双击标题带空白：浮出 / 收回（与 PipeUI 的"双击整组浮动"一致）
     if (DockManager* m = area_->manager()) {
         if (auto* d = area_->currentDock(); d && m->isFloating(d)) {
@@ -751,15 +977,21 @@ bool DockTitleBar::mouseDoubleClickEvent(MouseEvent& e) {
 void DockTitleBar::leaveEvent() {
     bool dirty = false;
     if (hoverTab_ != -1) {
+        detail::animate01(this, tabHover01_, false, detail::dockStyleOf(*this).tab);
         hoverTab_ = -1;
         dirty = true;
     }
     if (hoverButton_ != DockTitleButton::None) {
+        detail::animate01(this, buttonHover01_, false, detail::dockStyleOf(*this).hover);
         hoverButton_ = DockTitleButton::None;
         dirty = true;
     }
     if (hoverArrow_ != 0) {
         hoverArrow_ = 0;
+        dirty = true;
+    }
+    if (hoverTabClose_ != -1) {
+        hoverTabClose_ = -1;
         dirty = true;
     }
     if (dirty) update();
@@ -897,6 +1129,9 @@ DockWidget* DockArea::currentDock() const { return dockAt(current_); }
 void DockArea::setCurrentIndex(int index) {
     if (docks_.empty()) return;
     index = std::clamp(index, 0, count() - 1);
+    const int old = current_;
+    const Rect oldTabRect =
+        (old >= 0 && old != index && titleBar_) ? titleBar_->tabRect(old) : Rect();
     current_ = index;
     for (int i = 0; i < count(); ++i) {
         DockWidget* d = docks_[static_cast<size_t>(i)];
@@ -906,6 +1141,7 @@ void DockArea::setCurrentIndex(int index) {
         if (on) d->setGeometry(contentRect());
     }
     titleBar_->resizeEvent(Size(titleBar_->width(), titleBar_->height()));
+    if (!oldTabRect.isEmpty()) titleBar_->beginTabSwitch(oldTabRect);
     titleBar_->update();
     update();
     currentChanged.emit();

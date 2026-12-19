@@ -1,6 +1,13 @@
 // NakedUI - Win32 UI Automation 虚拟元素
 #include "win32_uia.h"
 
+#include "nakedui/widgets/button.h"
+#include "nakedui/widgets/dialog.h"
+#include "nakedui/widgets/combobox.h"
+#include "nakedui/widgets/expander.h"
+#include "nakedui/widgets/fontcombobox.h"
+#include "nakedui/widgets/lineedit.h"
+#include "nakedui/widgets/virtuallist.h"
 #include "nakedui/widgets/ribbon.h"
 #include "nakedui/widgets/treeview.h"
 #include "nakedui/core/window.h"
@@ -21,7 +28,22 @@ namespace nui::detail {
 
 namespace {
 
-enum class Role { Window, Tree, Row, Ribbon, Tab, Group, Command };
+enum class Role { Window, Tree, Row, Ribbon, Tab, Group, Command, Button, Dialog, Edit, Expander, Combo, FontCombo,
+                  List, ListItem };
+
+std::optional<Role> basicRole(const Widget& widget) {
+    if (dynamic_cast<const FontComboBox*>(&widget)) return Role::FontCombo;
+    if (dynamic_cast<const Button*>(&widget)) return Role::Button;
+    if (dynamic_cast<const Dialog*>(&widget)) return Role::Dialog;
+    if (dynamic_cast<const LineEdit*>(&widget)) return Role::Edit;
+    if (dynamic_cast<const Expander*>(&widget)) return Role::Expander;
+    if (dynamic_cast<const ComboBox*>(&widget)) return Role::Combo;
+    return {};
+}
+
+bool isExpandRole(Role role) {
+    return role == Role::Row || role == Role::Expander || role == Role::Combo || role == Role::FontCombo;
+}
 
 struct Key {
     Role role = Role::Window;
@@ -56,7 +78,15 @@ struct Element {
     int tab = -1;
     int group = -1;
     int command = -1;
+    VirtualList* list = nullptr;
 };
+
+Key listItemKey(const Key& list, const VirtualList& view, int row) {
+    Key key = controlKey(Role::ListItem, list.widget);
+    key.node = row;
+    key.revision = view.accessibleRowsRevision();
+    return key;
+}
 
 Rect screenRect(const Widget& widget, const Rect& local) {
     if (local.isEmpty()) return {};
@@ -154,6 +184,7 @@ public:
     std::optional<Element> resolve(const Key& key) const {
         if (!owner_) return {};
         if (key.role == Role::Window) return Element{owner_};
+        if (owner_->isBlockedByModalWindow()) return {};
         const auto found = widgets_.find(key.widget);
         if (found == widgets_.end()) return {};
         Widget* widget = found->second;
@@ -164,6 +195,13 @@ public:
         if (const Widget* floor = modal(); floor && !under(widget, floor) && !overlayAbove(widget, floor)) return {};
 
         Element element{widget};
+        if (auto* list = dynamic_cast<VirtualList*>(widget); list && list->hasAccessibleRows()) {
+            element.list = list;
+            if (key.role == Role::List || (key.role == Role::ListItem && key.node >= 0 &&
+                key.node < list->itemCount() && key.revision == list->accessibleRowsRevision())) return element;
+            return {};
+        }
+        if (const auto role = basicRole(*widget)) return *role == key.role ? std::optional(element) : std::nullopt;
         if (auto* tree = dynamic_cast<TreeView*>(widget)) {
             element.tree = tree;
             if (key.role == Role::Tree ||
@@ -200,7 +238,17 @@ public:
         case Role::Window:
         case Role::Tree:
         case Role::Ribbon:
+        case Role::Button:
+        case Role::Dialog:
+        case Role::Edit:
+        case Role::Expander:
+        case Role::Combo:
+        case Role::FontCombo:
+        case Role::List:
             return screenRect(*element.widget, element.widget->rect());
+        case Role::ListItem:
+            return screenRect(*element.list, element.list->rowRectOf(key.node)
+                .translated(element.list->childOffset()).intersected(element.list->viewport()));
         case Role::Row: {
             const auto& tree = *element.tree;
             return screenRect(tree, tree.rowRect(key.node).translated(tree.childOffset()).intersected(tree.viewport()));
@@ -213,6 +261,10 @@ public:
     }
 
     std::string name(const Key& key, const Element& element) const {
+        if (key.role != Role::Row && key.role != Role::Tab && key.role != Role::Group &&
+            key.role != Role::Command && key.role != Role::ListItem && !element.widget->accessibleLabel().empty()) {
+            return element.widget->accessibleLabel();
+        }
         switch (key.role) {
         case Role::Window: return owner_->title();
         case Role::Tree: return element.tree->accessibleName();
@@ -221,11 +273,23 @@ public:
         case Role::Tab: return element.ribbon->pageTitle(element.tab);
         case Role::Group: return element.page->groupTitle(element.group);
         case Role::Command: return element.page->itemTextByIndex(element.command);
+        case Role::Button: return static_cast<Button*>(element.widget)->text();
+        case Role::Dialog: return static_cast<Dialog*>(element.widget)->title();
+        case Role::Edit: return static_cast<LineEdit*>(element.widget)->placeholder();
+        case Role::Expander: return static_cast<Expander*>(element.widget)->title();
+        case Role::Combo: return static_cast<ComboBox*>(element.widget)->currentText();
+        case Role::FontCombo: {
+            const auto* combo = static_cast<FontComboBox*>(element.widget);
+            return combo->currentFamily().empty() ? "选择字体" : combo->currentFamily();
+        }
+        case Role::List: return "列表";
+        case Role::ListItem: return element.list->accessibleRowName(key.node);
         }
         return {};
     }
 
     bool enabled(const Key& key, const Element& element) const {
+        if (owner_->isBlockedByModalWindow()) return false;
         return key.role == Role::Command ? element.page->itemAccessibleEnabled(element.command)
                                          : element.widget->isEnabled();
     }
@@ -244,11 +308,20 @@ public:
                 if (count == 0) return {};
                 return rowKey(key, *element.tree, element.tree->childIdAt(key.node, last ? count - 1 : 0));
             }
+            if (element.list) {
+                if (key.role != Role::List || element.list->itemCount() == 0) return {};
+                return listItemKey(key, *element.list, last ? element.list->itemCount() - 1 : 0);
+            }
             auto entries = children(key, element);
             if (entries.empty()) return {};
             return last ? std::move(entries.back()) : std::move(entries.front());
         }
         const int offset = direction == NavigateDirection_NextSibling ? 1 : -1;
+        if (key.role == Role::ListItem) {
+            const int next = key.node + offset;
+            if (next < 0 || next >= element.list->itemCount()) return {};
+            return listItemKey(key, *element.list, next);
+        }
         if (key.role == Role::Row) {
             const auto& model = element.tree->viewModel();
             const int id = model.childAt(model.parentOf(key.node), model.indexOf(key.node) + offset);
@@ -285,6 +358,11 @@ public:
     Key focus() {
         if (!owner_ || ::GetFocus() != hwnd_) return {};
         for (Widget* widget = owner_->focusWidget(); widget; widget = widget->parent()) {
+            if (auto* list = dynamic_cast<VirtualList*>(widget); list && list->hasAccessibleRows()) {
+                const auto key = controlKey(Role::List, registerWidget(*widget));
+                return list->currentIndex() < 0 ? key : listItemKey(key, *list, list->currentIndex());
+            }
+            if (const auto role = basicRole(*widget)) return controlKey(*role, registerWidget(*widget));
             if (auto* tree = dynamic_cast<TreeView*>(widget)) {
                 const auto key = controlKey(Role::Tree, registerWidget(*tree));
                 if (!resolve(key)) return {};
@@ -370,6 +448,10 @@ private:
             ribbon->currentChanged.connect([weak](int) { if (const auto self = weak.lock()) self->post(true); });
             ribbon->layoutOverrideChanged.connect([weak](bool) { if (const auto self = weak.lock()) self->post(true); });
         }
+        if (auto* list = dynamic_cast<VirtualList*>(&widget)) {
+            list->accessibleRowsChanged.connect([weak] { if (const auto self = weak.lock()) self->post(true); });
+            list->currentChanged.connect([weak](int) { if (const auto self = weak.lock()) self->post(); });
+        }
         return serial;
     }
 
@@ -377,11 +459,15 @@ private:
         if (!widget || !widget->isVisible()) return;
         if (dynamic_cast<TreeView*>(widget)) keys.push_back(controlKey(Role::Tree, registerWidget(*widget)));
         else if (dynamic_cast<RibbonBar*>(widget)) keys.push_back(controlKey(Role::Ribbon, registerWidget(*widget)));
+        else if (const auto* list = dynamic_cast<VirtualList*>(widget); list && list->hasAccessibleRows())
+            keys.push_back(controlKey(Role::List, registerWidget(*widget)));
+        else if (const auto role = basicRole(*widget)) keys.push_back(controlKey(*role, registerWidget(*widget)));
         else for (Widget* child : widget->children()) collect(child, keys);
     }
 
     std::vector<Key> roots() {
         std::vector<Key> keys;
+        if (owner_->isBlockedByModalWindow()) return keys;
         const Widget* floor = modal();
         bool above = !floor;
         if (above) for (Widget* child : owner_->children()) collect(child, keys);
@@ -392,11 +478,24 @@ private:
         return keys;
     }
 
-    std::optional<Key> parent(const Key& key, const Element& element) const {
+    std::optional<Key> parent(const Key& key, const Element& element) {
         switch (key.role) {
         case Role::Window: return {};
         case Role::Tree:
-        case Role::Ribbon: return Key{};
+        case Role::Ribbon:
+        case Role::Button:
+        case Role::Dialog:
+        case Role::Edit:
+        case Role::Combo:
+        case Role::FontCombo:
+        case Role::Expander:
+        case Role::List:
+            for (Widget* widget = element.widget->parent(); widget; widget = widget->parent()) {
+                if (const auto role = basicRole(*widget); role == Role::Dialog || role == Role::Expander)
+                    return controlKey(*role, registerWidget(*widget));
+            }
+            return Key{};
+        case Role::ListItem: return controlKey(Role::List, key.widget);
         case Role::Row: {
             const int id = element.tree->parentOf(key.node);
             return id == 0 ? controlKey(Role::Tree, key.widget) : rowKey(key, *element.tree, id);
@@ -421,7 +520,9 @@ private:
     std::vector<Key> children(const Key& key, const Element& element) {
         if (key.role == Role::Window) return roots();
         std::vector<Key> keys;
-        if (key.role == Role::Ribbon) {
+        if (key.role == Role::Dialog || key.role == Role::Expander) {
+            for (Widget* child : element.widget->children()) collect(child, keys);
+        } else if (key.role == Role::Ribbon) {
             for (int i = 0; i < element.ribbon->pageCount(); ++i) {
                 auto child = controlKey(Role::Tab, key.widget);
                 child.tab = element.ribbon->pageId(i);
@@ -449,6 +550,18 @@ private:
     }
 
     Key deepestRibbonAt(const Key& key, const Element& element, Point screen) {
+        if (element.tree) {
+            const int id = element.tree->idAt(screen - element.tree->mapToGlobal(Point()));
+            return id ? rowKey(key, *element.tree, id) : key;
+        }
+        if (element.list) {
+            const auto local = screen - element.list->mapToGlobal(Point());
+            if (element.list->viewport().contains(local)) {
+                const int row = element.list->rowIndexAt(local.y - element.list->childOffset().y);
+                if (row >= 0) return listItemKey(key, *element.list, row);
+            }
+            return key;
+        }
         for (const auto& child : children(key, element)) {
             const auto found = resolve(child);
             if (!found) continue;
@@ -485,7 +598,8 @@ class Provider final : public IRawElementProviderSimple,
                        public IExpandCollapseProvider,
                        public IToggleProvider,
                        public IScrollItemProvider,
-                       public IInvokeProvider {
+                       public IInvokeProvider,
+                       public IValueProvider {
 public:
     Provider(std::shared_ptr<AutomationState> state, Key key) : state_(std::move(state)), key_(std::move(key)) {}
 
@@ -500,14 +614,18 @@ public:
             *out = static_cast<ISelectionProvider*>(this);
         } else if (iid == __uuidof(ISelectionItemProvider) && selectionItem()) {
             *out = static_cast<ISelectionItemProvider*>(this);
-        } else if (iid == __uuidof(IExpandCollapseProvider) && key_.role == Role::Row) {
+        } else if (iid == __uuidof(IExpandCollapseProvider) && isExpandRole(key_.role)) {
             *out = static_cast<IExpandCollapseProvider*>(this);
         } else if (iid == __uuidof(IToggleProvider) && (key_.role == Role::Row || key_.role == Role::Command)) {
             *out = static_cast<IToggleProvider*>(this);
-        } else if (iid == __uuidof(IScrollItemProvider) && key_.role == Role::Row) {
+        } else if (iid == __uuidof(IScrollItemProvider) && (key_.role == Role::Row || key_.role == Role::ListItem)) {
             *out = static_cast<IScrollItemProvider*>(this);
-        } else if (iid == __uuidof(IInvokeProvider) && (key_.role == Role::Group || key_.role == Role::Command)) {
+        } else if (iid == __uuidof(IInvokeProvider) &&
+                   (key_.role == Role::Group || key_.role == Role::Command || key_.role == Role::Button ||
+                    key_.role == Role::ListItem)) {
             *out = static_cast<IInvokeProvider*>(this);
+        } else if (iid == __uuidof(IValueProvider) && key_.role == Role::Edit) {
+            *out = static_cast<IValueProvider*>(this);
         }
         if (!*out) return E_NOINTERFACE;
         AddRef();
@@ -533,14 +651,17 @@ public:
         return with([&](const Element& element) -> HRESULT {
             if (id == UIA_SelectionPatternId && selectionContainer()) *out = static_cast<ISelectionProvider*>(this);
             else if (id == UIA_SelectionItemPatternId && selectionItem()) *out = static_cast<ISelectionItemProvider*>(this);
-            else if (id == UIA_ExpandCollapsePatternId && key_.role == Role::Row) {
+            else if (id == UIA_ExpandCollapsePatternId && isExpandRole(key_.role)) {
                 *out = static_cast<IExpandCollapseProvider*>(this);
             } else if (id == UIA_TogglePatternId && canToggle(element)) {
                 *out = static_cast<IToggleProvider*>(this);
-            } else if (id == UIA_ScrollItemPatternId && key_.role == Role::Row) {
+            } else if (id == UIA_ScrollItemPatternId && (key_.role == Role::Row || key_.role == Role::ListItem)) {
                 *out = static_cast<IScrollItemProvider*>(this);
             } else if (id == UIA_InvokePatternId && canInvoke(element)) {
                 *out = static_cast<IInvokeProvider*>(this);
+            } else if (id == UIA_ValuePatternId && key_.role == Role::Edit &&
+                       static_cast<LineEdit*>(element.widget)->echoMode() == LineEdit::EchoMode::Normal) {
+                *out = static_cast<IValueProvider*>(this);
             }
             if (*out) AddRef();
             return S_OK;
@@ -558,6 +679,10 @@ public:
             case UIA_IsControlElementPropertyId:
             case UIA_IsContentElementPropertyId: booleanProperty(*out, true); break;
             case UIA_IsEnabledPropertyId: booleanProperty(*out, state_->enabled(key_, element)); break;
+            case UIA_IsPasswordPropertyId:
+                booleanProperty(*out, key_.role == Role::Edit &&
+                    static_cast<LineEdit*>(element.widget)->echoMode() != LineEdit::EchoMode::Normal);
+                break;
             case UIA_IsKeyboardFocusablePropertyId: booleanProperty(*out, state_->focusable(key_, element)); break;
             case UIA_IsOffscreenPropertyId: booleanProperty(*out, state_->bounds(key_, element).isEmpty()); break;
             case UIA_HasKeyboardFocusPropertyId:
@@ -644,6 +769,11 @@ public:
                     element.ribbon->startKeyboardNavigation();
                     element.page->setKeyboardCursor({element.command, key_.role == Role::Group ? element.group : -1});
                 }
+            } else if (element.list) {
+                element.list->setFocus();
+                if (key_.role == Role::ListItem) element.list->setCurrentIndex(key_.node);
+            } else if (element.widget->acceptsFocus()) {
+                element.widget->setFocus();
             }
             state_->post();
             return S_OK;
@@ -690,6 +820,8 @@ public:
                 for (int id : element.tree->selectedIds()) {
                     if (element.tree->rowOfId(id) >= 0) selected.push_back(rowKey(key_, *element.tree, id));
                 }
+            } else if (element.list && element.list->currentIndex() >= 0) {
+                selected.push_back(listItemKey(key_, *element.list, element.list->currentIndex()));
             } else if (element.ribbon && element.ribbon->currentIndex() >= 0 && element.ribbon->pageCount() > 0) {
                 auto tab = controlKey(Role::Tab, key_.widget);
                 tab.tab = element.ribbon->pageId(element.ribbon->currentIndex());
@@ -738,7 +870,9 @@ public:
         if (!out) return E_POINTER;
         *out = FALSE;
         return with([&](const Element& element) -> HRESULT {
-            *out = element.tree ? element.tree->isSelected(key_.node) : element.ribbon->currentIndex() == element.tab;
+            if (element.tree) *out = element.tree->isSelected(key_.node);
+            else if (element.list) *out = element.list->currentIndex() == key_.node;
+            else if (element.ribbon) *out = element.ribbon->currentIndex() == element.tab;
             return S_OK;
         });
     }
@@ -747,7 +881,7 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         return with([&](const Element& element) -> HRESULT {
-            const Role role = element.tree ? Role::Tree : Role::Ribbon;
+            const Role role = element.tree ? Role::Tree : element.list ? Role::List : Role::Ribbon;
             auto* provider = new (std::nothrow) Provider(state_, controlKey(role, key_.widget));
             if (!provider) return E_OUTOFMEMORY;
             *out = provider->simple();
@@ -762,7 +896,16 @@ public:
         if (!out) return E_POINTER;
         *out = ExpandCollapseState_LeafNode;
         return with([&](const Element& element) -> HRESULT {
-            if (element.tree->viewModel().hasChildren(key_.node)) {
+            if (key_.role == Role::Expander) {
+                *out = static_cast<Expander*>(element.widget)->isExpanded()
+                    ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed;
+            } else if (key_.role == Role::Combo) {
+                *out = static_cast<ComboBox*>(element.widget)->isPopupOpen()
+                    ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed;
+            } else if (key_.role == Role::FontCombo) {
+                *out = static_cast<FontComboBox*>(element.widget)->isPopupOpen()
+                    ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed;
+            } else if (element.tree && element.tree->viewModel().hasChildren(key_.node)) {
                 *out = element.tree->isExpanded(key_.node) ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed;
             }
             return S_OK;
@@ -803,7 +946,9 @@ public:
 
     HRESULT STDMETHODCALLTYPE ScrollIntoView() override {
         return with([&](const Element& element) -> HRESULT {
-            element.tree->scrollToId(key_.node);
+            if (element.tree) element.tree->scrollToId(key_.node);
+            else if (element.list) element.list->ensureVisible(key_.node);
+            else return UIA_E_NOTSUPPORTED;
             return S_OK;
         });
     }
@@ -814,12 +959,61 @@ public:
             if (!state_->enabled(key_, element)) return UIA_E_ELEMENTNOTENABLED;
             if (key_.role == Role::Command) {
                 element.page->activateIndex(element.command);
+            } else if (key_.role == Role::Button) {
+                static_cast<Button*>(element.widget)->clicked.emit();
+            } else if (key_.role == Role::ListItem) {
+                const Guard life = element.list->guard();
+                element.list->setCurrentIndex(key_.node);
+                if (life.alive()) element.list->itemActivated.emit(key_.node);
             } else {
                 element.ribbon->startKeyboardNavigation();
                 element.page->setKeyboardCursor({-1, element.group});
                 if (!element.page->activateKeyboardCursor()) return UIA_E_INVALIDOPERATION;
             }
             state_->post();
+            return S_OK;
+        });
+    }
+
+    HRESULT STDMETHODCALLTYPE get_Value(BSTR* out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        return with([&](const Element& element) -> HRESULT {
+            auto* edit = dynamic_cast<LineEdit*>(element.widget);
+            if (!edit || edit->echoMode() != LineEdit::EchoMode::Normal) return UIA_E_NOTSUPPORTED;
+            VARIANT value;
+            const HRESULT result = stringProperty(value, edit->text());
+            if (SUCCEEDED(result)) *out = value.bstrVal;
+            return result;
+        });
+    }
+
+    HRESULT STDMETHODCALLTYPE get_IsReadOnly(BOOL* out) override {
+        if (!out) return E_POINTER;
+        *out = TRUE;
+        return with([&](const Element& element) -> HRESULT {
+            auto* edit = dynamic_cast<LineEdit*>(element.widget);
+            if (!edit) return UIA_E_NOTSUPPORTED;
+            *out = edit->isReadOnly() || edit->readOnlySuffix() != 0 ||
+                edit->echoMode() != LineEdit::EchoMode::Normal;
+            return S_OK;
+        });
+    }
+
+    HRESULT STDMETHODCALLTYPE SetValue(LPCWSTR value) override {
+        if (!value) return E_INVALIDARG;
+        return with([&](const Element& element) -> HRESULT {
+            auto* edit = dynamic_cast<LineEdit*>(element.widget);
+            if (!edit || edit->echoMode() != LineEdit::EchoMode::Normal) return UIA_E_NOTSUPPORTED;
+            if (!edit->isEnabled()) return UIA_E_ELEMENTNOTENABLED;
+            if (edit->isReadOnly() || edit->readOnlySuffix() != 0) return UIA_E_INVALIDOPERATION;
+            const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1, nullptr, 0, nullptr, nullptr);
+            if (bytes <= 0) return E_INVALIDARG;
+            std::string text(static_cast<size_t>(bytes), '\0');
+            if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1, text.data(), bytes, nullptr, nullptr))
+                return E_INVALIDARG;
+            text.pop_back();
+            edit->setText(text);
             return S_OK;
         });
     }
@@ -841,11 +1035,15 @@ private:
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 
-    bool selectionContainer() const { return key_.role == Role::Tree || key_.role == Role::Ribbon; }
-    bool selectionItem() const { return key_.role == Role::Row || key_.role == Role::Tab; }
+    bool selectionContainer() const {
+        return key_.role == Role::Tree || key_.role == Role::Ribbon || key_.role == Role::List;
+    }
+    bool selectionItem() const {
+        return key_.role == Role::Row || key_.role == Role::Tab || key_.role == Role::ListItem;
+    }
 
     bool canInvoke(const Element& element) const {
-        return key_.role == Role::Command ||
+        return key_.role == Role::Command || key_.role == Role::Button || key_.role == Role::ListItem ||
                (key_.role == Role::Group && element.page->isGroupCollapsed(element.group));
     }
 
@@ -857,6 +1055,12 @@ private:
     HRESULT changeSelection(bool add, bool remove) {
         return with([&](const Element& element) -> HRESULT {
             if (!state_->enabled(key_, element)) return UIA_E_ELEMENTNOTENABLED;
+            if (element.list) {
+                const int current = element.list->currentIndex();
+                if (add && current >= 0 && current != key_.node) return UIA_E_INVALIDOPERATION;
+                if (!remove || current == key_.node) element.list->setCurrentIndex(remove ? -1 : key_.node);
+                return S_OK;
+            }
             if (!element.tree) {
                 if (remove) return UIA_E_INVALIDOPERATION;
                 element.ribbon->setCurrentIndex(element.tab);
@@ -874,7 +1078,25 @@ private:
     HRESULT setExpanded(bool on) {
         return with([&](const Element& element) -> HRESULT {
             if (!state_->enabled(key_, element)) return UIA_E_ELEMENTNOTENABLED;
-            if (!element.tree->viewModel().hasChildren(key_.node)) return UIA_E_INVALIDOPERATION;
+            if (key_.role == Role::Expander) {
+                static_cast<Expander*>(element.widget)->setExpanded(on);
+                state_->post(true);
+                return S_OK;
+            }
+            if (key_.role == Role::Combo) {
+                auto* combo = static_cast<ComboBox*>(element.widget);
+                if (on) combo->openPopup(); else combo->closePopup();
+                state_->post(true);
+                return S_OK;
+            }
+            if (key_.role == Role::FontCombo) {
+                auto* combo = static_cast<FontComboBox*>(element.widget);
+                if (on) combo->openPopup(); else combo->closePopup();
+                state_->post(true);
+                return S_OK;
+            }
+            if (key_.role != Role::Row || !element.tree->viewModel().hasChildren(key_.node))
+                return UIA_E_INVALIDOPERATION;
             element.tree->setExpanded(key_.node, on);
             return element.tree->contains(key_.node) && element.tree->isExpanded(key_.node) == on
                        ? S_OK : UIA_E_INVALIDOPERATION;
@@ -891,6 +1113,14 @@ private:
         case Role::Group: return UIA_GroupControlTypeId;
         case Role::Command: return element.page->itemAccessibleToggle(element.command)
                                        ? UIA_CheckBoxControlTypeId : UIA_ButtonControlTypeId;
+        case Role::Button: return UIA_ButtonControlTypeId;
+        case Role::Dialog: return UIA_WindowControlTypeId;
+        case Role::Edit: return UIA_EditControlTypeId;
+        case Role::Expander: return UIA_GroupControlTypeId;
+        case Role::Combo: return UIA_ComboBoxControlTypeId;
+        case Role::FontCombo: return UIA_ComboBoxControlTypeId;
+        case Role::List: return UIA_ListControlTypeId;
+        case Role::ListItem: return UIA_ListItemControlTypeId;
         }
         return UIA_CustomControlTypeId;
     }
@@ -904,6 +1134,14 @@ private:
         case Role::Tab: return key_.tab;
         case Role::Group: return key_.group;
         case Role::Command: return key_.command;
+        case Role::Button:
+        case Role::Dialog:
+        case Role::Edit:
+        case Role::Combo:
+        case Role::FontCombo:
+        case Role::Expander: return "widget-" + std::to_string(key_.widget);
+        case Role::List: return "list-" + std::to_string(key_.widget);
+        case Role::ListItem: return std::to_string(key_.node);
         }
         return {};
     }
@@ -935,7 +1173,11 @@ void AutomationState::notify() {
 }
 
 Win32Automation::Win32Automation(HWND hwnd, Window& owner)
-    : state_(std::make_shared<AutomationState>(hwnd, owner)) {}
+    : state_(std::make_shared<AutomationState>(hwnd, owner)) {
+    owner.overlaysChanged.connect([weak = std::weak_ptr(state_)] {
+        if (const auto state = weak.lock()) state->post(true);
+    });
+}
 
 Win32Automation::~Win32Automation() { state_->shutdown(); }
 

@@ -1,6 +1,7 @@
 #include "nakedui/widgets/commandbutton.h"
 
 #include "nakedui/anim/anim.h"
+#include "nakedui/core/visual.h"
 #include "nakedui/core/color_util.h"
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/graphics/font.h"
@@ -205,6 +206,22 @@ Size CommandButton::minimumSizeHint() const {
 
 // ------------------------------------------------------------------ 绘制
 
+bool CommandButton::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const float strength = std::max(hover01_ * 0.45f, press01_ * 0.85f);
+    if (strength <= 0.001f) return false;
+    const CommandButtonStyle& s = style();
+    const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(
+        rect(), s.radius, s.borderWidth, s.borderWidth > 0 && s.border.a > 0, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 void CommandButton::paint(Canvas& c) {
     const Rect r = rect();
     if (r.isEmpty()) return;
@@ -216,13 +233,14 @@ void CommandButton::paint(Canvas& c) {
 
     VisualState st;
     st.enabled = en;
-    st.hovered = hovered_ || pressed_;
-    st.pressed = pressed_;
-    st.focused = hasFocus() && focusVisible();
-    st.hover01 = hover01_;
+    st.hovered = (hovered_ || pressed_) && en;
+    st.pressed = pressed_ && en;
+    st.focused = hasFocus() && focusVisible() && en;
+    st.hover01 = en ? hover01_ : 0.f;
+    st.press01 = en ? press01_ : 0.f;
     st.checkT = checked_ ? 1.f : 0.f;
 
-    const int radius = std::max(1, dp(s.radius));
+    const int radius = std::max(0, s.radius);
 
     // ---- 1. 底板（背景 / 边框 / 焦点环）----
     if (s.shape) {
@@ -230,18 +248,32 @@ void CommandButton::paint(Canvas& c) {
         s.shape.call(c, r, st);
     } else {
         Color bg = s.bg;
-        if (!en) bg = s.bgDisabled;
-        else if (checked_) bg = s.bgChecked;
-        else if (pressed_) bg = s.bgPressed;
-        else if (hover01_ > 0.001f) bg = mixColor(s.bg, s.bgHover, hover01_);
-
-        if (s.hasBrush) c.fillRoundRect(r, radius, s.brush);
-        else if (bg.a > 0) c.fillRoundRect(r, radius, bg);
-
-        if (s.borderWidth > 0 && s.border.a > 0) {
-            const int bw = std::max(1, dp(s.borderWidth));
-            c.strokeRoundRect(Rect(r.x, r.y, std::max(0, r.w - bw), std::max(0, r.h - bw)), radius, s.border, bw);
+        if (!en) {
+            bg = s.bgDisabled;
+        } else if (checked_ && pillSuppressed_) {
+            // 选中底片由 CommandGroup 统一绘制，且父级先画、子按钮后画：
+            // 选中的按钮自己再叠 hover / press 底色会把滑动药丸盖住，这里只留空。
+            bg = Color(0, 0, 0, 0);
+        } else if (checked_ && !pillSuppressed_ && press01_ < 0.001f) {
+            bg = s.bgChecked;
+        } else {
+            if (pressed_) bg = s.bgPressed;
+            else if (hover01_ > 0.001f) bg = mixColor(s.bg, s.bgHover, hover01_);
+            // 按下 / 松开做淡入淡出，而不是硬切
+            if (press01_ > 0.001f) {
+                const Color normal = bg;
+                bg = mixColor(normal, s.bgPressed, press01_);
+            }
         }
+
+        const SurfaceGeometry g = makeSurfaceGeometry(
+            r, s.radius, s.borderWidth, s.borderWidth > 0 && s.border.a > 0, c.scaleFactor());
+        if (s.hasBrush) c.fillRoundRect(g.fill, g.fillRadius, s.brush);
+        else if (bg.a > 0) c.fillRoundRect(g.fill, g.fillRadius, bg);
+
+        // 边框恢复绘制，且与 hover 底色/光晕共用 makeSurfaceGeometry：
+        // 边框外沿 = outer，底色四边内收 1px，边框正好比底色每边大 1px。
+        paintSurfaceBorder(c, g, s.border);
     }
 
     // ---- 2. 图标 + 文字 ----
@@ -289,7 +321,9 @@ void CommandButton::paint(Canvas& c) {
         if (hasIcon) {
             const PathRef g = iconPaintGeometry(icon_, m.iconPx, std::max(1.f, m.iconPx / 12.f));
             if (g) {
-                const int top = r.y + std::max(0, (r.h - std::max(m.iconPx, lh)) / 2);
+                // 以图标自身高度在按钮内垂直居中（文字行高更大时不能拿 max 当图标高，
+                // 否则图标会被顶到偏上）。
+                const int top = r.y + std::max(0, (r.h - m.iconPx) / 2);
                 c.fillPath(g, Point(static_cast<float>(x), static_cast<float>(top)), ic);
             }
             x += m.iconPx + gap;
@@ -302,8 +336,7 @@ void CommandButton::paint(Canvas& c) {
     // ---- 3. 焦点环 ----
     if (st.focused && !s.shape) {
         const int ring = std::max(1, dp(2));
-        c.strokeRoundRect(Rect(r.x, r.y, std::max(0, r.w - ring), std::max(0, r.h - ring)), radius,
-                          s.focusRing, ring);
+        c.strokeRoundRect(r, radius, s.focusRing, ring);
     }
 
     // ---- 4. 自定义装饰（阴影 / 角标 / 发光）----
@@ -319,11 +352,24 @@ void CommandButton::animateHoverTo(float target) {
     anim::tween(&hover01_, hover01_, target, s.hover.ms, s.hover.ease)->attach(this)->start();
 }
 
+void CommandButton::animatePressTo(float target) {
+    press01_ = press01_ < 0.f ? 0.f : (press01_ > 1.f ? 1.f : press01_);
+    if (press01_ == target) return;
+    if (!window() || !isVisible() || !anim::allowsMotion(this)) {
+        anim::stopTransition(this, &press01_);
+        press01_ = target;
+        return;
+    }
+    const Motion m = style().press;
+    anim::tween(&press01_, press01_, target, m.ms, m.ease)->attach(this)->start();
+}
+
 bool CommandButton::mousePressEvent(MouseEvent& e) {
     if (!isEnabled()) return false;
     if (e.button() != MouseButton::Left) return false;
     if (!rect().contains(e.pos())) return false;
     pressed_ = true;
+    animatePressTo(1.f);
     update();
     e.accept();
     return true;
@@ -332,6 +378,7 @@ bool CommandButton::mousePressEvent(MouseEvent& e) {
 bool CommandButton::mouseReleaseEvent(MouseEvent& e) {
     if (!pressed_) return false;
     pressed_ = false;
+    animatePressTo(0.f);
     const bool inside = isEnabled() && rect().contains(e.pos());
     if (!inside && hovered_) {
         hovered_ = false;
@@ -344,7 +391,7 @@ bool CommandButton::mouseReleaseEvent(MouseEvent& e) {
 }
 
 bool CommandButton::mouseMoveEvent(MouseEvent& e) {
-    if (!pressed_) return false;
+    if (!isEnabled() || !pressed_) return false;
     const bool inside = rect().contains(e.pos());
     if (inside != hovered_) {
         hovered_ = inside;
@@ -367,7 +414,8 @@ bool CommandButton::keyPressEvent(KeyEvent& e) {
 }
 
 void CommandButton::enterEvent() {
-    hovered_ = true;
+    hovered_ = isEnabled();
+    if (!hovered_) return;
     animateHoverTo(1.f);
     update();
 }
@@ -375,6 +423,10 @@ void CommandButton::enterEvent() {
 void CommandButton::leaveEvent() {
     hovered_ = false;
     animateHoverTo(0.f);
+    if (pressed_) {
+        pressed_ = false;
+        animatePressTo(0.f);
+    }
     update();
 }
 

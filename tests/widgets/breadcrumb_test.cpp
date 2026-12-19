@@ -52,6 +52,9 @@ int paintCommands(BreadcrumbBar& b) {
 // ---------------------------------------------------------------- 1. 拆段
 
 void testSegments() {
+    BreadcrumbBar network;
+    network.setPath(R"(\\NAS\项目\图纸)");
+    check(network.crumbPath(network.crumbCount()-1)=="//NAS/项目/图纸", "共享路径保留双斜杠");
     std::printf("\n[1] 路径拆段\n");
     BreadcrumbBar b;
     checkInt("初始只有根条目", b.crumbCount(), 1);

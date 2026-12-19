@@ -57,10 +57,18 @@ void platformRaiseWindow(void* nativeHandle);
 // 跟手与"松手"只能靠轮询 —— 这两个就是轮询用的最小查询（PipeUI 的 QCursor::pos/isLeftButtonDown）。
 void platformCursorPos(int* x, int* y);
 bool platformLeftButtonDown();
+// 截屏后在顶层遮罩上拾取屏幕颜色（鼠标左键确认，右键 / Esc 取消）。返回 false 表示取消或失败。
+bool platformPickScreenColor(int* r, int* g, int* b);
+// 采样桌面物理像素（屏幕坐标）的颜色（取色器吸管用）
+bool platformScreenColorAt(int x, int y, int* r, int* g, int* b);
 
 // 剪贴板（UTF-8 文本）：内核的文本编辑不知道系统剪贴板长什么样，只调这两个
 std::string platformClipboardText();
 void platformClipboardSetText(const std::string& text);
+
+std::vector<std::string> platformDriveRoots();
+bool platformRecyclePath(const std::string& path);
+bool platformRenamePath(const std::string& from, const std::string& to);
 
 } // namespace detail
 } // namespace nui

@@ -5,6 +5,7 @@
 
 #include "nakedui/graphics/icon.h"
 #include "nakedui/core/window.h"
+#include "motion_util.h"
 
 #include <algorithm>
 #include <utility>
@@ -400,11 +401,33 @@ bool TitleBar::mouseReleaseEvent(MouseEvent& e) {
     return true;
 }
 
+bool TitleBar::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    Btn b = pressed_ != Btn::None ? pressed_ : hover_;
+    if (b == Btn::None && hover01_ > 0.001f) b = lastHover_;
+    if (b == Btn::None) return false;
+    const float strength = std::max(hover01_ * 0.45f, pressed_ != Btn::None ? 0.85f : 0.f);
+    if (strength <= 0.001f) return false;
+    const Color glow = theme().focusRing;
+    if (glow.a <= 0) return false;
+    const Rect target = buttonRect(b);
+    if (target.isEmpty()) return false;
+    out.rect = target;
+    // 标题栏按钮的悬停底片是铺满整格的直角纯色块，光晕也必须是直角才与底片贴合。
+    out.radius = 0;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 bool TitleBar::mouseMoveEvent(MouseEvent& e) {
     const Btn b = hitTest(e.pos());
+    if (b != Btn::None) lastHover_ = b;
     if (b != hover_) {
         const Btn old = hover_;
         hover_ = b;
+        if (b != Btn::None) detail::fadeIn01(this, hover01_, style().hover);
+        else detail::animate01(this, hover01_, false, style().hover);
         if (old != Btn::None) update(buttonRect(old));
         if (b != Btn::None) update(buttonRect(b));
     }
@@ -431,6 +454,7 @@ void TitleBar::leaveEvent() {
     if (hover_ == Btn::None) return;
     const Btn old = hover_;
     hover_ = Btn::None;
+    detail::animate01(this, hover01_, false, style().hover);
     pressed_ = Btn::None;
     update(buttonRect(old));
 }
@@ -594,9 +618,11 @@ void TitleBar::paint(Canvas& c) {
         const bool active = (pressed_ == b) || (hover_ == b && pressed_ == Btn::None);
         if (active) {
             const bool isClose = (b == Btn::Close);
-            const Color bg = isClose ? (pressed_ == b ? s.closePressed : s.closeHover)
-                                     : (pressed_ == b ? s.buttonPressed : s.buttonHover);
-            c.fillRect(br, bg);
+            const Color full = isClose ? (pressed_ == b ? s.closePressed : s.closeHover)
+                                       : (pressed_ == b ? s.buttonPressed : s.buttonHover);
+            const Color bg = pressed_ == b ? full
+                                           : detail::mix01(Color(full.r, full.g, full.b, 0), full, hover01_);
+            if (bg.a > 0) c.fillRect(br, bg);
         }
         const bool inverted = active && (b == Btn::Close);
         const Color fg = inverted ? Color(0xFF, 0xFF, 0xFF) : (active ? s.buttonGlyphActive : s.buttonGlyph);

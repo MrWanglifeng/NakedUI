@@ -64,6 +64,8 @@ public:
     bool mouseDoubleClickEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
     void leaveEvent() override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
     // 某一段被点：path 为空串 = 根条目
     Signal<std::string> pathActivated;
@@ -91,7 +93,9 @@ private:
     Rect overflowRect_;
     int firstVisible_ = 0;
     int hovered_ = -1;            // 段下标；-2 = 悬停在「…」上
+    int lastHovered_ = -1;
     int pressed_ = -1;
+    float hover01_ = 0.f;         // 当前悬停段 hover 渐入系数（BreadcrumbStyle.hover）
     std::string path_;
     bool rootVisible_ = true;
     std::string rootText_ = "此电脑";

@@ -134,6 +134,7 @@ private:
     int pageExtent_ = 0;
     int value_ = 0;
     float reveal_ = 0.f;
+    mutable float hover01_ = 0.f;   // 滑块提亮过渡（ScrollBarStyle.hover）
     bool revealWanted_ = false;
     bool hover_ = false;
     bool dragging_ = false;

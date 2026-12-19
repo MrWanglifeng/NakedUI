@@ -173,6 +173,14 @@ set(NUI_SOURCES_WIDGETS
     src/widgets/docking/dockwidget.cpp
     src/widgets/expander.cpp
     src/widgets/filterpanel.cpp
+    src/widgets/filedialog.cpp
+    src/widgets/filedialog/file_dialog_api.cpp
+    src/widgets/filedialog/file_browser.cpp
+    src/widgets/filedialog/file_navigation.cpp
+    src/widgets/filedialog/file_commands.cpp
+    src/widgets/filedialog/file_dialog_state.cpp
+    src/widgets/filedialog/file_preview.cpp
+    src/widgets/fontcombobox.cpp
     src/widgets/groupbox.cpp
     src/widgets/image.cpp
     src/widgets/label.cpp
@@ -228,6 +236,9 @@ if(NAKEDUI_PLATFORM STREQUAL "windows")
         src/platform/win32/win32_font.cpp
         src/platform/win32/win32_font_catalog.cpp
         src/platform/win32/win32_shell_icon.cpp
+        src/platform/win32/win32_file_dialog.cpp
+        src/platform/win32/win32_file_locations.cpp
+        src/platform/win32/win32_file_clipboard.cpp
         src/platform/win32/win32_uia.cpp
     )
     if(NAKEDUI_WITH_WIC)
@@ -268,7 +279,7 @@ target_include_directories(nakedui
 if(NAKEDUI_PLATFORM STREQUAL "windows")
     target_compile_definitions(nakedui PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     target_link_libraries(nakedui PUBLIC user32 gdi32 imm32 shell32)
-    target_link_libraries(nakedui PRIVATE uiautomationcore oleaut32 ole32 windowscodecs)
+    target_link_libraries(nakedui PRIVATE uiautomationcore oleaut32 ole32 windowscodecs uuid mpr)
 endif()
 
 # 字体解析库由内核侧 TtfFontEngine 使用；头文件目录随 PUBLIC 一起带出去
@@ -304,7 +315,7 @@ else()
 endif()
 
 # ---------------------------------------------------------------- 示例
-add_executable(gallery ${NUI_GUI_TARGET} examples/gallery/main.cpp)
+add_executable(gallery ${NUI_GUI_TARGET} examples/gallery/main.cpp examples/gallery/showcase.cpp)
 target_link_libraries(gallery PRIVATE nakedui)
 target_link_options(gallery PRIVATE -static)
 
@@ -459,7 +470,11 @@ nui_unit_test(lineedit_test         tests/widgets/lineedit_test.cpp)
 nui_unit_test(plaintext_edit_test   tests/widgets/plaintext_edit_test.cpp)
 nui_unit_test(colorpicker_test      tests/widgets/colorpicker_test.cpp)
 nui_unit_test(groupbox_test         tests/widgets/groupbox_test.cpp)
+nui_unit_test(combobox_test         tests/widgets/combobox_test.cpp)
 nui_unit_test(expander_test         tests/widgets/expander_test.cpp)
+nui_unit_test(file_dialog_test      tests/widgets/file_dialog_test.cpp)
+nui_unit_test(file_picker_test      tests/widgets/file_picker_test.cpp)
+target_sources(file_picker_test PRIVATE examples/gallery/showcase.cpp)
 nui_unit_test(commandgroup_test     tests/widgets/commandgroup_test.cpp)
 
 # 同一套模板的导航类控件（导览条 / 分页控制 / 面包屑 / 侧栏）

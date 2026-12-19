@@ -13,8 +13,10 @@
 #include "nakedui/graphics/font.h"
 #include "nakedui/core/visual.h"
 #include "nakedui/core/window.h"
+#include "motion_util.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 #include <vector>
 
@@ -100,6 +102,8 @@ void Toolbar::clear() {
     items_.clear();
     hovered_ = -1;
     pressed_ = -1;
+    hover01_ = press01_ = 0.f;
+    lastHoverItem_ = lastPressItem_ = -1;
     current_ = -1;
     invalidate();
 }
@@ -119,7 +123,10 @@ void Toolbar::setItemEnabled(int id, bool on) {
     const int i = indexOfId(id);
     if (i < 0 || items_[static_cast<size_t>(i)].enabled == on) return;
     items_[static_cast<size_t>(i)].enabled = on;
-    if (!on && pressed_ == i) pressed_ = -1;
+    if (!on && pressed_ == i) {
+        pressed_ = -1;
+        detail::animate01(this, press01_, false, style().press);
+    }
     // 可用性会改文字/图标颜色，也可能改宽度（禁用态的量宽口径不同）：
     // 只 update() 的话布局缓存还是旧的，界面上会留着上一次的灰/亮状态。
     invalidate();
@@ -443,20 +450,25 @@ void Toolbar::ensureLayout() const {
     if (rowsFit < 1) rowsFit = 1;
     if (maxRows_ > 0) rowsFit = std::min(rowsFit, maxRows_);
     if (wrapEnabled_ && rowsFit > 1) {
-        const int reserve = dp(std::max(1, s.overflowWidth)) + gap;
+        const int owDock = dp(std::max(1, s.overflowWidth));
+        const int reserve = owDock + gap;
+        // 溢出条是贴右边缘的整高竖条：出现时所有行都要为它让出右侧空间
+        const int reserveAll = std::max(0, reserve - outer);
+        const int reserveLast = reserve;
         std::vector<int> rowOf(n, -1);
 
-        // 排一遍：返回"前 keep 项装得下"。reserveLast = 最后一行要不要先给「»」留位
-        // （与单行同一个顺序：先按全塞满排，装不下才预留 —— 反了会盖住最后一项）
-        auto packRows = [&](bool reserveLast) -> int {
+        // 排一遍：mode 0=不预留，1=只在最后一行预留，2=每行都预留（贴边整高溢出条）
+        auto packRows = [&](int mode) -> int {
             for (size_t i = 0; i < n; ++i) rowOf[i] = -1;
             int r = 0;
             int used = 0;
             bool rowEmpty = true;
             for (size_t i = 0; i < n; ++i) {
                 const int l = items_[i].kind == Kind::Spacer ? 0 : len[i];
-                const int budget =
-                    (r == rowsFit - 1 && reserveLast) ? std::max(0, avail - reserve) : avail;
+                const int cut = (mode == 2 || (mode == 1 && r == rowsFit - 1))
+                                    ? (mode == 2 ? reserveAll : reserveLast)
+                                    : 0;
+                const int budget = std::max(0, avail - cut);
                 if (!rowEmpty && used + gap + l > budget) {
                     if (r + 1 >= rowsFit) return static_cast<int>(i);  // 行用完了：后面的收进「»
                     ++r;
@@ -470,12 +482,12 @@ void Toolbar::ensureLayout() const {
             return static_cast<int>(n);
         };
 
-        int keep = packRows(false);
+        int keep = packRows(0);
         bool overflow = false;
         if (keep < static_cast<int>(n)) {
             if (overflowEnabled_) {
                 overflow = true;
-                keep = packRows(true);
+                keep = packRows(2);
             }
             for (int i = keep; i < static_cast<int>(n); ++i) hidden_[static_cast<size_t>(i)] = true;
         }
@@ -500,8 +512,7 @@ void Toolbar::ensureLayout() const {
                 if (items_[static_cast<size_t>(k)].kind == Kind::Spacer) ++spacers;
                 else usedW += len[static_cast<size_t>(k)];
             }
-            const int budget =
-                (r == rowsFit - 1 && overflow) ? std::max(0, avail - reserve) : avail;
+            const int budget = overflow ? std::max(0, avail - reserveAll) : avail;
             const int leftover = std::max(0, budget - usedW);
             int perSpacer = 0;
             int remSpacer = 0;
@@ -546,15 +557,11 @@ void Toolbar::ensureLayout() const {
             i = j;
         }
 
-        // 「»」贴在**被截断那一行**的末端（单行时正好是老位置）
+        // 溢出按钮：贴右边缘、贯通整高（竖向时贴底边贯通整宽）
         if (overflow) {
-            const int ow = dp(std::max(1, s.overflowWidth));
-            int lastRow = 0;
-            for (int k = 0; k < keep; ++k)
-                lastRow = std::max(lastRow, rowOf[static_cast<size_t>(k)]);
-            const int rowOrigin = start + lastRow * (crossItem + gap);
-            overflowRect_ = horiz ? Rect(total - outer - ow, rowOrigin, ow, crossItem)
-                                  : Rect(rowOrigin, total - outer - ow, crossItem, ow);
+            const int ow = std::max(1, owDock);
+            overflowRect_ = horiz ? Rect(total - ow, 0, ow, cross)
+                                  : Rect(0, total - ow, cross, ow);
         }
         return;
     }
@@ -571,9 +578,11 @@ void Toolbar::ensureLayout() const {
     // 第一步：全放得下吗？放不下才把溢出按钮的宽度预留出来（顺序反过来会盖住最后一项）
     bool overflow = false;
     int reserve = 0;
+    const int owDock = dp(std::max(1, s.overflowWidth));
     if (needFor(static_cast<int>(n)) > avail && overflowEnabled_) {
         overflow = true;
-        reserve = dp(std::max(1, s.overflowWidth)) + gap;
+        // 溢出按钮贴右边缘贯通整高，不再吃右侧 outer 留白；预留量相应扣掉 outer
+        reserve = std::max(0, owDock + gap - outer);
     }
     const int budget = std::max(0, avail - reserve);
 
@@ -628,13 +637,13 @@ void Toolbar::ensureLayout() const {
         cursor += l + gap;
     }
 
-    // 溢出按钮：贴主轴的末端，跟按钮同高
+    // 溢出按钮：贴右边缘、贯通整高（竖向时贴底边贯通整宽）
     if (overflow) {
-        const int ow = dp(std::max(1, s.overflowWidth));
+        const int ow = std::max(1, owDock);
         if (horiz) {
-            overflowRect_ = Rect(total - outer - ow, (cross - crossItem) / 2, ow, crossItem);
+            overflowRect_ = Rect(total - ow, 0, ow, cross);
         } else {
-            overflowRect_ = Rect((cross - crossItem) / 2, total - outer - ow, crossItem, ow);
+            overflowRect_ = Rect(0, total - ow, cross, ow);
         }
     }
 }
@@ -750,6 +759,37 @@ Size Toolbar::minimumSizeHint() const {
 
 // ------------------------------------------------------------------ 绘制
 
+bool Toolbar::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    ensureLayout();
+    const float strength = std::max(hover01_ * 0.45f, press01_ * 0.85f);
+    if (strength <= 0.001f) return false;
+    const ToolbarStyle& s = style();
+    const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+
+    int target = -1;
+    if (press01_ > 0.001f && lastPressItem_ != -1) target = lastPressItem_;
+    else if (hovered_ != -1) target = hovered_;
+    else target = lastHoverItem_;
+
+    Rect r;
+    if (target == -2) {
+        r = overflowRect_;
+    } else if (target >= 0 && target < static_cast<int>(items_.size()) &&
+               target < static_cast<int>(rects_.size()) && isButtonLike(target) &&
+               items_[static_cast<size_t>(target)].enabled) {
+        r = rects_[static_cast<size_t>(target)];
+    }
+    if (r.isEmpty()) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(r, s.radius, 0, false, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 void Toolbar::paint(Canvas& c) {
     const ToolbarStyle& s = style();
     const Rect r = rect();
@@ -760,20 +800,25 @@ void Toolbar::paint(Canvas& c) {
     st.enabled = isEnabled();
     st.focused = hasFocus();
 
-    // 1) 底板
+    // 1) 底板：圆角面板既裁背景也裁内部内容，避免悬停底片/溢出按钮从圆角外露出直角
+    const int panelR = dp(std::max(0, s.panelRadius >= 0 ? s.panelRadius : s.radius));
+    const bool clipPanel = !s.shape && panelR > 0;
+    if (clipPanel) {
+        c.save();
+        c.clipRoundRect(r, panelR);
+    }
     if (s.shape) {
         s.shape.call(c, r, st);
     } else if (s.bg.a > 0) {
-        c.fillRect(r, s.bg);
+        c.fillRoundRect(r, panelR, s.bg);
     }
     const int bw = visualStroke(c, s.borderWidth);
     if (s.border.a > 0 && bw > 0) {
         // 面板描边与按钮底片分开取半径：面板要直角时按钮照样是圆的
-        const int panelR = dp(std::max(0, s.panelRadius >= 0 ? s.panelRadius : s.radius));
         c.strokeRoundRect(r.adjusted(0, 0, bw, bw), panelR, s.border, bw);
     }
 
-    const int radius = dp(std::max(0, s.radius));
+    const int radius = std::max(0, s.radius);
     const int iconPx = currentIconSize();
     const int iconGap = dp(std::max(0, s.iconGap));
     const int padX = dp(std::max(0, s.btnPadX));
@@ -815,8 +860,9 @@ void Toolbar::paint(Canvas& c) {
         const bool hov = en && (hovered_ == i || press);
 
         Color bg(0, 0, 0, 0);
-        if (it.checked) bg = hov ? mixColor(s.bgChecked, s.bgHover, 0.5f) : s.bgChecked;
-        else if (hov) bg = s.bgHover;
+        const float h01 = (en && hov) ? hover01_ : 0.f;
+        if (it.checked) bg = mixColor(s.bgChecked, s.bgHover, hov ? 0.5f * h01 : 0.f);
+        else if (hov) bg = detail::mix01(Color(s.bgHover.r, s.bgHover.g, s.bgHover.b, 0), s.bgHover, h01);
         if (bg.a > 0) c.fillRoundRect(ir, radius, bg);
 
         if (press) {
@@ -942,27 +988,53 @@ void Toolbar::paint(Canvas& c) {
         }
     }
 
-    // 5) 溢出按钮：画成"还有几项"的入口，跟普通按钮同一套底
+    // 5) 溢出按钮：贴右贯通整高的收起/折叠入口。
+    //    左侧用一根分割线隔开，hover/pressed 底铺满整个按钮区（外轮廓由面板圆角裁剪）。
     if (!overflowRect_.isEmpty()) {
-        const bool hov = hovered_ == -2;
+        const bool hov = hovered_ == -2 && isEnabled();
+        const bool press = pressed_ == -2 && isEnabled();
         Color bg(0, 0, 0, 0);
-        if (pressed_ == -2) bg = s.bgPressed;
-        else if (hov) bg = s.bgHover;
-        if (bg.a > 0) c.fillRoundRect(overflowRect_, radius, bg);
-        // 画两枚 chevron 拼成「»」：图标集里没有双箭头，单箭头读起来像"下一步"而不是"还有更多"
-        const int ap = std::max(6, dp(8));
+        if (press) bg = s.bgPressed;
+        else if (hov) bg = detail::mix01(Color(s.bgHover.r, s.bgHover.g, s.bgHover.b, 0), s.bgHover, hover01_);
+        const SurfaceGeometry g = makeSurfaceGeometry(overflowRect_, s.radius, 0, false, c.scaleFactor());
+        if (bg.a > 0) c.fillRoundRect(g.fill, g.fillRadius, bg);
+
         const bool horiz = orientation_ == Orientation::Horizontal;
-        const IconId glyph = horiz ? IconId::ChevronRight : IconId::ChevronDown;
-        const int stepX = horiz ? ap / 2 : 0;
-        const int stepY = horiz ? 0 : ap / 2;
+
+        // 双尖「»」（竖向为双下尖）：对齐 PipeUI DocumentTabs 的溢出字形——两段折线。
+        // 图标左右两侧各留 6dp（按钮宽 = 图标宽 + 12dp），不再画左侧分割线。
+        const int padL = dp(6);
+        const int padR = dp(6);
+        const int glyphDim = horiz ? std::max(1, overflowRect_.w - padL - padR)
+                                   : std::max(1, overflowRect_.h - padL - padR);
+        const float span = static_cast<float>(glyphDim);
+        const float cx = horiz ? static_cast<float>(overflowRect_.x + padL) + span * 0.5f
+                               : static_cast<float>(overflowRect_.x) + static_cast<float>(overflowRect_.w) * 0.5f;
+        const float cy = horiz ? static_cast<float>(overflowRect_.y) + static_cast<float>(overflowRect_.h) * 0.5f
+                               : static_cast<float>(overflowRect_.y + padL) + span * 0.5f;
+        const float arm = span * (0.30f / 0.52f);
+        const float step = span * (0.22f / 0.52f);
+        const float start = (horiz ? cx : cy) - (arm + step) * 0.5f;
+        const Color fg = isEnabled() ? (press ? s.fgChecked : s.fg) : s.fgDisabled;
+        const int lw = std::max(1, dp(1));
+        c.save();
+        c.clipRect(overflowRect_.adjusted(1, 1, -1, -1));
         for (int k = 0; k < 2; ++k) {
-            if (const PathRef g = iconPaintGeometry(glyph, ap, std::max(1.f, ap / 9.f))) {
-                const int gx = overflowRect_.x + (overflowRect_.w - ap) / 2 - stepX + stepX * 2 * k;
-                const int gy = overflowRect_.y + (overflowRect_.h - ap) / 2 - stepY + stepY * 2 * k;
-                c.fillPath(g, Point(static_cast<float>(gx), static_cast<float>(gy)),
-                           isEnabled() ? s.fg : s.fgDisabled);
+            const float a = start + step * static_cast<float>(k);
+            const float mid = a + arm;
+            Point pts[3];
+            if (horiz) {
+                pts[0] = Point(static_cast<int>(std::lround(a)), static_cast<int>(std::lround(cy - span * 0.5f)));
+                pts[1] = Point(static_cast<int>(std::lround(mid)), static_cast<int>(std::lround(cy)));
+                pts[2] = Point(static_cast<int>(std::lround(a)), static_cast<int>(std::lround(cy + span * 0.5f)));
+            } else {
+                pts[0] = Point(static_cast<int>(std::lround(cx - span * 0.5f)), static_cast<int>(std::lround(a)));
+                pts[1] = Point(static_cast<int>(std::lround(cx)), static_cast<int>(std::lround(mid)));
+                pts[2] = Point(static_cast<int>(std::lround(cx + span * 0.5f)), static_cast<int>(std::lround(a)));
             }
+            c.drawPolyline(pts, 3, fg, lw);
         }
+        c.restore();
     }
 
     // 6) 键盘焦点环：只框当前项
@@ -971,6 +1043,7 @@ void Toolbar::paint(Canvas& c) {
                           visualStroke(c, theme().focusRingWidth));
     }
 
+    if (clipPanel) c.restore();
     if (s.decor) s.decor.call(c, r, st);
 }
 
@@ -988,8 +1061,13 @@ bool Toolbar::mousePressEvent(MouseEvent& e) {
 
     // 溢出按钮先判：它压在最后一像素上，不能靠 itemAt 抢
     if (!overflowRect_.isEmpty() && overflowRect_.contains(e.pos())) {
-        setFocus();
+        // 这里不 setFocus：折叠/溢出按钮是弹出器入口，不是工具条上的命令项。
+        // 之前 setFocus 会触发 focusInEvent 把 current_ 落到第一个按钮上，
+        // 收起菜单后看起来就是"第一个按钮莫名被聚焦"。
         pressed_ = -2;
+        lastPressItem_ = -2;
+        press01_ = 0.f;
+        detail::animateTo01(this, press01_, 1.f, style().press);
         update();
         openMenu(-1);
         e.accept();
@@ -1019,6 +1097,9 @@ bool Toolbar::mousePressEvent(MouseEvent& e) {
     if (!ar.isEmpty() && ar.contains(e.pos())) {
         pressed_ = idx;
         pressedOnArrow_ = true;
+        lastPressItem_ = idx;
+        press01_ = 0.f;
+        detail::animateTo01(this, press01_, 1.f, style().press);
         update();
         e.accept();
         return true;
@@ -1026,6 +1107,9 @@ bool Toolbar::mousePressEvent(MouseEvent& e) {
 
     pressed_ = idx;
     pressedOnArrow_ = false;
+    lastPressItem_ = idx;
+    press01_ = 0.f;
+    detail::animateTo01(this, press01_, 1.f, style().press);
     update();
     e.accept();
     return true;
@@ -1033,7 +1117,9 @@ bool Toolbar::mousePressEvent(MouseEvent& e) {
 
 bool Toolbar::mouseReleaseEvent(MouseEvent& e) {
     if (pressed_ == -2) {
-        pressed_ = -2;  // 溢出按钮的高亮交给菜单关闭后的 update 清
+        // 按下态只维持到松手；菜单关闭后的收尾交给 openMenu 里的 closed 回调。
+        pressed_ = -1;
+        detail::animate01(this, press01_, false, style().press);
         update();
         e.accept();
         return true;
@@ -1043,6 +1129,7 @@ bool Toolbar::mouseReleaseEvent(MouseEvent& e) {
     const bool onArrow = pressedOnArrow_;
     pressed_ = -1;
     pressedOnArrow_ = false;
+    detail::animate01(this, press01_, false, style().press);
     const int idx = itemAt(e.pos());
     update();
     e.accept();
@@ -1068,6 +1155,10 @@ bool Toolbar::mouseMoveEvent(MouseEvent& e) {
     bool changed = false;
     if (hit != hovered_) {
         hovered_ = hit;
+        if (hit != -1) lastHoverItem_ = hit;
+        if (hit >= 0) detail::fadeIn01(this, hover01_, style().hover);
+        else if (hit == -2) detail::fadeIn01(this, hover01_, style().hover);
+        else detail::animate01(this, hover01_, false, style().hover);
         // 单项提示：一条工具条就是一个控件，窗口只在"命中控件变了"时排气泡，
         // 所以换项后必须自己叫 window()->refreshToolTip()，否则只有第一项会弹
         setToolTip(hit >= 0 ? items_[static_cast<size_t>(hit)].tooltip : std::string());
@@ -1083,6 +1174,7 @@ bool Toolbar::mouseMoveEvent(MouseEvent& e) {
 void Toolbar::leaveEvent() {
     if (hovered_ != -1) {
         hovered_ = -1;
+        detail::animate01(this, hover01_, false, style().hover);
         setToolTip(std::string());
         update();
     }
@@ -1138,7 +1230,10 @@ void Toolbar::moveCurrent(int dir) {
 }
 
 void Toolbar::focusInEvent() {
-    if (!isButtonLike(current_)) {
+    // 只有键盘焦点（Tab 进来 / 键盘导航）才把当前项落到第一个按钮上。
+    // 鼠标点空白、点溢出按钮、或菜单关闭把焦点还给工具条时，current_ 不能被篡改，
+    // 否则第一个命令会无端带出键盘焦点态。
+    if (focusVisible() && !isButtonLike(current_)) {
         for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
             if (isButtonLike(i) && !hidden_[static_cast<size_t>(i)]) {
                 current_ = i;
@@ -1219,6 +1314,19 @@ void Toolbar::openMenu(int index) {
         // 溢出菜单里选中的是一项按钮：按原语义触发它
         const int idx = indexOfId(chosen);
         if (idx >= 0) activate(idx);
+    });
+    const bool fromOverflow = index < 0;
+    menu->closed.connect(guard(), [this, fromOverflow] {
+        // 菜单彻底关闭后统一收尾（选完 / Esc / 点外部都走这里）：
+        // 清掉按下残留，折叠入口还要清 hover、键盘当前项与焦点，避免"收起后按钮还亮着 /
+        // 第一个按钮被聚焦"。
+        pressed_ = -1;
+        if (fromOverflow) {
+            hovered_ = -1;
+            current_ = -1;
+            if (Window* w = window(); w && w->focusWidget() == this) w->setFocusWidget(nullptr);
+        }
+        update();
     });
 }
 

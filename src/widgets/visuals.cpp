@@ -52,36 +52,37 @@ void paintButtonVisual(Canvas& c, const Rect& r, const Theme& t, const ButtonSty
         fg = t.textDisabled;
         border = t.border;
     } else if (st.pressed) {
-        // 按下要立刻见效：不再等 hover 系数爬满，也不要求鼠标"同时还在悬停里"
-        // （触摸或程序驱动 pressed 时 hovered 常常是 false，旧条件会让按下毫无反馈）。
-        bg = s.bgPressed;
+        // 按下反馈：从当前底色过渡到按下色（press01 默认 1 时为即时按下态）。
+        const Color base = st.hover01 > 0.001f ? mixColor(s.bg, s.bgHover, st.hover01) : s.bg;
+        const float pt = st.press01 < 0.f ? 0.f : (st.press01 > 1.f ? 1.f : st.press01);
+        bg = mixColor(base, s.bgPressed, pt);
         fg = s.fg;
         // border 是固定的暗色（比 bg 亮、比 bgPressed 暗）。底色一被提亮，
         // 这一圈边框就翻过来变成深色，四边各留一条细暗线，底边最显眼。
         // 按下态让边框向底色靠拢，保住"边框存在但不扎眼"。
-        if (border.a > 0) border = mixColor(border, bg, 0.7f);
+        if (border.a > 0) border = mixColor(border, mixColor(border, s.bgPressed, 0.7f), pt);
     } else {
         // hover 渐变：按系数做一次颜色混合，状态表本身不重算
         bg = st.hover01 > 0.001f ? mixColor(s.bg, s.bgHover, st.hover01) : s.bg;
         fg = s.fg;
     }
 
-    const int radius = visualDp(c, s.radius);
-
-    // ---- 1. 底板 ----
+    // ---- 1. 底板（底色 / 边框 / 焦点环共用统一几何） ----
     if (s.shape) {
         s.shape.call(c, r, st);
     } else {
+        const SurfaceGeometry g = makeSurfaceGeometry(
+            r, s.radius, s.borderWidth, s.borderWidth > 0 && border.a > 0, c.scaleFactor());
         if (st.enabled && s.hasBrush && s.brush.isGradient()) {
-            c.fillRoundRect(r, radius, s.brush);
+            c.fillRoundRect(g.fill, g.fillRadius, s.brush);
         } else if (bg.a > 0) {
-            c.fillRoundRect(r, radius, bg);
+            c.fillRoundRect(g.fill, g.fillRadius, bg);
         }
-        if (border.a > 0 && s.borderWidth > 0) {
-            c.strokeRoundRect(insetForStroke(r), radius, border, visualStroke(c, s.borderWidth));
-        }
+        // 边框恢复绘制：外沿就是 outer（与光晕同矩形/同圆角），底色四边各收 1px，
+        // 因此边框始终比 hover 底色每边大 1px，不再出现"边框比底色小一圈"。
+        paintSurfaceBorder(c, g, border);
         if (st.focused && st.enabled) {
-            c.strokeRoundRect(insetForStroke(r), radius, s.focusRing, visualStroke(c, t.focusRingWidth));
+            c.strokeRoundRect(g.outer, g.radius, s.focusRing, visualStroke(c, t.focusRingWidth));
         }
     }
 
@@ -155,11 +156,18 @@ void paintSliderVisual(Canvas& c, const Rect& r, const Theme& t, const SliderSty
                         st.enabled ? fill : s.disabled);
     }
 
-    const Rect knob(knobX - kr, centerY - kr, kr * 2, kr * 2);
-    c.fillEllipse(knob, st.enabled ? s.knob : s.disabled);
+    const int krDraw = (st.pressed && st.press01 > 0.f && st.press01 < 1.f)
+                           ? kr + static_cast<int>(std::lround(static_cast<float>(kr) * 0.10f * st.press01))
+                           : (st.pressed && st.press01 >= 1.f ? kr + static_cast<int>(std::lround(static_cast<float>(kr) * 0.10f)) : kr);
+    const Rect knob(knobX - krDraw, centerY - krDraw, krDraw * 2, krDraw * 2);
+    const Color knobCol = !st.enabled ? s.disabled
+                                      : (st.hover01 > 0.f && s.knobHover.a > 0
+                                             ? Color::lerp(s.knob, s.knobHover, st.hover01)
+                                             : s.knob);
+    c.fillEllipse(knob, knobCol);
 
     // 内圈着色，形成「白点 + 强调环」的观感
-    const int ir = std::max(1, kr - visualDp(c, s.knobInset));
+    const int ir = std::max(1, krDraw - visualDp(c, s.knobInset));
     const Rect inner(knobX - ir, centerY - ir, ir * 2, ir * 2);
     c.fillEllipse(inner, st.enabled ? fill : s.track);
 
@@ -173,9 +181,7 @@ void paintSliderVisual(Canvas& c, const Rect& r, const Theme& t, const SliderSty
 
 void paintComboVisual(Canvas& c, const Rect& r, const Theme& t, const ComboStyle& s,
                       const VisualState& st, const std::string& text, bool hasValue, bool open,
-                      int fontPtOverride) {
-    const int radius = visualDp(c, s.radius);
-
+                      int fontPtOverride, float arrowFlip) {
     Color bg = st.hover01 > 0.001f ? mixColor(s.bg, s.bgHover, st.hover01) : s.bg;
     Color border = s.border;
     if (open || st.focused) border = s.borderFocus;
@@ -187,12 +193,12 @@ void paintComboVisual(Canvas& c, const Rect& r, const Theme& t, const ComboStyle
     if (s.shape) {
         s.shape.call(c, r, st);
     } else {
-        if (bg.a > 0) c.fillRoundRect(r, radius, bg);
-        if (border.a > 0) {
-            c.strokeRoundRect(insetForStroke(r), radius, border, visualStroke(c, s.borderWidth));
-        }
+        const SurfaceGeometry g =
+            makeSurfaceGeometry(r, s.radius, s.borderWidth, s.borderWidth > 0 && border.a > 0, c.scaleFactor());
+        if (bg.a > 0) c.fillRoundRect(g.fill, g.fillRadius, bg);
+        paintSurfaceBorder(c, g, border);
         if (st.focused && st.enabled) {
-            c.strokeRoundRect(insetForStroke(r), radius, s.focusRing, visualStroke(c, t.focusRingWidth));
+            c.strokeRoundRect(g.outer, g.radius, s.focusRing, visualStroke(c, t.focusRingWidth));
         }
     }
 
@@ -204,13 +210,31 @@ void paintComboVisual(Canvas& c, const Rect& r, const Theme& t, const ComboStyle
         c.drawText(tr, text, fg, AlignLeft | AlignVCenter);
     }
 
-    // 右侧箭头：打开状态换成向上，给出「再点一下会收起」的反馈
+    // 右侧箭头：同一枚向下 Chevron 绕自身中心旋转 180° 变成向上（对齐 PipeUI 的
+    // drawChevronRotated），展开/收起时用进度插值旋转，而不是在上下两个字形之间硬切。
     const int glyphPx = visualDp(c, 11);
-    const PathRef g = iconGeometry(open ? IconId::ChevronUp : IconId::ChevronDown, glyphPx, 2.f);
+    const PathRef g = iconGeometry(IconId::ChevronDown, glyphPx, 2.f);
     if (g) {
         const int gx = r.right() - visualDp(c, s.arrowArea / 2) - glyphPx / 2 - visualDp(c, 2);
         const int gy = r.y + (r.h - glyphPx) / 2;
-        c.fillPath(g, Point(gx, gy), st.enabled ? s.arrow : s.textDisabled);
+        const float flip = std::clamp(arrowFlip >= 0.f ? arrowFlip : (open ? 1.f : 0.f), 0.f, 1.f);
+        const Color fg = st.enabled ? s.arrow : s.textDisabled;
+        if (flip <= 0.001f) {
+            c.fillPath(g, Point(gx, gy), fg);
+        } else if (flip >= 0.999f) {
+            // 纯 180° 时直接用 ChevronUp，避免整像素平移中心带来的亚像素偏移
+            if (const PathRef up = iconGeometry(IconId::ChevronUp, glyphPx, 2.f)) c.fillPath(up, Point(gx, gy), fg);
+            else c.fillPath(g, Point(gx, gy), fg);
+        } else {
+            const int cx = gx + glyphPx / 2;
+            const int cy = gy + glyphPx / 2;
+            c.save();
+            c.translate(cx, cy);
+            c.rotate(180.f * flip);
+            c.translate(-cx, -cy);
+            c.fillPath(g, Point(gx, gy), fg);
+            c.restore();
+        }
     }
 
     if (s.decor) s.decor.call(c, r, st);
@@ -233,10 +257,13 @@ void paintPanelVisual(Canvas& c, const Rect& r, const Theme& t, const PanelStyle
 void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBoxStyle& s,
                          const VisualState& st, const std::string& title, GroupBoxLook look,
                          int bandHeight, const Rect& titleRect, bool accentVisible,
-                         int highlightHeight, float highlight01, int highlightRadius) {
+                         int highlightHeight, float highlight01, int highlightRadius,
+                         int highlightInset, int highlightSpacingAfterDp) {
     if (r.isEmpty()) return;
     const int radius = visualDp(c, s.radius);
     const bool card = (look == GroupBoxLook::Card);
+    // Flat：一列段共用的"平铺行"——不铺底、不描边、不画强调条，只画行反馈和标题。
+    const bool flat = (look == GroupBoxLook::Flat);
 
     Color bg = s.background;
     Color border = s.border;
@@ -247,6 +274,9 @@ void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBo
         titleColor = t.textDisabled;
         border = t.border;
         accent = mixColor(t.accent, t.surface, 0.65f);
+    } else if (flat && s.titleHover.a > 0 && highlight01 > 0.001f) {
+        // PipeUI MenuRow：hover 时行文字 / 图标朝 secondaryColorHovered 提亮 0.9 * hover。
+        titleColor = mixColor(s.title, s.titleHover, std::min(1.f, 0.9f * highlight01));
     }
 
     // ---- 1. 底板 ----
@@ -282,23 +312,44 @@ void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBo
             }
             c.restore();
         }
+        // Flat 的行反馈没有卡片轮廓可裁：按 itemCornerRadius 画一整行圆角底。
+        // 对齐 PipeUI MenuRow：整行实色 hoverLayer（main3，按下换 main4）按 hover 进度淡入，
+        // 不再和页面底混成半档灰；左右各内缩 fillHMargin（= pagePad），文字区不缩。分隔线仍通长。
+        if (flat && highlightHeight > 0 && highlight01 > 0.001f) {
+            const float t01 = std::min(1.f, highlight01);
+            const int h = std::min(highlightHeight, r.h);
+            const int hr = highlightRadius >= 0 ? std::max(0, visualDp(c, highlightRadius)) : radius;
+            const int inset = std::max(0, highlightInset);
+            // 段间分割线是 1dp、画在每段上沿；hover 底上下各让出与线的间距（上 = 线宽 + 间距，下 = 间距），
+            // 保证它贴合线而不盖住线，且与上下两条线的视觉距离一致。
+            const int lineW = visualStroke(c, 1);
+            const int vGap = std::max(1, visualDp(c, 4));
+            const int spacingPx = visualDp(c, highlightSpacingAfterDp);
+            const int rowTop = r.y + lineW + vGap;
+            const int rowBottom = r.y + h + spacingPx - vGap;
+            const Rect row(r.x + inset, rowTop, std::max(0, r.w - inset * 2), std::max(0, rowBottom - rowTop));
+            Color layer = s.headerHover.a > 0 ? s.headerHover : t.controlHover;
+            if (st.pressed && s.headerPressed.a > 0) layer = s.headerPressed;
+            if (!row.isEmpty()) c.fillRoundRect(row, hr, layer.withAlpha(static_cast<int>(t01 * 255.f + 0.5f)));
+        }
     }
 
     const int lineW = visualStroke(c, 1);
 
-    if (card && bandHeight > 0) {
+    if (card && bandHeight > 0 && bandHeight < r.h) {
         // ---- 2. 标题带下沿分隔线 ----
         // 画在带内最后一像素上，和左右边框各让开一个线宽，避免拐角处叠成双层。
         const Rect sep(r.x + lineW, r.y + bandHeight - lineW, r.w - lineW * 2, lineW);
         if (!sep.isEmpty() && border.a > 0) c.fillRect(sep, border);
 
         // ---- 3. 左侧强调条 ----
-        // 条子只在标题带范围内，且必须跟着卡片圆角裁：贴着左上圆角时，
-        // 一个 2dp 圆角的小条会从卡片轮廓外面探出去两个直角。
+        // 色条从左上圆角结束的位置开始画，避免顶在圆角弧线上被裁成月牙/尖角。
         if (accentVisible && accent.a > 0) {
             const int aw = std::max(1, visualDp(c, s.accentWidth));
             const int inset = visualDp(c, 1);
-            const Rect bar(r.x + inset, r.y + inset, aw, std::max(0, bandHeight - inset * 2));
+            const int top = r.y + radius;
+            const int bottom = r.y + bandHeight - inset;
+            const Rect bar(r.x + inset, top, aw, std::max(0, bottom - top));
             if (!bar.isEmpty()) {
                 c.save();
                 c.clipRoundRect(r, radius);
@@ -338,20 +389,16 @@ void paintCheckVisual(Canvas& c, const Rect& box, const Theme& t, const CheckSty
         border = t.border;
     }
 
-    // ---- 盒子外壳 ----
-    const int radius = visualDp(c, s.radius);
-    const int stroke = visualStroke(c, s.borderWidth);
+    // ---- 盒子外壳（与 focusGlow 同一套几何：边框外沿 = outer，底色内收 1px） ----
+    const int radius = shape == CheckShape::Circle ? std::max(1, s.boxSize / 2) : std::max(0, s.radius);
+    const SurfaceGeometry g =
+        makeSurfaceGeometry(box, radius, s.borderWidth, s.borderWidth > 0 && border.a > 0, c.scaleFactor());
     if (shape == CheckShape::Circle) {
-        // 单选的盒壳是正圆：box 本来就是正方形，内切椭圆即正圆。
-        if (bg.a > 0) c.fillEllipse(box, bg);
-        if (border.a > 0 && s.borderWidth > 0) c.strokeEllipse(box, border, stroke);
+        if (bg.a > 0) c.fillEllipse(g.fill, bg);
+        paintSurfaceBorderEllipse(c, g, border);
     } else {
-        if (bg.a > 0) c.fillRoundRect(box, radius, bg);
-        // 描边按矩形内缩 1px，避免被自身右/下边界裁掉半像素
-        if (border.a > 0 && s.borderWidth > 0) {
-            c.strokeRoundRect(Rect::fromLTRB(box.left(), box.top(), box.right() - 1, box.bottom() - 1), radius,
-                              border, stroke);
-        }
+        if (bg.a > 0) c.fillRoundRect(g.fill, g.fillRadius, bg);
+        paintSurfaceBorder(c, g, border);
     }
 
     // ---- 盒子内部 ----
@@ -365,9 +412,14 @@ void paintCheckVisual(Canvas& c, const Rect& box, const Theme& t, const CheckSty
             c.fillRect(Rect(box.x + (box.w - sq) / 2, box.y + (box.h - sq) / 2, sq, sq),
                        markColor.withAlpha(static_cast<int>(235.f * on)));
         } else if (shape == CheckShape::Circle) {
-            // 圆点直径取 56%，留出的环宽才够看清"选中但未满"的层次
-            const int d = static_cast<int>(box.w * 0.56f * on + 0.5f);
-            if (d > 0) c.fillEllipse(Rect(box.x + (box.w - d) / 2, box.y + (box.h - d) / 2, d, d), markColor);
+            // 圆点直径取 56%，留出的环宽才够看清"选中但未满"的层次。
+            // 用浮点矩形 + 精确 0.5f 居中：整像素取整会在 box.w-d 为奇数时把圆点偏向
+            // 左上 0.5px（高 DPI 或动画中间尺寸下很明显）。
+            const float d = box.w * 0.56f * on;
+            if (d > 0.01f) {
+                const RectF dot(box.x + (box.w - d) * 0.5f, box.y + (box.h - d) * 0.5f, d, d);
+                c.fillEllipse(dot, markColor);
+            }
         } else {
             // 对勾用内置图标几何：iconGeometry 已经把自己的几何在方框里居中，
             // 这里只需要"往里缩一圈再整块落位"——不能再自己补偏移。
@@ -375,8 +427,14 @@ void paintCheckVisual(Canvas& c, const Rect& box, const Theme& t, const CheckSty
             const int pad = std::max(2, side * 22 / 100);   // 占 56%：边框留白够，勾不会糊成一块白方块
             const int inner = std::max(1, side - pad * 2);
             if (const PathRef glyph = iconGeometry(IconId::Check, inner, std::max(1.8f, inner * 0.12f))) {
-                c.fillPath(glyph, Point(box.x + pad, box.y + pad),
-                           markColor.withAlpha(static_cast<int>(255.f * on + 0.5f)));
+                // 勾选动画：对勾随进度从中心略放大(0.55→1.0)并淡入，取消时反向缩回
+                const float s = 0.55f + 0.45f * std::min(1.f, on);
+                c.save();
+                c.translate(box.x + box.w / 2, box.y + box.h / 2);
+                c.scale(s, s);
+                c.fillPath(glyph, Point(-inner / 2, -inner / 2),
+                           markColor.withAlpha(static_cast<int>(255.f * std::min(1.f, on * 1.15f) + 0.5f)));
+                c.restore();
             }
         }
     }

@@ -60,6 +60,8 @@ public:
     bool keyPressEvent(KeyEvent& e) override;
     void focusInEvent() override { update(); }
     void focusOutEvent() override { update(); }
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
     Signal<int> currentChanged;
 
@@ -76,8 +78,14 @@ private:
     std::vector<std::string> items_;
     int current_ = -1;
     int hovered_ = -1;
+    int lastHovered_ = -1;
     int pressed_ = -1;
+    float hover01_ = 0.f;   // 未选中段 hover 渐入系数（SegmentedStyle.hover）
     int fontSize_ = 0;
+    // 选中滑块切换动画：从旧段矩形插值到新段矩形
+    Rect thumbFrom_;
+    Rect thumbTo_;
+    float thumbProgress_ = 1.f;
 
     mutable SegmentedStyle style_;
     mutable bool styleDirty_ = true;

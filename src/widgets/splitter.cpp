@@ -1,6 +1,7 @@
 #include "nakedui/widgets/splitter.h"
 
 #include "nakedui/core/visual.h"
+#include "motion_util.h"
 
 #include <algorithm>
 #include <numeric>
@@ -156,6 +157,7 @@ void Splitter::applySizes(const std::vector<int>& s) {
 
 Rect Splitter::handleRect(int index) const {
     if (index < 0 || index >= count() - 1) return Rect();
+    if (!widgetAt(index)->isVisible() || !widgetAt(index + 1)->isVisible()) return Rect();
     const int hw = dp(handleLogical_);
     int pos = 0;
     for (int i = 0; i <= index; ++i) pos += sizes_[size_t(i)];
@@ -169,6 +171,7 @@ Rect Splitter::handleRect(int index) const {
 int Splitter::handleAt(const Point& p) const {
     for (int i = 0; i < count() - 1; ++i) {
         Rect r = handleRect(i);
+        if (r.isEmpty()) continue;
         if (orientation_ == Orientation::Horizontal) r = r.adjusted(-dp(1), 0, dp(1), 0);
         else r = r.adjusted(0, -dp(1), 0, dp(1));
         if (r.contains(p)) return i;
@@ -247,10 +250,10 @@ void Splitter::paint(Canvas& c) {
             VisualState vs;
             vs.enabled = isEnabled();
             vs.hovered = hot;
-            vs.hover01 = hot ? 1.f : 0.f;
+            vs.hover01 = hot ? hover01_ : 0.f;
             s.shape.call(c, r, vs);
         } else if (handleBg_) {
-            const Color bg = hot ? s.handleHover : s.handleIdle;
+            const Color bg = detail::mix01(s.handleIdle, s.handleHover, hot ? hover01_ : 0.f);
             if (bg.a > 0) c.fillRect(r, bg);
         }
         if (s.showGrip) {
@@ -275,7 +278,7 @@ void Splitter::paint(Canvas& c) {
             VisualState vs;
             vs.enabled = isEnabled();
             vs.hovered = hot;
-            vs.hover01 = hot ? 1.f : 0.f;
+            vs.hover01 = hot ? hover01_ : 0.f;
             s.decor.call(c, r, vs);
         }
     }
@@ -287,6 +290,7 @@ bool Splitter::mousePressEvent(MouseEvent& e) {
     if (h < 0) return false;
     e.accept();
     dragHandle_ = h;
+    detail::fadeIn01(this, hover01_, style().hover);
     dragStart_ = orientation_ == Orientation::Horizontal ? e.pos().x : e.pos().y;
     dragBase_ = sizes_;
     update();
@@ -298,6 +302,8 @@ bool Splitter::mouseMoveEvent(MouseEvent& e) {
         const int h = handleAt(e.pos());
         if (h != hoverHandle_) {
             hoverHandle_ = h;
+            if (h >= 0) detail::fadeIn01(this, hover01_, style().hover);
+            else detail::animate01(this, hover01_, false, style().hover);
             setCursor(h >= 0 ? (orientation_ == Orientation::Horizontal ? CursorShape::SizeWE
                                                                        : CursorShape::SizeNS)
                              : CursorShape::Arrow);
@@ -339,6 +345,8 @@ bool Splitter::mouseReleaseEvent(MouseEvent& e) {
     const int h = handleAt(e.pos());
     if (h != hoverHandle_) {
         hoverHandle_ = h;
+        if (h >= 0) detail::fadeIn01(this, hover01_, style().hover);
+        else detail::animate01(this, hover01_, false, style().hover);
         setCursor(h >= 0 ? (orientation_ == Orientation::Horizontal ? CursorShape::SizeWE
                                                                    : CursorShape::SizeNS)
                          : CursorShape::Arrow);
@@ -352,6 +360,7 @@ void Splitter::leaveEvent() {
     // 拖动中不移入：抓着把手拖到面板上时高亮本来就该留着
     if (dragHandle_ >= 0 || hoverHandle_ < 0) return;
     hoverHandle_ = -1;
+    detail::animate01(this, hover01_, false, style().hover);
     setCursor(CursorShape::Arrow);
     update();
 }

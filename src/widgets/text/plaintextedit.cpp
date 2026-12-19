@@ -3,6 +3,7 @@
 #include "nakedui/core/color_util.h"
 #include "nakedui/core/visual.h"
 
+#include "../motion_util.h"
 #include "platform/platform.h"
 
 #include <algorithm>
@@ -1069,14 +1070,26 @@ void PlainTextEdit::emitChanged() {
 
 // ---------------------------------------------------------------- 绘制
 
+bool PlainTextEdit::focusGlow(FocusGlowSpec& out) const {
+    const float strength = std::max(focus01_, hover01_ * .36f);
+    if (!isVisible() || !isEnabled() || strength <= 0.001f) return false;
+    const LineEditStyle& s = style();
+    if (s.borderFocus.a <= 0) return false;
+    out.rect = rect();
+    out.radius = std::max(0, s.radius);
+    out.color = s.borderFocus;
+    out.strength = strength;
+    return true;
+}
+
 void PlainTextEdit::paint(Canvas& c) {
     const LineEditStyle& s = style();
     const Rect r = rect();
     const int radius = dp(std::max(0, s.radius));
-    const bool focused = hasFocus();
 
     c.fillRoundRect(r, radius, s.bg);
-    c.strokeRoundRect(Rect::fromLTRB(0, 0, r.w - 1, r.h - 1), radius, focused ? s.borderFocus : s.border,
+    const float emphasis = isEnabled() ? std::max(focus01_, hover01_ * .36f) : 0.f;
+    c.strokeRoundRect(Rect::fromLTRB(0, 0, r.w - 1, r.h - 1), radius, detail::mix01(s.border, s.borderFocus, emphasis),
                       visualStroke(c, s.borderWidth));
 
     const Rect area = areaRect();

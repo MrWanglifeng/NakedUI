@@ -989,17 +989,35 @@ void testWorkspace() {
           "外层工具面板拖不进工作区（隔离）",
           std::string("inner=") + std::to_string(workspace->dockWidgets().size()));
 
-    // 关闭键 API：区域级覆盖 / 面板级
+    // 工作区限制：标题带不出现任何按钮（关闭入口在页签上），不能浮动/自动隐藏/拖出
+    const int areaCountBefore = static_cast<int>(inner->areas().size());
     docs->setCurrentIndex(docs->indexOf(docA));
     docs->setCloseButtonVisible(true);
-    check(!bar->buttonRect(DockTitleButton::Close).isEmpty(), "区域级关闭键：强制显示", "");
-    docs->setCloseButtonVisible(false);
-    check(bar->buttonRect(DockTitleButton::Close).isEmpty(), "区域级关闭键：强制隐藏", "");
+    check(bar->buttonRect(DockTitleButton::Close).isEmpty() &&
+              bar->buttonRect(DockTitleButton::Float).isEmpty() &&
+              bar->buttonRect(DockTitleButton::AutoHide).isEmpty(),
+          "工作区标题栏不显示任何按钮", "");
+    check(!workspace->canFloatArea(docs) && !workspace->canAutoHideArea(docs),
+          "工作区区域不可浮出/自动隐藏", "");
+    workspace->floatDockArea(docs);
+    docA->setFloating(true);
+    docA->setAutoHidden(true);
+    check(!workspace->isDockAreaFloating(docs) && !docA->isFloating() && !workspace->isAutoHidden(docA) &&
+              static_cast<int>(inner->areas().size()) == areaCountBefore,
+          "工作区文档不能被浮出或收边", "");
     docs->setCloseButtonVisible(std::nullopt);
-    check(!bar->buttonRect(DockTitleButton::Close).isEmpty(), "区域级关闭键：回到跟面板能力位走", "");
-    docA->setClosable(false);
-    check(bar->buttonRect(DockTitleButton::Close).isEmpty(), "面板级关闭键：关掉就没有关闭键", "");
-    docA->setClosable(true);
+
+    // 关闭键在页签右侧：点击只关闭该页签，工作区仍在
+    const int closeIdx = docs->indexOf(docB);
+    const int countBeforeClose = docs->count();
+    const Rect tabB = bar->tabRect(closeIdx);
+    const int closeSize = bar->dp(16);
+    const int closeMargin = bar->dp(5);
+    const Point closePoint = bar->mapToGlobal(Point(tabB.right() - closeMargin - closeSize / 2, tabB.y + tabB.h / 2));
+    press(toWin(closePoint));
+    release(toWin(closePoint));
+    check(docB->isClosed() && docs->count() == countBeforeClose - 1,
+          "工作区页签关闭键只关闭该页签", std::string("count=") + std::to_string(docs->count()));
 
     // 钉住之后改能力位不能被 applyCentralState 抹回去
     central->setClosable(false);

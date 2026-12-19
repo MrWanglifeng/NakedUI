@@ -20,6 +20,24 @@ double& lastDeltaMs() {
     return v;
 }
 
+int& traversalDepth() {
+    static int depth = 0;
+    return depth;
+}
+
+struct Traversal {
+    Traversal() { ++traversalDepth(); }
+    ~Traversal() {
+        if (--traversalDepth() != 0) return;
+        auto& list = registry();
+        std::erase_if(list, [](auto& animation) {
+            if (animation->isRunning()) return false;
+            if (animation->pooled()) animation.release()->recycle();
+            return true;
+        });
+    }
+};
+
 // 从活跃表里摘出并释放一个动画。调用前必须已完成 endAnimating 等副作用。
 // pooled() 的对象不销毁，回池复用；宿主自己 new 的仍按原契约 delete。
 void releaseOne(std::vector<std::unique_ptr<Animation>>& list, Animation* a) {
@@ -94,7 +112,31 @@ void Animation::stop() {
     owner_ = nullptr;
     if (o) o->endAnimating();
     // 先摘链再回收：回收后 this 可能被别人复用，不能再碰成员
-    releaseOne(registry(), this);
+    if (traversalDepth() == 0) releaseOne(registry(), this);
+}
+
+void Animation::advance(double dtMs, bool finish) {
+    if (!running_) return;
+    if (finish) {
+        if (loop_ == Loop::Forever) {
+            stop();
+            return;
+        }
+        delayMs_ = 0;
+        playedLoops_ = loopCount_ - 1;
+        dtMs = std::max(1.0, durationMs());
+    }
+    if (tick(dtMs)) {
+        if (finish) stop();
+        return;
+    }
+    if (!running_) return;
+    running_ = false;
+    Widget* widget = owner_;
+    owner_ = nullptr;
+    if (widget) widget->endAnimating();
+    auto fn = std::move(finished_);
+    if (fn) fn();
 }
 
 bool tickAll(double dtMs) {
@@ -106,23 +148,14 @@ bool tickAll(double dtMs) {
     auto& list = registry();
     if (list.empty()) return false;
 
-    // 先推进（可能有人在 tick 里 start 新动画，所以不缓存 size）
-    std::vector<Animation*> done;
-    const size_t n = list.size();
-    for (size_t i = 0; i < n && i < list.size(); ++i) {
-        Animation* a = list[i].get();
-        if (!a || !a->running_) continue;
-        if (!a->tick(dtMs)) done.push_back(a);
-    }
-
-    // 收尾统一在遍历之后做：回调里可能 again start/stop，不能边遍历边改表
-    for (Animation* a : done) {
-        a->running_ = false;
-        if (a->owner_) a->owner_->endAnimating();
-        auto fn = a->finished_;
-        // 回调放在回收之前：fn 里若再发起 tween，不该复用"刚死、fn 还闭着它状态"的对象
-        if (fn) fn();
-        releaseOne(list, a);
+    {
+        // 回调可以创建或取消动画。遍历结束前保留已取消对象，池不会回收本帧活动指针。
+        const Traversal traversal;
+        const size_t n = list.size();
+        for (size_t i = 0; i < n; ++i) {
+            Animation* animation = list[i].get();
+            animation->advance(dtMs, animation->owner_ && !animation->owner_->motionEnabled());
+        }
     }
     return !registry().empty();
 }
@@ -134,12 +167,28 @@ void cancelFor(const Widget* w) {
         if (a && a->owner_ == w) {
             a->running_ = false;
             a->owner_ = nullptr;  // 不再回调 endAnimating：控件正在析构
-            releaseOne(list, a);  // 摘链 + 池化（不会碰 owner_）
-            continue;
+            if (traversalDepth() == 0) {
+                releaseOne(list, a);
+                continue;
+            }
         }
         ++i;
     }
 }
+
+void stopTransition(const Widget* owner, const void* target) {
+    auto& list = registry();
+    for (size_t i = 0; i < list.size();) {
+        Animation* animation = list[i].get();
+        if (animation->owner_ == owner && animation->targetAddress() == target && animation->running_) {
+            animation->stop();
+        } else {
+            ++i;
+        }
+    }
+}
+
+bool allowsMotion(const Widget* owner) { return !owner || owner->motionEnabled(); }
 
 int activeCount() { return static_cast<int>(registry().size()); }
 
@@ -148,24 +197,9 @@ int activeCount() { return static_cast<int>(registry().size()); }
 // 不是"快进播放"。无限循环的动画停在当前帧，否则会永远推不完。
 void finishAll() {
     auto& list = registry();
-    if (list.empty()) return;
-    std::vector<Animation*> snapshot;
-    snapshot.reserve(list.size());
-    for (const auto& a : list) snapshot.push_back(a.get());
-
-    std::vector<Animation*> done;
-    for (Animation* a : snapshot) {
-        if (!a || !a->running_) continue;
-        if (!a->tick(1e6)) done.push_back(a);
-        else a->stop();   // Loop::Forever：停在这里，不再循环
-    }
-    for (Animation* a : done) {
-        a->running_ = false;
-        if (a->owner_) a->owner_->endAnimating();
-        auto fn = a->finished_;
-        if (fn) fn();
-        releaseOne(list, a);
-    }
+    const Traversal traversal;
+    const size_t count = list.size();
+    for (size_t i = 0; i < count; ++i) list[i]->advance(0.0, true);
 }
 
 namespace presets {

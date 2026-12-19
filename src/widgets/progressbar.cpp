@@ -1,5 +1,6 @@
 #include "nakedui/widgets/progressbar.h"
 #include "nakedui/core/visual.h"
+#include "nakedui/anim/anim.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,7 @@ void ProgressBar::setRange(int minimum, int maximum) {
     min_ = minimum;
     max_ = maximum;
     value_ = std::clamp(value_, min_, max_);
+    shown01_ = progress();
     update();
 }
 
@@ -22,6 +24,13 @@ void ProgressBar::setValue(int value) {
     const int v = std::clamp(value, min_, max_);
     if (v == value_) return;
     value_ = v;
+    const float target = progress();
+    const Motion m = style().value;
+    if (!anim::allowsMotion(this) || m.ms <= 0) {
+        shown01_ = target;
+    } else {
+        anim::transition(this, shown01_, target, m.ms, m.ease);
+    }
     update();  // 确定态下值参与绘制，脏就够；不确定态本来就不看值
 }
 
@@ -163,7 +172,7 @@ void ProgressBar::paint(Canvas& c) {
     st.enabled = isEnabled();
     st.focused = false;  // 输出型控件不参与焦点，焦点环一律不画
 
-    paintProgressVisual(c, bar, theme(), s, st, progress(), indeterminate_, phase_, displayText(),
+    paintProgressVisual(c, bar, theme(), s, st, shown01_, indeterminate_, phase_, displayText(),
                         textRect(), fontSize_);
 }
 

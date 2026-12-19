@@ -4,6 +4,8 @@
 
 #include "nakedui/core/window.h"
 
+#include "../motion_util.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -457,11 +459,13 @@ void PlainTextEdit::compositionCursorEvent(int utf16Offset) {
 // ---------------------------------------------------------------- 焦点 / 悬停
 
 void PlainTextEdit::focusInEvent() {
+    detail::animate01(this, focus01_, true, style().focus);
     startBlink();
     update();
 }
 
 void PlainTextEdit::focusOutEvent() {
+    detail::animate01(this, focus01_, false, style().focus);
     stopBlink();
     blink_ = false;
     composition_.clear();
@@ -475,15 +479,15 @@ void PlainTextEdit::focusOutEvent() {
 
 void PlainTextEdit::enterEvent() {
     hovered_ = true;
+    detail::animate01(this, hover01_, true, style().focus);
     update();
 }
 
 void PlainTextEdit::leaveEvent() {
     hovered_ = false;
-    if (barHover_) {
-        barHover_ = false;
-        update();
-    }
+    detail::animate01(this, hover01_, false, style().focus);
+    barHover_ = false;
+    update();
 }
 
 } // namespace nui

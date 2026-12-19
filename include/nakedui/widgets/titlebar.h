@@ -111,6 +111,8 @@ public:
     bool mouseDoubleClickEvent(MouseEvent& e) override;
     void leaveEvent() override;
     void resizeEvent(const Size& oldSize) override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
 private:
     enum class Btn { None, Minimize, Maximize, Close };
@@ -133,7 +135,9 @@ private:
     bool showMaximize_ = true;
     bool showClose_ = true;
     Btn hover_ = Btn::None;
+    Btn lastHover_ = Btn::None;
     Btn pressed_ = Btn::None;
+    float hover01_ = 0.f;   // 当前窗口按钮 hover 渐入系数（TitleBarStyle.hover）
     std::vector<Widget*> leading_;
     std::vector<Widget*> trailing_;
     // 应用图标控件（setIcon 懒建，clearIcon 销毁），始终在 leading 最前

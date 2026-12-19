@@ -35,6 +35,8 @@ public:
     void notifyStyleChanged() override;
 
     bool acceptsFocus() const override { return true; }
+    int shadowExtent() const override { return dp(10); }
+    bool focusGlow(FocusGlowSpec& out) const override;
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
@@ -67,6 +69,8 @@ private:
 
     // hover 过渡系数 0..1：由 anim::tween 每帧推进，paint 只做一次颜色混合
     float hover01_ = 0.f;
+    float press01_ = 0.f;
+    void animatePressTo(float target);
 };
 
 } // namespace nui

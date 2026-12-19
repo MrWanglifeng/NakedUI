@@ -96,6 +96,14 @@ void GroupBox::setBandHeight(int dpHeight) {
     update();
 }
 
+void GroupBox::setTitlePadX(int dpPad) {
+    const int v = dpPad >= 0 ? dpPad : -1;
+    if (v == titlePadXDp_) return;
+    titlePadXDp_ = v;
+    updateGeometry();
+    update();
+}
+
 const GroupBoxStyle& GroupBox::style() const {
     if (styleDirty_) {
         styleDirty_ = false;
@@ -128,7 +136,7 @@ int GroupBox::titleRowHeight() const {
 
 int GroupBox::bandHeightPx() const {
     if (bandHeightDp_ > 0) return dp(bandHeightDp_);
-    if (look_ == GroupBoxLook::Card) return titleRowHeight() + dp(style().bandPadY) * 2;
+    if (isBanded()) return titleRowHeight() + dp(style().bandPadY) * 2;
     return titleRowHeight();
 }
 
@@ -139,13 +147,17 @@ int GroupBox::contentPadPx() const {
 bool GroupBox::updateContentMargins() {
     if (!layout()) return false;
     const int pad = contentPadPx();
-    // Card：内容从标题带下方留半个 pad 开始（带和内容同属一张卡，不需要再空一整格）。
+    // Card / Flat：内容从标题带下方留半个 pad 开始（带和内容同属一块底板，不必再空一整格）。
     // Frame：标题占掉框内顶部，内容接在它下面；标题的位置钉在样式留白上，
     //        这样 setContentPadding(0) 是"内容铺满"，而不是把标题也顶到边框上。
-    const int top = (look_ == GroupBoxLook::Card)
-                        ? bandHeightPx() + pad / 2
+    // Flat（手风琴平铺段）：段内子项（按钮/动作行）上下留白必须对称，否则贴着上一段
+    // 顶部分割线；Card 保持旧的半格上留白（标题带与内容同属一块底板）。
+    const int flatExtraTop = look_ == GroupBoxLook::Flat && isBanded() ? pad - pad / 2 : 0;
+    const int top = isBanded()
+                        ? bandHeightPx() + pad / 2 + flatExtraTop
                         : dp(style().contentPad) + titleRowHeight() + dp(style().titleGap);
-    const Margins m(pad, top, pad, pad);
+    // 左侧多让出 contentLeftIndentPx()：手风琴的 Flat 段靠它把子项排到段标题右侧的层级上
+    const Margins m(pad + contentLeftIndentPx(), top, pad, pad);
     const Margins cur = layout()->margins();
     const int spacing = dp(8);
     const bool changed = cur.left != m.left || cur.top != m.top || cur.right != m.right ||
@@ -166,7 +178,7 @@ Size GroupBox::sizeHint() const {
         f.family = theme().fontFamily;
         f.pointSize = st.fontPt;
         f.bold = st.titleBold;
-        int tw = measureTextStandalone(title_, f, scaleFactor()).w + dp(st.titlePadX) * 2;
+        int tw = measureTextStandalone(title_, f, scaleFactor()).w + dp(titlePadX()) * 2;
         tw += titleLeadingRoomPx() + titleTrailingRoomPx();
         if (look_ == GroupBoxLook::Card && accentVisible_) {
             tw += dp(st.accentWidth) + dp(st.accentGap);
@@ -175,8 +187,9 @@ Size GroupBox::sizeHint() const {
     }
     const int pad = contentPadPx();
     int minH = pad + dp(40);
-    minH += (look_ == GroupBoxLook::Card) ? bandHeightPx()
-                                          : dp(st.contentPad) + titleRowHeight() + dp(st.titleGap);
+    minH += isBanded() ? bandHeightPx()
+                       : dp(st.contentPad) + titleRowHeight() + dp(st.titleGap);
+    if (!groupMinHeightFloor()) minH = 0;
     return Size(std::max(s.w, minW), std::max(s.h, minH));
 }
 
@@ -201,28 +214,31 @@ void GroupBox::paint(Canvas& c) {
     const Theme& t = theme();
     const GroupBoxStyle& s = style();
     const Rect r = rect();
+    const bool banded = isBanded();
     const bool card = (look_ == GroupBoxLook::Card);
 
     const int bandH = paintBandHeightPx();
     const int titleH = titleRowHeight();
     const int lead = titleLeadingRoomPx();
     Rect titleRect;
-    if (card) {
-        int left = r.x + dp(s.titlePadX) + lead;
-        if (accentVisible_) left += dp(s.accentWidth) + dp(s.accentGap);
-        const int right = r.right() - dp(s.titlePadX) - titleTrailingRoomPx();
-        titleRect = Rect(left, r.y, std::max(0, right - left), bandH);
+    if (banded) {
+        int left = r.x + dp(titlePadX()) + lead;
+        if (card && accentVisible_) left += dp(s.accentWidth) + dp(s.accentGap);
+        const int right = r.right() - dp(titlePadX()) - titleTrailingRoomPx();
+        const int titleOffY = headerContentOffsetYPx();
+        titleRect = Rect(left, r.y + titleOffY, std::max(0, right - left), bandH);
     } else {
-        const int left = r.x + dp(s.titlePadX) + lead;
-        const int right = r.right() - dp(s.titlePadX) - titleTrailingRoomPx();
+        const int left = r.x + dp(titlePadX()) + lead;
+        const int right = r.right() - dp(titlePadX()) - titleTrailingRoomPx();
         titleRect = Rect(left, r.y + dp(s.contentPad), std::max(0, right - left), titleH);
     }
 
     VisualState st;
     st.enabled = isEnabled();
+    st.pressed = headerHighlightPressed();
     paintGroupBoxVisual(c, r, t, s, st, title_, look_, bandH, titleRect, accentVisible_,
                         std::min(headerHighlightHeightPx(), r.h), headerHighlight01(),
-                        headerHighlightRadiusDp());
+                        headerHighlightRadiusDp(), headerHighlightInsetPx(), headerHighlightSpacingAfterDp());
 }
 
 // ------------------------------------------------------------------ CardGroupBox

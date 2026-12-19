@@ -1,7 +1,11 @@
 #include "nakedui/widgets/segmented.h"
 
 #include "nakedui/graphics/canvas.h"
+#include "nakedui/core/visual.h"
+#include "nakedui/anim/anim.h"
+#include "nakedui/core/window.h"
 #include "nakedui/graphics/font.h"
+#include "motion_util.h"
 
 #include <algorithm>
 #include <utility>
@@ -54,7 +58,20 @@ void SegmentedControl::setItemText(int index, std::string text) {
 void SegmentedControl::setCurrentIndex(int index) {
     if (index < -1 || index >= static_cast<int>(items_.size())) return;
     if (index == current_) return;
+    const Rect oldThumb = thumbRect();
     current_ = index;
+    const Rect newThumb = segmentRect(index);
+    if (window() && isVisible() && !oldThumb.isEmpty() && !newThumb.isEmpty() && anim::allowsMotion(this)) {
+        anim::stopTransition(this, &thumbProgress_);
+        thumbFrom_ = oldThumb;
+        thumbTo_ = newThumb;
+        thumbProgress_ = 0.f;
+        const Motion m = style().thumbMotion;
+        anim::tween(&thumbProgress_, 0.f, 1.f, m.ms, m.ease)->attach(this)->start();
+    } else {
+        anim::stopTransition(this, &thumbProgress_);
+        thumbProgress_ = 1.f;
+    }
     update();
     currentChanged.emit(current_);
 }
@@ -133,9 +150,13 @@ int SegmentedControl::segmentAt(const Point& local) const {
 }
 
 Rect SegmentedControl::thumbRect() const {
-    const Rect sr = segmentRect(current_);
-    if (sr.isEmpty()) return Rect();
-    return sr;
+    if (thumbProgress_ < 0.999f && !thumbFrom_.isEmpty() && !thumbTo_.isEmpty()) {
+        const float t = std::clamp(thumbProgress_, 0.f, 1.f);
+        const auto lerp = [t](int a, int b) { return a + static_cast<int>(static_cast<float>(b - a) * t + 0.5f); };
+        return Rect(lerp(thumbFrom_.x, thumbTo_.x), lerp(thumbFrom_.y, thumbTo_.y),
+                    lerp(thumbFrom_.w, thumbTo_.w), lerp(thumbFrom_.h, thumbTo_.h));
+    }
+    return segmentRect(current_);
 }
 
 int SegmentedControl::naturalWidthPx(int index) const {
@@ -180,10 +201,13 @@ void SegmentedControl::paint(Canvas& c) {
     for (int i = 0; i < n; ++i) {
         if (i == current_ || !isEnabled()) continue;
         const Rect sr = segmentRect(i);
+        const SurfaceGeometry g = makeSurfaceGeometry(sr, style().thumbRadius, 0, false, c.scaleFactor());
         if (pressed_ == i) {
-            c.fillRoundRect(sr, thumbRadiusPx(), style().bgPressed);
+            c.fillRoundRect(g.fill, g.fillRadius, style().bgPressed);
         } else if (hovered_ == i) {
-            c.fillRoundRect(sr, thumbRadiusPx(), style().bgHover);
+            const Color& hb = style().bgHover;
+            c.fillRoundRect(g.fill, g.fillRadius,
+                            detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_));
         }
     }
 
@@ -267,15 +291,42 @@ bool SegmentedControl::mouseMoveEvent(MouseEvent& e) {
     const int idx = segmentAt(e.pos());
     if (idx != hovered_) {
         hovered_ = idx;
+        if (idx >= 0) {
+            lastHovered_ = idx;
+            detail::fadeIn01(this, hover01_, style().hover);
+        } else {
+            detail::animate01(this, hover01_, false, style().hover);
+        }
         setCursor(idx >= 0 ? CursorShape::Hand : CursorShape::Arrow);
         update();
     }
     return false;
 }
 
+bool SegmentedControl::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const float strength = std::max(hover01_ * 0.45f, pressed_ >= 0 ? 0.85f : 0.f);
+    if (strength <= 0.001f) return false;
+    const Color glow = style().focusRing.a > 0 ? style().focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+    int idx = pressed_ >= 0 ? pressed_ : (hovered_ >= 0 ? hovered_ : -1);
+    if (idx < 0 && hover01_ > 0.001f) idx = lastHovered_;
+    if (idx < 0) return false;
+    const Rect target = segmentRect(idx);
+    if (target.isEmpty()) return false;
+    const SurfaceGeometry g =
+        makeSurfaceGeometry(target, style().thumbRadius, 0, false, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 void SegmentedControl::leaveEvent() {
     if (hovered_ < 0 && pressed_ < 0) return;
     hovered_ = -1;
+    detail::animate01(this, hover01_, false, style().hover);
     pressed_ = -1;
     setCursor(CursorShape::Arrow);
     update();

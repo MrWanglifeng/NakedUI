@@ -1,31 +1,36 @@
 #include "nakedui/widgets/colorpicker.h"
 
+#include "color_internal.h"
+#include "../motion_util.h"
 #include "nakedui/theme/theme.h"
 #include "nakedui/core/visual.h"
+#include "../../platform/platform.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 
 namespace nui {
 
 namespace {
-// 逻辑尺寸（dp）
-constexpr int kEditorW = 190;
-constexpr int kRowH = 26;
+// 逻辑尺寸（dp）—— 对齐 PipeUI ColorPickerPanel 右栏：
+// 头部：40×32 圆角预览 + 高 32、最小宽 50 的"拾取"按钮，间距 8；
+// 表单：R/G/B/A/# 五行，行高 32、行距/标签间距 8，输入框固定宽 80。
+constexpr int kCtrlH = 32;
+constexpr int kPreviewW = 40;
+constexpr int kPreviewR = 6;
+constexpr int kPickW = 52;
+constexpr int kPickGap = 8;
 constexpr int kRowGap = 8;
-constexpr int kSegW = 44;
-constexpr int kHexX = 92;
-constexpr int kFieldW = 46;
-constexpr int kLabelW = 10;
-constexpr int kBlockGap = 6;
+constexpr int kLabelW = 12;
+constexpr int kEditW = 80;
+constexpr int kEditR = 6;
+constexpr int kRows = 5;  // R G B A #
 
 int clampInt(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// 严格十进制：允许首尾空格，中间只许数字；空串/带符号一律算失败
 bool parseInt(const std::string& s, int* out) {
     size_t a = 0, b = s.size();
     while (a < b && (s[a] == ' ' || s[a] == '\t')) ++a;
@@ -47,8 +52,8 @@ std::string num(int v) {
     return buf;
 }
 
-int blockX(int i) {
-    return i * (kLabelW + 2 + kFieldW + kBlockGap);
+int rowTop(int row) {
+    return kCtrlH + kRowGap + row * (kCtrlH + kRowGap);
 }
 } // namespace
 
@@ -77,20 +82,25 @@ ColorEditor::ColorEditor(Widget* parent) : Widget(parent) {
 
 ColorEditor::~ColorEditor() = default;
 
-Rect ColorEditor::modelRect(ColorModel m) const {
-    return Rect((m == ColorModel::Rgb ? 0 : dp(kSegW)), 0, dp(kSegW), dp(kRowH));
+Rect ColorEditor::modelRect(ColorModel) const {
+    // PipeUI 右栏没有 RGB/HSV 模式切换，保留接口返回空矩形
+    return Rect();
 }
 
 Rect ColorEditor::hexRect() const {
-    return Rect(dp(kHexX), 0, std::max(0, width() - dp(kHexX)), dp(kRowH));
+    return Rect(dp(kLabelW + kRowGap), dp(rowTop(4)), dp(kEditW), dp(kCtrlH));
 }
 
 Rect ColorEditor::alphaFieldRect() const {
-    return Rect(dp(kLabelW + 2), dp(kRowH + kRowGap + kRowH + kRowGap), dp(kFieldW), dp(kRowH));
+    return Rect(dp(kLabelW + kRowGap), dp(rowTop(3)), dp(kEditW), dp(kCtrlH));
+}
+
+Rect ColorEditor::pickRect() const {
+    return Rect(dp(kPreviewW + kPickGap), 0, dp(kPickW), dp(kCtrlH));
 }
 
 Size ColorEditor::sizeHint() const {
-    return Size(dp(kEditorW), dp(kRowH * 3 + kRowGap * 2));
+    return Size(dp(kLabelW + kRowGap + kEditW), dp(rowTop(kRows - 1) + kCtrlH));
 }
 
 LineEdit* ColorEditor::numberField(int index) const {
@@ -99,13 +109,11 @@ LineEdit* ColorEditor::numberField(int index) const {
 }
 
 void ColorEditor::layoutFields() {
-    const int y1 = dp(kRowH + kRowGap);
-    const int y2 = dp(kRowH + kRowGap + kRowH + kRowGap);
     for (int i = 0; i < 3; ++i) {
-        fields_[i]->setGeometry(Rect(dp(blockX(i) + kLabelW + 2), y1, dp(kFieldW), dp(kRowH)));
+        fields_[i]->setGeometry(Rect(dp(kLabelW + kRowGap), dp(rowTop(i)), dp(kEditW), dp(kCtrlH)));
     }
     hex_->setGeometry(hexRect());
-    alphaField_->setGeometry(Rect(dp(kLabelW + 2), y2, dp(kFieldW), dp(kRowH)));
+    alphaField_->setGeometry(alphaFieldRect());
 }
 
 void ColorEditor::resizeEvent(const Size& oldSize) {
@@ -122,7 +130,6 @@ void ColorEditor::notifyStyleChanged() {
 }
 
 void ColorEditor::setModel(ColorModel m) {
-    if (model_ == m) return;
     model_ = m;
     refreshFields(false);
     update();
@@ -144,7 +151,6 @@ void ColorEditor::setColor(const Color& c) {
 void ColorEditor::applyColor(const Color& c, bool emit) {
     Color cc = c;
     Hsv nh = rgbToHsv(cc);
-    // 与面板同一口径：灰阶保留 h、纯黑保留 h/s，否则编辑框里一按 RGB 就丢色相
     if (nh.s <= 0.0001f) nh.h = hsv_.h;
     if (nh.v <= 0.0001f) {
         nh.h = hsv_.h;
@@ -171,14 +177,8 @@ void ColorEditor::applyHsv(const Hsv& h, bool emit) {
 
 std::string ColorEditor::fieldText(int index) const {
     if (index < 0 || index > 2) return {};
-    if (model_ == ColorModel::Rgb) {
-        const uint8_t v[3] = {color_.r, color_.g, color_.b};
-        return num(v[index]);
-    }
-    // HSV：H 取整（0..359），S/V 用百分比（0..100），比 0..1 的小数好输入
-    if (index == 0) return num(clampInt(static_cast<int>(hsv_.h + 0.5f), 0, 359));
-    if (index == 1) return num(clampInt(static_cast<int>(hsv_.s * 100.f + 0.5f), 0, 100));
-    return num(clampInt(static_cast<int>(hsv_.v * 100.f + 0.5f), 0, 100));
+    const uint8_t v[3] = {color_.r, color_.g, color_.b};
+    return num(v[index]);
 }
 
 void ColorEditor::refreshFields(bool skipFocused) {
@@ -192,7 +192,6 @@ void ColorEditor::refreshFields(bool skipFocused) {
         }
     }
     if (!(skipFocused && hex_->hasFocus())) {
-        // Hex 固定六位：alpha 有独立的 A 字段，八位 Hex 只当"高级输入"接受
         const std::string h = formatHexColor(color_, false);
         if (hex_->text() != h) hex_->setText(h);
     }
@@ -211,24 +210,15 @@ void ColorEditor::commitNumbers() {
     for (int i = 0; i < 3; ++i) {
         if (!parseInt(fields_[i]->text(), &v[i])) return;
     }
-    if (model_ == ColorModel::Rgb) {
-        Color c(clampInt(v[0], 0, 255), clampInt(v[1], 0, 255), clampInt(v[2], 0, 255), color_.a);
-        if (c == color_) return;
-        applyColor(c, true);
-    } else {
-        Hsv h(static_cast<float>(clampInt(v[0], 0, 360)), static_cast<float>(clampInt(v[1], 0, 100)) / 100.f,
-              static_cast<float>(clampInt(v[2], 0, 100)) / 100.f);
-        const Color c = hsvToRgb(h, alpha_);
-        if (c == color_) return;
-        applyHsv(h, true);
-    }
+    Color c(clampInt(v[0], 0, 255), clampInt(v[1], 0, 255), clampInt(v[2], 0, 255), color_.a);
+    if (c == color_) return;
+    applyColor(c, true);
 }
 
 void ColorEditor::commitHex() {
     if (syncing_) return;
     Color c;
     if (!parseHexColor(hex_->text(), &c)) return;
-    // 6 位不写 alpha：保留当前 A，而不是被解析成 255（Hex 短格式只是"底色"）
     std::string t;
     for (char ch : hex_->text())
         if (ch != '#' && ch != ' ') t.push_back(ch);
@@ -252,64 +242,116 @@ void ColorEditor::commitAlpha() {
 
 void ColorEditor::paint(Canvas& c) {
     const Theme& t = theme();
+    const int ctrlH = dp(kCtrlH);
 
-    // 分段按钮：RGB | HSV
-    const Rect group(modelRect(ColorModel::Rgb).x, 0, dp(kSegW) * 2, dp(kRowH));
-    c.fillRoundRect(group, dp(6), t.controlBg);
-    for (int i = 0; i < 2; ++i) {
-        const ColorModel m = i == 0 ? ColorModel::Rgb : ColorModel::Hsv;
-        const Rect r = modelRect(m);
-        const bool on = model_ == m;
-        if (on) c.fillRoundRect(Rect(r.x + dp(2), r.y + dp(2), r.w - dp(4), r.h - dp(4)), dp(4), t.accent);
-    }
+    // ---- 头部：颜色预览 40×32 圆角 6 + "拾取"按钮 ----
+    const Rect preview(0, 0, dp(kPreviewW), ctrlH);
+    c.save();
+    c.clipRoundRect(preview, dp(kPreviewR));
+    detail::paintChecker(c, preview, dp(4));
+    c.fillRect(preview, color_);
+    c.restore();
+
+    const Rect pick = pickRect();
+    const bool en = isEnabled();
+    Color pickBg = en ? detail::mix01(t.controlBg, t.controlHover, hover01_) : t.surfaceAlt;
+    if (en && press01_ > 0.001f) pickBg = detail::mix01(pickBg, t.controlPressed, press01_);
+    const SurfaceGeometry g = makeSurfaceGeometry(pick, 6, 1, t.border.a > 0, c.scaleFactor());
+    c.fillRoundRect(g.fill, g.fillRadius, pickBg);
+    paintSurfaceBorder(c, g, t.border);
     FontSpec f;
     f.family = t.fontFamily;
     f.pointSize = t.fontSmall;
     c.setFont(f);
-    const char* names[2] = {"RGB", "HSV"};
-    for (int i = 0; i < 2; ++i) {
-        const ColorModel m = i == 0 ? ColorModel::Rgb : ColorModel::Hsv;
-        const Rect r = modelRect(m);
-        c.drawText(r, names[i], model_ == m ? t.textOnAccent : t.textSecondary,
-                   AlignHCenter | AlignVCenter | TextEllipsis);
-    }
+    c.drawText(pick, "拾取", en ? t.textPrimary : t.textDisabled, AlignHCenter | AlignVCenter | TextEllipsis);
 
-    // 三个数字字段的标签
-    const char* labels[3];
-    if (model_ == ColorModel::Rgb) {
-        labels[0] = "R";
-        labels[1] = "G";
-        labels[2] = "B";
-    } else {
-        labels[0] = "H";
-        labels[1] = "S";
-        labels[2] = "V";
-    }
-    const int y1 = dp(kRowH + kRowGap);
-    for (int i = 0; i < 3; ++i) {
-        c.drawText(Rect(dp(blockX(i)), y1, dp(kLabelW), dp(kRowH)), labels[i], t.textSecondary,
-                   AlignLeft | AlignVCenter);
-    }
-    if (alphaVisible_) {
-        c.drawText(Rect(0, dp(kRowH + kRowGap + kRowH + kRowGap), dp(kLabelW), dp(kRowH)), "A", t.textSecondary,
-                   AlignLeft | AlignVCenter);
+    // ---- 标签：R / G / B / A / #（右对齐到标签列）----
+    static const char* labels[kRows] = {"R", "G", "B", "A", "#"};
+    for (int i = 0; i < kRows; ++i) {
+        if (i == 3 && !alphaVisible_) continue;
+        const Rect lr(0, dp(rowTop(i)), dp(kLabelW), ctrlH);
+        c.drawText(lr, labels[i], t.textSecondary, AlignRight | AlignVCenter);
     }
 }
 
+bool ColorEditor::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const float strength = std::max(hover01_ * 0.45f, press01_ * 0.85f);
+    if (strength <= 0.001f) return false;
+    const Color glow = theme().focusRing;
+    if (glow.a <= 0) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(pickRect(), 6, 1, theme().border.a > 0, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 bool ColorEditor::mousePressEvent(MouseEvent& e) {
-    if (e.button() != MouseButton::Left) return false;
-    const Point p = e.pos();
-    if (modelRect(ColorModel::Rgb).contains(p)) {
-        setModel(ColorModel::Rgb);
+    if (!isEnabled()) return Widget::mousePressEvent(e);
+    const Rect pick = pickRect();
+    if (e.button() == MouseButton::Left && pick.contains(e.pos())) {
+        hoverPick_ = true;
+        pressedPick_ = true;
+        hover01_ = 1.f;
+        const Motion m{theme().motionFastMs, ease::outCubic()};
+        detail::animateTo01(this, press01_, 1.f, m);
+        update();
+        beginPick();
+        pressedPick_ = false;
+        detail::animate01(this, press01_, false, Motion{theme().motionFastMs, ease::outCubic()});
+        update();
         e.accept();
         return true;
     }
-    if (modelRect(ColorModel::Hsv).contains(p)) {
-        setModel(ColorModel::Hsv);
+    // 其余（含输入框区域）交给子输入框 / 默认处理
+    return Widget::mousePressEvent(e);
+}
+
+bool ColorEditor::mouseReleaseEvent(MouseEvent& e) {
+    if (pressedPick_) {
+        pressedPick_ = false;
+        detail::animate01(this, press01_, false, Motion{theme().motionFastMs, ease::outCubic()});
+        update();
         e.accept();
         return true;
     }
-    return false;
+    return Widget::mouseReleaseEvent(e);
+}
+
+bool ColorEditor::mouseMoveEvent(MouseEvent& e) {
+    const bool on = isEnabled() && pickRect().contains(e.pos());
+    if (on != hoverPick_) {
+        hoverPick_ = on;
+        detail::animate01(this, hover01_, on, Motion{theme().motionFastMs, ease::outCubic()});
+        update();
+    }
+    return Widget::mouseMoveEvent(e);
+}
+
+void ColorEditor::leaveEvent() {
+    if (hoverPick_ || hover01_ > 0.001f) {
+        hoverPick_ = false;
+        detail::animate01(this, hover01_, false, Motion{theme().motionFastMs, ease::outCubic()});
+        update();
+    }
+    if (pressedPick_ || press01_ > 0.001f) {
+        pressedPick_ = false;
+        detail::animate01(this, press01_, false, Motion{theme().motionFastMs, ease::outCubic()});
+        update();
+    }
+}
+
+void ColorEditor::beginPick() {
+    if (!isEnabled()) return;
+    // 截屏后弹出全屏遮罩拾色（与 PipeUI ColorPickerOverlay 一致）：
+    // 遮罩里移动鼠标看实时色卡，左键确认写入颜色，右键 / Esc 取消。
+    int r = 0, g = 0, b = 0;
+    if (!detail::platformPickScreenColor(&r, &g, &b)) return;
+    const Color c(static_cast<uint8_t>(clampInt(r, 0, 255)), static_cast<uint8_t>(clampInt(g, 0, 255)),
+                  static_cast<uint8_t>(clampInt(b, 0, 255)), color_.a);
+    applyColor(c, true);
 }
 
 } // namespace nui

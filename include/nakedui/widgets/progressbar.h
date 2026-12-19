@@ -76,6 +76,7 @@ private:
     int fontSize_ = 0;
     std::string textOverride_;
     float phase_ = 0.f;      // 不确定态条纹相位 0..1
+    float shown01_ = 0.f;    // 确定态进度条填充的动画显示值（ProgressStyle.value）
 
     mutable ProgressStyle style_;
     mutable bool styleDirty_ = true;

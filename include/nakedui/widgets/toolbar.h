@@ -113,6 +113,8 @@ public:
     Size minimumSizeHint() const override;
 
     bool acceptsFocus() const override { return true; }
+    int shadowExtent() const override { return dp(10); }
+    bool focusGlow(FocusGlowSpec& out) const override;
     void paint(Canvas& c) override;
     void resizeEvent(const Size& oldSize) override;
 
@@ -174,6 +176,10 @@ private:
 
     int hovered_ = -1;
     int pressed_ = -1;
+    float hover01_ = 0.f;   // 当前项 hover 渐入系数（ToolbarStyle.hover）
+    float press01_ = 0.f;   // 当前项按下渐入/回弹系数（ToolbarStyle.press）
+    int lastHoverItem_ = -1;   // 移出后保留最后悬停项，hover 淡出时仍有光晕目标
+    int lastPressItem_ = -1;   // 松开后保留最后按下项，按下光晕才能淡出
     // 按下的是下拉按钮的"箭头"还是"主体"：两者的底色分别画，互不牵连。
     // 箭头按下不立刻弹菜单 —— 等松开还在箭头上才弹，这样按下后拖走可以反悔，
     // 也和 Windows 的拆分按钮一致。（以前按下即弹，菜单一出来就把藻开事件吃掉了）

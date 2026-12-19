@@ -90,6 +90,8 @@
 #include "widgets/dockwidget.h"
 #include "widgets/expander.h"
 #include "widgets/filterpanel.h"
+#include "widgets/filedialog.h"
+#include "widgets/fontcombobox.h"
 #include "widgets/groupbox.h"
 #include "widgets/image.h"
 #include "widgets/label.h"

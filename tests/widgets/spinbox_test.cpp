@@ -220,7 +220,7 @@ void testButtons() {
     const Rect col = sb.buttonColumnRect();
     check(!col.isEmpty(), "默认有箭头列", "not empty");
     expectInt("上下两格等高", up.h + dn.h, col.h);
-    expectInt("箭头列贴右边", col.x + col.w, 120 - sb.dp(2));
+    expectInt("箭头列贴右边", col.x + col.w, 120);
 
     MouseEvent p1(MouseAction::MousePress, Point(up.x + up.w / 2, up.y + up.h / 2), Point(0, 0),
                   MouseButton::Left, 0, 0, NoModifier);
@@ -251,7 +251,7 @@ void testButtons() {
     // NoButtons：编辑框吃满，箭头列消失
     sb.setButtonSymbols(SpinBox::ButtonSymbols::NoButtons);
     check(sb.buttonColumnRect().isEmpty(), "NoButtons 无箭头列", "empty");
-    expectInt("编辑框吃满宽度", sb.fieldRect().w, 120 - sb.dp(4));
+    expectInt("编辑框吃满宽度", sb.fieldRect().w, 120);
     expectInt("最小宽也变小", sb.minimumSizeHint().w, sb.dp(44));
 }
 

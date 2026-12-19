@@ -1,10 +1,12 @@
 #include "nakedui/widgets/sidebar.h"
 
 #include "nakedui/core/color_util.h"
+#include "nakedui/core/visual.h"
 #include "nakedui/anim/easing.h"
 #include "nakedui/graphics/path.h"
 #include "nakedui/theme/theme.h"
 #include "nakedui/widgets/commandgroup.h"
+#include "motion_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -835,12 +837,18 @@ void Sidebar::paint(Canvas& c) {
 
         // 关闭键：方块按钮 + 叉号
         if (!closeR.isEmpty()) {
-            if (hoverClose_) c.fillRoundRect(closeR, std::max(1, dp(st.closeRadius)), st.closeHoverBg);
+            if (hoverClose_) {
+                const Color& cb = st.closeHoverBg;
+                const SurfaceGeometry g = makeSurfaceGeometry(closeR, st.closeRadius, 0, false, c.scaleFactor());
+                c.fillRoundRect(g.fill, g.fillRadius,
+                                detail::mix01(Color(cb.r, cb.g, cb.b, 0), cb, close01_));
+            }
             const int gpx = std::max(1, closeR.w / 2);
             const PathRef g = iconGeometry(IconId::Close, gpx, 1.6f);
             if (g) {
-                c.fillPath(g, Point(closeR.x + (closeR.w - gpx) / 2, closeR.y + (closeR.h - gpx) / 2),
-                           hoverClose_ ? st.closeGlyphHover : st.closeGlyph);
+                const Color gc = hoverClose_ ? detail::mix01(st.closeGlyph, st.closeGlyphHover, close01_)
+                                              : st.closeGlyph;
+                c.fillPath(g, Point(closeR.x + (closeR.w - gpx) / 2, closeR.y + (closeR.h - gpx) / 2), gc);
             }
         }
     }
@@ -853,10 +861,15 @@ void Sidebar::paint(Canvas& c) {
             if (hot) {
                 const int tw = dp(st.gripTrackWidth);
                 const int th = std::max(0, g.h - dp(st.gripTrackPadY) * 2);
-                if (th > 0)
+                if (th > 0) {
+                    const float t01 = draggingGrip_ ? 1.f : grip01_;
+                    const Color gc = draggingGrip_ ? st.gripActive
+                                                   : st.gripTrack;
                     c.fillRoundRect(Rect(g.x + (g.w - tw) / 2, g.y + dp(st.gripTrackPadY), tw, th),
                                     std::max(1, dp(st.gripRadius)),
-                                    draggingGrip_ ? st.gripActive : st.gripTrack);
+                                    draggingGrip_ ? st.gripActive
+                                                  : detail::mix01(Color(gc.r, gc.g, gc.b, 0), gc, t01));
+                }
             }
             const int dot = std::max(2, dp(st.gripDotSize));
             const int cx = g.x + g.w / 2;
@@ -874,6 +887,24 @@ void Sidebar::paint(Canvas& c) {
         vs.enabled = isEnabled();
         st.decor.call(c, Rect(0, 0, width(), height()), vs);
     }
+}
+
+bool Sidebar::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    if (!hoverClose_ && close01_ <= 0.001f) return false;
+    const float strength = close01_ * 0.45f;
+    if (strength <= 0.001f) return false;
+    const SidebarStyle& s = style();
+    const Color glow = theme().focusRing;
+    if (glow.a <= 0) return false;
+    const Rect target = closeButtonRect();
+    if (target.isEmpty()) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(target, std::max(1, s.closeRadius), 0, false, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
 }
 
 // ------------------------------------------------------------------ 交互
@@ -940,6 +971,14 @@ bool Sidebar::mouseMoveEvent(MouseEvent& e) {
     const bool onClose = !closeR.isEmpty() && closeR.contains(e.pos());
     const bool onGrip = !g.isEmpty() && g.contains(e.pos());
     if (onClose != hoverClose_ || onGrip != hoverGrip_) {
+        if (onClose != hoverClose_) {
+            if (onClose) detail::fadeIn01(this, close01_, style().hover);
+            else detail::animate01(this, close01_, false, style().hover);
+        }
+        if (onGrip != hoverGrip_) {
+            if (onGrip) detail::fadeIn01(this, grip01_, style().hover);
+            else detail::animate01(this, grip01_, false, style().hover);
+        }
         hoverClose_ = onClose;
         hoverGrip_ = onGrip;
         setCursor(onGrip ? CursorShape::SizeWE : (onClose ? CursorShape::Hand : CursorShape::Arrow));
@@ -950,6 +989,8 @@ bool Sidebar::mouseMoveEvent(MouseEvent& e) {
 
 void Sidebar::leaveEvent() {
     if (hoverClose_ || hoverGrip_) {
+        if (hoverClose_) detail::animate01(this, close01_, false, style().hover);
+        if (hoverGrip_) detail::animate01(this, grip01_, false, style().hover);
         hoverClose_ = false;
         hoverGrip_ = false;
         setCursor(CursorShape::Arrow);

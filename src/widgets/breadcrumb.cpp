@@ -1,9 +1,11 @@
 #include "nakedui/widgets/breadcrumb.h"
 
 #include "nakedui/graphics/canvas.h"
+#include "nakedui/core/visual.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/graphics/icon.h"
 #include "nakedui/widgets/menu.h"
+#include "motion_util.h"
 
 #include <algorithm>
 #include <utility>
@@ -124,7 +126,7 @@ void BreadcrumbBar::rebuild() {
         std::string acc;
         for (size_t i = 0; i < parts.size(); ++i) {
             if (i == 0) {
-                acc = leadingSlash ? "/" + parts[i] : parts[i];
+                acc = p.starts_with("//") ? "//" + parts[i] : leadingSlash ? "/" + parts[i] : parts[i];
             } else {
                 acc += "/" + parts[i];
             }
@@ -280,17 +282,23 @@ void BreadcrumbBar::paint(Canvas& c) {
     for (int i = firstVisible_; i <= lastVisible; ++i) {
         const Rect r = crumbRect(i);
         if (r.isEmpty() || !isEnabled()) continue;
+        const SurfaceGeometry g = makeSurfaceGeometry(r, style().radius, 0, false, c.scaleFactor());
         if (pressed_ == i) {
-            c.fillRoundRect(r, dp(style().radius), style().bgPressed);
+            c.fillRoundRect(g.fill, g.fillRadius, style().bgPressed);
         } else if (hovered_ == i) {
-            c.fillRoundRect(r, dp(style().radius), style().bgHover);
+            c.fillRoundRect(g.fill, g.fillRadius,
+                            detail::mix01(Color(style().bgHover.r, style().bgHover.g, style().bgHover.b, 0),
+                                          style().bgHover, hover01_));
         }
     }
     if (!overflowRect_.isEmpty() && isEnabled()) {
+        const SurfaceGeometry g = makeSurfaceGeometry(overflowRect_, style().radius, 0, false, c.scaleFactor());
         if (pressed_ == -2) {
-            c.fillRoundRect(overflowRect_, dp(style().radius), style().bgPressed);
+            c.fillRoundRect(g.fill, g.fillRadius, style().bgPressed);
         } else if (hovered_ == -2) {
-            c.fillRoundRect(overflowRect_, dp(style().radius), style().bgHover);
+            c.fillRoundRect(g.fill, g.fillRadius,
+                            detail::mix01(Color(style().bgHover.r, style().bgHover.g, style().bgHover.b, 0),
+                                          style().bgHover, hover01_));
         }
     }
 
@@ -422,15 +430,45 @@ bool BreadcrumbBar::mouseMoveEvent(MouseEvent& e) {
     const int h = (!overflowRect_.isEmpty() && overflowRect_.contains(e.pos())) ? -2 : idx;
     if (h != hovered_) {
         hovered_ = h;
+        if (h >= 0 || h == -2) {
+            lastHovered_ = h;
+            detail::fadeIn01(this, hover01_, style().hover);
+        } else {
+            detail::animate01(this, hover01_, false, style().hover);
+        }
         setCursor(h >= 0 || h == -2 ? CursorShape::Hand : CursorShape::Arrow);
         update();
     }
     return false;
 }
 
+bool BreadcrumbBar::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const float strength = std::max(hover01_ * 0.45f,
+                                    (pressed_ >= 0 || pressed_ == -2) ? 0.85f : 0.f);
+    if (strength <= 0.001f) return false;
+    const Color glow = style().focusRing.a > 0 ? style().focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+    int idx = -1;
+    if (pressed_ >= 0 || pressed_ == -2) idx = pressed_;
+    else if (hovered_ >= 0 || hovered_ == -2) idx = hovered_;
+    else if (hover01_ > 0.001f) idx = lastHovered_;
+    Rect target;
+    if (idx == -2) target = overflowRect_;
+    else if (idx >= 0) target = crumbRect(idx);
+    if (target.isEmpty()) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(target, style().radius, 0, false, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 void BreadcrumbBar::leaveEvent() {
     if (hovered_ < 0 && pressed_ < 0 && pressed_ != -2 && pressed_ != -3) return;
     hovered_ = -1;
+    detail::animate01(this, hover01_, false, style().hover);
     pressed_ = -1;
     setCursor(CursorShape::Arrow);
     update();

@@ -52,6 +52,8 @@ public:
     void setDragState(int dragged, int insert);
     void clearDragState();
     bool hasDragState() const { return dragTab_ >= 0; }
+    // 活动页签切换：从旧页签几何滑到新页签（DockArea::setCurrentIndex 调用）
+    void beginTabSwitch(const Rect& from);
     Rect buttonRect(DockTitleButton b) const;
     DockTitleButton buttonAt(const Point& p) const;
 
@@ -73,6 +75,8 @@ public:
     bool mouseReleaseEvent(MouseEvent& e) override;
     bool mouseDoubleClickEvent(MouseEvent& e) override;
     void leaveEvent() override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
     // 键盘：左右键切页签，Ctrl+W 关当前页，回车把焦点交给内容
     bool keyPressEvent(KeyEvent& e) override;
@@ -90,9 +94,15 @@ private:
     TabLayout layoutTabs() const;
     std::vector<int> naturalTabWidths() const;
     bool canScrollRight() const;
+    bool workspaceTabStyle() const;
+    Rect tabCloseRect(int index) const;
+    int tabCloseAt(const Point& p) const;
 
     DockArea* area_ = nullptr;
     int hoverTab_ = -1;
+    int hoverTabClose_ = -1;   // 工作区页签上的关闭键悬停下标
+    float tabHover01_ = 1.f;   // 页签 hover 渐入（DockStyle.tab）
+    float buttonHover01_ = 1.f; // 标题按钮 hover 渐入（DockStyle.hover）
     DockTitleButton hoverButton_ = DockTitleButton::None;
     int scroll_ = 0;        // 第一个可见页签
     int hoverArrow_ = 0;    // -1 左箭头 / +1 右箭头 / 0 无
@@ -104,6 +114,10 @@ private:
     int dragInsert_ = -1;   // 占位拖动：落点下标
     std::vector<Widget*> customButtons_;
     Point dragStart_;
+    Rect activeFrom_;        // 活动页签切换动画的起点几何
+    float activeAnim_ = 1.f; // 0 -> 1：活动页签底板从旧位置滑到当前位置
+    std::vector<Rect> reflowFrom_; // 拖动让位动画的起点几何（与 docks 同下标）
+    float reflow01_ = 1.f;         // 0 -> 1：其余页签滑到让位后的新位置
 };
 
 // 一组页签的容器。

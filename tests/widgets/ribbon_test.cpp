@@ -5,6 +5,7 @@
 // 主题默认 controlHeight=34、padX=14、gapSmall=6。
 // 由此 resolveRibbon 得到：tabHeight 34、tabPadX 14、contentHeight 50、titleHeight 14、
 // smallRowH 24、largeW 58、groupPadX 8、itemGap 2、iconLarge 24、iconSmall 14、iconGap 6。
+#include "nakedui/anim/anim.h"
 #include "nakedui/graphics/display_list.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/theme/theme.h"
@@ -360,9 +361,7 @@ void testStyle() {
     bar.setStyle(st);
     check(bar.hasExplicitStyle(), "setStyle 生效", "true");
     expectInt("覆盖后 spacing 进度量", p->metrics().spacing, 12);
-    // 大项宽 = largeIcon + spacing*4 + 2dp（v1.50：图标放大一档，按钮跟着宽了一点，
-    // 多加的 2dp 是"图标吃掉整块宽度后文字两边还留一口气"的光学余量）
-    expectInt("覆盖后大项宽 = largeIcon + spacing*4 + 2", p->itemRect(0).w, p->metrics().largeIcon + 48 + 2);
+    expectInt("覆盖后大项宽 = 样式的大项宽", p->itemRect(0).w, p->metrics().largeButtonWidth);
     expectInt("覆盖后整条高 = 条度量", bar.sizeHint().h, bar.metrics().tabBarHeight + bar.metrics().pageHeight);
 
     bar.clearStyle();
@@ -412,6 +411,7 @@ void testPaint() {
     // 悬停一个大项 → 出一块圆角底片
     MouseEvent mv = move(Point(p->itemRect(0).x + 5, p->itemRect(0).y + 5));
     p->mouseMoveEvent(mv);
+    anim::finishAll();  // hover 是淡入动画，推到终点再数底片
     expectInt("悬停后 1 层底片", countBg(), 1);
 
     // 选中态常驻：不悬停也有一层
@@ -503,33 +503,34 @@ void testScrollMode() {
         const int g = p->addGroup("组" + std::to_string(gi));
         p->addLargeButton(g, 10 + gi, "项", IconId::Save);
     }
-    // 滚动档里大项退成小项：每组 8+42+8 = 58，五组 290 > 260
+    // 滚动档只改变溢出处理，普通密度的大项仍然纵向排版。
     expectInt("五组自然宽 = 5×组宽", p->contentWidth(), p->groupRect(0).w * 5);
     check(!p->isOverflowing(), "滚动档不折叠、不出「»」", "false");
     expectInt("没有组被收起", p->collapsedGroupCount(), 0);
     check(p->canScroll(), "内容超宽可滚", "true");
     check(!p->scrollLeftRect().isEmpty(), "左箭头有矩形", "true");
     check(!p->scrollRightRect().isEmpty(), "右箭头有矩形", "true");
-    // PipeUI 的滚动档走 Auto 小档：所有项按 Small 排（图标 + 文字），不是中项
-    expectInt("滚动档大项按小项行高排", p->itemRect(0).h,
-              (p->metrics().contentHeight - 3 * (p->metrics().smallCapacity() - 1)) / p->metrics().smallCapacity());
+    expectInt("滚动档保留普通密度的大项行高", p->itemRect(0).h, p->metrics().largeButtonHeight);
     expectInt("滚动档大项宽 >= 小项基准宽", (p->itemRect(0).w >= p->metrics().minSmallWidth) ? 1 : 0, 1);
     expectInt("起点不偏移", p->scrollOffset(), 0);
 
-    // 点右箭头翻半屏（夹到上限 290-260=30）
+    // 点右箭头翻半屏并夹到实际滚动范围。
     const Rect ra = p->scrollRightRect();
     click(p, Point(ra.x + ra.w / 2, ra.y + ra.h / 2));
+    p->animate(1000.0);   // 离屏没有帧循环，手动把翻页动画跑到底
     expectInt("右箭头翻到底", (p->scrollOffset() > 0) ? 1 : 0, 1);
     expectInt("内容整体左移", (p->groupRect(0).x < 0) ? 1 : 0, 1);
 
     MouseEvent down(MouseAction::MouseWheel, Point(100, 20), Point(100, 20), MouseButton::None, NoButton, -120,
                     NoModifier);
     p->wheelEvent(down);
+    p->animate(1000.0);
     expectInt("滚轮到底不回绕", (p->scrollOffset() > 0) ? 1 : 0, 1);
     MouseEvent up(MouseAction::MouseWheel, Point(100, 20), Point(100, 20), MouseButton::None, NoButton, 120,
                   NoModifier);
     const int beforeUp = p->scrollOffset();
     p->wheelEvent(up);
+    p->animate(1000.0);
     expectInt("滚轮向上回退", (p->scrollOffset() < beforeUp) ? 1 : 0, 1);
 
     // 变宽到放得下：箭头消失、偏移归零
@@ -905,52 +906,42 @@ void testMenuScroll() {
     menu.wheelEvent(up);
     check(menu.scrollOffset() < afterDown, "滚轮向上回退（方向不能反）", std::to_string(menu.scrollOffset()));
 
-    // 轨道击区在右边 12dp：192 落进去，100 靠近底部
-    MouseEvent pd(MouseAction::MousePress, Point(192, 100), Point(192, 100), MouseButton::Left, NoButton, 0,
-                  NoModifier);
-    check(menu.mousePressEvent(pd), "点轨道被吃掉", "true");
-    const int afterTrack = menu.scrollOffset();
-    check(afterTrack > 0, "点轨道底部能翻下去", std::to_string(afterTrack));
-    MouseEvent pu(MouseAction::MouseRelease, Point(192, 100), Point(192, 100), MouseButton::Left, NoButton, 0,
-                  NoModifier);
+    // 溢出时改画上下箭头按钮：点下箭头翻一屏行距，点上箭头回退。
+    check(menu.scrollArrowsVisible(), "溢出时显示滚动箭头", "true");
+    const Rect upRect = menu.scrollArrowRect(true);
+    const Rect downRect = menu.scrollArrowRect(false);
+    check(!upRect.isEmpty() && !downRect.isEmpty(), "上下箭头都有几何",
+          std::to_string(upRect.h) + "/" + std::to_string(downRect.h));
+    MouseEvent pd(MouseAction::MousePress, Point(100, downRect.y + downRect.h / 2),
+                  Point(100, downRect.y + downRect.h / 2), MouseButton::Left, NoButton, 0, NoModifier);
+    check(menu.mousePressEvent(pd), "点下箭头被吃掉", "true");
+    const int afterDownArrow = menu.scrollOffset();
+    check(afterDownArrow > 0, "点下箭头能往下翻", std::to_string(afterDownArrow));
+    MouseEvent pu(MouseAction::MouseRelease, Point(100, downRect.y + downRect.h / 2),
+                  Point(100, downRect.y + downRect.h / 2), MouseButton::Left, NoButton, 0, NoModifier);
     menu.mouseReleaseEvent(pu);
 
-    // 抓滑块拖到顶：偏移必须归零。滑块只有 3dp 宽、击区 12dp，抓不住就说明击区没做。
-    MouseEvent md(MouseAction::MousePress, Point(192, 100), Point(192, 100), MouseButton::Left, NoButton, 0,
-                  NoModifier);
-    check(menu.mousePressEvent(md), "按在滑块上不触发行", "true");
-    MouseEvent mm(MouseAction::MouseMove, Point(192, 0), Point(192, 0), MouseButton::Left, NoButton, 0, NoModifier);
-    menu.mouseMoveEvent(mm);
-    MouseEvent mu(MouseAction::MouseRelease, Point(192, 0), Point(192, 0), MouseButton::Left, NoButton, 0,
-                  NoModifier);
-    menu.mouseReleaseEvent(mu);
-    expectInt("拖滑块到顶归零", menu.scrollOffset(), 0);
-    MouseEvent mm2(MouseAction::MouseMove, Point(192, 100), Point(192, 100), MouseButton::Left, NoButton, 0,
-                   NoModifier);
-    menu.mouseMoveEvent(mm2);
-    expectInt("松手后不再跟着鼠标", menu.scrollOffset(), 0);
+    MouseEvent pUp(MouseAction::MousePress, Point(100, upRect.y + upRect.h / 2),
+                   Point(100, upRect.y + upRect.h / 2), MouseButton::Left, NoButton, 0, NoModifier);
+    check(menu.mousePressEvent(pUp), "点上箭头被吃掉", "true");
+    check(menu.scrollOffset() < afterDownArrow, "点上箭头往回翻", std::to_string(menu.scrollOffset()));
+    MouseEvent rUp(MouseAction::MouseRelease, Point(100, upRect.y + upRect.h / 2),
+                   Point(100, upRect.y + upRect.h / 2), MouseButton::Left, NoButton, 0, NoModifier);
+    menu.mouseReleaseEvent(rUp);
+
+    // 鼠标悬停到箭头上只更新箭头高亮，不误触发背后的行。
+    MouseEvent hs(MouseAction::MouseMove, Point(100, downRect.y + downRect.h / 2),
+                  Point(100, downRect.y + downRect.h / 2), MouseButton::None, NoButton, 0, NoModifier);
+    menu.mouseMoveEvent(hs);
+    menu.leaveEvent();
+    check(menu.scrollArrowsVisible(), "长清单溢出时保留滚动箭头", "true");
 
     // 勾选列：常显只影响绘制，但开关状态要能读回来
     check(!menu.isCheckable(), "默认不是常显勾选列", "false");
     menu.setCheckable(true);
     check(menu.isCheckable(), "能切成常显勾选列", "true");
 
-    // 滚动条悬停要加宽（细滑块抓不住，和表格一个口径）：悬停前后滑块宽度必须不同。
-    // 量之前先把鼠标挪到行区，否则上一次拖动留下的悬停态会让"细档"量成加宽档。
-    MouseEvent away(MouseAction::MouseMove, Point(100, 60), Point(100, 60), MouseButton::None, NoButton, 0,
-                    NoModifier);
-    menu.mouseMoveEvent(away);
-    const int wNormal = menu.scrollThumbRect().w;
-    MouseEvent hs(MouseAction::MouseMove, Point(192, 40), Point(192, 40), MouseButton::None, NoButton, 0,
-                  NoModifier);
-    menu.mouseMoveEvent(hs);
-    check(menu.scrollThumbRect().w > wNormal, "鼠标压到滚动条上滑块加宽",
-          std::to_string(wNormal) + " -> " + std::to_string(menu.scrollThumbRect().w));
-    menu.leaveEvent();
-    expectInt("离开后滑块回到细档", menu.scrollThumbRect().w, wNormal);
-
-    // 滚动时行内容要让出滚动条通道：文字区右边界必须比面板右边界至少窄 14dp
-    check(menu.scrollRange() > 0, "长清单一定有滚动条通道", "true");
+    check(menu.scrollRange() > 0, "长清单一定有滚动箭头带", "true");
 }
 
 // [15] Alt 是窗口级快捷键：焦点在哪都能开 KeyTip；菜单动作行不摆勾选框
@@ -1026,6 +1017,7 @@ void testQuickSourceAndLauncher() {
         // 只取"第一行"是有意的 —— 行高是菜单内部口径，这里不去猜它。
         const Point hit(mr.x + 40, mr.y + 8);
         win.framePointer(PointerAction::Press, hit, MouseButton::Left, LeftButton, 0, 0);
+        win.framePointer(PointerAction::Release, hit, MouseButton::Left, 0, 0, 0);
         check(win.hasOverlay(menu), "勾一项后面板还开着（可以接着勾）", "true");
         expectInt("点的是第一行那条命令", toggledId, 41);
         expectInt("留着面板的同时已经生效（栏里立刻少一项）", bar->quickAccessCount(), 0);
@@ -1104,6 +1096,7 @@ void testSplitHover() {
         const Point arrowPoint(arrow.x + arrow.w / 2, arrow.y + arrow.h / 2);
         MouseEvent inMain = move(mainPoint);
         page->mouseMoveEvent(inMain);
+        anim::finishAll();
         expectRect(bottom ? "底部箭头：主体悬停只亮上半区" : "右侧箭头：主体悬停只亮左半区",
                    paintedBackground(style.btnBgHover), main);
 
@@ -1115,12 +1108,14 @@ void testSplitHover() {
 
         MouseEvent inArrow = move(arrowPoint);
         page->mouseMoveEvent(inArrow);
+        anim::finishAll();
         expectRect("从主体移到箭头时只亮箭头区", paintedBackground(style.btnBgHover), base.intersected(arrow));
         page->leaveEvent();
         check(paintedBackground(style.btnBgHover).isEmpty(), "移出后悬停清除", "");
 
         page->setItemSplit(7, false);
         page->mouseMoveEvent(inArrow);
+        anim::finishAll();
         expectRect("普通下拉从箭头悬停时整颗亮", paintedBackground(style.btnBgHover), base);
         page->setItemEnabled(7, false);
         check(paintedBackground(style.btnBgHover).isEmpty(), "禁用后悬停立即清除", "");
@@ -1207,9 +1202,11 @@ void testSplitColumns() {
     check(lr.x > 0 && rr.right() <= q->width(), "箭头落在页内", "true");
     check(!q->scrollLeftShown() && q->scrollRightShown(), "静止左端只露右箭头", "true");
     click(q, Point(rr.x + rr.w / 2, rr.y + rr.h / 2));
+    q->animate(1000.0);   // 离屏没有帧循环，手动把翻页动画跑到底
     check(q->scrollOffset() > 0, "点右箭头能翻", "true");
     check(q->scrollLeftShown(), "翻过之后左箭头才露出来", "true");
     click(q, Point(lr.x + lr.w / 2, lr.y + lr.h / 2));
+    q->animate(1000.0);
     expectInt("点左箭头回到头", q->scrollOffset(), 0);
 }
 
@@ -1638,7 +1635,7 @@ void testTabOverflowAndForms() {
     std::printf("\n[22] 页签溢出与形态\n");
     TestBar bar;
     for (int i = 0; i < 6; ++i) bar.addPage(std::string("页面") + std::to_string(i + 1));
-    sizeBar(bar, 360);
+    sizeBar(bar, 230);
     check(bar.tabsOverflow(), "窄条判断为溢出", "true");
     check(!bar.tabOverflowLeftRect().isEmpty() && !bar.tabOverflowRightRect().isEmpty(), "溢出时两颗箭头在",
           "true");
@@ -2172,17 +2169,18 @@ void testDialogFramework() {
     Dialog d(nullptr, "标题");
     d.setGeometry(Rect(0, 0, 1000, 700));
     const Size base = d.cardSize();
-    check(base.w == 460, "默认宽仍是 460", std::to_string(base.w));
+    check(base.w == 420, "默认宽跟 PipeUI 走 420", std::to_string(base.w));
 
     d.setCardWidth(760);
     check(d.cardSize().w == 760, "setCardWidth 生效", std::to_string(d.cardSize().w));
     d.setCardWidth(50);   // 小于下限：夹到 240
     check(d.cardSize().w >= 240, "宽度有 240 下限", std::to_string(d.cardSize().w));
     d.setCardWidth(0);    // 回自动
-    check(d.cardSize().w == 460, "0 回到自动", std::to_string(d.cardSize().w));
+    check(d.cardSize().w == 420, "0 回到自动", std::to_string(d.cardSize().w));
 
+    // 34 标题栏（PipeUI titleBarHeight）+ 14 顶留白 + 240 正文 + 18 底留白（无按钮时没有块距和按钮行）
     d.setBodyMinHeight(240);
-    check(d.cardSize().h >= 240 + 46 + 18, "正文最小高度顶起卡片", std::to_string(d.cardSize().h));
+    check(d.cardSize().h >= 240 + 34 + 14 + 18, "正文最小高度顶起卡片", std::to_string(d.cardSize().h));
     d.setBodyMinHeight(0);
 
     // 高内容 + 卡片限高：卡片被夹住，正文进滚动
@@ -2293,7 +2291,7 @@ void testRibbonForm() {
     check(titleH > 0 && ribbonH > 0, "标题栏/功能区都拿到高度",
           std::to_string(titleH) + "x" + std::to_string(ribbonH));
     check(bar->y() == titleH, "功能区紧接标题栏", std::to_string(bar->y()));
-    check(titleH == bar->tabHeight(), "标题带与页签行同高（一条 chrome）",
+    check(titleH >= bar->tabHeight(), "标题带保留快速访问按钮与垂直留白",
           std::to_string(titleH) + " vs " + std::to_string(bar->tabHeight()));
 
     auto* ws = new Button("正文");
@@ -2303,9 +2301,11 @@ void testRibbonForm() {
     check(ws->height() == 800 - titleH - ribbonH, "正文吃掉剩余高度", std::to_string(ws->height()));
 
     form.setRibbonCollapsed(true);
+    bar->animate(1000.0);   // 离屏没有帧循环，手动把折叠动画跑到底
     check(bar->height() < ribbonH, "折叠后功能区变矮", std::to_string(bar->height()));
     check(ws->y() == titleH + bar->height(), "正文跟着上移", std::to_string(ws->y()));
     form.setRibbonCollapsed(false);
+    bar->animate(1000.0);
 
     // 摆放切换：只搬不删，数据不动
     form.setChromePlacement(RibbonForm::ChromePlacement::TabRow);

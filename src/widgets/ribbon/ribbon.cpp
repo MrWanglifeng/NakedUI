@@ -14,11 +14,14 @@
 //   6. ScrollCompact 档不折叠：所有项单行（大项退化成小项），越过页宽的靠箭头 / 滚轮横翻。
 #include "nakedui/widgets/ribbon.h"
 
+#include "nakedui/anim/anim.h"
 #include "nakedui/core/color_util.h"
+#include "nakedui/core/dispatch.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/core/placement.h"
 #include "nakedui/core/visual.h"
 #include "nakedui/core/window.h"
+#include "platform/platform.h"
 
 #include "nakedui/widgets/dialog.h"
 #include "nakedui/widgets/button.h"
@@ -27,6 +30,7 @@
 #include "nakedui/widgets/treeview.h"
 #include "nakedui/widgets/commandgroup.h"
 #include "nakedui/widgets/chiprow.h"
+#include "../motion_util.h"
 
 #include <algorithm>
 #include <cctype>
@@ -200,6 +204,19 @@ std::vector<int> RibbonCommandRegistry::groupedCommandIds() const {
 void RibbonCommandRegistry::clear() {
     if (items_.empty()) return;
     items_.clear();
+    changed.emit();
+}
+
+void RibbonCommandRegistry::replaceFrom(const RibbonCommandRegistry& source) {
+    if (&source == this) return;
+    items_ = source.items_;
+    role_ = source.role_;
+    changed.emit();
+}
+
+void RibbonCommandRegistry::setRole(const std::string& role) {
+    if (role_ == role) return;
+    role_ = role;
     changed.emit();
 }
 
@@ -1151,6 +1168,8 @@ void RibbonPage::setOverflowMode(RibbonOverflowMode m) {
     if (overflow_ == m) return;
     overflow_ = m;
     scrollOffset_ = 0;
+    scrollTarget_ = 0;
+    scrollAnimMs_ = -1.f;
     invalidate();
     syncWidgets();
     update();
@@ -1161,17 +1180,28 @@ int RibbonPage::scrollOffset() const {
     return scrollOffset_;
 }
 
+int RibbonPage::scrollMax() const {
+    ensureLayout();
+    return std::max(0, contentWidth_ - viewportWidth_);
+}
+
+void RibbonPage::applyScrollOffset(int px) {
+    if (px == scrollOffset_) return;
+    scrollOffset_ = px;
+    invalidate();
+    syncWidgets();
+    update();
+}
+
 void RibbonPage::setScrollOffset(int px) {
     ensureLayout();
     // 上限按"可视区"算：滚动档里两侧箭头各占一条，可用宽比页宽窄，用页宽会算出 0 上限
     const int maxOff = std::max(0, contentWidth_ - viewportWidth_);
-    const int v = overflow_ == RibbonOverflowMode::ScrollCompact ? std::max(0, std::min(px, maxOff)) : 0;
-
-    if (v == scrollOffset_) return;
-    scrollOffset_ = v;
-    invalidate();
-    syncWidgets();
-    update();
+    const int v = overflow_ == RibbonOverflowMode::ScrollCompact ? std::clamp(px, 0, maxOff) : 0;
+    // 程序化定位（布局收口 / 游标保底可见）直接落位，不启动动画
+    scrollAnimMs_ = -1.f;
+    scrollTarget_ = v;
+    applyScrollOffset(v);
 }
 
 bool RibbonPage::canScroll() const {
@@ -1208,7 +1238,65 @@ bool RibbonPage::scrollRightShown() const {
 }
 
 void RibbonPage::scrollBy(int px) {
-    setScrollOffset(scrollOffset_ + px);
+    ensureLayout();
+    if (overflow_ != RibbonOverflowMode::ScrollCompact) return;
+    const int target = std::clamp(scrollTarget_ + px, 0, scrollMax());
+    if (target == scrollTarget_ && scrollAnimMs_ < 0.f) return;
+    scrollTarget_ = target;
+    const int durationMs = style().pageScroll.ms;
+    if (!motionEnabled() || durationMs <= 0) {
+        scrollAnimMs_ = -1.f;
+        applyScrollOffset(target);
+        return;
+    }
+    scrollFrom_ = scrollOffset_;
+    scrollAnimMs_ = 0.f;
+    setAnimated(true);
+    update();
+}
+
+// 翻页滑动：滚动偏移按 dt 积分，每帧 invalidate + syncWidgets 把整条组带挪到位。
+// 与 CommandGroup 的翻页动画共用同一时长/缓动口径（OutCubic 风格的标准曲线）。
+bool RibbonPage::animate(double dtMs) {
+    bool busy = false;
+
+    if (scrollAnimMs_ >= 0.f) {
+        const Motion pm = style().pageScroll;
+        const float ms = static_cast<float>(std::max(1, pm.ms));
+        scrollAnimMs_ += static_cast<float>(dtMs);
+        float u = scrollAnimMs_ / ms;
+        if (u > 1.f) u = 1.f;
+        const Easing& e = pm.ease;
+        const float t = e.valid() ? e(u) : (1.f - (1.f - u) * (1.f - u) * (1.f - u));
+        const int v = static_cast<int>(std::lround(static_cast<float>(scrollFrom_) +
+                                                   static_cast<float>(scrollTarget_ - scrollFrom_) * t));
+        applyScrollOffset(overflow_ == RibbonOverflowMode::ScrollCompact ? std::clamp(v, 0, scrollMax()) : 0);
+        if (u >= 1.f) {
+            scrollAnimMs_ = -1.f;
+            applyScrollOffset(overflow_ == RibbonOverflowMode::ScrollCompact ? scrollTarget_ : 0);
+        } else {
+            busy = true;
+        }
+    }
+
+    // 画廊首屏翻页（上下导轨）：条目按 baseFirst 槽位横滑，结束后落位。
+    for (Item& it : items_) {
+        if (it.kind != Kind::Gallery || it.pageAnimMs < 0.f) continue;
+        const float ms = static_cast<float>(std::max(1, style().galleryPage.ms));
+        it.pageAnimMs += static_cast<float>(dtMs);
+        const float u = std::min(1.f, it.pageAnimMs / ms);
+        update();
+        if (u >= 1.f) {
+            it.pageAnimMs = -1.f;
+            it.baseFirst = it.pageAnimTo;
+        } else {
+            busy = true;
+        }
+    }
+
+    if (busy) return true;
+    setAnimated(false);
+    return false;
 }
 
 // 一次翻页的步长：半个可视区，至少 40dp（窄条上也不会一步挪太远）
@@ -2725,7 +2813,19 @@ void RibbonPage::galleryPage(int itemIndex, int dir) {
     const int last = std::max(0, cnt - n);
     const int next = std::clamp(it.baseFirst + dir * std::max(1, n), 0, last);
     if (next == it.baseFirst) return;
+    const int from = it.baseFirst;
+    it.pageAnimFrom = from;
+    it.pageAnimTo = next;
+    // 逻辑首项立刻生效（和 PipeUI 的 _firstItem 一样），这样连点第二次不会按旧首项重算目标；
+    // 绘制期再按 from → to 的槽位位移滑过去。
     it.baseFirst = next;
+    if (!motionEnabled() || theme().motionNormalMs <= 0) {
+        it.pageAnimMs = -1.f;
+        update();
+        return;
+    }
+    it.pageAnimMs = 0.f;
+    setAnimated(true);
     update();
 }
 
@@ -2999,6 +3099,8 @@ void RibbonPage::ensureLayout() const {
         viewportLeft_ = sidePad;
         viewportWidth_ = std::max(0, w - sidePad * 2);
         const int maxOff = std::max(0, total - viewportWidth_);
+        scrollTarget_ = std::clamp(scrollTarget_, 0, maxOff);
+        if (scrollAnimMs_ < 0.f) scrollTarget_ = std::clamp(scrollOffset_, 0, maxOff);
         if (compactRow() && maxOff > 0) {
             const int arrowW = std::max(dp(18), contentH / 2);
             const int cardL = dp(std::max(0, style().contentSideMargin));
@@ -3015,6 +3117,8 @@ void RibbonPage::ensureLayout() const {
         viewportLeft_ = sidePad;
         viewportWidth_ = std::max(0, w - sidePad * 2);
         scrollOffset_ = 0;
+        scrollTarget_ = 0;
+        scrollAnimMs_ = -1.f;
         const int baseAvail = w - sidePad * 2;
         if (naturalTotal > baseAvail) {
             // 逐组累加，必须给"后面那些组折成组名按钮"留位置：放不下就当场停
@@ -3550,6 +3654,99 @@ void RibbonPage::paintKeyTipOverlay(Canvas& c) {
     }
 }
 
+bool RibbonPage::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    float strength = std::max(hover01_ * 0.45f, press01_ * 0.85f);
+    const RibbonStyle& s = style();
+    const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+    ensureLayout();
+
+    Rect r;
+    Kind k = Kind::MediumButton;
+    int radiusOverride = -1;
+    int radiusHeightPx = 0;
+    int target = -1;
+    if (press01_ > 0.001f && lastPressed_ != -1) target = lastPressed_;
+    else if (pressedArrow_ != 0) target = pressedArrow_ < 0 ? -3 : -4;
+    else if (pressedGroupBtn_ >= 0) target = -1000 - pressedGroupBtn_;
+    else if (pressedLauncher_ >= 0) target = -2000 - pressedLauncher_;
+    else if (hovered_ != -1) target = hovered_;
+    else if (hoveredGroupBtn_ >= 0) target = -1000 - hoveredGroupBtn_;
+    else if (hoveredLauncher_ >= 0) target = -2000 - hoveredLauncher_;
+    else if (hover01_ > 0.001f) target = lastHovered_;
+
+    if (target == -2) {
+        r = overflowRect_;
+        radiusOverride = std::max(0, s.radius);
+    } else if (target == -3) {
+        r = leftArrowRect_;
+        k = Kind::SmallButton;
+    } else if (target == -4) {
+        r = rightArrowRect_;
+        k = Kind::SmallButton;
+    } else if (target <= -2000) {
+        const int lg = -target - 2000;
+        if (lg >= 0 && lg < static_cast<int>(launchers_.size())) {
+            r = launchers_[static_cast<size_t>(lg)];
+            k = Kind::SmallButton;
+            radiusOverride = 2;
+            if (pressedLauncher_ == lg) strength = std::max(strength, 0.85f);
+        }
+    } else if (target <= -1000) {
+        const int g = -target - 1000;
+        if (g >= 0 && g < static_cast<int>(collapsedRects_.size())) {
+            const Rect cr = collapsedRects_[static_cast<size_t>(g)];
+            r = cr.adjusted(dp(1), dp(1), dp(1), dp(1));
+            radiusHeightPx = cr.h;
+            k = Kind::MediumButton;
+            if (pressedGroupBtn_ == g) strength = std::max(strength, 0.85f);
+        }
+    } else if (target >= 0 && target < static_cast<int>(items_.size()) &&
+               target < static_cast<int>(rects_.size()) && items_[static_cast<size_t>(target)].enabled) {
+        const Rect ir = rects_[static_cast<size_t>(target)];
+        const auto& targetItem = items_[static_cast<size_t>(target)];
+        // 有项外框时外轮廓是 ir（边框比内缩 1px 的底色每边大 1px），否则光晕跟底色同矩形。
+        const bool drawBorder = targetItem.borderOn && targetItem.borderWidth > 0 &&
+                                (targetItem.borderColor.a > 0 || s.divider.a > 0);
+        r = drawBorder ? ir : ir.adjusted(dp(1), dp(1), dp(1), dp(1));
+        radiusHeightPx = ir.h;
+        k = targetItem.kind;
+    }
+    if (pressedArrow_ != 0) strength = std::max(strength, 0.85f);
+    if (r.isEmpty()) return false;
+    if (strength <= 0.001f) return false;
+
+    // 按钮圆角与 paint 里的 cornerRadiusFor 完全同口径：先在物理像素下算出和底板
+// 一模一样的圆角，再换算成 Window 能还原出的逻辑值，避免高 DPI 下取整差 1px
+// 导致光晕在四个圆角处与底板错开。
+    const bool large = isLarge(k);
+    const bool medium = isMedium(k);
+    const float factor = large ? 1.0f : (medium ? 0.72f : 0.50f);
+    const float hf = large ? 0.25f : (medium ? 0.16f : 0.14f);
+    const float sc = std::max(0.01f, scaleFactor());
+    int radius = radiusOverride;
+    if (radius < 0) {
+        const int heightPx = radiusHeightPx > 0 ? radiusHeightPx : r.h;
+        const float basePx = static_cast<float>(dp(std::max(0, s.contentRadius)));
+        const int paintPx = std::max(dp(2), static_cast<int>(std::min(
+                                               basePx * factor,
+                                               static_cast<float>(heightPx) * hf)));
+        auto toPx = [sc](int logical) {
+            const float v = static_cast<float>(logical) * sc;
+            return static_cast<int>(v < 0 ? v - 0.5f : v + 0.5f);
+        };
+        radius = std::max(1, static_cast<int>(std::lround(static_cast<double>(paintPx) / sc)));
+        while (toPx(radius) < paintPx) ++radius;
+        while (radius > 1 && toPx(radius - 1) >= paintPx) --radius;
+    }
+    out.rect = r;
+    out.radius = radius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 void RibbonPage::paint(Canvas& c) {
     ensureLayout();
     const RibbonStyle& s = style();
@@ -3849,21 +4046,50 @@ void RibbonPage::paint(Canvas& c) {
                                 std::max(0, ir.h - dp(2))),
                            div);
             }
-            for (int k = 0; k < n; ++k) {
-                const int ei = first + k;
-                if (ei >= cnt) break;
-                const Rect cr = galleryChipRect(i, k);
-                if (cr.isEmpty()) continue;
+            // 首屏翻页动画：逻辑首项已经是目标 baseFirst，绘制期按 from→to 的槽位位移滑过去
+            // （PipeUI RibbonGallery::_pageAnimation 口径），并裁剪在条目内容区里。
+            const bool pageAnim = it.pageAnimMs >= 0.f && it.pageAnimFrom != it.pageAnimTo;
+            float pageT = 1.f;
+            if (pageAnim) {
+                const Motion gm = style().galleryPage;
+                const float ms = static_cast<float>(std::max(1, gm.ms));
+                const float u = std::min(1.f, it.pageAnimMs / ms);
+                const Easing& pe = gm.ease;
+                pageT = pe.valid() ? pe(u) : (1.f - (1.f - u) * (1.f - u) * (1.f - u));
+            }
+            const int slotW = gallerySlotW(it);
+            const int chipPad = dp(kGalleryPad) + dp(1);
+            const int railSide = galleryRailW() + dp(1) + dp(kGalleryPad);
+            const Rect chipClip(ir.x + chipPad, ir.y + chipPad, std::max(0, ir.w - chipPad - railSide),
+                                std::max(0, ir.h - chipPad * 2));
+            const int animBase = pageAnim ? std::min(it.pageAnimFrom, it.pageAnimTo) : first;
+            const int animEnd = pageAnim ? std::max(it.pageAnimFrom, it.pageAnimTo) : first;
+            const float slidePx = pageAnim
+                                      ? static_cast<float>(it.pageAnimFrom - animBase) * slotW +
+                                            (static_cast<float>(it.pageAnimTo - it.pageAnimFrom) * slotW) * pageT
+                                      : 0.f;
+            const int drawLast = std::min(cnt, animEnd + n);
+            c.save();
+            c.clipRect(chipClip);
+            for (int ei = animBase; ei < drawLast; ++ei) {
+                const Rect cr(static_cast<int>(std::lround(static_cast<float>(chipClip.x) +
+                                                           static_cast<float>(ei - animBase) * slotW - slidePx)),
+                              chipClip.y, std::max(1, slotW - dp(kGalleryGap)), chipClip.h);
+                const int kSlot = ei - it.baseFirst;
+                const bool slotVisible = kSlot >= 0 && kSlot < n;
+                if (cr.right() <= chipClip.x || cr.x >= chipClip.right()) continue;
                 const RibbonGalleryEntry& e = it.entries[static_cast<size_t>(ei)];
                 const bool eChk = galleryEntryIsChecked(e);
                 const bool eOn = galleryEntryIsEnabled(e);
                 const IconId eIcon = galleryEntryIcon(e);
                 const std::string eText = galleryEntryText(e);
-                const bool hot = en && hovered_ == i && hoveredChip_ == k;
+                const bool hot = en && slotVisible && hovered_ == i && hoveredChip_ == kSlot;
                 // 圆角按"大按钮"口径、用实际格高算（跟大按钮同一套公式）
                 const int chipRadius = cornerRadiusFor(Kind::LargeButton, cr.h);
                 if (eChk) c.fillRoundRect(cr, chipRadius, s.btnBgChecked);
-                else if (hot) c.fillRoundRect(cr, chipRadius, s.btnBgHover);
+                else if (hot) c.fillRoundRect(cr, chipRadius,
+                                              detail::mix01(Color(s.btnBgHover.r, s.btnBgHover.g, s.btnBgHover.b, 0),
+                                                            s.btnBgHover, hover01_));
                 // 内容按"格子实际高度"自适应（PipeUI paintCell 的 fittingIcon 口径）：
                 // 紧凑档格子是近正方形，图标 + 一行字常常比格子高，直接把文字挤出格子下沿（会被面板边裁掉）。
                 // 先把图标压到"放得下这一行字"，压到 18dp 还放不下就只画图标。
@@ -3908,6 +4134,7 @@ void RibbonPage::paint(Canvas& c) {
                                AlignHCenter | AlignVCenter | TextEllipsis | TextClip);
                 }
             }
+            c.restore();
             // 导轨：三格等分（紧凑档只有「展开」整格）。分隔线常驻、箭头按可用性提亮/压暗。
             if (!rail.isEmpty()) {
                 const bool anyUp = first > 0;
@@ -3990,16 +4217,18 @@ void RibbonPage::paint(Canvas& c) {
             vs.hovered = hov && !arrowHov;
             vs.pressed = press;
             vs.focused = false;
-            vs.hover01 = vs.hovered ? 1.f : 0.f;
+            vs.hover01 = vs.hovered ? hover01_ : 0.f;
             vs.checkT = it.checked ? 1.f : 0.f;
             s.shape.call(c, background, vs);
         } else {
             // 1) hover / 选中底
+            const Color hoverCol = detail::mix01(Color(s.btnBgHover.r, s.btnBgHover.g, s.btnBgHover.b, 0),
+                                                s.btnBgHover, press ? 1.f : hover01_);
             Color bg(0, 0, 0, 0);
             if (it.checked) bg = s.btnBgChecked;
-            else if (hov && !arrowHov) bg = s.btnBgHover;
+            else if (hov && !arrowHov) bg = hoverCol;
             paintBackground(bg, mainRegion);
-            if (arrowHov) paintBackground(s.btnBgHover, menuRect);
+            if (arrowHov) paintBackground(hoverCol, menuRect);
 
             // 2) 按下：叠在被按的那一段上（主体 / 箭头各管各的）。
             //    按下时整颗按钮先按 hover 铺满，再叠按下色，于是没被按的另一半仍然亮着。
@@ -4080,9 +4309,9 @@ void RibbonPage::paint(Canvas& c) {
             // 两行档里的大项也带"右侧竖条"箭头：图标与文字都要让开那一条，
             // 否则文字右端顶到箭头上（这就是"箭头离文本太近"）。
             const int sideTail = menuTailW(it);
-            // 文字区宽与 PipeUI paint 同口径：按钮宽 - 一个 spacing（PipeUI: contentWidth - spacing）
-            // 再让开右侧箭头竖条。
-            const int boxW = std::max(0, ir.w - m.spacing - sideTail);
+            // 图标与文字在按钮整宽内水平居中（只让开右侧下拉箭头竖条）；
+            // 以前按 ir.w - spacing 算盒宽又贴左 +2dp 起画，整组内容相对按钮中心偏左半档。
+            const int boxW = std::max(0, ir.w - sideTail);
             if (it.wrapText != it.text || it.wrapW != boxW || it.wrapLineH != textLineH) {
                 wrapLargeLabel(c, font, scaleFactor(), it.text, boxW, largeLines, it.wrapL1, it.wrapL2);
                 it.wrapText = it.text;
@@ -4094,10 +4323,10 @@ void RibbonPage::paint(Canvas& c) {
             const int gap = textH > 0 ? std::max(dp(1), m.largeTextGap - dp(1)) : 0;
             const int totalH = iconBox + gap + textH;
             const int top = ir.y + std::max(0, (availH - totalH) / 2) + dp(1);   // +1dp 光学补偿
-            drawIcon(ir.x + dp(2), top, boxW, iconBox, iconBox);
+            drawIcon(ir.x, top, boxW, iconBox, iconBox);
             if (textH > 0) {
                 c.setFont(font);
-                const int tx = ir.x + dp(2);
+                const int tx = ir.x;
                 int ty = top + iconBox + gap;
                 c.drawText(Rect(tx, ty, boxW, textLineH), it.wrapL1, fg,
                            AlignHCenter | AlignVCenter | TextClip);
@@ -4113,28 +4342,39 @@ void RibbonPage::paint(Canvas& c) {
                                             : ((isMedium(fk) || isLarge(fk)) ? iconMedium : iconSmall);
             // 下拉按钮的文字右边要留出箭头那一小块（宽口径与 itemMenuRect 的右侧竖条一致）
             const int tail = menuTailW(it);
-            // 统一 +1dp：行首图标与单行文字的墨迹在行框里天生偏上 1px（汉字没有下伸部），
-            // 整排按钮看着"都高了一点点"就是这一像素。
-            const int nudge = dp(1);
-            int left = ir.x + m.spacing / 2;
-            if (hasIcon || it.checkBox) {
-                drawIcon(left, ir.y + nudge, iconPx, ir.h, iconPx);
-                left += iconPx + m.spacing / 2;
+            const int sp = m.spacing;
+            const bool hasVisual = hasIcon || it.checkBox;
+            const bool hasText = !it.text.empty() && showAllText_;
+            const int fullTw = hasText ? measureTextStandalone(it.text, font, scaleFactor()).w : 0;
+            // 主区域（扣掉右侧箭头带）内整块【图标 + 间距 + 文本】水平居中；
+            // 以前从 ir.x + spacing/2 起贴左画，紧凑档统一按 Medium 宽后短文本按钮
+            // 右侧会空出一大截，看起来就是图标和文字不居中。
+            const int innerW = std::max(0, ir.w - tail);
+            const int gap = (hasVisual && fullTw > 0) ? sp / 2 : 0;
+            const int maxTw = std::max(0, innerW - sp - (hasVisual ? iconPx + gap : 0));
+            const int shownTw = std::min(fullTw, maxTw);
+            const int contentW = (hasVisual ? iconPx : 0) + (shownTw > 0 ? gap : 0) + shownTw;
+            int left = ir.x + std::max(0, (innerW - contentW) / 2);
+            if (hasVisual) {
+                // 垂直严格居中在按钮行高里（不再加 1dp 整体下移，图标/文字与底板中心对齐）
+                drawIcon(left, ir.y, iconPx, ir.h, iconPx);
+                left += iconPx + (shownTw > 0 ? gap : 0);
             }
-            if (!it.text.empty() && ir.right() > left && showAllText_) {
+            if (shownTw > 0) {
                 c.setFont(font);
-                c.drawText(Rect(left, ir.y + nudge,
-                                std::max(0, ir.right() - m.spacing / 2 - tail - left), ir.h),
-                           it.text, fg, AlignLeft | AlignVCenter | TextEllipsis | TextClip);
+                c.drawText(Rect(left, ir.y, shownTw, ir.h), it.text, fg,
+                           AlignLeft | AlignVCenter | TextEllipsis | TextClip);
             }
         }
 
         // C7：项外框（默认关）。颜色无效（a==0）时取主题边框色；半径 -1 跟随档位圆角。
+        // hover/按下也保留项外框：外沿与光晕同矩形（ir），底色内缩 1dp（background），
+        // 因此边框始终比 hover 底色每边大 1px。
         if (it.borderOn && it.borderWidth > 0) {
             const int bw = std::max(1, dp(it.borderWidth));
             const int br = it.borderRadius >= 0 ? dp(it.borderRadius) : cornerRadiusFor(fk, ir.h);
             const Color bc = it.borderColor.a > 0 ? it.borderColor : s.divider;
-            c.strokeRoundRect(ir.adjusted(bw / 2, bw / 2, bw / 2, bw / 2), br, bc, bw);
+            c.strokeRoundRect(ir, br, bc, bw);
         }
 
         // 下拉按钮的箭头（大小项同一套画法，位置由 itemMenuRect 给）：
@@ -4213,7 +4453,9 @@ void RibbonPage::paint(Canvas& c) {
     // 3) 右端「」：还有组没放下
     if (!overflowRect_.isEmpty()) {
         const bool hov = hovered_ == -2;
-        if (hov) c.fillRoundRect(overflowRect_, radius, s.btnBgHover);
+        if (hov) c.fillRoundRect(overflowRect_, radius,
+                                 detail::mix01(Color(s.btnBgHover.r, s.btnBgHover.g, s.btnBgHover.b, 0),
+                                               s.btnBgHover, hover01_));
         const Color fg = hov ? s.text : s.icon;
         const int ap = std::max(4, dp(5));
         const int cx = overflowRect_.x + overflowRect_.w / 2;
@@ -4320,8 +4562,18 @@ void RibbonPage::paint(Canvas& c) {
 // ------------------------------------------------------------------ 交互
 
 void RibbonPage::updateHover(int index) {
-    if (hovered_ == index) return;
+    if (hovered_ == index) {
+        // 折叠组按钮 / 启动器共用 hover01_ 但 hovered_ 恒为 -1：离开后仍要把 hover01_ 收回去
+        if (index < 0 && hover01_ > 0.001f) {
+            detail::animate01(this, hover01_, false, style().hover);
+            update();
+        }
+        return;
+    }
     hovered_ = index;
+    if (index >= 0) lastHovered_ = index;
+    if (index >= 0) detail::fadeIn01(this, hover01_, style().hover);
+    else detail::animate01(this, hover01_, false, style().hover);
     setCursor(index != -1 ? CursorShape::Hand : CursorShape::Arrow);
     update();
 }
@@ -4432,13 +4684,28 @@ bool RibbonPage::mouseMoveEvent(MouseEvent& e) {
         requestToolTipRefresh.emit();
         update();
     }
-    updateHover(idx);
+    if (btn >= 0 || lg >= 0) {
+        // 折叠组按钮 / 组启动器也走同一套 hover 渐入；hovered_ 保持 -1，目标由 focusGlow 单独取
+        if (hovered_ != -1) hovered_ = -1;
+        if (hover01_ < 0.999f) detail::animateTo01(this, hover01_, 1.f, style().hover);
+        setCursor(CursorShape::Hand);
+        update();
+    } else {
+        updateHover(idx);
+    }
     return false;   // 悬停不算吃掉事件：外层的分栏拖动仍要能感知
 }
 
 bool RibbonPage::mousePressEvent(MouseEvent& e) {
     ensureLayout();
     const Point p = e.pos();
+    auto beginPress = [this](int target) {
+        lastPressed_ = target;
+        press01_ = 0.f;
+        detail::animateTo01(this, press01_, 1.f,
+                            Motion{std::max(50, style().hover.ms / 3), style().hover.ease});
+        update();
+    };
     // 自定义模式：点组就是"要改这一组"，吞掉其余点击，避免误触发命令
     if (customizeMode_) {
         const int g = customizeGroupAt(p);
@@ -4497,7 +4764,7 @@ bool RibbonPage::mousePressEvent(MouseEvent& e) {
             pressed_ = hit;
             pressedSplitArrow_ = false;
             pressedChip_ = tag;
-            update();
+            beginPress(hit);
             e.accept();
             return true;
         }
@@ -4508,7 +4775,7 @@ bool RibbonPage::mousePressEvent(MouseEvent& e) {
                 pressed_ = hit;
                 pressedSplitArrow_ = false;
                 pressedChip_ = k;
-                update();
+                beginPress(hit);
                 e.accept();
                 return true;
             }
@@ -4523,7 +4790,7 @@ bool RibbonPage::mousePressEvent(MouseEvent& e) {
         if (!it.menu.empty() && it.split && !arrowRect.isEmpty()) {
             pressed_ = hit;
             pressedSplitArrow_ = arrowRect.contains(p);
-            update();
+            beginPress(hit);
             e.accept();
             return true;
         }
@@ -4535,7 +4802,7 @@ bool RibbonPage::mousePressEvent(MouseEvent& e) {
         }
         pressed_ = hit;
         pressedSplitArrow_ = false;
-        update();
+        beginPress(hit);
         e.accept();
         return true;
     }
@@ -4557,6 +4824,7 @@ bool RibbonPage::mouseReleaseEvent(MouseEvent& e) {
     pressedGroupBtn_ = -1;
     pressedArrow_ = 0;
     pressedSplitArrow_ = false;
+    detail::animate01(this, press01_, false, Motion{std::max(50, style().hover.ms / 3), style().hover.ease});
     update();
 
     if (wasArrow != 0) {
@@ -4668,6 +4936,7 @@ void RibbonPage::leaveEvent() {
         hoveredMenu_ == -1 && pressed_ == -1)
         return;
     hovered_ = -1;
+    detail::animate01(this, hover01_, false, style().hover);
     hoveredMenu_ = -1;
     hoveredLauncher_ = -1;
     hoveredGroupBtn_ = -1;
@@ -4677,6 +4946,7 @@ void RibbonPage::leaveEvent() {
     pressedGroupBtn_ = -1;
     pressedArrow_ = 0;
     pressedChip_ = -1;
+    detail::animate01(this, press01_, false, Motion{std::max(50, style().hover.ms / 3), style().hover.ease});
     setToolTip(std::string());
     requestToolTipRefresh.emit();
     update();
@@ -4952,6 +5222,160 @@ void RibbonPage::openGallery(int index) {
 // RibbonBar：页签条 + Quick Access + 当前页
 // ======================================================================
 
+// 折叠态页签浮层：把当前页（真正的 RibbonPage）临时借到窗口最上层做一个普通子控件，
+// 不占 RibbonBar 的布局高度，也不会像 DismissOnOutsideClick 浮层那样吞掉页签条的点击。
+// 位置紧贴页签条下方、宽度与页卡片一致；四周留出阴影 padding，开合时高度做展开/收拢动画。
+class RibbonCollapsedPreview : public Widget {
+public:
+    RibbonCollapsedPreview(int anchorX, int anchorY, int pageX, int pageW, int cardX, int cardW,
+                           int fullH, int padX, int padBottom, int radius, int durationMs,
+                           std::function<void()> onDetach, std::function<void()> onDismiss)
+        : anchorX_(anchorX),
+          anchorY_(anchorY),
+          pageX_(pageX),
+          pageW_(pageW),
+          cardX_(cardX),
+          cardW_(cardW),
+          fullH_(fullH),
+          padX_(padX),
+          padBottom_(padBottom),
+          radius_(radius),
+          durationMs_(std::max(1, durationMs)),
+          onDetach_(std::move(onDetach)),
+          onDismiss_(std::move(onDismiss)) {
+        setClipRadius(0);
+        applyProgress(0.f);
+    }
+
+    ~RibbonCollapsedPreview() override { detach(); }
+
+    void open() {
+        closing_ = false;
+        from_ = 0.f;
+        to_ = 1.f;
+        progress_ = 0.f;
+        elapsedMs_ = 0.f;
+        animating_ = true;
+        applyProgress(0.f);
+        setAnimated(true);
+    }
+
+    void requestClose() {
+        if (closing_) return;
+        closing_ = true;
+        from_ = progress_;
+        to_ = 0.f;
+        elapsedMs_ = 0.f;
+        animating_ = true;
+        setAnimated(true);
+    }
+
+    bool isClosing() const { return closing_; }
+    int cardX() const { return cardX_; }
+    int cardY() const { return anchorY_; }
+    int cardW() const { return cardW_; }
+    int cardH() const { return fullH_; }
+    // 子页坐标：页面卡片的左边落在 cardX_，所以页原点 = cardX_ - 页内左边距。
+    void placePage(Widget* page) const {
+        if (page) page->setGeometry(Rect(cardX_ - pageX_, 0, pageW_, fullH_));
+    }
+
+    void detach() {
+        if (detached_) return;
+        detached_ = true;
+        animating_ = false;
+        setAnimated(false);
+        if (onDetach_) {
+            auto cb = std::move(onDetach_);
+            onDetach_ = nullptr;
+            cb();
+        }
+    }
+
+    bool acceptsFocus() const override { return false; }
+
+    bool animate(double dtMs) override {
+        if (!animating_) return false;
+        elapsedMs_ += static_cast<float>(dtMs);
+        float u = elapsedMs_ / static_cast<float>(durationMs_);
+        if (u < 0.f) u = 0.f;
+        if (u > 1.f) u = 1.f;
+        const float inv = 1.f - u;
+        const float eased = 1.f - inv * inv * inv;   // outCubic
+        progress_ = from_ + (to_ - from_) * eased;
+        applyProgress(progress_);
+        if (u >= 1.f) {
+            progress_ = to_;
+            animating_ = false;
+            setAnimated(false);
+            applyProgress(progress_);
+            if (to_ <= 0.001f) {
+                setVisible(false);
+                const Guard life = guard();
+                auto cb = onDismiss_;
+                nui::post([life, cb]() {
+                    if (life.alive() && cb) cb();
+                });
+            }
+        }
+        return animating_;
+    }
+
+    void paint(Canvas& c) override {
+        if (c.caps().shadow && radius_ > 0) {
+            const Rect card(cardX_, 0, cardW_, std::max(1, curH_));
+            Canvas::ShadowSpec ambient;
+            ambient.dx = 0.f;
+            ambient.dy = static_cast<float>(dp(4));
+            ambient.blur = static_cast<float>(dp(12));
+            ambient.spread = static_cast<float>(dp(-2));
+            ambient.color = Color(0, 0, 0, 46);
+            c.drawShadow(card, radius_, ambient);
+            Canvas::ShadowSpec key;
+            key.dx = 0.f;
+            key.dy = static_cast<float>(dp(1));
+            key.blur = static_cast<float>(dp(4));
+            key.spread = 0.f;
+            key.color = Color(0, 0, 0, 52);
+            c.drawShadow(card, radius_, key);
+        }
+    }
+
+private:
+    void applyProgress(float t) {
+        curH_ = std::max(1, static_cast<int>(std::lround(static_cast<float>(fullH_) * std::max(0.f, std::min(1.f, t)))));
+        const int ow = cardW_ + 2 * padX_;
+        setGeometry(Rect(anchorX_ - padX_, anchorY_, ow, curH_ + padBottom_));
+        // 露出部分只到 curH_：余下的 padBottom_ 留给底部投影。
+        setChildrenClip(Rect(0, 0, ow, curH_));
+        // 子页坐标保持固定；父级 childrenClip 只露出当前高度那一段。
+        for (Widget* ch : children_) placePage(ch);
+        update();
+    }
+
+    int anchorX_ = 0;
+    int anchorY_ = 0;
+    int pageX_ = 0;
+    int pageW_ = 0;
+    int cardX_ = 0;
+    int cardW_ = 0;
+    int fullH_ = 0;
+    int padX_ = 0;
+    int padBottom_ = 0;
+    int radius_ = 0;
+    int durationMs_ = 160;
+    int curH_ = 1;
+    float progress_ = 0.f;
+    float from_ = 0.f;
+    float to_ = 0.f;
+    float elapsedMs_ = 0.f;
+    bool animating_ = false;
+    bool closing_ = false;
+    bool detached_ = false;
+    std::function<void()> onDetach_;
+    std::function<void()> onDismiss_;
+};
+
 RibbonBar::RibbonBar(Widget* parent) : Widget(parent) {
     setClipRadius(0);
     // 放大镜自己就能干活：库内部挂上命令面板，宿主不用接线也能用
@@ -4970,6 +5394,7 @@ RibbonBar::RibbonBar(Widget* parent) : Widget(parent) {
 }
 
 RibbonBar::~RibbonBar() {
+    closeCollapsePreviewNow();
     cancelKeyTipTimer();
     if (renamePressToken_ != 0) {
         if (Window* w = window()) w->removePressListener(renamePressToken_);
@@ -5070,6 +5495,7 @@ RibbonPage* RibbonBar::addPageWithId(const std::string& id, const std::string& t
 
 RibbonPage* RibbonBar::insertPageWithId(int index, const std::string& id, const std::string& title,
                                         IconId icon) {
+    if (previewOverlay_ || previewPage_) closeCollapsePreviewNow();
     index = std::max(0, std::min(index, pageCount()));
     // 显式 id 撞车时退回自动 id：宁可 id 不按调用方的来，也不能出现两个同 id 的页
     std::string pid = id;
@@ -5114,6 +5540,7 @@ RibbonPage* RibbonBar::insertPageWithId(int index, const std::string& id, const 
     tabs_.insert(tabs_.begin() + index, t);
     if (current_ >= index) ++current_;
     if (current_ < 0) current_ = index;
+    snapTabAnim();
     layoutPages();
     updateGeometry();
     update();
@@ -5151,6 +5578,7 @@ bool RibbonBar::setPageId(int index, const std::string& id) {
 
 bool RibbonBar::movePage(int from, int to) {
     if (from < 0 || from >= pageCount() || to < 0 || to >= pageCount() || from == to) return false;
+    if (previewOverlay_ || previewPage_) closeCollapsePreviewNow();
     const Tab t = tabs_[static_cast<size_t>(from)];
     const bool movedCurrent = (current_ == from);
     int cur = current_;
@@ -5160,6 +5588,7 @@ bool RibbonBar::movePage(int from, int to) {
     tabs_.insert(tabs_.begin() + to, t);
     if (!movedCurrent && cur >= to) ++cur;
     current_ = cur;
+    snapTabAnim();
     layoutPages();
     update();
     pageOrderChanged.emit(from, to);
@@ -5322,6 +5751,7 @@ void RibbonBar::showPageContextMenu(int index, const Point& windowPos) {
 bool RibbonBar::closePage(int index) {
     if (index < 0 || index >= pageCount()) return false;
     if (!tabs_[static_cast<size_t>(index)].closable || pageCount() <= 1) return false;
+    if (previewOverlay_ || previewPage_) closeCollapsePreviewNow();
     const Tab t = tabs_[static_cast<size_t>(index)];
     HiddenTab h;
     h.id = t.id;
@@ -5341,6 +5771,7 @@ bool RibbonBar::closePage(int index) {
     } else if (index == current_) {
         current_ = std::min(index, pageCount() - 1);
     }
+    snapTabAnim();
     layoutPages();
     updateGeometry();
     update();
@@ -5351,6 +5782,7 @@ bool RibbonBar::closePage(int index) {
 bool RibbonBar::restorePage(const std::string& id) {
     const int hi = hiddenIndexById(id);
     if (hi < 0) return false;
+    if (previewOverlay_ || previewPage_) closeCollapsePreviewNow();
     const HiddenTab h = hidden_[static_cast<size_t>(hi)];
     hidden_.erase(hidden_.begin() + hi);
     const int index = std::max(0, std::min(h.index, pageCount()));
@@ -5371,6 +5803,7 @@ bool RibbonBar::restorePage(const std::string& id) {
     if (current_ < 0) current_ = 0;
     // PipeUI 的恢复语义：回到原位并切到该页
     current_ = index;
+    snapTabAnim();
     layoutPages();
     updateGeometry();
     update();
@@ -5400,15 +5833,70 @@ RibbonPage* RibbonBar::page(int index) const {
 void RibbonBar::setCurrentIndex(int index) {
     if (index < -1 || index >= pageCount()) return;
     if (index == current_) return;
+    const int prev = current_;
+    const Rect fromRect = (prev >= 0 && prev < pageCount()) ? tabRect(prev) : Rect();
     current_ = index;
     layoutPages();
     ensureCurrentTabVisible();
+    const Rect toRect = (index >= 0 && index < pageCount()) ? tabRect(index) : Rect();
+    if (!fromRect.isEmpty() && !toRect.isEmpty() && window() && isVisible() && anim::allowsMotion(this)) {
+        anim::stopTransition(this, &tabIndProgress_);
+        tabSelFrom_ = fromRect;
+        tabSelTo_ = toRect;
+        tabSelFadeFrom_ = prev;
+        tabIndProgress_ = 0.f;
+        const Motion tm = style().tabIndicatorMotion;
+        anim::tween(&tabIndProgress_, 0.f, 1.f, tm.ms, tm.ease)
+            ->attach(this)
+            ->onFinished([this]() {
+                tabSelFadeFrom_ = -1;
+                update();
+            })
+            ->start();
+    } else {
+        snapTabAnim();
+    }
     update();
     currentChanged.emit(current_);
 }
 
+Rect RibbonBar::tabIndicatorRectFor(const Rect& tabR) const {
+    if (tabR.isEmpty()) return Rect();
+    const RibbonStyle& s = style();
+    const int ih = std::max(1, dp(2));
+    const int inset = dp(std::max(0, s.tabPadX) / 2);
+    return Rect(tabR.x + inset, tabR.bottom() - ih, std::max(0, tabR.w - inset * 2), ih);
+}
+
+Rect RibbonBar::tabSelectedRect() const {
+    const Rect cur = tabRect(current_);
+    if (tabIndProgress_ < 0.999f && !tabSelFrom_.isEmpty() && !tabSelTo_.isEmpty()) {
+        const float t = std::clamp(tabIndProgress_, 0.f, 1.f);
+        const auto lerpI = [t](int a, int b) {
+            return a + static_cast<int>(static_cast<float>(b - a) * t + 0.5f);
+        };
+        return Rect(lerpI(tabSelFrom_.x, tabSelTo_.x), lerpI(tabSelFrom_.y, tabSelTo_.y),
+                    lerpI(tabSelFrom_.w, tabSelTo_.w), lerpI(tabSelFrom_.h, tabSelTo_.h));
+    }
+    return cur;
+}
+
+Rect RibbonBar::tabSelectedIndicatorRect() const {
+    if (current_ < 0 || current_ >= pageCount()) return Rect();
+    return tabIndicatorRectFor(tabSelectedRect());
+}
+
+void RibbonBar::snapTabAnim() {
+    anim::stopTransition(this, &tabIndProgress_);
+    tabIndProgress_ = 1.f;
+    tabSelFrom_ = Rect();
+    tabSelTo_ = Rect();
+    tabSelFadeFrom_ = -1;
+}
+
 void RibbonBar::removePage(int index) {
     if (index < 0 || index >= pageCount()) return;
+    if (previewOverlay_ || previewPage_) closeCollapsePreviewNow();
     const Tab t = tabs_[static_cast<size_t>(index)];
     tabs_.erase(tabs_.begin() + index);
     if (t.page) {
@@ -5424,6 +5912,7 @@ void RibbonBar::removePage(int index) {
     } else if (index == current_) {
         current_ = std::min(index, pageCount() - 1);
     }
+    snapTabAnim();
     layoutPages();
     updateGeometry();
     update();
@@ -5460,12 +5949,234 @@ Rect RibbonBar::collapseButtonRect() const {
 
 void RibbonBar::setCollapsed(bool on) {
     if (collapsed_ == on) return;
+    // 正在折叠态浮层预览：先收回预览（页要还回本控件再参与动画）。
+    if (previewOverlay_ || previewPage_) closeCollapsePreviewNow();
+    if (!collapsed_) {
+        const int th = tabHeight();
+        const int inset = appearance_.separateSurface ? std::max(0, dp(appearance_.surfaceInset)) : 0;
+        const int avail = std::max(0, height() - th - inset);
+        if (avail > 0) expandedPageHeight_ = std::max(metrics().pageHeight, avail);
+    }
     collapsed_ = on;
+    const Motion pm = style().pageScroll;
+    const int durationMs = std::max(160, pm.ms);
+    if (motionEnabled() && window() != nullptr && durationMs > 0) {
+        collapseFrom_ = collapseProgress_;
+        collapseTarget_ = on ? 0.f : 1.f;
+        collapseAnimMs_ = 0.f;
+        setAnimated(true);
+    } else {
+        collapseAnimMs_ = -1.f;
+        collapseProgress_ = collapseTarget_ = on ? 0.f : 1.f;
+        if (RibbonPage* cur = page(current_)) cur->setOpacity(1.f);
+    }
     layoutPages();
     updateGeometry();
+    announceHeight();
     update();
     collapsedChanged.emit(collapsed_);
+}
+
+// 整条折叠/展开：高度（sizeHint 跟着 collapseProgress_ 变，宿主布局自然把页面让出来）
+// 与页面透明度同步过渡，箭头跟随进度翻转；时长取 RibbonStyle.pageScroll 且不少于 160ms。
+bool RibbonBar::animate(double dtMs) {
+    if (collapseAnimMs_ < 0.f) {
+        setAnimated(false);
+        return false;
+    }
+    const Motion pm = style().pageScroll;
+    const float ms = static_cast<float>(std::max(160, pm.ms));
+    collapseAnimMs_ += static_cast<float>(dtMs);
+    float u = collapseAnimMs_ / ms;
+    if (u > 1.f) u = 1.f;
+    if (u < 0.f) u = 0.f;
+    const Easing& e = pm.ease;
+    const float t = e.valid() ? e(u) : (1.f - (1.f - u) * (1.f - u) * (1.f - u));
+    collapseProgress_ = collapseFrom_ + (collapseTarget_ - collapseFrom_) * t;
+    if (RibbonPage* cur = page(current_); cur && cur != previewPage_) {
+        cur->setOpacity(std::clamp(collapseProgress_, 0.f, 1.f));
+    }
+    updateGeometry();
     announceHeight();
+    update();
+    if (u >= 1.f) {
+        finishCollapseAnimation();
+        return false;
+    }
+    return true;
+}
+
+void RibbonBar::finishCollapseAnimation() {
+    collapseAnimMs_ = -1.f;
+    collapseProgress_ = collapseTarget_;
+    if (RibbonPage* cur = page(current_); cur && cur != previewPage_) {
+        cur->setOpacity(collapsed_ ? 0.f : 1.f);
+    }
+    layoutPages();
+    updateGeometry();
+    announceHeight();
+    update();
+}
+
+int RibbonBar::pageHeightFull() const {
+    if (expandedPageHeight_ > 0) return expandedPageHeight_;
+    return std::max(metrics().pageHeight, 0);
+}
+
+void RibbonBar::openCollapsePreview(int index, bool activated) {
+    if (index < 0 || index >= pageCount()) return;
+    Window* win = window();
+    if (!win || !collapsed_ || collapseAnimMs_ >= 0.f || collapseProgress_ > 0.05f) return;
+    previewOpenTimer_.stop();
+    previewCloseTimer_.stop();
+    if (previewOverlay_ && previewIndex_ == index) {
+        previewActivated_ = previewActivated_ || activated;
+        return;
+    }
+    if (previewOverlay_ || previewPage_) closeCollapsePreviewNow();
+    if (current_ != index) setCurrentIndex(index);
+    RibbonPage* pg = page(index);
+    if (!pg) return;
+
+    const RibbonStyle st = style();
+    const int th = tabHeight();
+    const int fullH = pageHeightFull();
+    const int side = appearance_.contentSideMargin >= 0 ? dp(appearance_.contentSideMargin)
+                                                       : dp(std::max(0, st.contentSideMargin));
+    const int radius = appearance_.contentRadius >= 0 ? dp(appearance_.contentRadius)
+                                                      : dp(std::max(0, st.contentRadius));
+    const Rect wr = windowRect();
+    const int cardW = std::max(0, width() - 2 * side);
+    // 与 Window 弹出面板同一套投影尺寸：四周留出足够投影 padding，不然影子会被控件矩形切掉。
+    const int blurPx = dp(12);
+    const int dyPx = dp(4);
+    const int rr = std::max(1, static_cast<int>(static_cast<float>(blurPx) + 0.5f));
+    const int pad = 3 * rr + 1 + dyPx + 1;
+    const int padX = std::max(dp(12), pad);
+    const int padBottom = std::max(dp(14), pad);
+    const int durationMs = std::max(140, st.pageScroll.ms);
+
+    const Guard barLife = guard();
+    auto* ov = new RibbonCollapsedPreview(
+        wr.x + side, wr.y + th, side, width(), padX, cardW, fullH, padX, padBottom, radius, durationMs,
+        [barLife, this]() {
+            if (barLife.alive()) onPreviewDetached();
+        },
+        [barLife, this]() {
+            if (barLife.alive()) closeCollapsePreviewNow();
+        });
+    ov->setParent(win);
+    pg->setParent(ov);
+    pg->setOpacity(1.f);
+    pg->setVisible(true);
+    ov->placePage(pg);
+    previewOverlay_ = ov;
+    previewPage_ = pg;
+    previewIndex_ = index;
+    previewActivated_ = activated;
+    previewClosing_ = false;
+    previewClickConn_ = pg->clicked.connect([this](int) { requestClosePreview(); });
+    previewPressToken_ = win->addPressListener([barLife, this](const Point& wp) {
+        if (!barLife.alive() || !previewOverlay_) return;
+        const Rect wr = windowRect();
+        const Point local(wp.x - wr.x, wp.y - wr.y);
+        const bool inTabs = local.x >= 0 && local.x < width() && local.y >= 0 && local.y < tabHeight();
+        const Rect card(previewOverlay_->cardX(), previewOverlay_->cardY(), previewOverlay_->cardW(),
+                        previewOverlay_->cardH());
+        if (inTabs || card.contains(wp)) return;
+        closeCollapsePreviewNow();
+    });
+    ov->open();
+    previewPollTimer_.startRepeating(50, [this] { checkPreviewPointer(); });
+    update();
+}
+
+void RibbonBar::requestClosePreview() {
+    const Guard life = guard();
+    nui::post([life, this]() {
+        if (life.alive()) closeCollapsePreview(true);
+    });
+}
+
+void RibbonBar::closeCollapsePreview(bool animated) {
+    previewOpenTimer_.stop();
+    previewCloseTimer_.stop();
+    if (!previewOverlay_) return;
+    if (!animated || !motionEnabled()) {
+        closeCollapsePreviewNow();
+        return;
+    }
+    if (previewOverlay_->isClosing()) return;
+    previewClosing_ = true;
+    previewOverlay_->requestClose();
+}
+
+void RibbonBar::closeCollapsePreviewNow() {
+    previewOpenTimer_.stop();
+    previewCloseTimer_.stop();
+    RibbonCollapsedPreview* ov = previewOverlay_;
+    if (!ov) return;
+    ov->detach();
+    if (ov->parent()) ov->setParent(nullptr);
+    delete ov;
+}
+
+void RibbonBar::onPreviewDetached() {
+    previewOpenTimer_.stop();
+    previewCloseTimer_.stop();
+    previewPollTimer_.stop();
+    if (previewClickConn_ && previewPage_) previewPage_->clicked.disconnect(previewClickConn_);
+    previewClickConn_ = 0;
+    if (previewPressToken_ != 0) {
+        if (Window* w = window()) w->removePressListener(previewPressToken_);
+        previewPressToken_ = 0;
+    }
+    RibbonPage* pg = previewPage_;
+    previewPage_ = nullptr;
+    previewOverlay_ = nullptr;
+    previewIndex_ = -1;
+    previewActivated_ = false;
+    previewClosing_ = false;
+    if (pg) {
+        pg->setOpacity(1.f);
+        pg->setParent(this);
+        pg->setVisible(false);
+        pg->setGeometry(pageRect());
+    }
+    layoutPages();
+    update();
+}
+
+void RibbonBar::checkPreviewPointer() {
+    if (!previewOverlay_) {
+        previewPollTimer_.stop();
+        return;
+    }
+    Window* win = window();
+    if (!win) return;
+    int gx = 0;
+    int gy = 0;
+    detail::platformCursorPos(&gx, &gy);
+    const Point wp = win->mapFromGlobal(Point(gx, gy));
+    const Rect wr = windowRect();
+    const Point local(wp.x - wr.x, wp.y - wr.y);
+    const bool overTabs = local.x >= 0 && local.x < width() && local.y >= 0 && local.y < tabHeight();
+    const Rect card(previewOverlay_->cardX(), previewOverlay_->cardY(), previewOverlay_->cardW(),
+                    previewOverlay_->cardH());
+    const bool overCard = card.contains(wp);
+    if (overTabs || overCard) {
+        previewCloseTimer_.stop();
+        if (overTabs && !previewActivated_ && !previewOverlay_->isClosing()) {
+            const int ti = tabAt(local);
+            if (ti >= 0 && ti != previewIndex_) openCollapsePreview(ti, false);
+        }
+        return;
+    }
+    if (previewActivated_ || previewOverlay_->isClosing() || previewCloseTimer_.isActive()) return;
+    previewCloseTimer_.start(220, [this] {
+        if (!previewOverlay_ || previewActivated_) return;
+        closeCollapsePreview(true);
+    });
 }
 
 // 高度信号的口径：报"整条功能区应有的高度"（sizeHint），并且只在数字真的变了时发。
@@ -6057,25 +6768,36 @@ int RibbonBar::tabAt(const Point& local) const {
 
 Rect RibbonBar::pageRect() const {
     const int th = tabHeight();
-    if (collapsed_) return Rect(0, th, width(), 0);
     // separateSurface：页签条与内容卡分成两块底，中间露出 surfaceInset 的空隙。
     // 默认关（inset 走 0），老路径逐像素不变。
     const int inset = appearance_.separateSurface ? std::max(0, dp(appearance_.surfaceInset)) : 0;
+    // 折叠 / 折叠动画期间页面高度保持展开态的完整高度：由 RibbonBar 自身的矩形裁剪露出，
+    // 内容只随高度被"抽走"，不会因为页面被压扁而重新排版跳动。
+    if (collapsed_ || collapseProgress_ < 0.999f) return Rect(0, th + inset, width(), pageHeightFull());
     return Rect(0, th + inset, width(), std::max(0, height() - th - inset));
 }
 
 void RibbonBar::layoutPages() {
     const Rect pr = pageRect();
+    if (!collapsed_ && collapseProgress_ >= 0.999f && height() > 0) {
+        const int th = tabHeight();
+        const int inset = appearance_.separateSurface ? std::max(0, dp(appearance_.surfaceInset)) : 0;
+        const int avail = std::max(0, height() - th - inset);
+        if (avail > 0) expandedPageHeight_ = std::max(metrics().pageHeight, avail);
+    }
+    const bool showPage = !collapsed_ || collapseProgress_ > 0.001f;
     for (int i = 0; i < pageCount(); ++i) {
         Tab& t = tabs_[static_cast<size_t>(i)];
         if (!t.page) continue;
+        if (t.page == previewPage_) continue;   // 正借给折叠态浮层预览，几何由浮层接管
         t.page->setGeometry(pr);
-        t.page->setVisible(!collapsed_ && i == current_);
+        t.page->setVisible(showPage && i == current_);
     }
 }
 
 void RibbonBar::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
+    if (previewOverlay_) closeCollapsePreviewNow();
     layoutPages();
     refreshTabRowLayout();
 }
@@ -6093,12 +6815,15 @@ Size RibbonBar::sizeHint() const {
     }
     if (showQuick_ && !quick_->empty())
         w += quick_->count() * quickItemWidth() + m.spacing;
-    return Size(std::max(w, dp(240)), tabHeight() + (collapsed_ ? 0 : m.pageHeight));
+    return Size(std::max(w, dp(240)),
+                tabHeight() + static_cast<int>(std::lround(static_cast<float>(m.pageHeight) *
+                                                           std::clamp(collapseProgress_, 0.f, 1.f))));
 }
 
 Size RibbonBar::minimumSizeHint() const {
     const RibbonMetrics& m = metrics();
-    return Size(dp(200), tabHeight() + (collapsed_ ? 0 : m.pageHeight));
+    return Size(dp(200), tabHeight() + static_cast<int>(std::lround(static_cast<float>(m.pageHeight) *
+                                                                    std::clamp(collapseProgress_, 0.f, 1.f))));
 }
 
 void RibbonBar::setStyle(const RibbonStyle& s) {
@@ -6192,6 +6917,7 @@ static void wrapLargeLabel(Canvas& c, const FontSpec& font, float sc, const std:
 void RibbonBar::paint(Canvas& c) {
     ensureKeyListener();   // 第一次绘制时必定已经在窗口里：顺手挂上 Alt 的窗口级监听
     const RibbonStyle& s = style();
+    const bool en = isEnabled();
 
     // 页签条这一层的箭头（QAT「▾」/ 折叠箭头）与页面里那几颗共用同一份几何，
     // 见 RibbonPage::paint 里同名 lambda：halfW = min(w*0.42, h*0.62)、halfH = min(h*0.34, halfW*0.55)
@@ -6220,14 +6946,52 @@ void RibbonBar::paint(Canvas& c) {
                                                   dp(std::max(12, s.quickAccessIcon))));
     const int iconGap = dp(std::max(0, s.iconGap));
     const int ih = std::max(1, dp(2));
-    const int inset = dp(std::max(0, s.tabPadX) / 2);
+    const bool wantUnderline = tabStyle_ == RibbonTabStyle::Underline || tabStyle_ == RibbonTabStyle::Combined;
+
+    // 1) 选中页签底片：四档形态共用一块几何，只是画法不同（Underline 不铺底）
+    for (int i = 0; i < pageCount(); ++i) {
+        if (i != current_ || tabStyle_ == RibbonTabStyle::Underline) break;
+        const Rect tr = tabRect(i);
+        if (tr.isEmpty()) break;
+        const int r = dp(6);
+        if (tabStyle_ == RibbonTabStyle::Connected) {
+            // 跟下方页面连成一片：铺到页签条底沿，底部不留圆角
+            const Color bg = s.pageSurface.a > 0 ? s.pageSurface : s.pageBg;
+            const Rect body(tr.x, tr.y, tr.w, std::max(0, th - tr.y));
+            c.fillRoundRect(Rect(body.x, body.y, body.w, body.h + r), r, bg);
+            c.fillRect(Rect(body.x, body.y + std::max(0, body.h - r), body.w, r), bg);
+        } else {
+            c.fillRoundRect(tr, r, s.btnBgChecked);
+        }
+        break;
+    }
+
+    // 2) 选中指示条 / hover 下划线：先统一画完再画文字。
+    //    与 TabWidget 同一口径：选中条在最上层滑动，hover 下划线由中心展开。
+    if (wantUnderline) {
+        if (current_ >= 0 && current_ < pageCount()) {
+            const Rect selInd = tabSelectedIndicatorRect();
+            if (selInd.w > 0 && s.tabIndicator.a > 0)
+                c.fillRoundRect(selInd, ih / 2, s.tabIndicator);
+        }
+        if (en && tabHoverAnim_ >= 0 && tabHoverAnim_ != current_ && tabHoverAnim_ < pageCount() &&
+            tabHoverProgress_ > 0.01f && s.tabHoverUnderline.a > 0) {
+            const Rect full = tabIndicatorRectFor(tabRect(tabHoverAnim_));
+            if (full.w > 0) {
+                const float p = std::clamp(tabHoverProgress_, 0.f, 1.f);
+                const int w = std::max(1, static_cast<int>(static_cast<float>(full.w) * p + 0.5f));
+                const Rect hr(full.x + (full.w - w) / 2, full.y, std::min(full.w, w), full.h);
+                c.fillRoundRect(hr, ih / 2, s.tabHoverUnderline);
+            }
+        }
+    }
 
     for (int i = 0; i < pageCount(); ++i) {
         const Rect tr = tabRect(i);
         if (tr.isEmpty()) continue;
         const Tab& t = tabs_[static_cast<size_t>(i)];
         const bool sel = (i == current_);
-        const bool hov = (i == hovered_) && !sel;
+        const bool hov = en && (i == hovered_) && !sel;
 
         int contentW = measureTextStandalone(t.title, f, scaleFactor()).w;
         if (t.icon != IconId::None) contentW += iconPx + iconGap;
@@ -6235,47 +6999,42 @@ void RibbonBar::paint(Canvas& c) {
         const int left0 = tr.x + std::max(0, (tr.w - closeW - contentW) / 2);
         int left = left0;
 
-        // 选中态底：四档形态共用一块几何，只是画法不同（Underline 不铺底）
-        if (sel && tabStyle_ != RibbonTabStyle::Underline) {
-            const int r = dp(6);
-            if (tabStyle_ == RibbonTabStyle::Connected) {
-                // 跟下方页面连成一片：铺到页签条底沿，底部不留圆角
-                const Color bg = s.pageSurface.a > 0 ? s.pageSurface : s.pageBg;
-                const Rect body(tr.x, tr.y, tr.w, std::max(0, th - tr.y));
-                c.fillRoundRect(Rect(body.x, body.y, body.w, body.h + r), r, bg);
-                c.fillRect(Rect(body.x, body.y + std::max(0, body.h - r), body.w, r), bg);
-            } else {
-                c.fillRoundRect(tr, r, s.btnBgChecked);
-            }
+        // 选中文字颜色随指示条进度过渡：新选中由普通色→选中色，旧选中反向退回；
+        // hover 文字同步向选中色靠拢，与 TabWidget 一致。
+        float selW = sel ? 1.f : 0.f;
+        if (tabIndProgress_ < 0.999f) {
+            if (sel) selW = tabIndProgress_;
+            else if (i == tabSelFadeFrom_) selW = 1.f - tabIndProgress_;
         }
+        Color fg = s.tabText;
+        if (selW >= 0.999f) {
+            fg = s.tabTextSelected;
+        } else if (selW > 0.001f) {
+            fg = mixColor(s.tabText, s.tabTextSelected, selW);
+        } else if (en && tabHoverAnim_ == i && tabHoverProgress_ > 0.001f) {
+            const Color hoverCol = mixColor(s.tabText, s.tabTextSelected, 0.5f);
+            fg = mixColor(s.tabText, hoverCol, std::clamp(tabHoverProgress_, 0.f, 1.f));
+        }
+
         if (t.icon != IconId::None) {
             const PathRef g = iconPaintGeometry(t.icon, iconPx, std::max(1.f, iconPx / 10.f));
             if (g) {
                 c.fillPath(g, Point(static_cast<float>(left),
                                     static_cast<float>(tr.y + (tr.h - iconPx) / 2)),
-                           sel ? s.tabTextSelected : s.tabText);
+                           fg);
             }
             left += iconPx + iconGap;
         }
         c.setFont(f);
-        c.drawText(Rect(left, tr.y, std::max(0, tr.right() - left), tr.h), t.title,
-                   sel ? s.tabTextSelected : s.tabText,
+        c.drawText(Rect(left, tr.y, std::max(0, tr.right() - left), tr.h), t.title, fg,
                    AlignLeft | AlignVCenter | TextEllipsis | TextClip);
-
-        // 选中 = 底部强调线；悬停 = 同一条线但灰色（与 TabWidget 一个口径：不铺整块底色）
-        const Rect ind(tr.x + inset, tr.bottom() - ih, std::max(0, tr.w - inset * 2), ih);
-        const bool wantUnderline = tabStyle_ == RibbonTabStyle::Underline || tabStyle_ == RibbonTabStyle::Combined;
-        if (ind.w > 0) {
-            if (sel && wantUnderline && s.tabIndicator.a > 0) c.fillRoundRect(ind, ih / 2, s.tabIndicator);
-            else if (hov && s.tabHoverUnderline.a > 0) c.fillRoundRect(ind, ih / 2, s.tabHoverUnderline);
-        }
 
         // 关闭叉：只在"可关闭 + （当前页 或 悬停）"时显示，避免整排页签挂满叉；
         // 宿主调过 setTabCloseAlwaysVisible(true) 就常驻（不靠悬停才冒出来）
-        if (t.closable && (tabCloseAlways_ || sel || hov || hoveredTabClose_ == i)) {
+        if (t.closable && (tabCloseAlways_ || sel || hov || (en && hoveredTabClose_ == i))) {
             const Rect xr = tabCloseRect(i);
             if (!xr.isEmpty()) {
-                const bool xhot = hoveredTabClose_ == i;
+                const bool xhot = en && hoveredTabClose_ == i;
                 if (xhot && s.chipBgHover.a > 0)
                     c.fillRoundRect(xr, std::max(dp(2), std::min(xr.w, xr.h) * 3 / 10), s.chipBgHover);
                 const int lw = std::max(1, visualStroke(c, 1));
@@ -6292,8 +7051,8 @@ void RibbonBar::paint(Canvas& c) {
         for (int k = 0; k < 2; ++k) {
             const Rect ar = k == 0 ? tabOverflowLeftRect() : tabOverflowRightRect();
             if (ar.isEmpty()) continue;
-            const bool hot = hoverTabArrow_ == k;
-            const bool press = pressedTabArrow_ == k;
+            const bool hot = en && hoverTabArrow_ == k;
+            const bool press = en && pressedTabArrow_ == k;
             const int rr = std::max(dp(2), std::min(ar.w, ar.h) * 14 / 100);
             if (press) c.fillRoundRect(ar, rr, s.btnBgPressed);
             else if (hot) c.fillRoundRect(ar, rr, s.btnBgHover);
@@ -6314,8 +7073,8 @@ void RibbonBar::paint(Canvas& c) {
         const Rect r = quickAccessRect(i);
         if (r.isEmpty()) continue;
         const RibbonQuickAccessModel::Item& q = quick_->item(i);
-        const bool hot = hoveredQuick_ == i;
-        const bool press = pressedQuick_ == i;
+        const bool hot = en && hoveredQuick_ == i;
+        const bool press = en && pressedQuick_ == i;
         // 快速访问栏是"小而密"的一条：圆角跟 ▾/搜索同一档（约 4dp），
         // 原来是 28% 边长（28px 按钮上≈8dp），看着像一排圆胶囊，跟 PipeUI 差得远。
         const int radius = std::max(dp(2), std::min(r.w, r.h) * 14 / 100);
@@ -6345,9 +7104,11 @@ void RibbonBar::paint(Canvas& c) {
         const Rect orr = quickOverflowRect();
         if (!orr.isEmpty()) {
             const int rr = std::max(dp(2), std::min(orr.w, orr.h) * 14 / 100);
-            if (pressedQuickMore_) c.fillRoundRect(orr, rr, s.btnBgPressed);
-            else if (hoverQuickMore_) c.fillRoundRect(orr, rr, s.btnBgHover);
-            const Color fg = hoverQuickMore_ ? s.text : s.icon;
+            const bool hotQuickMore = en && hoverQuickMore_;
+            const bool pressQuickMore = en && pressedQuickMore_;
+            if (pressQuickMore) c.fillRoundRect(orr, rr, s.btnBgPressed);
+            else if (hotQuickMore) c.fillRoundRect(orr, rr, s.btnBgHover);
+            const Color fg = hotQuickMore ? s.text : s.icon;
             const int r2 = std::max(dp(1), dp(2) / 2 + 1);
             const int cy = orr.y + orr.h / 2;
             const int cx = orr.x + orr.w / 2;
@@ -6360,11 +7121,12 @@ void RibbonBar::paint(Canvas& c) {
     {
         const Rect dr = quickAccessDropRect();
         if (!dr.isEmpty()) {
-            const Color fg = hoverQuickDrop_ ? s.text : s.tabText;
+            const bool hotQuickDrop = en && hoverQuickDrop_;
+            const Color fg = hotQuickDrop ? s.text : s.tabText;
             // 箭头跟按钮同圆角口径（按尺寸现算），不再拿功能区大圆角
             const int rr2 = std::max(dp(2), std::min(dr.w, dr.h) * 14 / 100);
-            if (pressedQuickDrop_) c.fillRoundRect(dr, rr2, s.btnBgPressed);
-            else if (hoverQuickDrop_) c.fillRoundRect(dr, rr2, s.btnBgHover);
+            if (en && pressedQuickDrop_) c.fillRoundRect(dr, rr2, s.btnBgPressed);
+            else if (hotQuickDrop) c.fillRoundRect(dr, rr2, s.btnBgHover);
             const int cw = std::min(dp(11), std::max(0, dr.w - dp(8)));
             const int chh = std::min(dp(7), std::max(0, dr.h - dp(8)));
             paintChevron(Rect(dr.x + (dr.w - cw) / 2, dr.y + (dr.h - chh) / 2, cw, chh), fg,
@@ -6377,9 +7139,10 @@ void RibbonBar::paint(Canvas& c) {
         const Rect sr = commandSearchRect();
         if (!sr.isEmpty()) {
             const int sr2 = std::max(dp(2), std::min(sr.w, sr.h) * 14 / 100);
-            if (pressedSearch_) c.fillRoundRect(sr, sr2, s.btnBgPressed);
-            else if (hoverSearch_) c.fillRoundRect(sr, sr2, s.btnBgHover);
-            const Color fg = hoverSearch_ ? s.text : s.tabText;
+            const bool hotSearch = en && hoverSearch_;
+            if (en && pressedSearch_) c.fillRoundRect(sr, sr2, s.btnBgPressed);
+            else if (hotSearch) c.fillRoundRect(sr, sr2, s.btnBgHover);
+            const Color fg = hotSearch ? s.text : s.tabText;
             // 放大镜的外形总宽（镜圈 + 斜伸出去的手柄）要对齐快速访问栏图标那一档：
             // QAT 图标是 qatIconPx 见方，放大镜以前等于整个 tabIcon + 4dp 手柄，
             // 总宽就比 QAT 大一圈，看着"特别大"。这里把手柄算进总宽里。
@@ -6407,13 +7170,14 @@ void RibbonBar::paint(Canvas& c) {
         const Rect cr = collapseButtonRect();
         if (!cr.isEmpty()) {
             const int rr = std::max(dp(2), std::min(cr.w, cr.h) * 14 / 100);
-            if (hoverCollapse_) c.fillRoundRect(cr, rr, s.btnBgHover);
-            const Color fg = hoverCollapse_ ? s.text : s.tabText;
+            const bool hotCollapse = en && hoverCollapse_;
+            if (hotCollapse) c.fillRoundRect(cr, rr, s.btnBgHover);
+            const Color fg = hotCollapse ? s.text : s.tabText;
             const int cw = std::min(dp(12), std::max(0, cr.w - dp(8)));
             const int chh = std::min(dp(8), std::max(0, cr.h - dp(8)));
             // 折叠态箭头朝下、展开态朝上（PipeUI drawChevronRotated）
             paintChevron(Rect(cr.x + (cr.w - cw) / 2, cr.y + (cr.h - chh) / 2, cw, chh), fg,
-                         std::max(1, dp(2)), !collapsed_);
+                         std::max(1, dp(2)), collapseProgress_ > 0.5f);
         }
     }
 
@@ -6429,7 +7193,57 @@ void RibbonBar::updateTabHover(int index) {
     if (hovered_ == index) return;
     hovered_ = index;
     setCursor(index >= 0 ? CursorShape::Hand : CursorShape::Arrow);
+    startTabHoverAnim(index);
     update();
+}
+
+void RibbonBar::startTabHoverAnim(int index) {
+    const bool eligible = index >= 0 && index < pageCount() && index != current_;
+    const int target = eligible ? index : -1;
+    if (target == tabHoverAnim_) {
+        if (target >= 0 && tabHoverProgress_ < 0.999f) {
+            if (window() && isVisible() && anim::allowsMotion(this)) {
+                anim::stopTransition(this, &tabHoverProgress_);
+                const Motion hm = style().tabHover;
+                anim::tween(&tabHoverProgress_, tabHoverProgress_, 1.f, hm.ms, hm.ease)
+                    ->attach(this)
+                    ->start();
+            } else {
+                tabHoverProgress_ = 1.f;
+            }
+        }
+        return;
+    }
+    if (target < 0) {
+        if (tabHoverAnim_ < 0) return;
+        anim::stopTransition(this, &tabHoverProgress_);
+        if (!window() || !isVisible() || !anim::allowsMotion(this)) {
+            tabHoverProgress_ = 0.f;
+            tabHoverAnim_ = -1;
+            return;
+        }
+        const Motion hm = style().tabHover;
+        anim::tween(&tabHoverProgress_, tabHoverProgress_, 0.f, hm.ms, hm.ease)
+            ->attach(this)
+            ->onFinished([this]() {
+                if (hovered_ < 0) {
+                    tabHoverAnim_ = -1;
+                    tabHoverProgress_ = 0.f;
+                    update();
+                }
+            })
+            ->start();
+        return;
+    }
+    anim::stopTransition(this, &tabHoverProgress_);
+    tabHoverAnim_ = target;
+    if (!window() || !isVisible() || !anim::allowsMotion(this)) {
+        tabHoverProgress_ = 1.f;
+        return;
+    }
+    tabHoverProgress_ = 0.f;
+    const Motion hm = style().tabHover;
+    anim::tween(&tabHoverProgress_, 0.f, 1.f, hm.ms, hm.ease)->attach(this)->start();
 }
 
 void RibbonBar::updateQuickHover(int index) {
@@ -6442,7 +7256,85 @@ void RibbonBar::updateQuickHover(int index) {
     update();
 }
 
+bool RibbonBar::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const RibbonStyle& s = style();
+    const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+    Rect target;
+    int radius = 4;
+    float strength = 0.f;
+
+    // 按下优先：光晕跟着被按住的页签 / 页签叉 / 翻页箭头 / QAT 项 / 折叠 / 搜索等内部按钮
+    if (pressedTabClose_ >= 0) {
+        target = tabCloseRect(pressedTabClose_);
+        radius = 3;
+        strength = 0.85f;
+    } else if (pressedTabArrow_ >= 0 && tabsOverflow()) {
+        target = pressedTabArrow_ == 0 ? tabOverflowLeftRect() : tabOverflowRightRect();
+        strength = 0.85f;
+    } else if (pressedQuick_ >= 0) {
+        target = quickAccessRect(pressedQuick_);
+        strength = 0.85f;
+    } else if (pressedCollapse_) {
+        target = collapseButtonRect();
+        strength = 0.85f;
+    } else if (pressedSearch_) {
+        target = commandSearchRect();
+        strength = 0.85f;
+    } else if (pressedQuickMore_) {
+        target = quickOverflowRect();
+        strength = 0.85f;
+    } else if (pressedQuickDrop_) {
+        target = quickAccessDropRect();
+        strength = 0.85f;
+    } else if (pressed_ >= 0) {
+        target = tabRect(pressed_);
+        radius = 6;
+        strength = 0.85f;
+    }
+
+    if (target.isEmpty()) {
+        if (hoveredTabClose_ >= 0) {
+            target = tabCloseRect(hoveredTabClose_);
+            radius = 3;
+            strength = 0.45f;
+        } else if (hoverTabArrow_ >= 0) {
+            target = hoverTabArrow_ == 0 ? tabOverflowLeftRect() : tabOverflowRightRect();
+            strength = 0.45f;
+        } else if (hoveredQuick_ >= 0) {
+            target = quickAccessRect(hoveredQuick_);
+            strength = 0.45f;
+        } else if (hoverCollapse_) {
+            target = collapseButtonRect();
+            strength = 0.45f;
+        } else if (hoverSearch_) {
+            target = commandSearchRect();
+            strength = 0.45f;
+        } else if (hoverQuickMore_) {
+            target = quickOverflowRect();
+            strength = 0.45f;
+        } else if (hoverQuickDrop_) {
+            target = quickAccessDropRect();
+            strength = 0.45f;
+        } else if (hovered_ >= 0 && hovered_ < pageCount()) {
+            target = tabRect(hovered_);
+            radius = 6;
+            float p = 1.f;
+            if (tabHoverAnim_ == hovered_) p = std::clamp(tabHoverProgress_, 0.f, 1.f);
+            strength = 0.45f * (0.35f + 0.65f * p);
+        }
+    }
+    if (target.isEmpty() || strength <= 0.001f) return false;
+    out.rect = target;
+    out.radius = radius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 bool RibbonBar::mousePressEvent(MouseEvent& e) {
+    if (!isEnabled()) return false;
     // 页签溢出时的左右翻页箭头（压在页签条右端、折叠箭头左边）
     {
         const Rect la = tabOverflowLeftRect();
@@ -6615,7 +7507,18 @@ bool RibbonBar::mouseReleaseEvent(MouseEvent& e) {
     }
     if (was < 0) return false;
     if (tabAt(e.pos()) == was) {
-        setCurrentIndex(was);
+        const bool collapsedStable = collapsed_ && collapseAnimMs_ < 0.f && collapseProgress_ <= 0.05f;
+        if (collapsedStable && window() != nullptr) {
+            // 折叠态点页签 = 在浮层里显示该页（PipeUI PreviewMode::Activated：点过之后不随移出自动收）
+            if (previewOverlay_ && previewIndex_ == was) {
+                previewActivated_ = true;
+                previewCloseTimer_.stop();
+            } else {
+                openCollapsePreview(was, true);
+            }
+        } else {
+            setCurrentIndex(was);
+        }
         tabClicked.emit(was);
     }
     e.accept();
@@ -6633,6 +7536,12 @@ bool RibbonBar::mouseDoubleClickEvent(MouseEvent& e) {
 }
 
 bool RibbonBar::mouseMoveEvent(MouseEvent& e) {
+    if (!isEnabled()) {
+        if (hovered_ >= 0 || hoveredQuick_ >= 0 || hoveredTabClose_ >= 0 || hoverTabArrow_ >= 0 ||
+            hoverCollapse_ || hoverSearch_ || hoverQuickDrop_ || hoverQuickMore_)
+            leaveEvent();
+        return false;
+    }
     // 溢出箭头的悬停
     {
         int arrow = -1;
@@ -6707,7 +7616,36 @@ bool RibbonBar::mouseMoveEvent(MouseEvent& e) {
     }
     const int qi = (overCollapse || overSearch || overDrop) ? -1 : quickIndexAt(e.pos());
     updateQuickHover(qi);
-    updateTabHover((qi >= 0 || overCollapse || overSearch || overDrop) ? -1 : tabAt(e.pos()));
+    const int hoverTab = (qi >= 0 || overCollapse || overSearch || overDrop) ? -1 : tabAt(e.pos());
+    updateTabHover(hoverTab);
+
+    // 折叠态：悬停页签一小会儿后在浮层里预览该页；已开着悬停预览时移到别的页签直接跟手切换。
+    if (collapsed_ && collapseAnimMs_ < 0.f && collapseProgress_ <= 0.05f) {
+        if (hoverTab >= 0) {
+            if (previewOverlay_) {
+                if (!previewActivated_ && !previewOverlay_->isClosing() && previewIndex_ != hoverTab)
+                    openCollapsePreview(hoverTab, false);
+            } else if (!previewOpenTimer_.isActive()) {
+                const Guard life = guard();
+                const int want = hoverTab;
+                previewOpenTimer_.start(120, [life, this, want]() {
+                    if (!life.alive() || !collapsed_ || previewOverlay_) return;
+                    Window* w = window();
+                    if (!w) return;
+                    int gx = 0;
+                    int gy = 0;
+                    detail::platformCursorPos(&gx, &gy);
+                    const Point wp = w->mapFromGlobal(Point(gx, gy));
+                    const Rect wr = windowRect();
+                    if (tabAt(Point(wp.x - wr.x, wp.y - wr.y)) == want) openCollapsePreview(want, false);
+                });
+            }
+        } else {
+            previewOpenTimer_.stop();
+        }
+    } else {
+        previewOpenTimer_.stop();
+    }
     return false;
 }
 
@@ -6722,6 +7660,7 @@ bool RibbonBar::wheelEvent(MouseEvent& e) {
 }
 
 void RibbonBar::leaveEvent() {
+    previewOpenTimer_.stop();
     updateTabHover(-1);
     updateQuickHover(-1);
     hoverCollapse_ = false;
@@ -6848,6 +7787,26 @@ public:
 
     bool acceptsFocus() const override { return true; }
     int shadowExtent() const override { return dp(8); }
+    bool focusGlow(FocusGlowSpec& out) const override {
+        if (!isVisible() || !isEnabled()) return false;
+        if (cursor_ < 0 || cursor_ >= static_cast<int>(matched_.size())) return false;
+        if (cursor_ < scroll_) return false;
+        const int rowH = dp(std::max(1, style().smallRowH + 2));
+        if (cursor_ - scroll_ < 0 || cursor_ - scroll_ >= visibleRows()) return false;
+        const Row& row = rows_[static_cast<size_t>(matched_[static_cast<size_t>(cursor_)])];
+        if (!row.enabled) return false;
+        const RibbonStyle& s = style();
+        const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+        if (glow.a <= 0) return false;
+        const Rect rr(padX(), searchRect().bottom() + dp(2) + (cursor_ - scroll_) * rowH,
+                      std::max(0, width() - padX() * 2), rowH);
+        if (rr.isEmpty()) return false;
+        out.rect = rr;
+        out.radius = 4;
+        out.color = glow;
+        out.strength = 0.45f;
+        return true;
+    }
 
     Size sizeHint() const override {
         recompute();
@@ -7794,6 +8753,7 @@ bool RibbonBar::importLayout(const std::string& text) {
         if (check) pg->setItemCheckBox(id, true);
     }
     current_ = std::max(0, std::min(keepIndex, pageCount() - 1));
+    snapTabAnim();
     layoutPages();
     updateGeometry();
     update();
@@ -9595,15 +10555,36 @@ void RibbonCommandSearchButton::notifyStyleChanged() {
     update();
 }
 
+bool RibbonCommandSearchButton::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const float strength = std::max(hover01_ * 0.45f, press01_ * 0.85f);
+    if (strength <= 0.001f) return false;
+    const RibbonStyle& s = resolveRibbon(theme(), RibbonDensity::Normal);
+    const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+    const Rect r = rect();
+    if (r.isEmpty()) return false;
+    const float sc = std::max(0.01f, scaleFactor());
+    out.rect = r;
+    out.radius = std::max(2, static_cast<int>(std::lround(static_cast<float>(std::min(r.w, r.h)) * 14.f / 100.f / sc)));
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 void RibbonCommandSearchButton::paint(Canvas& c) {
     const Rect r = rect();
     if (r.isEmpty()) return;
     const RibbonStyle& s = resolveRibbon(theme(), RibbonDensity::Normal);
+    const bool en = isEnabled();
     const int radius = std::max(dp(2), std::min(r.w, r.h) * 14 / 100);
-    if (pressed_) c.fillRoundRect(r, radius, s.btnBgPressed);
-    else if (hovered_) c.fillRoundRect(r, radius, s.btnBgHover);
+    if (en && (hover01_ > 0.001f || press01_ > 0.001f)) {
+        Color bg = detail::mix01(Color(s.btnBgHover.r, s.btnBgHover.g, s.btnBgHover.b, 0), s.btnBgHover, hover01_);
+        if (press01_ > 0.001f) bg = detail::mix01(bg, s.btnBgPressed, press01_);
+        if (bg.a > 0) c.fillRoundRect(r, radius, bg);
+    }
 
-    const Color fg = hovered_ ? s.text : s.tabText;
+    const Color fg = !en ? s.textDisabled : ((hovered_ || pressed_) ? s.text : s.tabText);
     const int lw = std::max(dp(2), visualStroke(c, 2));
     const int footprint = std::max(dp(12), iconExtent());
     const float side = static_cast<float>(footprint) / 0.84f;
@@ -9619,8 +10600,10 @@ void RibbonCommandSearchButton::paint(Canvas& c) {
 }
 
 bool RibbonCommandSearchButton::mousePressEvent(MouseEvent& e) {
-    if (e.button() != MouseButton::Left || !rect().contains(e.pos())) return false;
+    if (!isEnabled() || e.button() != MouseButton::Left || !rect().contains(e.pos())) return false;
     pressed_ = true;
+    const Motion m{theme().motionFastMs, ease::outCubic()};
+    detail::animateTo01(this, press01_, 1.f, m);
     update();
     e.accept();
     return true;
@@ -9629,6 +10612,7 @@ bool RibbonCommandSearchButton::mousePressEvent(MouseEvent& e) {
 bool RibbonCommandSearchButton::mouseReleaseEvent(MouseEvent& e) {
     if (!pressed_) return false;
     pressed_ = false;
+    detail::animate01(this, press01_, false, Motion{theme().motionFastMs, ease::outCubic()});
     update();
     const bool inside = rect().contains(e.pos());
     e.accept();
@@ -9637,35 +10621,77 @@ bool RibbonCommandSearchButton::mouseReleaseEvent(MouseEvent& e) {
 }
 
 bool RibbonCommandSearchButton::mouseMoveEvent(MouseEvent& e) {
-    const bool on = rect().contains(e.pos());
+    const bool on = isEnabled() && rect().contains(e.pos());
     if (on != hovered_) {
         hovered_ = on;
+        detail::animate01(this, hover01_, on, Motion{theme().motionFastMs, ease::outCubic()});
         update();
     }
     return true;
 }
 
 void RibbonCommandSearchButton::enterEvent() {
-    hovered_ = true;
+    hovered_ = isEnabled();
+    if (!hovered_) return;
+    detail::animateTo01(this, hover01_, 1.f, Motion{theme().motionFastMs, ease::outCubic()});
     update();
 }
 
 void RibbonCommandSearchButton::leaveEvent() {
     hovered_ = false;
     pressed_ = false;
+    detail::animate01(this, hover01_, false, Motion{theme().motionFastMs, ease::outCubic()});
+    detail::animate01(this, press01_, false, Motion{theme().motionFastMs, ease::outCubic()});
     update();
+}
+
+Rect RibbonQuickAccessBar::glowRect(int kind, int index) const {
+    if (kind == 1) return index >= 0 && index < visibleCount() ? itemRect(index) : Rect();
+    if (kind == 2) return overflowRect();
+    if (kind == 3) return customizeRect();
+    return Rect();
+}
+
+bool RibbonQuickAccessBar::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    Rect target;
+    float strength = 0.f;
+    if (press01_ > 0.001f && lastPressKind_ != 0) {
+        target = glowRect(lastPressKind_, lastPressIndex_);
+        strength = press01_ * 0.85f;
+    }
+    if (hover01_ > 0.001f && lastHoverKind_ != 0) {
+        const float hs = hover01_ * 0.45f;
+        if (hs > strength) {
+            const Rect hr = glowRect(lastHoverKind_, lastHoverIndex_);
+            if (!hr.isEmpty()) {
+                target = hr;
+                strength = hs;
+            }
+        }
+    }
+    if (target.isEmpty() || strength <= 0.001f) return false;
+    const RibbonStyle& s = resolveRibbon(theme(), RibbonDensity::Normal);
+    const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+    out.rect = target;
+    out.radius = 4;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
 }
 
 void RibbonQuickAccessBar::paint(Canvas& c) {
     const RibbonStyle& s = resolveRibbon(theme(), RibbonDensity::Normal);
+    const bool en = isEnabled();
     // 图标一档固定（PipeUI _iconExtent），不再按按钮边长折比例
     const int iconPx = iconSide();
     auto paintCell = [&](const Rect& r, int idx, bool checked, IconId icon,
                          ImageRef bitmap = nullptr) {
         const int radius = std::max(dp(2), std::min(r.w, r.h) * 14 / 100);
-        if (pressed_ == idx) c.fillRoundRect(r, radius, s.btnBgPressed);
-        else if (checked) c.fillRoundRect(r, radius, s.btnBgChecked);
-        else if (hovered_ == idx) c.fillRoundRect(r, radius, s.btnBgHover);
+        if (en && idx >= 0 && pressed_ == idx) c.fillRoundRect(r, radius, s.btnBgPressed);
+        else if (en && idx >= 0 && checked) c.fillRoundRect(r, radius, s.btnBgChecked);
+        else if (en && idx >= 0 && hovered_ == idx) c.fillRoundRect(r, radius, s.btnBgHover);
         if (bitmap) {
             const Rect dst(r.x + (r.w - iconPx) / 2, r.y + (r.h - iconPx) / 2,
                            iconPx, iconPx);
@@ -9681,7 +10707,7 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
         const float cy = static_cast<float>(r.y) + static_cast<float>(r.h) / 2.f;
         c.fillPath(g,
                    Point(static_cast<float>(r.x + (r.w - iconPx) / 2), cy - inkCy),
-                   checked ? s.tabIndicator : s.icon);
+                   !en ? s.textDisabled : (checked ? s.tabIndicator : s.icon));
     };
     const int n = visibleCount();
     for (int i = 0; i < n; ++i) {
@@ -9690,8 +10716,12 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
     }
     const Rect o = overflowRect();
     if (!o.isEmpty()) {
-        paintCell(o, -1, false, IconId::None);
-        const Color fg = hoveredOverflow_ == 1 ? s.text : s.icon;
+        const bool hotOverflow = en && hoveredOverflow_ == 1;
+        const bool pressOverflow = en && pressed_ == -1 && pressKind_ == 2;
+        const int radius = std::max(dp(2), std::min(o.w, o.h) * 14 / 100);
+        if (pressOverflow) c.fillRoundRect(o, radius, s.btnBgPressed);
+        else if (hotOverflow) c.fillRoundRect(o, radius, s.btnBgHover);
+        const Color fg = !en ? s.textDisabled : (hotOverflow ? s.text : s.icon);
         const int r2 = std::max(dp(1), dp(2) / 2 + 1);
         const int cy = o.y + o.h / 2;
         const int cx = o.x + o.w / 2;
@@ -9702,9 +10732,9 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
     const Rect cz = customizeRect();
     if (!cz.isEmpty()) {
         const int radius = std::max(dp(2), std::min(cz.w, cz.h) * 14 / 100);
-        if (pressedCustomize_) c.fillRoundRect(cz, radius, s.btnBgPressed);
-        else if (hoveredCustomize_) c.fillRoundRect(cz, radius, s.btnBgHover);
-        const Color fg = (hoveredCustomize_ || pressedCustomize_) ? s.text : s.icon;
+        if (en && pressedCustomize_) c.fillRoundRect(cz, radius, s.btnBgPressed);
+        else if (en && hoveredCustomize_) c.fillRoundRect(cz, radius, s.btnBgHover);
+        const Color fg = !en ? s.textDisabled : ((hoveredCustomize_ || pressedCustomize_) ? s.text : s.icon);
         const int px = std::max(dp(8), cz.w * 45 / 100);
         if (const PathRef g = iconPaintGeometry(IconId::ChevronDown, px, std::max(1.f, px / 9.f))) {
             const Rect ib = g->bounds;
@@ -9716,10 +10746,14 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
 }
 
 bool RibbonQuickAccessBar::mousePressEvent(MouseEvent& e) {
-    if (e.button() != MouseButton::Left) return false;
+    if (!isEnabled() || e.button() != MouseButton::Left) return false;
+    const Motion m{theme().motionFastMs, ease::outCubic()};
     for (int i = 0; i < visibleCount(); ++i) {
         if (itemRect(i).contains(e.pos())) {
             pressed_ = i;
+            pressKind_ = lastPressKind_ = 1;
+            pressIndex_ = lastPressIndex_ = i;
+            detail::animateTo01(this, press01_, 1.f, m);
             update();
             e.accept();
             return true;
@@ -9729,6 +10763,9 @@ bool RibbonQuickAccessBar::mousePressEvent(MouseEvent& e) {
     if (!o.isEmpty() && o.contains(e.pos())) {
         pressed_ = -1;
         hoveredOverflow_ = 1;
+        pressKind_ = lastPressKind_ = 2;
+        pressIndex_ = lastPressIndex_ = 0;
+        detail::animateTo01(this, press01_, 1.f, m);
         update();
         e.accept();
         return true;
@@ -9737,6 +10774,9 @@ bool RibbonQuickAccessBar::mousePressEvent(MouseEvent& e) {
     if (!cz.isEmpty() && cz.contains(e.pos())) {
         pressedCustomize_ = true;
         hoveredCustomize_ = true;
+        pressKind_ = lastPressKind_ = 3;
+        pressIndex_ = lastPressIndex_ = 0;
+        detail::animateTo01(this, press01_, 1.f, m);
         update();
         e.accept();
         return true;
@@ -9745,9 +10785,12 @@ bool RibbonQuickAccessBar::mousePressEvent(MouseEvent& e) {
 }
 
 bool RibbonQuickAccessBar::mouseReleaseEvent(MouseEvent& e) {
+    const Motion m{theme().motionFastMs, ease::outCubic()};
     if (pressed_ >= 0) {
         const int i = pressed_;
         pressed_ = -1;
+        pressKind_ = 0;
+        detail::animate01(this, press01_, false, m);
         update();
         if (i < visibleCount() && itemRect(i).contains(e.pos())) clicked.emit(model_->item(i).id);
         e.accept();
@@ -9755,6 +10798,8 @@ bool RibbonQuickAccessBar::mouseReleaseEvent(MouseEvent& e) {
     }
     if (hoveredOverflow_ == 1) {
         hoveredOverflow_ = -1;
+        pressKind_ = 0;
+        detail::animate01(this, press01_, false, m);
         update();
         const Rect o = overflowRect();
         if (!o.isEmpty() && o.contains(e.pos())) overflowClicked.emit(0);
@@ -9763,6 +10808,8 @@ bool RibbonQuickAccessBar::mouseReleaseEvent(MouseEvent& e) {
     }
     if (pressedCustomize_) {
         pressedCustomize_ = false;
+        pressKind_ = 0;
+        detail::animate01(this, press01_, false, m);
         update();
         const Rect cz = customizeRect();
         e.accept();
@@ -9773,6 +10820,10 @@ bool RibbonQuickAccessBar::mouseReleaseEvent(MouseEvent& e) {
 }
 
 bool RibbonQuickAccessBar::mouseMoveEvent(MouseEvent& e) {
+    if (!isEnabled()) {
+        if (hovered_ != -1 || hoveredOverflow_ != -1 || hoveredCustomize_ || hover01_ > 0.001f) leaveEvent();
+        return false;
+    }
     int hot = -1;
     for (int i = 0; i < visibleCount(); ++i) {
         if (itemRect(i).contains(e.pos())) {
@@ -9788,6 +10839,18 @@ bool RibbonQuickAccessBar::mouseMoveEvent(MouseEvent& e) {
         hovered_ = hot;
         hoveredOverflow_ = hovOver;
         hoveredCustomize_ = hovCz;
+        int kind = 0;
+        int index = -1;
+        if (hot >= 0) { kind = 1; index = hot; }
+        else if (hovOver == 1) { kind = 2; index = 0; }
+        else if (hovCz) { kind = 3; index = 0; }
+        if (kind != 0) {
+            lastHoverKind_ = kind;
+            lastHoverIndex_ = index;
+            detail::fadeIn01(this, hover01_, Motion{theme().motionFastMs, ease::outCubic()});
+        } else {
+            detail::animate01(this, hover01_, false, Motion{theme().motionFastMs, ease::outCubic()});
+        }
         setCursor(hot >= 0 || hovOver == 1 || hovCz ? CursorShape::Hand : CursorShape::Arrow);
         update();
     }
@@ -9796,13 +10859,17 @@ bool RibbonQuickAccessBar::mouseMoveEvent(MouseEvent& e) {
 
 void RibbonQuickAccessBar::leaveEvent() {
     if (hovered_ == -1 && hoveredOverflow_ == -1 && pressed_ == -1 && !hoveredCustomize_ &&
-        !pressedCustomize_)
+        !pressedCustomize_ && hover01_ <= 0.001f && press01_ <= 0.001f)
         return;
     hovered_ = -1;
     hoveredOverflow_ = -1;
     pressed_ = -1;
     hoveredCustomize_ = false;
     pressedCustomize_ = false;
+    pressKind_ = 0;
+    const Motion m{theme().motionFastMs, ease::outCubic()};
+    detail::animate01(this, hover01_, false, m);
+    detail::animate01(this, press01_, false, m);
     update();
 }
 

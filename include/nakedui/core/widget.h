@@ -135,6 +135,10 @@ public:
     // 打开后窗口每帧回调 animate()，帧率跟随显示器刷新率
     void setAnimated(bool on);
     bool isAnimated() const { return animated_; }
+    void setMotionEnabled(bool on) { motionEnabled_ = on; }
+    bool motionEnabled() const;
+    void setAccessibleLabel(std::string label) { accessibleLabel_ = std::move(label); }
+    const std::string& accessibleLabel() const { return accessibleLabel_; }
     // 全库正在动画态的控件数。调度层靠它判断"要不要进帧驱动"，
     // 也用它省掉"已经没人动还每轮消息都走一遍树"的浪费。
     static int animatedCount();
@@ -182,18 +186,44 @@ public:
     void setChildrenClip(const Rect& r);
     const Rect& childrenClip() const { return childrenClip_; }
 
+    // 顶层焦点光晕（PipeUI GlowEffect 语义）：输入类控件返回自身轮廓与光晕颜色/强度，
+    // Window 在最外层绘制通道统一画在控件之外的柔光，再把控件本体重绘盖住内部。
+    // rect 为控件本地坐标，radius 为逻辑圆角（与控件自己绘制时收到的值一致）。
+    struct FocusGlowSpec {
+        Rect rect;
+        int radius = 0;
+        Color color;
+        float strength = 1.f;
+    };
+    virtual bool focusGlow(FocusGlowSpec& out) const {
+        (void)out;
+        return false;
+    }
     // 浮层阴影：控件矩形之外还有多少像素是需要画的（设备像素）。
     // Window::paintOverlays 默认把浮层裁到自身矩形，阴影会被整圈切掉 ——
     // 直边看不见阴影，只有圆角缺口那一小块（矩形内、又没被背景覆盖）
     // 把多层 alpha 全叠上，看起来就是角上的"黑三角"。
     // 有外投影的浮层（菜单）覆盖这个值，裁剪框会被放大这么多。
     virtual int shadowExtent() const { return 0; }
+    // 窗口给弹出浮层自动画外投影时登记的外扩量（设备像素）。与控件自己声明的
+    // shadowExtent 取较大者，用于脏区/裁剪，保证阴影动画和收起时不残留。
+    int paintedShadowExtent() const { return shadowExtent() > overlayShadowPad_ ? shadowExtent() : overlayShadowPad_; }
+    void setOverlayShadowPad(int px) { overlayShadowPad_ = px > 0 ? px : 0; }
+    int overlayShadowPad() const { return overlayShadowPad_; }
     // 作为浮层时：底板是否走"高斯模糊背景"（窗口把已模糊的整屏底图裁到本浮层下，
     // 再叠一层深色蒙版；浮层自己的背景应使用半透明 popupSurface 让模糊透出来）。
     virtual bool usesBackdropBlur() const { return false; }
     // 作为浮层时的圆角半径（设备像素，0 = 直角）。窗口对浮层的模糊底图、蒙版和
     // 整棵内容树都按这个圆角做掩膜裁剪，否则圆角面板的四个角外会漏出方形底图/蒙版。
     virtual int overlayCornerRadius() const { return 0; }
+    // 浮层打开动画：由 Window::addOverlay 统一启动，进度 0..1（1 = 静止）。
+    // 缩放原点 overlayOrigin 是窗口客户区坐标（通常就是触发弹层的鼠标点击点）。
+    virtual bool overlayAnimatesOpen() const { return true; }
+    float overlayReveal() const { return overlayReveal_; }
+    void setOverlayReveal(float v) { overlayReveal_ = v; }
+    float& overlayRevealRef() { return overlayReveal_; }
+    const Point& overlayOrigin() const { return overlayOrigin_; }
+    void setOverlayOrigin(const Point& p) { overlayOrigin_ = p; }
     // 作为浮层时：是否要压在模态遮罩之上。默认 false（和模态同层，按加入顺序画）。
     // 只有"纯提示、不参与交互"的浮层会打开它 —— 现在只有 Toast 宿主。
     // 意义：对话框开着时弹的提示仍然看得见，而输入照样全落在对话框上。
@@ -257,6 +287,7 @@ public:
     // 窗口要强行关掉这个浮层之前的回调（Esc / 点外部 / 关整条浮层链）：
     // 用它把焦点还回去、或者级联关掉自己开的子浮层。
     virtual void overlayClosing() {}
+    virtual void overlayClosed() {}
     virtual void enterEvent() {}
     virtual void leaveEvent() {}
     virtual void focusInEvent() {}
@@ -317,6 +348,8 @@ protected:
     bool isWindow_ = false;
     bool layoutDirty_ = true;
     bool animated_ = false;
+    bool motionEnabled_ = true;
+    std::string accessibleLabel_;
     static int s_animatedCount;
     static std::vector<Widget*> s_animWidgets;
     VisualPaint decor_;
@@ -333,6 +366,9 @@ protected:
     Size fixed_;
     bool hasFixed_ = false;
     float pxScale_ = 0.f;   // 上面那批设备像素按哪个缩放比算的（0 = 还没有设备像素量）
+    float overlayReveal_ = 1.f;
+    Point overlayOrigin_{0, 0};
+    int overlayShadowPad_ = 0;
     CursorShape cursor_ = CursorShape::Arrow;
     std::string toolTip_;
     std::unique_ptr<Layout> layout_;

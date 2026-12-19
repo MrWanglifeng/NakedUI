@@ -241,6 +241,10 @@ private:
     int scrollTarget_ = 0;
     float scrollAnimMs_ = -1.f;
     int scrollFrom_ = 0;
+    // 选中药丸底片的滑动动画（对齐 PipeUI _pillAnimation）：从旧按钮矩形插值到新按钮矩形
+    Rect pillFrom_;
+    Rect pillTo_;
+    float pillProgress_ = 1.f;
 
     Orientation orientation_ = Orientation::Horizontal;
     Host host_ = Host::None;

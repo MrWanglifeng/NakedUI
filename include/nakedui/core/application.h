@@ -43,6 +43,9 @@ public:
     // 换主题：所有窗口的整棵控件树收到 notifyStyleChanged()，
     // 各自把缓存的 Style 标脏、下一帧按新 token 重新解析（每帧成本不变）。
     void setTheme(const Theme& t);
+    // 仅切换顶层光晕（输入框焦点光晕 + 按钮 hover/按下光晕），等价于改 Theme::glowEnabled 后 setTheme。
+    void setGlowEnabled(bool on);
+    bool glowEnabled() const { return theme_.glowEnabled; }
     // setTheme 的累加版：改密度 / 主色而不重建整张 token 表
     void setThemeDensity(Density d);
 
@@ -52,6 +55,8 @@ public:
     // 用途：像素回归、远程桌面/低端机降级、系统"减少动画"无障碍设置。
     void setAnimationsEnabled(bool on);
     bool animationsEnabled() const { return animationsEnabled_; }
+    void setReducedMotion(bool on);
+    bool reducedMotion() const { return reducedMotion_; }
 
     // 主显示器缩放（96 DPI = 1.0）
     double scaleFactor() const;
@@ -82,6 +87,7 @@ private:
     Theme theme_;
     bool initialized_ = false;
     bool animationsEnabled_ = true;
+    bool reducedMotion_ = false;
     std::string appName_;
 };
 

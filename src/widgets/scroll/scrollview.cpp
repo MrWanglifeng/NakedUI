@@ -348,12 +348,16 @@ void ScrollView::paintTreeCulled(Canvas& c, const Rect& cull) {
 // ------------------------------------------------------------------ 事件
 
 bool ScrollView::wheelEvent(MouseEvent& e) {
-    const int notches = e.wheelDelta() / 120;
-    if (notches == 0) return false;
-    if ((e.modifiers() & ShiftModifier) && maximumScrollX() > 0) {
-        scrollBy(-notches * wheelStep() * 2, 0);
-    } else {
-        scrollBy(0, -notches * wheelStep());
+    const int delta = e.wheelDelta();
+    if (delta == 0) return false;
+    const bool shiftX = (e.modifiers() & ShiftModifier) && maximumScrollX() > 0;
+    const float stepPx = static_cast<float>(shiftX ? wheelStep() * 2 : wheelStep());
+    wheelAccumPx_ -= static_cast<float>(delta) / 120.f * stepPx;
+    int px = static_cast<int>(wheelAccumPx_);
+    if (px != 0) {
+        wheelAccumPx_ -= static_cast<float>(px);
+        if (shiftX) scrollBy(px, 0);
+        else scrollBy(0, px);
     }
     e.accept();
     return true;

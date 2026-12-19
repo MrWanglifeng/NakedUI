@@ -1,8 +1,10 @@
 #include "nakedui/data/file.h"
+#include "platform/file_dialog_platform.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
@@ -20,10 +22,23 @@ std::string fromPath(const std::filesystem::path& p) {
     return std::string(u8.begin(), u8.end());
 }
 
-// 环境变量（取窄串；交给 filesystem 的构造去处理编码）
+// 环境变量（一律返回 UTF-8，与 file.h 的口径一致）
+//
+// Windows 上窄 getenv 返回的是当前 ANSI 代码页字节（简中 CP936），中文用户名
+// （C:\Users\王利峰\...）会喂出非法 UTF-8，toPath 的 std::u8string 校验当场抛
+// "Illegal byte sequence"。宽字符版本按 UTF-16 取，再交给 filesystem 转 UTF-8。
+// 与 text/directory_font_catalog.cpp 的 envDir 同一套写法。
 std::string env(const char* name) {
+#if defined(_WIN32)
+    const std::wstring wname(name, name + std::strlen(name)); // 变量名都是 ASCII
+    const wchar_t* w = _wgetenv(wname.c_str());
+    if (w == nullptr || *w == L'\0') return std::string();
+    const std::u8string u8 = std::filesystem::path(std::wstring(w)).u8string();
+    return std::string(u8.begin(), u8.end());
+#else
     const char* v = std::getenv(name);
     return v ? std::string(v) : std::string();
+#endif
 }
 
 std::string lower(std::string s) {
@@ -171,6 +186,7 @@ std::string knownFolder(const std::string& id) {
     if (id == "RoamingAppData") return env("APPDATA");
     if (id == "Temp") return env("TEMP");
     if (id == "Home") return env("USERPROFILE");
+    if (auto path = detail::systemFolder(id); !path.empty()) return path;
     if (id == "Documents") {
         const std::string home = env("USERPROFILE");
         return home.empty() ? std::string() : join(home, "Documents");

@@ -2,6 +2,7 @@
 #include "nakedui/core/visual.h"
 
 #include "nakedui/anim/anim.h"
+#include "nakedui/core/window.h"
 #include "nakedui/core/color_util.h"
 #include "nakedui/graphics/icon.h"
 
@@ -24,8 +25,13 @@ void CheckBox::setChecked(bool on) {
     if (checked_ == on) return;
     checked_ = on;
     if (on) indeterminate_ = false;
-    animateCheckTo(on ? 1.f : 0.f);
-    check01_ = on ? 1.f : 0.f;  // 程序设置不播动画（回填数据时不该有一串动画在跑）
+    const float target = on ? 1.f : 0.f;
+    anim::stopTransition(this, &check01_);
+    if (window() && window()->isShown() && isVisible() && motionEnabled()) {
+        animateCheckTo(target);
+    } else {
+        check01_ = target;  // 构造/回填尚未上屏时直接落位，不播动画
+    }
     update();
 }
 
@@ -39,9 +45,13 @@ void CheckBox::setTristate(bool on) {
 void CheckBox::setIndeterminate(bool on) {
     if (!tristate_ || indeterminate_ == on) return;
     indeterminate_ = on;
-    if (on) {
-        checked_ = false;
-        check01_ = 1.f;  // 半选也要能看到一个"记号"
+    if (on) checked_ = false;
+    const float target = (on || checked_) ? 1.f : 0.f;
+    anim::stopTransition(this, &check01_);
+    if (window() && window()->isShown() && isVisible() && motionEnabled()) {
+        animateCheckTo(target);
+    } else {
+        check01_ = target;
     }
     update();
 }
@@ -60,9 +70,12 @@ void CheckBox::activate() {
         } else if (checked_) {
             checked_ = false;
             indeterminate_ = true;
+            anim::stopTransition(this, &check01_);
+            animateCheckTo(1.f);
         } else {
             indeterminate_ = false;
-            check01_ = 0.f;
+            anim::stopTransition(this, &check01_);
+            animateCheckTo(0.f);
         }
     } else {
         checked_ = !checked_;
@@ -116,6 +129,31 @@ void CheckBox::animateCheckTo(float target) {
     anim::tween(&check01_, check01_, target, s.check.ms, s.check.ease)->attach(this)->start();
 }
 
+void CheckBox::animatePressTo(float target) {
+    if (press01_ == target) return;
+    const CheckStyle& s = style();
+    anim::tween(&press01_, press01_, target, s.press.ms, s.press.ease)->attach(this)->start();
+}
+
+bool CheckBox::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const float strength = std::max(hover01_ * 0.45f, press01_ * 0.85f);
+    if (strength <= 0.001f) return false;
+    const CheckStyle& s = style();
+    const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+    const Rect box = boxRect();
+    if (box.isEmpty()) return false;
+    const int radius = shape() == CheckShape::Circle ? std::max(1, s.boxSize / 2) : std::max(0, s.radius);
+    const SurfaceGeometry g = makeSurfaceGeometry(
+        box, radius, s.borderWidth, s.borderWidth > 0 && s.boxBorder.a > 0, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 Rect CheckBox::boxRect() const {
     const CheckStyle& s = style();
     const int side = dp(s.boxSize);
@@ -147,8 +185,8 @@ void CheckBox::paint(Canvas& c) {
 
     VisualState st;
     st.enabled = en;
-    st.hovered = hover01_ > 0.001f;
-    st.hover01 = hover01_;
+    st.hovered = en && hover01_ > 0.001f;
+    st.hover01 = en ? hover01_ : 0.f;
 
     // 文字区的 x 由控件布局决定（盒子右边 + gap），外观函数只负责画
     const int textX = box.right() + dp(s.gap);
@@ -163,6 +201,7 @@ bool CheckBox::mousePressEvent(MouseEvent& e) {
     if (e.button() != MouseButton::Left) return false;
     if (!rect().contains(e.pos())) return false;
     pressed_ = true;
+    animatePressTo(1.f);
     update();
     e.accept();
     return true;
@@ -171,6 +210,7 @@ bool CheckBox::mousePressEvent(MouseEvent& e) {
 bool CheckBox::mouseReleaseEvent(MouseEvent& e) {
     if (!pressed_) return false;
     pressed_ = false;
+    animatePressTo(0.f);
     update();
     if (isEnabled() && rect().contains(e.pos())) toggle();
     e.accept();
@@ -178,7 +218,7 @@ bool CheckBox::mouseReleaseEvent(MouseEvent& e) {
 }
 
 bool CheckBox::mouseMoveEvent(MouseEvent& e) {
-    if (!pressed_) return false;
+    if (!isEnabled() || !pressed_) return false;
     const bool inside = rect().contains(e.pos());
     if (inside != hovered_) {
         hovered_ = inside;
@@ -200,7 +240,8 @@ bool CheckBox::keyPressEvent(KeyEvent& e) {
 }
 
 void CheckBox::enterEvent() {
-    hovered_ = true;
+    hovered_ = isEnabled();
+    if (!hovered_) return;
     animateHoverTo(1.f);
     update();
 }

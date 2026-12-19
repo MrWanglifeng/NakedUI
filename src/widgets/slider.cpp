@@ -1,5 +1,6 @@
 #include "nakedui/widgets/slider.h"
 #include "nakedui/core/visual.h"
+#include "nakedui/anim/anim.h"
 
 #include <algorithm>
 #include <cmath>
@@ -92,17 +93,74 @@ const SliderStyle& Slider::style() const {
     return style_;
 }
 
+bool Slider::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const float strength = std::max(hover01_ * 0.45f, press01_ * 0.85f);
+    if (strength <= 0.001f) return false;
+    const SliderStyle& s = style();
+    const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+
+    const int kr = knobRadius();
+    const float p01 = std::clamp(press01_, 0.f, 1.f);
+    const int drawKr = kr + static_cast<int>(std::lround(static_cast<float>(kr) * 0.10f * p01));
+    const int cx = valueToX(value_);
+    const int cy = height() / 2;
+    out.rect = Rect(cx - drawKr, cy - drawKr, drawKr * 2, drawKr * 2);
+    out.radius = std::max(1, static_cast<int>(std::lround(static_cast<float>(drawKr) / std::max(0.01f, scaleFactor()))));
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 void Slider::paint(Canvas& c) {
+    const bool en = isEnabled();
     VisualState st;
-    st.enabled = isEnabled();
-    st.focused = hasFocus() && focusVisible();
+    st.enabled = en;
+    st.hovered = hovered_ && en;
+    st.hover01 = en ? hover01_ : 0.f;
+    st.pressed = dragging_ && en;
+    st.press01 = en ? press01_ : 0.f;
+    st.focused = hasFocus() && focusVisible() && en;
     const float t01 = max_ > min_ ? static_cast<float>(value_ - min_) / static_cast<float>(max_ - min_) : 0.f;
     paintSliderVisual(c, rect(), theme(), style(), st, t01, hasAccent_, accent_);
+}
+
+void Slider::tweenHover(float target) {
+    const Motion m = style().hover;
+    if (!motionEnabled() || m.ms <= 0) {
+        hover01_ = target;
+        update();
+        return;
+    }
+    anim::tween(&hover01_, hover01_, target, m.ms, m.ease)->attach(this)->start();
+}
+
+void Slider::tweenPress(float target) {
+    const Motion m = style().press;
+    if (!motionEnabled() || m.ms <= 0) {
+        press01_ = target;
+        update();
+        return;
+    }
+    anim::tween(&press01_, press01_, target, m.ms, m.ease)->attach(this)->start();
+}
+
+void Slider::enterEvent() {
+    hovered_ = isEnabled();
+    if (!hovered_) return;
+    tweenHover(1.f);
+}
+
+void Slider::leaveEvent() {
+    hovered_ = false;
+    tweenHover(0.f);
 }
 
 bool Slider::mousePressEvent(MouseEvent& e) {
     if (!isEnabled() || e.button() != MouseButton::Left) return false;
     dragging_ = true;
+    tweenPress(1.f);
     setValueInternal(xToValue(e.pos().x), true);
     update();
     e.accept();
@@ -119,6 +177,7 @@ bool Slider::mouseMoveEvent(MouseEvent& e) {
 bool Slider::mouseReleaseEvent(MouseEvent& e) {
     if (!dragging_) return false;
     dragging_ = false;
+    tweenPress(0.f);
     setValueInternal(xToValue(e.pos().x), true);
     update();
     e.accept();

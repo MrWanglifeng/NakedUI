@@ -108,6 +108,7 @@ public:
 protected:
     // 一次播放跨度的真实时长（毫秒）
     virtual double durationMs() const = 0;
+    virtual const void* targetAddress() const { return nullptr; }
 
     Widget* owner_ = nullptr;
     int delayMs_ = 0;
@@ -119,9 +120,13 @@ protected:
     double elapsed_ = 0.0;
     std::function<void()> finished_;
 
+private:
+    void advance(double dtMs, bool finish);
+
     friend bool tickAll(double dtMs);
     friend void finishAll();
     friend void cancelFor(const Widget* w);
+    friend void stopTransition(const Widget* owner, const void* target);
 };
 
 // ---------------------------------------------------------------- Tween
@@ -180,9 +185,13 @@ public:
     bool tick(double dtMs) override {
         if (!target_) return false;
         if (delayMs_ > 0) {
-            elapsed_ += dtMs;
-            if (elapsed_ < static_cast<double>(delayMs_)) return true;
-            elapsed_ -= delayMs_;
+            const double afterDelay = elapsed_ + dtMs - delayMs_;
+            if (afterDelay < 0.0) {
+                elapsed_ += dtMs;
+                return true;
+            }
+            elapsed_ = 0.0;
+            dtMs = afterDelay;
             delayMs_ = 0;
         }
         elapsed_ += dtMs;
@@ -206,6 +215,7 @@ public:
 
 protected:
     double durationMs() const override { return ms_; }
+    const void* targetAddress() const override { return target_; }
 
 private:
     void apply(float raw) {
@@ -244,6 +254,20 @@ Tween<T>* tween(T* target, T from, T to, int ms, Easing easing = Easing()) {
     return new Tween<T>(target, from, to, ms, easing);
 }
 
+void stopTransition(const Widget* owner, const void* target);
+bool allowsMotion(const Widget* owner);
+
+template <class T>
+void transition(Widget* owner, T& value, T target, int ms, Easing easing = Easing()) {
+    stopTransition(owner, &value);
+    if (value == target) return;
+    if (ms <= 0 || !allowsMotion(owner)) {
+        value = target;
+        return;
+    }
+    tween(&value, value, target, ms, easing)->attach(owner)->start();
+}
+
 // ---------------------------------------------------------------- 全局调度
 
 // 推进所有活跃动画；返回 true 表示"还有人要下一帧"
@@ -255,6 +279,7 @@ void cancelFor(const Widget* w);
 int activeCount();
 
 // dt 上限：卡顿/断点后不要一帧跳完整个动画
+// 单帧最多推进 1/30 s：掉帧/卡顿后宁可让动画多走几帧，也不能一个 tick 把短动画直接吞到终态。
 constexpr double kMaxFrameDeltaMs = 100.0;
 
 // ---------------------------------------------------------------- 预设

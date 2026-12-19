@@ -67,9 +67,14 @@ public:
     // 挂在 CommandGroup 里时由组置 false：整组只算**一个** Tab 停留点，
     // 组内用方向键移动 —— 否则 Tab 会把组里七枚按钮一个个走一遍，
     // 键盘用户在功能区长带上要按十几次 Tab 才能过一条命令带。
+    // 由 CommandGroup 置位：选中底片改由组统一绘制（才能做滑动动画），按钮只画内容
+    void setGroupPill(bool on) { pillSuppressed_ = on; }
+
     void setFocusable(bool on);
     bool isFocusable() const { return focusable_; }
     bool acceptsFocus() const override { return focusable_; }
+    int shadowExtent() const override { return dp(10); }
+    bool focusGlow(FocusGlowSpec& out) const override;
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
@@ -98,6 +103,7 @@ public:
 
 private:
     void animateHoverTo(float target);
+    void animatePressTo(float target);
     void ensureStyle() const;
     void applyMetricsOverride() const;
     int textWidthPx() const;
@@ -109,6 +115,7 @@ private:
     bool showText_ = true;
     bool focusable_ = true;
     bool checked_ = false;
+    bool pillSuppressed_ = false;
     bool hovered_ = false;
     bool pressed_ = false;
 
@@ -119,8 +126,9 @@ private:
     mutable bool styleDirty_ = true;
     bool hasStyle_ = false;
 
-    // hover 过渡系数：由 anim::tween 每帧推进，paint 只做一次取色
+    // hover / 按下过渡系数：由 anim::tween 每帧推进，paint 只做一次取色
     float hover01_ = 0.f;
+    float press01_ = 0.f;
 };
 
 }   // namespace nui

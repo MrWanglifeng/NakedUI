@@ -285,6 +285,8 @@ public:
     // 逐像素 alpha 需要在 UpdateLayeredWindow 里自备预乘位图，这里没必要。
     void setHeadsUp(float alpha) override;
     void setNoActivate(bool on) override;
+    void setModalOwner(WindowImpl* owner) override;
+    void setInputEnabled(bool on) override;
     // 整体不透明度（0..1）：拖拽时把跟手真窗压暗，好让底下的落点箭头透上来。
     // 走 WS_EX_LAYERED + LWA_ALPHA，逐像素 alpha 用不着 —— 这里只是把整扇窗压淡。
     void setOpacity(float alpha) override;
@@ -302,9 +304,11 @@ private:
     void applyWindowCapabilities();
     // 应用 Acrylic 背景与整体透明度
     void applyAcrylic();
+    void applyWindowOpacity();
     void applyAccentBlur();
     // 抓取窗口背后的桌面 → 降采样 → 三次盒式模糊，生成高斯模糊底图
     void captureBackdrop();
+    void refreshBackdropIfOutside();
     static constexpr UINT_PTR kBackdropTimerId = 0x4E5A;
 
     Window* owner_ = nullptr;
@@ -340,7 +344,13 @@ private:
     bool maximizable_ = true;
     bool titleBarDoubleClick_ = true;
     bool acrylic_ = false;
+    bool modalInputBlocked_ = false;
+    bool restoreNativeInput_ = true;
+    bool nativeModalOwned_ = false;
     float acrylicOpacity_ = 0.88f;
+    float windowOpacity_ = 1.f;
+    int lastLayeredAlpha_ = -1;
+    bool nativeBackdropApplied_ = false;
     bool backdropBlur_ = false;
     float backdropRadiusDp_ = 28.f;
     float backdropTintOpacity_ = 0.60f;
@@ -348,6 +358,7 @@ private:
     Rect backdropScreenRect_;
     Point lastBackdropOrigin_{INT_MIN, INT_MIN};
     size_t lastBackdropHash_ = 0;
+    bool backdropRefreshPending_ = false;
     WindowFrameBorder frameBorder_ = WindowFrameBorder::Client;
     bool nativeBorderApplied_ = false;
     Color lastFrameColor_{};
@@ -573,6 +584,28 @@ void Win32WindowImpl::setHeadsUp(float alpha) {
     SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
+void Win32WindowImpl::setModalOwner(WindowImpl* owner) {
+    if (!hwnd_) return;
+    nativeModalOwned_ = owner != nullptr;
+    SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT,
+                      reinterpret_cast<LONG_PTR>(owner ? owner->nativeHandle() : nullptr));
+    if (owner) {
+        const LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+        SetWindowLongPtrW(hwnd_, GWL_STYLE, style & ~static_cast<LONG_PTR>(WS_MINIMIZEBOX | WS_MAXIMIZEBOX));
+    }
+}
+
+void Win32WindowImpl::setInputEnabled(bool on) {
+    if (!hwnd_ || modalInputBlocked_ == !on) return;
+    modalInputBlocked_ = !on;
+    if (!on) {
+        restoreNativeInput_ = IsWindowEnabled(hwnd_) != FALSE;
+        EnableWindow(hwnd_, FALSE);
+    } else if (restoreNativeInput_) {
+        EnableWindow(hwnd_, TRUE);
+    }
+}
+
 void Win32WindowImpl::setNoActivate(bool on) {
     if (!hwnd_) return;
     LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
@@ -587,8 +620,14 @@ void Win32WindowImpl::setNoActivate(bool on) {
 }
 
 void Win32WindowImpl::setOpacity(float alpha) {
+    if (!std::isfinite(alpha)) return;
+    windowOpacity_ = std::clamp(alpha, 0.f, 1.f);
+    applyWindowOpacity();
+}
+
+void Win32WindowImpl::applyWindowOpacity() {
     if (!hwnd_) return;
-    const float a = alpha < 0.f ? 0.f : (alpha > 1.f ? 1.f : alpha);
+    const float a = windowOpacity_ * (acrylic_ ? acrylicOpacity_ : 1.f);
     LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
     if (a >= 0.999f) {
         // 回到不透明：把 LAYERED 摘掉，交给 DWM 正常合成（圆角/阴影不受影响）
@@ -597,14 +636,18 @@ void Win32WindowImpl::setOpacity(float alpha) {
             SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
+        lastLayeredAlpha_ = -1;
         return;
     }
     if (!(ex & WS_EX_LAYERED)) {
         SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex | WS_EX_LAYERED);
         SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        lastLayeredAlpha_ = -1;
     }
-    SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(a * 255.f + 0.5f), LWA_ALPHA);
+    const int alpha = static_cast<int>(a * 255.f + 0.5f);
+    if (lastLayeredAlpha_ != alpha &&
+        SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(alpha), LWA_ALPHA)) lastLayeredAlpha_ = alpha;
 }
 
 void Win32WindowImpl::centerOnScreen() {
@@ -669,14 +712,15 @@ void Win32WindowImpl::applyDwmChrome() {
     // Client 边框也交给系统最外圈绘制：只有系统属性不可用（老系统）时才回退到窗口自绘。
     nativeBorderApplied_ = frameBorder_ != WindowFrameBorder::None && SUCCEEDED(borderResult);
 
-    if (acrylic_) {
+    if (acrylic_ || nativeBackdropApplied_) {
         // Windows 11 Acrylic：DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW (3)
         const DWORD kSystemBackdropType = 38;
         const DWORD kUseImmersiveDarkMode = 20;
-        const int acrylicBackdrop = 3;
+        const int acrylicBackdrop = acrylic_ ? 3 : 1; // TRANSIENTWINDOW / NONE
         const BOOL darkMode = TRUE;
         setAttr(hwnd_, kUseImmersiveDarkMode, &darkMode, sizeof(darkMode));
         const HRESULT backdropResult = setAttr(hwnd_, kSystemBackdropType, &acrylicBackdrop, sizeof(acrylicBackdrop));
+        nativeBackdropApplied_ = acrylic_ && SUCCEEDED(backdropResult);
         if (SUCCEEDED(backdropResult)) {
             // 让系统背景材质铺到整个客户区（否则只在标题栏/边框后面）
             using DwmExtendFrameFn = HRESULT(WINAPI*)(HWND, const RECT*);
@@ -687,7 +731,7 @@ void Win32WindowImpl::applyDwmChrome() {
                 return reinterpret_cast<DwmExtendFrameFn>(proc);
             }();
             if (extend) {
-                const RECT margins{-1, -1, -1, -1};
+                const RECT margins = acrylic_ ? RECT{-1, -1, -1, -1} : RECT{0, 0, 0, 0};
                 extend(hwnd_, &margins);
             }
         }
@@ -738,6 +782,7 @@ void Win32WindowImpl::setFrameless(bool on) {
     // 固定窗口：去掉可拖拽边框与最大化盒；setFrameless 在 show() 会重新执行，所以每次都要按当前能力裁剪
     if (!resizable_) style &= ~WS_THICKFRAME;
     if (!resizable_ || !maximizable_) style &= ~WS_MAXIMIZEBOX;
+    if (nativeModalOwned_) style &= ~WS_MINIMIZEBOX;
 
     if (style != oldStyle) {
         SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
@@ -804,29 +849,19 @@ void Win32WindowImpl::setTitleBarDoubleClickEnabled(bool on) {
 }
 
 void Win32WindowImpl::setAcrylicBackdrop(bool on, float opacity) {
+    if (!std::isfinite(opacity)) return;
+    const float alpha = std::clamp(opacity, 0.25f, 1.f);
+    if (acrylic_ == on && acrylicOpacity_ == alpha) return;
     acrylic_ = on;
-    acrylicOpacity_ = std::clamp(opacity, 0.25f, 1.f);
+    acrylicOpacity_ = alpha;
     applyAcrylic();
 }
 
 void Win32WindowImpl::applyAcrylic() {
     if (!hwnd_) return;
-    LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
-    if (acrylic_) {
-        if (!(ex & WS_EX_LAYERED)) {
-            ex |= WS_EX_LAYERED;
-            SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
-        }
-        const int a = std::clamp(static_cast<int>(acrylicOpacity_ * 255.f + 0.5f), 30, 255);
-        SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(a), LWA_ALPHA);
-    } else if (ex & WS_EX_LAYERED) {
-        ex &= ~static_cast<LONG_PTR>(WS_EX_LAYERED);
-        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
-    }
+    applyWindowOpacity();
     applyDwmChrome();
-    if (acrylic_) applyAccentBlur();
-    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    applyAccentBlur();
 }
 
 // Win10/11 通用的背景模糊（SetWindowCompositionAttribute）：与 WS_EX_LAYERED 整窗 alpha
@@ -837,9 +872,11 @@ void Win32WindowImpl::setBackdropBlur(bool on, float radiusDp, float tintOpacity
     backdropRadiusDp_ = radiusDp;
     backdropTintOpacity_ = tintOpacity;
     if (on) {
-        // 整屏抓一次后缓存，移动窗口时只需平移采样，不必每次重抓；300ms 刷新一次桌面变化
-        SetTimer(hwnd_, kBackdropTimerId, 300, nullptr);
-        if (IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) captureBackdrop();
+        // 捕获窗口及周围的缓存区域，300ms 刷新一次桌面变化。
+        if (IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
+            SetTimer(hwnd_, kBackdropTimerId, 300, nullptr);
+            captureBackdrop();
+        }
     } else {
         KillTimer(hwnd_, kBackdropTimerId);
         backdropImage_.reset();
@@ -851,14 +888,23 @@ void Win32WindowImpl::setBackdropBlur(bool on, float radiusDp, float tintOpacity
 
 void Win32WindowImpl::captureBackdrop() {
     if (!hwnd_ || !backdropBlur_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return;
-    // 截取整个虚拟屏幕（多屏时是全部屏幕并集）作为模糊底图：
-    //  · 整屏统一做高斯模糊，窗口边缘不会出现“只在窗内模糊”的截断感
-    //  · 窗口移动/缩放时底图已包含整屏背景，只需按窗口位置平移裁剪，实时跟手
-    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    const Rect desktop(GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+                       GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const Point origin = screenPosition();
+    // 在窗体四周保留卷积采样与短距离移动的余量。
+    const int padding = static_cast<int>(std::ceil(std::max(96.f, backdropRadiusDp_ * 3.f) * scale_));
+    const Rect capture = Rect(origin.x, origin.y, client.right, client.bottom)
+        .adjusted(-padding, -padding, padding, padding).intersected(desktop);
+    const int vx = capture.x;
+    const int vy = capture.y;
+    const int vw = capture.w;
+    const int vh = capture.h;
     if (vw < 8 || vh < 8) return;
+    constexpr int kDown = 8;
+    const int sw = (vw + kDown - 1) / kDown;
+    const int sh = (vh + kDown - 1) / kDown;
 
     HDC screen = GetDC(nullptr);
     if (!screen) return;
@@ -892,52 +938,56 @@ void Win32WindowImpl::captureBackdrop() {
         void* proc = reinterpret_cast<void*>(GetProcAddress(lib, "SetWindowDisplayAffinity"));
         return reinterpret_cast<SetAffinityFn>(proc);
     }();
-    const bool excluded = setAffinity && setAffinity(hwnd_, 0x00000011u /* WDA_EXCLUDEFROMCAPTURE */);
-    BitBlt(mem, 0, 0, vw, vh, screen, vx, vy, SRCCOPY);
-    if (excluded) setAffinity(hwnd_, 0x00000000u /* WDA_NONE */);
+    DWORD savedAffinity = 0;
+    const bool canRestore = GetWindowDisplayAffinity(hwnd_, &savedAffinity) != FALSE;
+    const bool layered = (GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
+    const bool excluded = (canRestore || !layered) && setAffinity &&
+        (savedAffinity == 0x00000011u || setAffinity(hwnd_, 0x00000011u /* WDA_EXCLUDEFROMCAPTURE */));
+    const BOOL copied = excluded && BitBlt(mem, 0, 0, vw, vh, screen, vx, vy, SRCCOPY);
+    if (excluded && savedAffinity != 0x00000011u) setAffinity(hwnd_, savedAffinity);
 
     SelectObject(mem, oldBmp);
     DeleteDC(mem);
     ReleaseDC(nullptr, screen);
+    if (!copied) {
+        DeleteObject(dib);
+        return;
+    }
 
-    // 降采样到 1/8，再做三次盒式模糊（高斯近似）；放大时由双线性插值补回平滑
-    constexpr int kDown = 8;
-    const int sw = std::max(1, (vw + kDown - 1) / kDown);
-    const int sh = std::max(1, (vh + kDown - 1) / kDown);
-    std::vector<uint32_t> small(static_cast<size_t>(sw) * sh, 0xFF000000u);
     const uint32_t* src = static_cast<const uint32_t*>(bits);
+    std::vector<uint32_t> small(static_cast<size_t>(sw) * sh);
     for (int sy = 0; sy < sh; ++sy) {
         const int y0 = sy * kDown;
         const int y1 = std::min(vh, y0 + kDown);
         for (int sx = 0; sx < sw; ++sx) {
             const int x0 = sx * kDown;
             const int x1 = std::min(vw, x0 + kDown);
-            uint64_t r = 0, g = 0, b = 0;
-            int n = 0;
+            unsigned red = 0, green = 0, blue = 0;
             for (int y = y0; y < y1; ++y) {
                 const uint32_t* row = src + static_cast<size_t>(y) * vw;
                 for (int x = x0; x < x1; ++x) {
-                    const uint32_t p = row[x];
-                    b += p & 0xFFu;
-                    g += (p >> 8) & 0xFFu;
-                    r += (p >> 16) & 0xFFu;
-                    ++n;
+                    const uint32_t pixel = row[x];
+                    red += (pixel >> 16) & 255u;
+                    green += (pixel >> 8) & 255u;
+                    blue += pixel & 255u;
                 }
             }
-            if (n > 0) {
-                const uint32_t R = static_cast<uint32_t>(r / n);
-                const uint32_t G = static_cast<uint32_t>(g / n);
-                const uint32_t B = static_cast<uint32_t>(b / n);
-                small[static_cast<size_t>(sy) * sw + sx] = 0xFF000000u | (R << 16) | (G << 8) | B;
-            }
+            const auto count = static_cast<unsigned>((y1 - y0) * (x1 - x0));
+            small[static_cast<size_t>(sy) * sw + sx] =
+                0xFF000000u | ((red / count) << 16) | ((green / count) << 8) | (blue / count);
         }
     }
-    // 降采样完成后再释放 DIB（像素指针 src 指向 DIB 内存）
     DeleteObject(dib);
 
     // 三次盒式模糊近似高斯
     const int radius = std::clamp(
         static_cast<int>(std::lround(backdropRadiusDp_ * scale_ / kDown)), 1, 32);
+    // 静态桌面只比较采样结果。模糊半径或抓取区域变化时重新计算。
+    size_t hash = static_cast<size_t>(1469598103934665603ull);
+    for (uint32_t pixel : small) hash = (hash ^ pixel) * static_cast<size_t>(1099511628211ull);
+    hash = (hash ^ static_cast<size_t>(radius)) * static_cast<size_t>(1099511628211ull);
+    if (hash == lastBackdropHash_ && backdropImage_ && backdropScreenRect_ == capture) return;
+
     std::vector<uint32_t> tmp(small.size());
     auto boxPassH = [&](const std::vector<uint32_t>& in, std::vector<uint32_t>& out, int r) {
         for (int y = 0; y < sh; ++y) {
@@ -999,9 +1049,6 @@ void Win32WindowImpl::captureBackdrop() {
         boxPassV(tmp, small, radius);
     }
 
-    size_t hash = 1469598103934665603ull;
-    for (uint32_t p : small) hash = (hash ^ p) * 1099511628211ull;
-    if (hash == lastBackdropHash_ && backdropImage_) return;
     lastBackdropHash_ = hash;
 
     auto img = std::make_shared<ImageData>();
@@ -1009,10 +1056,23 @@ void Win32WindowImpl::captureBackdrop() {
     img->height = sh;
     img->pixels = std::move(small);
     backdropImage_ = std::move(img);
-    backdropScreenRect_ = Rect(vx, vy, vw, vh);
+    backdropScreenRect_ = capture;
     if (owner_) {
         owner_->invalidateAll();
         InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void Win32WindowImpl::refreshBackdropIfOutside() {
+    if (!backdropBlur_ || backdropRefreshPending_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return;
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const Point origin = screenPosition();
+    const Rect desktop(GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+                       GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    const Rect visible = Rect(origin.x, origin.y, client.right, client.bottom).intersected(desktop);
+    if (!visible.isEmpty() && (!backdropImage_ || !backdropScreenRect_.contains(visible))) {
+        backdropRefreshPending_ = PostMessageW(hwnd_, WM_APP + 13, 0, 0) != FALSE;
     }
 }
 
@@ -1038,7 +1098,9 @@ void Win32WindowImpl::applyAccentBlur() {
         SIZE_T SizeOfData;
     };
     AccentPolicy policy{};
-    policy.AccentState = 4;          // ACCENT_ENABLE_ACRYLICBLURBEHIND
+    const bool layered = (GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
+    // Win11 原生材质优先；旧系统或整窗 alpha 使用 Accent 退回路径。
+    policy.AccentState = acrylic_ && (!nativeBackdropApplied_ || layered) ? 4 : 0;
     policy.AccentFlags = 2;          // draw all borders
     policy.GradientColor = 0x9914110F;  // AABBGGRR：深色底（主题 0x0F1114），alpha 0x99
     WcaData data{19 /*WCA_ACCENT_POLICY*/, &policy, sizeof(policy)};
@@ -1426,6 +1488,10 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case WM_SIZE: {
         const int w = LOWORD(lp);
         const int h = HIWORD(lp);
+        if (self->backdropBlur_) {
+            if (wp == SIZE_MINIMIZED) KillTimer(hwnd, kBackdropTimerId);
+            else if (IsWindowVisible(hwnd)) SetTimer(hwnd, kBackdropTimerId, 300, nullptr);
+        }
         if (wp != SIZE_MINIMIZED && w > 0 && h > 0) {
             self->owner_->frameResize(Size(w, h));
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1443,6 +1509,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     }
 
     case WM_APP + 13: {
+        self->backdropRefreshPending_ = false;
         if (self->backdropBlur_) self->captureBackdrop();
         return 0;
     }
@@ -1694,7 +1761,8 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     // 拖动/跨屏移动：只做一次 HMONITOR 比较，别的什么都不干
     case WM_WINDOWPOSCHANGED: {
         self->notifyMonitorChanged(false);
-        // 底图按整屏坐标对齐：窗口一移动就要重画，否则客户区里仍是旧位置的模糊背景
+        self->refreshBackdropIfOutside();
+        // 底图按屏幕坐标对齐：窗口移动时用同一份缓存重新采样。
         if (self->backdropBlur_ && self->owner_ && self->backdropImage_) {
             const Point org = self->screenPosition();
             if (org.x != self->lastBackdropOrigin_.x || org.y != self->lastBackdropOrigin_.y) {
@@ -1714,6 +1782,10 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     // 首次上屏：把"当前在哪块屏"记下来（lastMonitor_ 是空的，这一下必然上报一次），
     // 之后才谈得上"换了屏"
     case WM_SHOWWINDOW: {
+        if (self->backdropBlur_) {
+            if (wp && !IsIconic(hwnd)) SetTimer(hwnd, kBackdropTimerId, 300, nullptr);
+            else KillTimer(hwnd, kBackdropTimerId);
+        }
         if (wp) self->notifyMonitorChanged(false);
         break;
     }
@@ -1828,35 +1900,36 @@ bool platformInit() {
     return true;
 }
 
-int platformExec() {
+// A busy window can enqueue a new WM_PAINT during every paint. A modal close is
+// posted to the dispatch queue, so draining Win32 until empty can block it forever.
+static void pumpMessageBatch() {
+    const double deadline = qpcNowMs() + 4.0;
     MSG msg{};
-    double last = qpcNowMs();
-    g_animating = false;
-
-    for (;;) {
-        if (g_quitting) break;
-
-        // 空闲（没有动画）：睡到「下一条消息到来」或「最近一个定时器到期」。
-        // 有动画时按帧走，不再额外睡——每帧都会顺手兑现到期的定时器。
-        if (!g_animating) {
-            MsgWaitForMultipleObjectsEx(0, nullptr, nextTimerWaitMs(), QS_ALLINPUT, 0);
-        }
-
-        bool quit = false;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) {
-                g_exitCode = static_cast<int>(msg.wParam);
-                quit = true;
-                break;
-            }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        if (quit) {
+    for (int count = 0; count < 64 && !g_quitting && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); ++count) {
+        if (msg.message == WM_QUIT) {
+            g_exitCode = static_cast<int>(msg.wParam);
             g_quitting = true;
             break;
         }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+        if (qpcNowMs() >= deadline) break;
+    }
+}
 
+// The outer loop owns shutdown. Nested waits must still run timers, dispatch and animations.
+void runModalUntil(const std::function<bool()>& done) {
+    double last = qpcNowMs();
+    while (!g_quitting && (!done || !done())) {
+
+        // 空闲（没有动画）：睡到「下一条消息到来」或「最近一个定时器到期」。
+        // 有动画时按帧走，不再额外睡——每帧都会顺手兑现到期的定时器。
+        if (!g_animating && !dispatchPending()) {
+            MsgWaitForMultipleObjectsEx(0, nullptr, nextTimerWaitMs(), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+
+        pumpMessageBatch();
+        if (g_quitting) break;
         fireDueTimers();
         // 跨线程投递的任务：本轮消息泵处理完再跑，等价 Qt 的 posted event 批处理
         dispatchDrain();
@@ -1867,11 +1940,19 @@ int platformExec() {
             const double now = qpcNowMs();
             double dt = now - last;
             last = now;
-            if (!(dt > 0.0) || dt > 200.0) dt = 16.0;  // 长空闲后不产生巨型时间步
+            // 长空闲 / 卡顿后的时间步保护：超过 200ms 视为空闲回 16ms；100~200ms 的启动/卡顿帧也压到 33ms，
+            // 否则一个 tick 就能把 90~150ms 的短动画直接推到终态，看起来就是"有时动画没播"。
+            if (!(dt > 0.0) || dt > 200.0) dt = 16.0;
+            else if (dt > 33.0) dt = 33.0;
             g_animating = g_animTick(dt);
         }
         if (g_animating) platformWaitForFrame();
     }
+}
+
+int platformExec() {
+    g_animating = false;
+    runModalUntil({});
     g_animating = false;
     g_quitting = false;
     const int code = g_exitCode;
@@ -1912,16 +1993,7 @@ void platformProcessEvents() {
     if (inside) return;   // 任务里再调：已经在泵里，不重入
     inside = true;
 
-    MSG msg{};
-    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-        if (msg.message == WM_QUIT) {
-            g_exitCode = static_cast<int>(msg.wParam);
-            g_quitting = true;
-            break;
-        }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    pumpMessageBatch();
     fireDueTimers();
     dispatchDrain();      // 任务可能又 post 了新任务，这一轮一并跑掉
 
@@ -2073,6 +2145,336 @@ bool platformLeftButtonDown() {
     return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
 }
 
+bool platformScreenColorAt(int x, int y, int* r, int* g, int* b) {
+    HDC dc = GetDC(nullptr);
+    if (!dc) return false;
+    const COLORREF c = GetPixel(dc, x, y);
+    ReleaseDC(nullptr, dc);
+    if (c == CLR_INVALID) return false;
+    if (r) *r = GetRValue(c);
+    if (g) *g = GetGValue(c);
+    if (b) *b = GetBValue(c);
+    return true;
+}
+
+// ---------------------------------------------------------------- 截屏拾色
+// 与 PipeUI ColorPickerOverlay 同一套交互：点下“拾取”先抓一张整屏快照，铺一层顶层
+// 全屏遮罩；鼠标所在处留亮孔 + 白色圆环，旁边跟一张色卡（色块 / HEX / R G B），
+// 左键确认，右键或 Esc 取消。取色读的是快照像素，不受遮罩自身覆盖影响。
+namespace {
+
+struct ScreenPickerState {
+    HWND hwnd = nullptr;
+    int vx = 0, vy = 0, w = 0, h = 0;
+    float scale = 1.f;
+    HDC shotDC = nullptr;
+    HDC dimDC = nullptr;
+    HDC compDC = nullptr;
+    HBITMAP shotBmp = nullptr;
+    HBITMAP dimBmp = nullptr;
+    HBITMAP compBmp = nullptr;
+    HGDIOBJ oldShot = nullptr;
+    HGDIOBJ oldDim = nullptr;
+    HGDIOBJ oldComp = nullptr;
+    void* shotBits = nullptr;
+    bool hasHover = false;
+    int hoverX = 0, hoverY = 0;
+    COLORREF picked = RGB(0, 0, 0);
+    bool pickedOk = false;
+    bool cancelled = true;
+    bool done = false;
+};
+
+HBITMAP pickerCreateDib(HDC ref, int w, int h, void** bits, BITMAPINFO& bmi) {
+    std::memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;  // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    return CreateDIBSection(ref, &bmi, DIB_RGB_COLORS, bits, nullptr, 0);
+}
+
+void pickerCompose(ScreenPickerState* st) {
+    if (!st || !st->compDC || !st->shotDC) return;
+    BitBlt(st->compDC, 0, 0, st->w, st->h, st->shotDC, 0, 0, SRCCOPY);
+    if (!st->hasHover) return;
+
+    const int s = static_cast<int>(st->scale * 100.f + 0.5f);
+    const auto sc = [s](int v) { return (v * s + 50) / 100; };
+    const int R = std::max(8, sc(30));
+
+    // 亮孔：先把圆外区域裁出来，再从预暗化好的快照拷进去（避免 AlphaBlend 依赖）
+    HRGN full = CreateRectRgn(0, 0, st->w, st->h);
+    HRGN hole = CreateEllipticRgn(st->hoverX - R, st->hoverY - R, st->hoverX + R + 1, st->hoverY + R + 1);
+    CombineRgn(full, full, hole, RGN_DIFF);
+    SelectClipRgn(st->compDC, full);
+    BitBlt(st->compDC, 0, 0, st->w, st->h, st->dimDC, 0, 0, SRCCOPY);
+    SelectClipRgn(st->compDC, nullptr);
+    DeleteObject(full);
+    DeleteObject(hole);
+
+    // 白色圆环 + 中心小十字
+    HPEN ringPen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+    HGDIOBJ oldPen = SelectObject(st->compDC, ringPen);
+    HGDIOBJ oldBrush = SelectObject(st->compDC, GetStockObject(NULL_BRUSH));
+    Ellipse(st->compDC, st->hoverX - R, st->hoverY - R, st->hoverX + R + 1, st->hoverY + R + 1);
+    MoveToEx(st->compDC, st->hoverX - sc(5), st->hoverY, nullptr);
+    LineTo(st->compDC, st->hoverX + sc(5) + 1, st->hoverY);
+    MoveToEx(st->compDC, st->hoverX, st->hoverY - sc(5), nullptr);
+    LineTo(st->compDC, st->hoverX, st->hoverY + sc(5) + 1);
+    SelectObject(st->compDC, oldBrush);
+    SelectObject(st->compDC, oldPen);
+    DeleteObject(ringPen);
+
+    // 跟随鼠标的色卡
+    const int bw = sc(150);
+    const int bh = sc(90);
+    int bx = st->hoverX + sc(18);
+    if (bx + bw > st->w - 2) bx = st->hoverX - bw - sc(18);
+    if (bx < 2) bx = 2;
+    int by = st->hoverY - bh - sc(16);
+    if (by < 2) by = st->hoverY + sc(20);
+    if (by + bh > st->h - 2) by = st->h - bh - 2;
+    if (by < 2) by = 2;
+
+    RECT box{bx, by, bx + bw, by + bh};
+    HBRUSH bg = CreateSolidBrush(RGB(30, 30, 34));
+    FillRect(st->compDC, &box, bg);
+    DeleteObject(bg);
+    HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(120, 120, 128));
+    oldPen = SelectObject(st->compDC, borderPen);
+    oldBrush = SelectObject(st->compDC, GetStockObject(NULL_BRUSH));
+    Rectangle(st->compDC, box.left, box.top, box.right, box.bottom);
+    SelectObject(st->compDC, oldBrush);
+    SelectObject(st->compDC, oldPen);
+    DeleteObject(borderPen);
+
+    RECT sw{bx + sc(8), by + sc(8), bx + sc(38), by + bh - sc(8)};
+    HBRUSH swBrush = CreateSolidBrush(st->picked);
+    FillRect(st->compDC, &sw, swBrush);
+    DeleteObject(swBrush);
+
+    HFONT font = CreateFontW(-std::max(9, sc(12)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                             L"Segoe UI");
+    HGDIOBJ oldFont = SelectObject(st->compDC, font);
+    SetBkMode(st->compDC, TRANSPARENT);
+    SetTextColor(st->compDC, RGB(255, 255, 255));
+    const int tx = bx + sc(48);
+    int ty = by + sc(12);
+    wchar_t buf[64];
+    const unsigned r = GetRValue(st->picked), g = GetGValue(st->picked), b = GetBValue(st->picked);
+    wsprintfW(buf, L"#%02X%02X%02X", r, g, b);
+    TextOutW(st->compDC, tx, ty, buf, lstrlenW(buf));
+    ty += sc(22);
+    wsprintfW(buf, L"A:255");
+    TextOutW(st->compDC, tx, ty, buf, lstrlenW(buf));
+    ty += sc(22);
+    wsprintfW(buf, L"R:%u G:%u B:%u", r, g, b);
+    TextOutW(st->compDC, tx, ty, buf, lstrlenW(buf));
+    SelectObject(st->compDC, oldFont);
+    DeleteObject(font);
+}
+
+bool pickerSample(ScreenPickerState* st, int x, int y, COLORREF* out) {
+    if (!st || !st->shotBits || x < 0 || y < 0 || x >= st->w || y >= st->h) return false;
+    const auto* p = static_cast<const unsigned char*>(st->shotBits) + (static_cast<size_t>(y) * st->w + x) * 4;
+    *out = RGB(p[2], p[1], p[0]);
+    return true;
+}
+
+LRESULT CALLBACK screenPickerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    ScreenPickerState* st = reinterpret_cast<ScreenPickerState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_CREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            st = static_cast<ScreenPickerState*>(cs->lpCreateParams);
+            st->hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+            return 0;
+        }
+        case WM_SETCURSOR:
+            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            return TRUE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_MOUSEMOVE: {
+            if (!st) break;
+            const int x = GET_X_LPARAM(lp);
+            const int y = GET_Y_LPARAM(lp);
+            st->hoverX = x;
+            st->hoverY = y;
+            st->hasHover = true;
+            pickerSample(st, x, y, &st->picked);
+            pickerCompose(st);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            if (!st) break;
+            const int x = GET_X_LPARAM(lp);
+            const int y = GET_Y_LPARAM(lp);
+            COLORREF c = st->picked;
+            if (pickerSample(st, x, y, &c)) {
+                st->picked = c;
+                st->pickedOk = true;
+                st->cancelled = false;
+            } else {
+                st->cancelled = true;
+            }
+            st->done = true;
+            return 0;
+        }
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN: {
+            if (st) {
+                st->cancelled = true;
+                st->done = true;
+            }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            if (st && wp == VK_ESCAPE) {
+                st->cancelled = true;
+                st->done = true;
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            if (st) {
+                st->cancelled = true;
+                st->done = true;
+            }
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            if (st && st->compDC) BitBlt(dc, 0, 0, st->w, st->h, st->compDC, 0, 0, SRCCOPY);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+bool platformPickScreenColor(int* r, int* g, int* b) {
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) return false;
+
+    ScreenPickerState st;
+    st.vx = vx;
+    st.vy = vy;
+    st.w = vw;
+    st.h = vh;
+
+    // 1) 抓取整屏快照 + 生成暗化副本
+    HDC screenDC = GetDC(nullptr);
+    if (!screenDC) return false;
+    BITMAPINFO bmi{};
+    st.shotDC = CreateCompatibleDC(screenDC);
+    st.shotBmp = pickerCreateDib(screenDC, vw, vh, &st.shotBits, bmi);
+    st.dimDC = CreateCompatibleDC(screenDC);
+    void* dimBits = nullptr;
+    st.dimBmp = pickerCreateDib(screenDC, vw, vh, &dimBits, bmi);
+    st.compDC = CreateCompatibleDC(screenDC);
+    void* compBits = nullptr;
+    st.compBmp = pickerCreateDib(screenDC, vw, vh, &compBits, bmi);
+    ReleaseDC(nullptr, screenDC);
+    if (!st.shotBmp || !st.dimBmp || !st.compBmp) {
+        if (st.shotDC) DeleteDC(st.shotDC);
+        if (st.dimDC) DeleteDC(st.dimDC);
+        if (st.compDC) DeleteDC(st.compDC);
+        if (st.shotBmp) DeleteObject(st.shotBmp);
+        if (st.dimBmp) DeleteObject(st.dimBmp);
+        if (st.compBmp) DeleteObject(st.compBmp);
+        return false;
+    }
+    st.oldShot = SelectObject(st.shotDC, st.shotBmp);
+    st.oldDim = SelectObject(st.dimDC, st.dimBmp);
+    st.oldComp = SelectObject(st.compDC, st.compBmp);
+
+    HDC realScreen = GetDC(nullptr);
+    BitBlt(st.shotDC, 0, 0, vw, vh, realScreen, vx, vy, SRCCOPY | CAPTUREBLT);
+    ReleaseDC(nullptr, realScreen);
+    BitBlt(st.dimDC, 0, 0, vw, vh, st.shotDC, 0, 0, SRCCOPY);
+    if (dimBits) {
+        auto* p = static_cast<unsigned char*>(dimBits);
+        const size_t n = static_cast<size_t>(vw) * static_cast<size_t>(vh);
+        for (size_t i = 0; i < n; ++i) {
+            // 暗化到约 78%，亮孔把鼠标附近原亮度露出来
+            p[i * 4 + 0] = static_cast<unsigned char>((p[i * 4 + 0] * 200) / 255);
+            p[i * 4 + 1] = static_cast<unsigned char>((p[i * 4 + 1] * 200) / 255);
+            p[i * 4 + 2] = static_cast<unsigned char>((p[i * 4 + 2] * 200) / 255);
+        }
+    }
+    pickerCompose(&st);
+
+    // 2) 创建顶层全屏遮罩窗口
+    const wchar_t* cls = L"NakedUI.ScreenColorPicker";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = screenPickerProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
+    wc.lpszClassName = cls;
+    RegisterClassExW(&wc);  // 已注册过会返回 0，忽略即可
+
+    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls, L"", WS_POPUP, vx, vy, vw, vh, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), &st);
+    bool picked = false;
+    if (hwnd) {
+        if (const GetDpiForWindowFn getDpi = resolveGetDpiForWindow()) {
+            const UINT dpi = getDpi(hwnd);
+            if (dpi > 0) st.scale = static_cast<float>(dpi) / 96.f;
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW);
+        UpdateWindow(hwnd);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        SetCapture(hwnd);
+
+        MSG msg;
+        while (!st.done) {
+            const BOOL r = GetMessageW(&msg, nullptr, 0, 0);
+            if (r <= 0) break;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        ReleaseCapture();
+        if (IsWindow(hwnd)) {
+            ShowWindow(hwnd, SW_HIDE);
+            DestroyWindow(hwnd);
+        }
+        picked = st.pickedOk && !st.cancelled;
+    }
+
+    SelectObject(st.shotDC, st.oldShot);
+    SelectObject(st.dimDC, st.oldDim);
+    SelectObject(st.compDC, st.oldComp);
+    DeleteDC(st.shotDC);
+    DeleteDC(st.dimDC);
+    DeleteDC(st.compDC);
+    DeleteObject(st.shotBmp);
+    DeleteObject(st.dimBmp);
+    DeleteObject(st.compBmp);
+    if (!picked) return false;
+    if (r) *r = GetRValue(st.picked);
+    if (g) *g = GetGValue(st.picked);
+    if (b) *b = GetBValue(st.picked);
+    return true;
+}
+
 void platformRaiseWindow(void* nativeHandle) {
     auto h = static_cast<HWND>(nativeHandle);
     if (!h) return;
@@ -2099,15 +2501,14 @@ std::string platformClipboardText() {
 }
 
 void platformClipboardSetText(const std::string& text) {
-    if (!OpenClipboard(nullptr)) return;
-    EmptyClipboard();
+    if (!OpenClipboard(GetActiveWindow())) return;
     const std::wstring w = toWide(text);
     const size_t bytes = (w.size() + 1) * sizeof(wchar_t);
     if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
         if (void* dst = GlobalLock(h)) {
             std::memcpy(dst, w.c_str(), bytes);
             GlobalUnlock(h);
-            SetClipboardData(CF_UNICODETEXT, h);
+            if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
         } else {
             GlobalFree(h);
         }

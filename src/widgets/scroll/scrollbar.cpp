@@ -163,21 +163,28 @@ void ScrollBar::paint(Canvas& c, const Theme& t) const {
     if (!visible || thumb.isEmpty()) return;
     const ScrollBarStyle& s = styleFor(t);
     const float k = reveal_ < 0.f ? 0.f : (reveal_ > 1.f ? 1.f : reveal_);
-    // 浮层静止态：一点不画（"平时可以隐藏"），只有显形进度起来了才出现
-    if (overlay_ && k <= 0.02f) return;
+    // 浮层条不随 reveal 显隐：静止时也以半透明细条常驻，光标进入边缘带后加宽并加深。
     const bool active = hover_ || dragging_;
     const Rect bar = visualThumb();
     const int radius = std::max(1, std::min(bar.w, bar.h) / 2);
-    // 轨道：两种摆放都随显形淡入（预留模式静止时那条格子就是纯背景，看不见，也不显得空）
-    const int trackA = static_cast<int>((active ? s.trackAlphaActive : s.trackAlphaIdle) * k);
-    // 滑块：浮层完全按显形淡入；预留模式平时也看得见（只是细），悬停再抬亮度
-    int thumbA = overlay_ ? static_cast<int>((active ? s.thumbAlphaOverlayActive : s.thumbAlphaOverlayIdle) * k)
-                          : static_cast<int>(s.thumbAlphaBase +
-                                             (active ? s.thumbAlphaHoverGain : s.thumbAlphaIdleGain) * k);
+    int trackA = 0;
+    int thumbA = 0;
+    if (overlay_) {
+        const float t = k;
+        trackA = static_cast<int>(s.trackAlphaIdle * t);
+        thumbA = static_cast<int>(s.thumbAlphaOverlayIdle +
+                                  (s.thumbAlphaOverlayActive - s.thumbAlphaOverlayIdle) * t);
+    } else {
+        // 轨道：随显形淡入（预留模式静止时那条格子就是纯背景，看不见，也不显得空）
+        trackA = static_cast<int>((active ? s.trackAlphaActive : s.trackAlphaIdle) * k);
+        // 滑块：平时也看得见（只是细），悬停再抬亮度
+        thumbA = static_cast<int>(s.thumbAlphaBase +
+                                  (active ? s.thumbAlphaHoverGain : s.thumbAlphaIdleGain) * k);
+    }
     if (thumbA > 255) thumbA = 255;
     if (trackA > 0) c.fillRoundRect(track, radius, s.track.withAlpha(trackA));
-    // 悬停/进入边缘带只加宽提亮，压住并拖动滑块时才换成主题色
-    c.fillRoundRect(bar, radius, (dragging_ ? s.thumbHover : s.thumb).withAlpha(thumbA));
+    // 悬停/进入边缘带只加宽提亮（浮层模式同时加深并提高不透明度）
+    c.fillRoundRect(bar, radius, Color::lerp(s.thumb, s.thumbHover, hover01_).withAlpha(thumbA));
 }
 
 bool ScrollBar::press(const Point& p) {
@@ -249,10 +256,12 @@ void ScrollBar::syncReveal() {
     const float target = want ? 1.f : 0.f;
     if (!host_) {
         reveal_ = target;
+        hover01_ = target;
         return;
     }
     const ScrollBarStyle& s = styleFor(host_->theme());
     anim::tween(&reveal_, reveal_, target, s.reveal.ms, s.reveal.ease)->attach(host_)->start();
+    anim::transition(host_, hover01_, want ? 1.f : 0.f, s.hover.ms, s.hover.ease);
 }
 
 } // namespace nui

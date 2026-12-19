@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <map>
 
 namespace nui {
 namespace win32 {
@@ -33,6 +34,16 @@ std::string toUtf8(const std::wstring& s) {
 std::wstring lower(std::wstring s) {
     for (wchar_t& c : s) c = static_cast<wchar_t>(std::towlower(c));
     return s;
+}
+
+using FamilyNames = std::map<std::wstring, std::wstring>;
+
+int CALLBACK collectFamily(const LOGFONTW* font, const TEXTMETRICW*, DWORD type, LPARAM user) {
+    if ((type & TRUETYPE_FONTTYPE) != 0 && font->lfFaceName[0] != L'@') {
+        auto& families = *reinterpret_cast<FamilyNames*>(user);
+        families.try_emplace(lower(font->lfFaceName), font->lfFaceName);
+    }
+    return 1;
 }
 
 // 注册表里的名字形如：
@@ -167,4 +178,19 @@ std::vector<std::string> resolveFontFiles(const std::string& family) {
 }
 
 } // namespace win32
+
+std::vector<std::string> installedFontFamilies() {
+    win32::FamilyNames families;
+    const HDC dc = GetDC(nullptr);
+    if (!dc) return {};
+    LOGFONTW request{};
+    request.lfCharSet = DEFAULT_CHARSET;
+    EnumFontFamiliesExW(dc, &request, win32::collectFamily, reinterpret_cast<LPARAM>(&families), 0);
+    ReleaseDC(nullptr, dc);
+    std::vector<std::string> result;
+    result.reserve(families.size());
+    for (const auto& entry : families) result.push_back(win32::toUtf8(entry.second));
+    return result;
+}
+
 } // namespace nui

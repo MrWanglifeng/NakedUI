@@ -1,10 +1,15 @@
 #include "nakedui/widgets/expander.h"
 
+#include "nakedui/anim/anim.h"
+#include "nakedui/core/color_util.h"
 #include "nakedui/graphics/icon.h"
 #include "nakedui/core/layout.h"
 #include "nakedui/core/visual.h"
+#include "nakedui/core/window.h"
+#include "nakedui/widgets/button.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace nui {
@@ -25,6 +30,18 @@ Expander::Expander(std::string title, Widget* parent) : GroupBox(std::move(title
 void Expander::setExpanded(bool on) {
     if (on == expanded_) return;
     expanded_ = on;
+    animateChevronTo(on ? 1.f : 0.f);
+    if (window() && window()->isShown() && isVisible() && motionEnabled() && reveal_ != (on ? 1.f : 0.f)) {
+        transitionFrom_ = reveal_;
+        transitionTime_ = 0.f;
+        setAnimated(true);
+        if (on) applyContentVisibility();
+        update();
+        expandedChanged.emit(expanded_);
+        return;
+    }
+    setAnimated(false);
+    reveal_ = on ? 1.f : 0.f;
     applyContentVisibility();
     if (!on) {
         // 收起：高度要立刻降下来，父布局按新的 sizeHint 重排。
@@ -41,6 +58,57 @@ void Expander::setExpanded(bool on) {
     }
     update();
     expandedChanged.emit(expanded_);
+}
+
+bool Expander::animate(double dtMs) {
+    transitionTime_ += static_cast<float>(dtMs);
+    const GroupBoxStyle& st = style();
+    const Motion m = expanded_ ? st.expand : st.collapse;
+    const int duration = m.ms;
+    const float raw = motionEnabled() && duration > 0
+        ? std::min(1.f, transitionTime_ / static_cast<float>(duration)) : 1.f;
+    const float target = expanded_ ? 1.f : 0.f;
+    reveal_ = transitionFrom_ + (target - transitionFrom_) * std::clamp(m.ease(raw), 0.f, 1.f);
+    if (raw >= 1.f) {
+        reveal_ = target;
+        setAnimated(false);
+        applyContentVisibility();
+    }
+    if (auto* accordion = dynamic_cast<AccordionMenu*>(parent())) accordion->reflow();
+    else setGeometry(Rect(x(), y(), width(), sizeHint().h));
+    updateGeometry();
+    update();
+    return raw < 1.f;
+}
+
+void Expander::animateHoverTo(float target) {
+    if (hover01_ == target) return;
+    // PipeUI MenuRow：hover 层 140ms OutCubic 淡入淡出；不在屏上 / 关了动效就直接到位。
+    if (!window() || !window()->isShown() || !motionEnabled()) {
+        hover01_ = target;
+        return;
+    }
+    const Motion m = style().hover;
+    if (m.ms <= 0) {
+        hover01_ = target;
+        return;
+    }
+    anim::tween(&hover01_, hover01_, target, m.ms, m.ease)->attach(this)->start();
+}
+
+void Expander::animateChevronTo(float target) {
+    if (chevron01_ == target) return;
+    // PipeUI：箭头 180ms OutCubic 转 90°（› → ⌄）。
+    if (!window() || !window()->isShown() || !motionEnabled()) {
+        chevron01_ = target;
+        return;
+    }
+    const Motion m = style().chevron;
+    if (m.ms <= 0) {
+        chevron01_ = target;
+        return;
+    }
+    anim::tween(&chevron01_, chevron01_, target, m.ms, m.ease)->attach(this)->start();
 }
 
 void Expander::setChevronVisible(bool on) {
@@ -86,9 +154,26 @@ Rect Expander::iconRect() const {
     const GroupBoxStyle& s = style();
     const Rect r = rect();
     const int bandH = std::min(paintBandHeightPx(), r.h);
-    int x = r.x + dp(s.titlePadX);
-    if (isAccentVisible()) x += dp(s.accentWidth) + dp(s.accentGap);
-    return Rect(x, r.y + (bandH - g) / 2, g, g);
+    int x = r.x + dp(titlePadX());
+    // 强调条只在 Card 上真的画得出来；Flat / Frame 上让位反而会让图标错开标题
+    if (look() == GroupBoxLook::Card && isAccentVisible()) x += dp(s.accentWidth) + dp(s.accentGap);
+    return Rect(x, r.y + (bandH - g) / 2 + headerContentOffsetYPx(), g, g);
+}
+
+int Expander::contentLeftIndentPx() const {
+    return contentIndent_ > 0 ? dp(contentIndent_) : 0;
+}
+
+bool Expander::groupMinHeightFloor() const {
+    return expanded_ && reveal_ >= 0.999f;
+}
+
+void Expander::setContentIndent(int dpIndent) {
+    const int v = std::max(0, dpIndent);
+    if (v == contentIndent_) return;
+    contentIndent_ = v;
+    updateGeometry();
+    update();
 }
 
 int Expander::titleLeadingRoomPx() const {
@@ -98,36 +183,62 @@ int Expander::titleLeadingRoomPx() const {
 
 float Expander::headerHighlight01() const {
     if (!isEnabled()) return 0.f;
+    // Flat 走 PipeUI 的动画进度 0..1（整行实色淡入）；Card / Frame 维持原来的 0.55 / 1 两档混色。
+    if (look() == GroupBoxLook::Flat) return std::clamp(hover01_, 0.f, 1.f);
     if (pressed_) return 1.f;
     return hovered_ ? 0.55f : 0.f;
+}
+
+bool Expander::headerHighlightPressed() const {
+    return look() == GroupBoxLook::Flat && pressed_ && isEnabled();
+}
+
+int Expander::headerHighlightInsetPx() const {
+    // PipeUI 的 fillHMargin：行反馈左右各缩 pagePad（= 段内容留白），文字 / 图标 / 箭头不缩。
+    return look() == GroupBoxLook::Flat ? contentPadPx() : 0;
+}
+
+int Expander::headerHighlightSpacingAfterDp() const {
+    return look() == GroupBoxLook::Flat ? headerHighlightSpacingAfterDp_ : 0;
+}
+
+int Expander::headerContentOffsetYPx() const {
+    if (look() != GroupBoxLook::Flat) return 0;
+    const int spacingPx = dp(headerHighlightSpacingAfterDp_);
+    if (spacingPx <= 0) return 0;
+    // 与 paintGroupBoxVisual 的 Flat hover 底片同一基准：
+    // 底片顶 = 线宽 + 4dp，底 = 段高 + 段间距 - 4dp，中心相对段几何中心下移 (线宽 + 段间距)/2。
+    const float sf = scaleFactor();
+    const int lineW = std::max(1, static_cast<int>(1.f * sf));
+    return (lineW + spacingPx) / 2;
 }
 
 int Expander::headerHighlightHeightPx() const { return headerHeightPx(); }
 
 int Expander::headerHeightPx() const {
-    if (look() == GroupBoxLook::Card) return bandHeightPx();
+    if (isBanded()) return bandHeightPx();
     return dp(style().contentPad) + titleRowHeight();
 }
 
 int Expander::paintBandHeightPx() const {
     // 收起时整张卡都是标题带：卡片底板、标题带底色、标题文字都按整高走，标题垂直居中。
-    return expanded_ ? bandHeightPx() : std::max(bandHeightPx(), rect().h);
+    return reveal_ > 0.f ? bandHeightPx() : std::max(bandHeightPx(), rect().h);
 }
 
 int Expander::titleTrailingRoomPx() const {
-    // 箭头（12dp）+ 与标题之间的一格
-    return chevronVisible_ ? dp(12) + dp(8) : 0;
+    // PipeUI MenuRow：右侧箭头盒 16dp（svg 16px）+ 与文字之间 4dp，rightLimit 让出 20dp。
+    return chevronVisible_ ? dp(20) : 0;
 }
 
 int Expander::collapsedHeightPx() const {
-    if (look() == GroupBoxLook::Card) return bandHeightPx();
+    if (isBanded()) return bandHeightPx();
     return dp(style().contentPad) * 2 + titleRowHeight();
 }
 
 void Expander::setGeometry(const Rect& r) {
     // 收起后这张卡就是一条标题带：不允许被父布局拉高——否则底板跟着变高，
     // 强调条也会一路贯穿下去（看起来就是"竖条太高、卡片折叠了还是很厚"）。
-    if (!expanded_) {
+    if (!expanded_ && !isAnimated()) {
         const int h = collapsedHeightPx();
         if (r.h > h) {
             Rect clamped = r;
@@ -141,14 +252,47 @@ void Expander::setGeometry(const Rect& r) {
 
 Size Expander::sizeHint() const {
     Size s = GroupBox::sizeHint();
-    if (!expanded_) s.h = collapsedHeightPx();
+    const int header = collapsedHeightPx();
+    if (reveal_ < 1.f) s.h = header + static_cast<int>(std::lround((std::max(s.h, header) - header) * reveal_));
     return s;
 }
 
 Size Expander::minimumSizeHint() const {
     Size s = GroupBox::minimumSizeHint();
-    if (!expanded_) s.h = collapsedHeightPx();
+    if (reveal_ < 1.f) s.h = std::min(s.h, sizeHint().h);
     return s;
+}
+
+bool Expander::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const float strength = std::max(std::clamp(hover01_, 0.f, 1.f) * 0.45f, pressed_ ? 0.85f : 0.f);
+    if (strength <= 0.001f) return false;
+    const Color glow = theme().focusRing;
+    if (glow.a <= 0) return false;
+    const Rect r = rect();
+    const int h = std::min(headerHighlightHeightPx(), r.h);
+    Rect target;
+    int radius = 0;
+    if (look() == GroupBoxLook::Flat) {
+        const float sc = std::max(0.01f, scaleFactor());
+        const int lineW = std::max(1, static_cast<int>(std::lround(sc)));
+        const int vGap = std::max(1, dp(4));
+        const int spacing = dp(headerHighlightSpacingAfterDp_);
+        const int inset = headerHighlightInsetPx();
+        const int top = r.y + lineW + vGap;
+        const int bottom = r.y + h + spacing - vGap;
+        target = Rect(r.x + inset, top, std::max(0, r.w - inset * 2), std::max(0, bottom - top));
+        radius = headerRadius_ >= 0 ? headerRadius_ : style().radius;
+    } else {
+        target = Rect(r.x, r.y, r.w, std::max(0, h));
+        radius = std::clamp(style().radius, 0, 12);
+    }
+    if (target.isEmpty()) return false;
+    out.rect = target;
+    out.radius = std::max(0, radius);
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
 }
 
 bool Expander::hitHeader(const Point& p) const {
@@ -162,6 +306,7 @@ bool Expander::mousePressEvent(MouseEvent& e) {
     if (!hitHeader(e.pos())) return false;
     pressed_ = true;
     hovered_ = true;
+    animateHoverTo(1.f);
     setFocus();
     // 鼠标点出来的焦点不画环（focus-visible 语义）
     setFocusVisible(false);
@@ -188,6 +333,7 @@ bool Expander::mouseMoveEvent(MouseEvent& e) {
     const bool inHeader = hitHeader(e.pos());
     if (inHeader != hovered_) {
         hovered_ = inHeader;
+        animateHoverTo(inHeader ? 1.f : 0.f);
         update();
     }
     setCursor(inHeader ? CursorShape::Hand : CursorShape::Arrow);
@@ -198,6 +344,7 @@ void Expander::leaveEvent() {
     pressed_ = false;
     if (hovered_) {
         hovered_ = false;
+        animateHoverTo(0.f);
         update();
     }
     setCursor(CursorShape::Arrow);
@@ -244,37 +391,132 @@ void Expander::paint(Canvas& c) {
     const Rect r = rect();
     const int bandH = std::min(paintBandHeightPx(), r.h);
 
-    // 段图标：贴在标题文字左侧，颜色跟标题一致（PipeUI 的段图标也是跟着行文字走）
+    // 段图标：贴在标题文字左侧（PipeUI：iconColor → hover 向 iconColorPressed 混 0.9*hover）
     if (const int g = iconGlyphPx()) {
         const Rect ir = iconRect();
         if (!ir.isEmpty() && bandH > 0) {
-            const PathRef glyph = iconGeometry(headerIcon_, g, 1.6f);
-            if (glyph) c.fillPath(glyph, Point(ir.x, ir.y), isEnabled() ? s.title : t.textDisabled);
+            Color color = s.title;
+            if (!isEnabled()) color = t.textDisabled;
+            else if (s.titleHover.a > 0) color = mixColor(s.title, s.titleHover, std::min(1.f, 0.9f * hover01_));
+            const PathRef glyph = iconPaintGeometry(headerIcon_, g, 1.6f);
+            if (glyph) c.fillPath(glyph, Point(ir.x, ir.y), color);
         }
     }
 
-    // 折叠箭头：贴标题带右侧，展开朝上、收起朝下
+    // 折叠箭头：PipeUI 的 › 旋转 90° 变成 ⌄（跟随展开动画，0..1）。
+    // 盒子 16dp、中心在 width - side - 8（side = 标题左右留白）；常态即用 iconColorPressed 亮色。
     if (chevronVisible_ && bandH > 0) {
-        const int px = dp(12);
-        const int x = r.right() - dp(s.titlePadX) - px;
-        const int y = r.y + (bandH - px) / 2;
-        const PathRef g = iconGeometry(expanded_ ? IconId::ChevronUp : IconId::ChevronDown, px, 1.8f);
-        if (g) c.fillPath(g, Point(x, y), isEnabled() ? s.title : t.textDisabled);
+        const int box = dp(16);
+        const int cx = r.right() - dp(titlePadX()) - dp(8);
+        const int cy = r.y + bandH / 2 + headerContentOffsetYPx();
+        const Color color = isEnabled() ? (s.titleHover.a > 0 ? s.titleHover : s.title) : t.textDisabled;
+        if (const PathRef g = iconPaintGeometry(IconId::ChevronRight, box, 1.6f)) {
+            c.save();
+            c.translate(cx, cy);
+            c.rotate(90.f * std::clamp(chevron01_, 0.f, 1.f));
+            c.fillPath(g, Point(-box / 2, -box / 2), color);
+            c.restore();
+        }
     }
 
     // 键盘焦点：标题带下沿一条 2dp 强调线。画整卡外圈在展开态太大、也太像"选中"。
     if (hasFocus() && focusVisible()) {
-        const int x0 = r.x + dp(s.titlePadX);
-        const int x1 = r.right() - dp(s.titlePadX);
+        const int x0 = r.x + dp(titlePadX());
+        const int x1 = r.right() - dp(titlePadX());
         const int h = std::max(1, dp(2));
         const Rect line(x0, r.y + bandH - h, std::max(0, x1 - x0), h);
         if (!line.isEmpty()) c.fillRect(line, t.focusRing);
     }
 }
 
+namespace {
+
+// 顶部标题栏右侧折叠键的图标：直接搬 PipeUI 自带图标 rail-collapse / rail-expand 的路径
+// （24 网格、实心）。注册一次复用；它属于 AccordionMenu，不进全局 IconId 枚举。
+IconId railCollapseGlyph() {
+    static const IconId id = [] {
+        static const char* const paths[] = {
+            "M1.2 12 L8.6 5.6 L8.6 9.9 L16.4 9.9 L16.4 14.1 L8.6 14.1 L8.6 18.4 Z",
+            "M12.4 7.1 L12.4 3.1 L21.6 3.1 L21.6 20.9 L12.4 20.9 L12.4 16.9 L14.5 16.9 L14.5 18.8 L19.5 18.8 L19.5 5.2 L14.5 5.2 L14.5 7.1 Z",
+        };
+        return registerIcon(paths, 2, 24.f, true);
+    }();
+    return id;
+}
+
+IconId railExpandGlyph() {
+    static const IconId id = [] {
+        static const char* const paths[] = {
+            "M3 4.15 L21 4.15 L21 7.65 L3 7.65 Z",
+            "M3 10.25 L21 10.25 L21 13.75 L3 13.75 Z",
+            "M3 16.35 L21 16.35 L21 19.85 L3 19.85 Z",
+        };
+        return registerIcon(paths, 3, 24.f, true);
+    }();
+    return id;
+}
+
+}  // namespace
+
 // ------------------------------------------------------------------ AccordionMenu
 
 AccordionMenu::AccordionMenu(Widget* parent) : Widget(parent) { setCursor(CursorShape::Arrow); }
+
+void AccordionMenu::setTitle(std::string title) {
+    if (title_ == title) return;
+    title_ = std::move(title);
+    reflow();
+    updateGeometry();
+    update();
+}
+
+void AccordionMenu::setTitleIcon(IconId icon) {
+    if (icon == titleIcon_) return;
+    titleIcon_ = icon;
+    reflow();
+    updateGeometry();
+    update();
+}
+
+Button* AccordionMenu::addSectionAction(int index, std::string text, std::function<void()> action) {
+    auto* expander = section(index);
+    if (!expander) return nullptr;
+    auto* button = new Button(text, expander);
+    button->setVariant(ButtonVariant::Ghost);
+    button->setVisible(expander->isExpanded());
+    if (action) button->clicked.connect(std::move(action));
+    expander->addContentWidget(button);
+    reflow();
+    updateGeometry();
+    return button;
+}
+
+bool AccordionMenu::hasHeader() const {
+    return !title_.empty() || titleIcon_ != IconId::None;
+}
+
+int AccordionMenu::titleHeight() const {
+    // PipeUI HeaderBar：有标题时固定占一档段行高（30 / 36 / 42）；都没有就不占高度（旧行为）。
+    return hasHeader() ? dp(headerHeight_) : 0;
+}
+
+int AccordionMenu::titleBarHeightPx() const { return titleHeight(); }
+
+int AccordionMenu::listPadPx() const {
+    // PipeUI 段列表上下各留 pagePad；没有标题栏时不加，老的"段贴顶"用法几何不变。
+    return hasHeader() ? dp(pagePad_) : 0;
+}
+
+Rect AccordionMenu::toggleRect() const {
+    const int side = dp(28);   // PipeUI RailToggle：28×28
+    const int head = titleHeight();
+    if (head <= 0) return Rect();
+    if (collapsed_) {
+        // 窄轨紧凑态：折叠键在轨里水平居中
+        return Rect((width() - side) / 2, (head - side) / 2, side, side);
+    }
+    return Rect(width() - dp(headerPad_) - side, (head - side) / 2, side, side);
+}
 
 int AccordionMenu::addSection(std::string title) {
     auto* ex = new Expander(std::move(title), this);
@@ -300,8 +542,10 @@ int AccordionMenu::addSection(std::string title) {
 }
 
 void AccordionMenu::clearSections() {
-    sections_.clear();
+    auto sections = std::exchange(sections_, {});
+    for (Expander* expander : sections) delete expander;
     expandedSection_ = -1;
+    railCurrent_ = -1;
     railHover_ = -1;
     railPressed_ = false;
     railPressedIndex_ = -1;
@@ -345,8 +589,10 @@ void AccordionMenu::setSectionLook(GroupBoxLook look) {
     if (look == sectionLook_) return;
     sectionLook_ = look;
     for (Expander* ex : sections_) ex->setLook(look);
+    applySectionStyle();   // 换外观要连缩进一起换（平铺行才有子项缩进）
     reflow();
     updateGeometry();
+    update();
 }
 
 void AccordionMenu::setExpandedSection(int index) {
@@ -419,33 +665,48 @@ void AccordionMenu::setSectionSpacing(int dp) {
 
 namespace {
 struct DensityMetrics {
-    int bandHeight;   // 标题带固定高度（dp）；0 = 自动（标题行 + 上下留白）
-    int contentPad;   // 内容区留白（dp）
+    int bandHeight;   // 段标题行高（dp）
+    int contentPad;   // 内容区上下 / 右侧留白（dp）
+    int indent;       // 子项相对段标题的额外左缩进（dp）
     int spacing;      // 段间距（dp）
     int iconSize;     // 段图标边长（dp）
 };
 
 DensityMetrics metricsOf(int densityValue) {
-    // 对齐 PipeUI 的三档：Compact 30/26、Normal 36/30、Comfortable 42/34。
-    // 我们的标题带是"标题行 + 上下留白"，Auto 在 100% 下约 29，所以 Normal 直接走 Auto，
-    // 保持原观感；Compact / Comfortable 给出明确高度，方便和工具条、表格行对齐。
+    // 直接照抄 PipeUI AccordionMenu 的 metricsFor 那张表：标题行高 30/36/42、
+    // 子项行高 26/30/34、图标 15/17/19、段间距 2/3/4、子项缩进 12/14/16。
+    // 我们的段标题高度是明确给定的（不走"标题行 + 留白"自动算），这样才能和 PipeUI 逐像素对齐；
+    // 内容留白取 PipeUI 的 pagePad（6/8/10）。
     switch (static_cast<AccordionMenu::Density>(densityValue)) {
-        case AccordionMenu::Density::Compact:     return {28, 8, 4, 14};
-        case AccordionMenu::Density::Comfortable: return {42, 14, 12, 18};
+        case AccordionMenu::Density::Compact:     return {30, 6, 12, 2, 15};
+        case AccordionMenu::Density::Comfortable: return {42, 10, 16, 4, 19};
         case AccordionMenu::Density::Normal:
-        default:                                  return {0, 10, 8, 14};
+        default:                                  return {36, 8, 14, 3, 17};
     }
 }
 }  // namespace
 
 void AccordionMenu::applySectionStyle() {
     // 只改段的外观参数，不动标题 / 图标本身
-    for (Expander* ex : sections_) {
-        const DensityMetrics m = metricsOf(static_cast<int>(density_));
+    const DensityMetrics m = metricsOf(static_cast<int>(density_));
+    const bool flat = (sectionLook_ == GroupBoxLook::Flat);
+    // 标题栏（HeaderBar）三档：高 = 段行高，左右留白比段标题再靠左一档（用户要求大标题靠左）
+    headerHeight_ = m.bandHeight;
+    pagePad_ = m.contentPad;
+    headerPad_ = std::max(4, m.contentPad - 2);
+    for (size_t i = 0; i < sections_.size(); ++i) {
+        Expander* ex = sections_[i];
         ex->setBandHeight(m.bandHeight);
+        ex->setHeaderHighlightSpacingAfterDp(i + 1 < sections_.size() ? sectionSpacing_ : 0);
         ex->setContentPadding(m.contentPad);
         ex->setHeaderIconSize(sectionIconSize_);
         ex->setHeaderHighlightRadius(itemCornerRadius_);
+        // PipeUI 段标题行左右 padding = hpad + pagePad（hpad = pagePad + 2）：
+        // Compact 14 / Normal 18 / Comfortable 22，图标与文字起点都和 PipeUI 对齐。
+        // Card / Frame 不走这档，维持样式自带的 titlePadX。
+        ex->setTitlePadX(flat ? m.contentPad * 2 + 2 : -1);
+        // 只有平铺行需要"子项比标题往右退一格"的层级缩进；卡片/框里内容本来就自成一块
+        ex->setContentIndent(flat ? m.indent : 0);
     }
 }
 
@@ -483,7 +744,7 @@ int AccordionMenu::railWidth() const {
 
 Rect AccordionMenu::railRowRect(int index) const {
     if (index < 0 || index >= static_cast<int>(sections_.size())) return Rect();
-    int y = 0;
+    int y = titleHeight() + listPadPx();
     const int gap = dp(sectionSpacing_);
     for (int i = 0; i < static_cast<int>(sections_.size()); ++i) {
         const int h = sections_[static_cast<size_t>(i)]->headerHeightPx();
@@ -510,6 +771,21 @@ void AccordionMenu::applyRailState() {
 void AccordionMenu::setCollapsed(bool on) {
     if (on == collapsed_) return;
     collapsed_ = on;
+    toggleHover_ = false;
+    togglePressed_ = false;
+    const float target = on ? 1.f : 0.f;
+    if (window() && window()->isShown() && motionEnabled() && target != railProgress_) {
+        railFrom_ = railProgress_;
+        railTime_ = 0.f;
+        setAnimated(true);
+    } else {
+        railProgress_ = target;
+        setAnimated(false);
+    }
+    railCurrent_ = expandedSection_;
+    if (const auto* selected = section(railCurrent_); !selected || !selected->isEnabled()) {
+        railCurrent_ = nextRailSection(-1, 1);
+    }
     railHover_ = -1;
     railPressed_ = false;
     railPressedIndex_ = -1;
@@ -521,8 +797,75 @@ void AccordionMenu::setCollapsed(bool on) {
     collapsedChanged.emit(collapsed_);
 }
 
+bool AccordionMenu::animate(double dtMs) {
+    railTime_ += static_cast<float>(dtMs);
+    const int duration = theme().motionLayoutMs;
+    const float raw = motionEnabled() && duration > 0
+        ? std::min(1.f, railTime_ / static_cast<float>(duration)) : 1.f;
+    const float target = collapsed_ ? 1.f : 0.f;
+    railProgress_ = railFrom_ + (target - railFrom_) * std::clamp(theme().motionEnter(raw), 0.f, 1.f);
+    if (raw >= 1.f) {
+        railProgress_ = target;
+        setAnimated(false);
+    }
+    updateGeometry();
+    update();
+    return raw < 1.f;
+}
+
+void AccordionMenu::paintHeader(Canvas& c) {
+    // 照 PipeUI AccordionMenu 的 HeaderBar：左 padding 内放身份图标（18dp）+ 8dp 间距 + 左对齐标题
+    // （粗体、主文字色），右侧 28×28 折叠键（hover 圆角 6 底），下沿一条细线左右各缩 headerPad。
+    // 窄轨紧凑态只留居中折叠键。
+    const int head = titleHeight();
+    if (head <= 0) return;
+    const Theme& t = theme();
+    const bool en = isEnabled();
+    const Rect tr = toggleRect();
+
+    if (!collapsed_) {
+        int x = dp(headerPad_);
+        if (titleIcon_ != IconId::None) {
+            const int g = dp(18);
+            if (const PathRef glyph = iconPaintGeometry(titleIcon_, g, 1.6f)) {
+                c.fillPath(glyph, Point(x, (head - g) / 2), en ? t.textPrimary : t.textDisabled);
+            }
+            x += g + dp(8);
+        }
+        const int right = tr.x - dp(8);
+        if (!title_.empty() && right > x) {
+            FontSpec f;
+            f.family = t.fontFamily;
+            f.pointSize = t.fontNormal;
+            f.bold = true;
+            c.setFont(f);
+            c.drawText(Rect(x, 0, right - x, head), title_, en ? t.textPrimary : t.textDisabled,
+                       AlignLeft | AlignVCenter | TextEllipsis);
+        }
+    }
+
+    if (en && toggleHover_ && !tr.isEmpty()) {
+        const int radius = dp(6);
+        c.fillRoundRect(tr, radius, togglePressed_ ? t.controlPressed : t.controlHover);
+    }
+    const int g = dp(18);
+    const IconId glyphId = collapsed_ ? railExpandGlyph() : railCollapseGlyph();
+    if (!tr.isEmpty()) {
+        if (const PathRef glyph = iconPaintGeometry(glyphId, g)) {
+            c.fillPath(glyph, Point(tr.x + (tr.w - g) / 2, tr.y + (tr.h - g) / 2),
+                       en ? t.textPrimary : t.textDisabled);
+        }
+    }
+
+    // 下沿细线：与段间分割线同左缘（通长，左起 0），避免标题下线比菜单项线短一截。
+    const int lineH = std::max(1, dp(1) / 2);
+    const Rect line(0, head - lineH, width(), lineH);
+    if (!line.isEmpty()) c.fillRect(line, t.border.withAlpha(140));
+}
+
 void AccordionMenu::paint(Canvas& c) {
     const Theme& t = theme();
+    paintHeader(c);
     if (collapsed_) {
         // 窄轨：一行一个图标钮，hover / 按下用淡底，和 CommandGroup 的按钮同调。
         const int radius = dp(6);
@@ -536,12 +879,15 @@ void AccordionMenu::paint(Canvas& c) {
             } else if (enabled && i == railHover_) {
                 c.fillRoundRect(row, radius, t.controlHover);
             }
+            if (enabled && hasFocus() && focusVisible() && i == railCurrent_) {
+                c.strokeRoundRect(row.adjusted(1, 1, -1, -1), radius, t.focusRing, 1.f);
+            }
             const int g = sectionIconSize_ > 0 ? dp(sectionIconSize_) : dp(14);
             const Point center(row.x + row.w / 2, row.y + row.h / 2);
             const Color fg = enabled ? (i == railHover_ ? t.textPrimary : t.textSecondary)
                                      : t.textDisabled;
             if (const IconId ic = ex->headerIcon(); ic != IconId::None) {
-                if (const PathRef gl = iconGeometry(ic, g, 1.6f)) {
+                if (const PathRef gl = iconPaintGeometry(ic, g, 1.6f)) {
                     c.fillPath(gl, Point(center.x - g / 2, center.y - g / 2), fg);
                 }
             } else {
@@ -554,26 +900,60 @@ void AccordionMenu::paint(Canvas& c) {
         return;
     }
 
-    // 段间通长分割线：画在间距中线上。一列卡片本来就是分开的，这条线是"同一张菜单"的提示。
-    if (sectionSeparators_ && sectionSpacing_ > 0 && sections_.size() > 1) {
+    // 段间通长分割线：贴在每段标题的上沿（PipeUI 的顶级节点分割线就是这个位置，整列宽）。
+    // 颜色 = borderColor alpha 0.5（PipeUI 顶级节点分割线口径，比卡片描边轻半档）。
+    if (sectionSeparators_ && sections_.size() > 1) {
         const int lineW = std::max(1, dp(1));
-        const int gap = dp(sectionSpacing_);
-        int y = 0;
-        for (size_t i = 0; i + 1 < sections_.size(); ++i) {
-            y += sections_[i]->sizeHint().h;
-            const int ly = y + gap / 2 - lineW / 2;
-            const Rect line(0, ly, width(), lineW);
-            if (!line.isEmpty()) c.fillRect(line, t.border);
-            y += gap;
+        for (size_t i = 1; i < sections_.size(); ++i) {
+            const int y = sections_[i]->y();
+            const Rect line(0, y, width(), lineW);
+            if (!line.isEmpty()) c.fillRect(line, t.border.withAlpha(128));
         }
     }
 }
 
+bool AccordionMenu::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const Color glow = theme().focusRing;
+    if (glow.a <= 0) return false;
+    Rect target;
+    float strength = 0.f;
+    if (toggleHover_ || togglePressed_) {
+        target = toggleRect();
+        strength = std::max(toggleHover01_ * 0.45f, togglePressed_ ? 0.85f : 0.f);
+    } else if (collapsed_ && (railHover_ >= 0 || (railPressed_ && railPressedIndex_ >= 0))) {
+        const int idx = railPressed_ && railPressedIndex_ >= 0 ? railPressedIndex_ : railHover_;
+        if (idx >= 0 && idx < static_cast<int>(sections_.size())) {
+            const auto* ex = sections_[static_cast<size_t>(idx)];
+            if (ex && ex->isEnabled()) {
+                target = railRowRect(idx);
+                strength = std::max(railHover01_ * 0.45f, railPressed_ ? 0.85f : 0.f);
+            }
+        }
+    }
+    if (target.isEmpty() || strength <= 0.001f) return false;
+    out.rect = target;
+    out.radius = 6;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 bool AccordionMenu::mousePressEvent(MouseEvent& e) {
-    if (!collapsed_) return false;
     if (e.button() != MouseButton::Left) return false;
+    // 标题栏右侧折叠键：宽轨 / 窄轨都在同一个 Rect 里，点它只切换收起状态
+    if (titleHeight() > 0 && toggleRect().contains(e.pos())) {
+        togglePressed_ = true;
+        toggleHover_ = true;
+        update();
+        e.accept();
+        return true;
+    }
+    if (!collapsed_) return false;
     const int idx = railRowAt(e.pos());
-    if (idx < 0) return false;
+    const auto* selected = section(idx);
+    if (!selected || !selected->isEnabled()) return false;
+    railCurrent_ = idx;
     railPressed_ = true;
     railPressedIndex_ = idx;
     setFocus();
@@ -584,74 +964,164 @@ bool AccordionMenu::mousePressEvent(MouseEvent& e) {
 }
 
 bool AccordionMenu::mouseReleaseEvent(MouseEvent& e) {
+    if (togglePressed_) {
+        const bool hit = toggleRect().contains(e.pos());
+        togglePressed_ = false;
+        update();
+        if (hit) {
+            const Guard life = guard();
+            setCollapsed(!collapsed_);
+            if (!life.alive()) return true;
+            e.accept();
+            return true;
+        }
+        return false;
+    }
     if (!collapsed_ || !railPressed_) return false;
     railPressed_ = false;
     const int idx = railRowAt(e.pos());
     const bool hit = (idx >= 0 && idx == railPressedIndex_);
     railPressedIndex_ = -1;
     update();
-    if (!hit) return false;
-    // 点图标 = 展开整列并切到这一段（PipeUI 的窄轨也是这个语义）
+    if (!hit || !activateRailSection(idx, false)) return false;
+    e.accept();
+    return true;
+}
+
+int AccordionMenu::nextRailSection(int index, int direction) const {
+    for (int i = index + direction; i >= 0 && i < sectionCount(); i += direction) {
+        if (sections_[static_cast<size_t>(i)]->isEnabled()) return i;
+    }
+    return -1;
+}
+
+bool AccordionMenu::activateRailSection(int index, bool keyboard) {
+    auto* selected = section(index);
+    if (!selected || !selected->isEnabled()) return false;
+    const Guard life = guard();
+    const Guard item = selected->guard();
     setCollapsed(false);
-    setExpandedSection(idx);
+    if (!life.alive() || !item.alive()) return true;
+    if (autoCollapse_) setExpandedSection(index);
+    else selected->setExpanded(true);
+    if (item.alive()) {
+        selected->setFocusVisible(keyboard);
+        selected->setFocus();
+    }
+    return true;
+}
+
+void AccordionMenu::focusInEvent() {
+    if (railCurrent_ < 0) railCurrent_ = nextRailSection(-1, 1);
+    update();
+}
+
+bool AccordionMenu::keyPressEvent(KeyEvent& e) {
+    if (!collapsed_) return false;
+    int next = -1;
+    switch (e.key()) {
+    case Key_Up: next = nextRailSection(railCurrent_, -1); break;
+    case Key_Down: next = nextRailSection(railCurrent_, 1); break;
+    case Key_Home: next = nextRailSection(-1, 1); break;
+    case Key_End: next = nextRailSection(sectionCount(), -1); break;
+    case Key_Return:
+    case Key_Space:
+    case Key_Right:
+        return activateRailSection(railCurrent_, true);
+    default:
+        return false;
+    }
+    if (next >= 0) {
+        railCurrent_ = next;
+        setFocusVisible(true);
+        update();
+    }
     e.accept();
     return true;
 }
 
 bool AccordionMenu::mouseMoveEvent(MouseEvent& e) {
-    if (!collapsed_) return false;
+    // 标题栏折叠键的 hover（PipeUI RailToggle：hover 给圆角 6 的 main3 底）
+    const bool overToggle = titleHeight() > 0 && toggleRect().contains(e.pos());
+    if (overToggle != toggleHover_) {
+        toggleHover_ = overToggle;
+        anim::transition(this, toggleHover01_, overToggle ? 1.f : 0.f, std::max(0, theme().motionFastMs),
+                         ease::outCubic());
+        update();
+    }
+    if (!collapsed_) {
+        setCursor(overToggle ? CursorShape::Hand : CursorShape::Arrow);
+        return false;
+    }
     const int idx = railRowAt(e.pos());
     if (idx != railHover_) {
         railHover_ = idx;
+        if (idx >= 0) {
+            anim::stopTransition(this, &railHover01_);
+            railHover01_ = 0.f;
+            anim::transition(this, railHover01_, 1.f, std::max(0, theme().motionFastMs), ease::outCubic());
+        } else {
+            anim::transition(this, railHover01_, 0.f, std::max(0, theme().motionFastMs), ease::outCubic());
+        }
         update();
     }
-    setCursor(idx >= 0 ? CursorShape::Hand : CursorShape::Arrow);
+    setCursor((idx >= 0 || overToggle) ? CursorShape::Hand : CursorShape::Arrow);
     return false;
 }
 
 void AccordionMenu::leaveEvent() {
-    if (railHover_ != -1 || railPressed_) {
+    bool changed = false;
+    if (toggleHover_ || togglePressed_ || toggleHover01_ > 0.001f) {
+        toggleHover_ = false;
+        togglePressed_ = false;
+        anim::transition(this, toggleHover01_, 0.f, std::max(0, theme().motionFastMs), ease::outCubic());
+        changed = true;
+    }
+    if (railHover_ != -1 || railPressed_ || railHover01_ > 0.001f) {
         railHover_ = -1;
         railPressed_ = false;
         railPressedIndex_ = -1;
-        update();
+        anim::transition(this, railHover01_, 0.f, std::max(0, theme().motionFastMs), ease::outCubic());
+        changed = true;
     }
+    if (changed) update();
     setCursor(CursorShape::Arrow);
 }
 
 Size AccordionMenu::sizeHint() const {
     const int gap = dp(sectionSpacing_);
+    int wide = dp(200);
+    for (const auto* section : sections_) wide = std::max(wide, section->sizeHint().w);
+    const int preferred = wide + static_cast<int>(std::lround((railWidth() - wide) * railProgress_));
     if (collapsed_) {
-        int h = 0;
+        int h = titleHeight() + listPadPx() * 2;
         for (size_t i = 0; i < sections_.size(); ++i) {
             h += sections_[i]->headerHeightPx();
             if (i + 1 < sections_.size()) h += gap;
         }
-        return Size(railWidth(), h);
+        return Size(preferred, h);
     }
-    int w = 0;
-    int h = 0;
+    int h = titleHeight() + listPadPx() * 2;
     for (size_t i = 0; i < sections_.size(); ++i) {
         const Size s = sections_[i]->sizeHint();
-        w = std::max(w, s.w);
         h += s.h;
         if (i + 1 < sections_.size()) h += gap;
     }
-    return Size(std::max(w, dp(200)), h);
+    return Size(preferred, h);
 }
 
 Size AccordionMenu::minimumSizeHint() const {
     const int gap = dp(sectionSpacing_);
     if (collapsed_) return sizeHint();
     int w = 0;
-    int h = 0;
+    int h = titleHeight() + listPadPx() * 2;
     for (size_t i = 0; i < sections_.size(); ++i) {
         const Size s = sections_[i]->minimumSizeHint();
         w = std::max(w, s.w);
         h += s.h;
         if (i + 1 < sections_.size()) h += gap;
     }
-    return Size(std::max(w, dp(160)), h);
+    return Size(std::min(std::max(w, dp(160)), sizeHint().w), h);
 }
 
 void AccordionMenu::resizeEvent(const Size& oldSize) {
@@ -662,11 +1132,12 @@ void AccordionMenu::resizeEvent(const Size& oldSize) {
 void AccordionMenu::reflow() {
     // 段各自按 sizeHint 摆，剩余空间留白：段不该被拉高（内容区忽大忽小比留白更糟）。
     // 窄轨里段全都隐藏，位置由 railRowRect() 现算，不需要排版。
+    const int head = titleHeight() + listPadPx();
     if (collapsed_) {
         update();
         return;
     }
-    int y = 0;
+    int y = head;
     const int w = width();
     const int gap = dp(sectionSpacing_);
     for (size_t i = 0; i < sections_.size(); ++i) {

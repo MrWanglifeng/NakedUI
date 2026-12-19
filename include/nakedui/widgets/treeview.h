@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -80,6 +81,8 @@ public:
     void setColumnHidden(int col, bool hidden);
     bool isColumnHidden(int col) const { return hiddenColumns_.contains(col); }
     void setSortingEnabled(bool on);
+    int sortColumn() const { return ordered_.sortColumn(); }
+    bool sortAscending() const { return ordered_.ascending(); }
     void sortByColumn(int col, bool ascending = true);      // -1 恢复模型顺序
     void setCellDecorator(int col, CellDecorator decorator);
     Signal<int, int> cellClicked;                           // (id, 列)，箭头与勾选框单独处理
@@ -105,6 +108,8 @@ public:
     SelectionMode selectionMode() const { return selectionMode_; }
     std::vector<int> selectedIds() const;
     bool isSelected(int id) const { return selected_.contains(id); }
+    // Allow a second view of the same model to share the Ctrl/Shift anchor.
+    void selectWithModifiers(int id, int modifiers) { selectRow(rowOfId(id), modifiers, true); }
     void setSelectedIds(const std::vector<int>& ids);
     void setIdSelected(int id, bool on);
     void setRubberBandSelectionEnabled(bool on);
@@ -142,6 +147,7 @@ public:
     int idAtRow(int row) const;
     Rect rowRect(int id) const;                             // 以下两个矩形均使用内容坐标
     Rect cellRect(int id, int col) const;
+    Rect cellLabelRect(int id, int col) const;  // 内容坐标，去掉展开箭头、勾选框和图标后的文字区
     int idAt(const Point& localPos) const;
     void scrollToId(int id);
 
@@ -190,8 +196,12 @@ public:
     bool keyPressEvent(KeyEvent& e) override;
     bool charInputEvent(KeyEvent& e) override;
     void notifyStyleChanged() override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
 protected:
+    // 图标与文字分开绘制，行内编辑时始终保留图标。
+    virtual void paintCellIcon(Canvas& c, const Rect& bounds, int id, int col, IconId icon, Color fg);
     int contentTopInset() const override { return headerHeight(); }
     Widget* hitTestContent(const Point& contentPos) const override;
     void onScrollChanged() override;
@@ -271,6 +281,7 @@ private:
     void openColumnMenu(const Point& local);
     void openDefaultContextMenu(int id, int col, const Point& local);
     void updatePointer(const Point& local);
+    Rect partGlowRect(int id, int kind) const;
     void clearCellToolTip();
     bool handleTypeAhead(std::string_view text);
     void expandSiblings(int id);
@@ -306,6 +317,21 @@ private:
     int currentColumn_ = 0;
     int selectionAnchor_ = 0;
     int hoverRow_ = -1;
+    float hover01_ = 0.f;   // 行 hover 渐入系数（TreeViewStyle.hover）
+    // 行内绘制部件（不是实体 Widget）：勾选淡入淡出 + 展开箭头旋转
+    std::unordered_map<int, float> checkAnim01_;
+    std::unordered_map<int, float> chevronAnim01_;
+    // 行内可点部件（1=展开箭头，2=勾选框）的悬停/按下光晕状态
+    int hoverPartId_ = 0;
+    int hoverPartKind_ = 0;
+    int lastHoverPartId_ = 0;
+    int lastHoverPartKind_ = 0;
+    int pressPartId_ = 0;
+    int pressPartKind_ = 0;
+    int lastPressPartId_ = 0;
+    int lastPressPartKind_ = 0;
+    float hoverPart01_ = 0.f;
+    float pressPart01_ = 0.f;
     std::string cellToolTip_;
     std::string staticToolTip_;
     std::string typeAhead_;

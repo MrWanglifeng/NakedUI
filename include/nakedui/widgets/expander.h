@@ -17,6 +17,8 @@
 
 namespace nui {
 
+class Button;
+
 class Expander : public GroupBox {
 public:
     explicit Expander(Widget* parent = nullptr);
@@ -40,15 +42,27 @@ public:
     // 行反馈（hover / 按下那条提亮）的圆角（逻辑像素）；负值 = 跟卡片圆角走。
     int headerHighlightRadius() const { return headerRadius_; }
     void setHeaderHighlightRadius(int dpRadius);
+    // 本段与下一段之间的间距（dp），手风琴按 sectionSpacing 注入，用于 Flat 行反馈上下等距。
+    void setHeaderHighlightSpacingAfterDp(int dp) { headerHighlightSpacingAfterDp_ = std::max(0, dp); }
+
+    // 行 hover 进度 0..1（Flat 外观下由它驱动整行底色 / 文字提亮；动画 140ms outCubic）。
+    float headerHoverProgress() const { return hover01_; }
+    // 折叠箭头旋转进度 0..1：0 = 朝右（收起，PipeUI 的 ›），1 = 朝下（展开，⌄）。
+    float chevronProgress() const { return chevron01_; }
 
     // 标题带（可点区域）的高度（设备像素），供宿主对齐。
     int headerHeightPx() const;
+
+    // 内容区左侧额外缩进（逻辑像素）。手风琴的 Flat 段用它把子项排到段标题右侧的层级上。
+    int contentIndent() const { return contentIndent_; }
+    void setContentIndent(int dpIndent);
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
 
     void setGeometry(const Rect& r) override;
     void paint(Canvas& c) override;
+    bool animate(double dtMs) override;
 
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseReleaseEvent(MouseEvent& e) override;
@@ -58,6 +72,8 @@ public:
     bool acceptsFocus() const override { return true; }
     void focusInEvent() override;
     void focusOutEvent() override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
     // 展开 / 收起完成（收起时内容已隐藏、尺寸提示已变）
     Signal<bool> expandedChanged;
@@ -70,21 +86,36 @@ protected:
     float headerHighlight01() const override;
     int headerHighlightHeightPx() const override;
     int headerHighlightRadiusDp() const override;
+    int contentLeftIndentPx() const override;
+    bool groupMinHeightFloor() const override;
+    bool headerHighlightPressed() const override;
+    int headerHighlightInsetPx() const override;
+    int headerHighlightSpacingAfterDp() const override;
+    int headerContentOffsetYPx() const override;
 
 private:
     bool hitHeader(const Point& p) const;
     void applyContentVisibility();
+    void animateHoverTo(float target);
+    void animateChevronTo(float target);
     int collapsedHeightPx() const;
     int iconGlyphPx() const;
     Rect iconRect() const;
 
     bool expanded_ = true;
+    float reveal_ = 1.f;
+    float transitionFrom_ = 1.f;
+    float transitionTime_ = 0.f;
     bool chevronVisible_ = true;
     bool pressed_ = false;
     bool hovered_ = false;
+    float hover01_ = 0.f;    // Flat 行 hover 动画进度（PipeUI 140ms OutCubic）
+    float chevron01_ = 1.f;  // 箭头旋转 0..1（PipeUI 180ms OutCubic）
     IconId headerIcon_ = IconId::None;
     int headerIconSize_ = 14;
     int headerRadius_ = -1;
+    int headerHighlightSpacingAfterDp_ = 0;
+    int contentIndent_ = 0;
 };
 
 class AccordionMenu : public Widget {
@@ -95,6 +126,14 @@ public:
 
     explicit AccordionMenu(Widget* parent = nullptr);
 
+    void setTitle(std::string title);
+    const std::string& title() const { return title_; }
+    // 顶部标题栏左侧的身份图标（PipeUI AccordionMenu 的 HeaderBar titleIcon，18dp）。
+    IconId titleIcon() const { return titleIcon_; }
+    void setTitleIcon(IconId icon);
+    // 标题栏（标题 + 图标 + 右侧折叠键）占的高度（设备像素）；都没设时为 0。
+    int titleBarHeightPx() const;
+    Button* addSectionAction(int index, std::string text, std::function<void()> action = {});
     // 追加一段，返回索引。第一段默认展开，其余默认收起。
     int addSection(std::string title);
     void clearSections();
@@ -111,7 +150,8 @@ public:
     int sectionIconSize() const { return sectionIconSize_; }
     void setSectionIconSize(int dpSize);
 
-    // 段外观：默认 Card（一列卡片）；塞进表单里时常用 Frame。
+    // 段外观。默认 Flat：一列段共用一块底板，段标题是平铺行 + 通长分割线
+    // （PipeUI AccordionMenu 的形状）。Frame 塞进表单里用；Card 是每段各自一张卡。
     GroupBoxLook sectionLook() const { return sectionLook_; }
     void setSectionLook(GroupBoxLook look);
 
@@ -153,39 +193,67 @@ public:
 
     void resizeEvent(const Size& oldSize) override;
     void paint(Canvas& c) override;
+    bool animate(double dtMs) override;
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseReleaseEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
     void leaveEvent() override;
 
     // 展开段变化时发一次；-1 表示全收
+    bool acceptsFocus() const override { return collapsed_; }
+    bool keyPressEvent(KeyEvent& e) override;
+    void focusInEvent() override;
+    void focusOutEvent() override { update(); }
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
     Signal<int> expandedSectionChanged;
     // 窄轨状态变化
     Signal<bool> collapsedChanged;
 
 private:
+    friend class Expander;
     int indexOf(const Expander* who) const;
     void onSectionToggled(Expander* who, bool on);
     void reflow();
     void applySectionStyle();
     void applyRailState();
+    bool activateRailSection(int index, bool keyboard);
+    int nextRailSection(int index, int direction) const;
+    bool hasHeader() const;
+    int titleHeight() const;
+    int listPadPx() const;
+    Rect toggleRect() const;
+    void paintHeader(Canvas& c);
     Rect railRowRect(int index) const;
     int railRowAt(const Point& p) const;
 
     std::vector<Expander*> sections_;
+    std::string title_;
+    IconId titleIcon_ = IconId::None;
+    bool toggleHover_ = false;
+    bool togglePressed_ = false;
+    float toggleHover01_ = 0.f;
+    float railHover01_ = 0.f;
+    int headerHeight_ = 36;   // dp，随密度（PipeUI headerHeight 30/36/42）
+    int pagePad_ = 8;         // dp，段列表上下留白（PipeUI pagePad 6/8/10）
+    int headerPad_ = 12;      // dp，标题栏左右留白（PipeUI pagePad + 4）
     int expandedSection_ = -1;
     bool autoCollapse_ = true;
     bool syncing_ = false;
-    int sectionSpacing_ = 8;
-    int sectionIconSize_ = 14;
+    int sectionSpacing_ = 3;
+    int sectionIconSize_ = 17;
     int itemCornerRadius_ = 6;
     bool sectionSeparators_ = true;
     Density density_ = Density::Normal;
     bool collapsed_ = false;
+    float railProgress_ = 0.f;
+    float railFrom_ = 0.f;
+    float railTime_ = 0.f;
     bool railPressed_ = false;
     int railHover_ = -1;
     int railPressedIndex_ = -1;
-    GroupBoxLook sectionLook_ = GroupBoxLook::Card;
+    int railCurrent_ = -1;
+    GroupBoxLook sectionLook_ = GroupBoxLook::Flat;
 };
 
 } // namespace nui

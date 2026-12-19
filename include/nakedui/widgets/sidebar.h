@@ -136,6 +136,8 @@ public:
     Size minimumSizeHint() const override;
 
     void paint(Canvas& c) override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
     void resizeEvent(const Size& oldSize) override;
     bool animate(double dtMs) override;
     void notifyStyleChanged() override;
@@ -221,6 +223,8 @@ private:
     // 交互
     bool hoverClose_ = false;
     bool hoverGrip_ = false;
+    float close01_ = 0.f;   // 关闭键 hover 渐入（SidebarStyle.hover）
+    float grip01_ = 0.f;    // 外侧抓手 hover 渐入（SidebarStyle.hover）
     bool draggingGrip_ = false;
     int dragStartX_ = 0;
     int dragStartWidth_ = 0;

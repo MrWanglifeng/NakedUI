@@ -15,6 +15,9 @@ namespace nui {
 class LineEdit : public Widget {
 public:
     explicit LineEdit(Widget* parent = nullptr);
+    // 焦点外圈光晕画在控件矩形之外（约 8dp）：让脏区/祖先绘制裁剪按这个外扩量放宽。
+    int shadowExtent() const override { return dp(10); }
+    bool focusGlow(FocusGlowSpec& out) const override;
 
     const std::string& text() const { return text_; }
     void setText(const std::string& text);
@@ -57,8 +60,10 @@ public:
     void setLeftInset(int logicalPx);
     int leftInsetLogical() const { return leftInsetLogical_; }
 
-    // 末尾只读后缀（UTF-8 字节数，默认 0）：用于重命名时锁定扩展名，
-    // 光标/选区/删除/粘贴都不会越过可编辑区，全选也只选基本名。
+    // 只读前缀 / 后缀（UTF-8 字节数，默认 0）：用于数字框的前缀后缀、重命名锁扩展名。
+    // 光标 / 选区 / 删除 / 粘贴都不会越过可编辑区，全选也只选中间可编辑部分。
+    void setReadOnlyPrefix(size_t byteCount);
+    size_t readOnlyPrefix() const { return readOnlyPrefix_; }
     void setReadOnlySuffix(size_t byteCount);
     size_t readOnlySuffix() const { return readOnlySuffix_; }
 
@@ -120,6 +125,8 @@ public:
     bool charInputEvent(KeyEvent& e) override;
     void compositionEvent(const std::string& preedit, bool commit) override;
     void compositionCursorEvent(int utf16Offset) override;
+    void enterEvent() override;
+    void leaveEvent() override;
     void focusInEvent() override;
     void focusOutEvent() override;
 
@@ -198,6 +205,7 @@ private:
     int innerPadding() const;
     int leftPadding() const;
     int rightPadding() const;
+    size_t editableStart() const;
     size_t editableEnd() const;
     size_t clampEditable(size_t byte) const;
     Rect textArea() const;
@@ -214,6 +222,7 @@ private:
     int scrollY_ = 0;          // 只有换行模式会用到：纵向滚到第几行
     int innerPadLogical_ = 6;
     int leftInsetLogical_ = 0;
+    size_t readOnlyPrefix_ = 0;
     size_t readOnlySuffix_ = 0;
     int radiusOverride_ = -1;   // <0 = 跟随样式
     bool wrap_ = false;
@@ -222,6 +231,8 @@ private:
     bool blink_ = true;
     int blinkTimer_ = 0;
     bool dragging_ = false;
+    float hover01_ = 0.f;
+    float focus01_ = 0.f;       // 焦点边框过渡系数（LineEditStyle.focus）
     int fontSize_ = 0;
 
     mutable Metrics metrics_;

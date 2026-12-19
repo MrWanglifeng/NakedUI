@@ -25,6 +25,8 @@ public:
     void notifyStyleChanged() override;
 
     bool acceptsFocus() const override { return true; }
+    int shadowExtent() const override { return dp(10); }
+    bool focusGlow(FocusGlowSpec& out) const override;
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
@@ -34,8 +36,8 @@ public:
     bool mouseReleaseEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
     bool keyPressEvent(KeyEvent& e) override;
-    void enterEvent() override { hovered_ = true; update(); }
-    void leaveEvent() override { hovered_ = false; update(); }
+    void enterEvent() override;
+    void leaveEvent() override;
 
     Signal<int> valueChanged;
 
@@ -46,12 +48,16 @@ private:
     int valueToX(int v) const;
     int xToValue(int x) const;
     void setValueInternal(int v, bool emit);
+    void tweenHover(float target);
 
     int min_ = 0;
     int max_ = 100;
     int value_ = 40;
     bool hovered_ = false;
+    float hover01_ = 0.f;
+    float press01_ = 0.f;   // 拖动时旋钮放大过渡（SliderStyle.press）
     bool dragging_ = false;
+    void tweenPress(float target);
     bool hasAccent_ = false;
     Color accent_;
 

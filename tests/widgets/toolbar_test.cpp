@@ -3,6 +3,7 @@
 //
 // 度量前提：StubFontEngine 的 advance 恒为 10、scaleFactor 在没挂窗口时取 Application 的 1.0，
 // 所以这里所有期望值都是"10 的倍数 + 样式 token"这种能手算的整数。
+#include "nakedui/anim/anim.h"
 #include "nakedui/graphics/display_list.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/theme/theme.h"
@@ -157,10 +158,10 @@ void testOverflow() {
     tb.setGeometry(Rect(0, 0, 120, 34));
 
     check(tb.isOverflowing(), "放不下时出溢出按钮", "true");
-    // avail=108，预留 22+2=24 → 预算 84；两项 64+2=66 放得下，三项 96+4=100 放不下
+    // avail=108，贴边溢出条 23，预留 23+2-6=19 → 预算 89；两项 66 放得下，三项 100 放不下
     expectInt("收进两项", tb.hiddenCount(), 2);
     expectInt("仍可见的项数", 4 - tb.hiddenCount(), 2);
-    expectRect("溢出按钮贴右端", tb.overflowRect(), Rect(120 - 6 - 22, 3, 22, 28));
+    expectRect("溢出按钮贴右端贯通整高", tb.overflowRect(), Rect(120 - 23, 0, 23, 34));
     check(tb.itemRect(2).isEmpty(), "第 3 项被收起→无矩形", "true");
     check(!tb.itemRect(1).isEmpty(), "第 2 项仍在", "true");
     // 最后可见项的右边界不能压到溢出按钮
@@ -190,10 +191,12 @@ void testClick() {
     });
     int toggles = 0;
     bool lastOn = false;
+    bool clickBeforeToggle = true;
     tb.toggled.connect([&](int id, bool on) {
         ++toggles;
         lastOn = on;
-        (void)id;
+        // 第一次普通按钮点击之后，每次切换应先收到同一项的 clicked。
+        clickBeforeToggle = clickBeforeToggle && id == 2 && lastId == id && clicks == toggles + 1;
     });
 
     click(tb, Point(22, 17));
@@ -214,7 +217,9 @@ void testClick() {
     check(tb.isItemChecked(2), "checked 状态同步", "true");
     click(tb, Point(56, 17));
     check(!lastOn, "再点 → 取消", "false");
-    expectInt("toggle 不走 clicked 通道", clicks, 1);
+    expectInt("普通点击和两次切换各发一次 clicked", clicks, 3);
+    expectInt("两次切换各发一次 toggled", toggles, 2);
+    check(clickBeforeToggle, "同一项先发 clicked 再发 toggled", "true");
 
     // 禁用项：吃掉点击但不触发
     tb.setItemEnabled(1, false);
@@ -326,7 +331,10 @@ void testPaint() {
         tb.paint(c);
         hovers = 0;
         for (const DrawCmd& cmd : list.cmds) {
-            if (cmd.type == CmdType::FillRoundRect) ++hovers;
+            // 整块圆角是面板底板；这里只数按钮级圆角底片
+            if (cmd.type == CmdType::FillRoundRect && !(cmd.rect.x == 0 && cmd.rect.y == 0 &&
+                                                        cmd.rect.w == 400 && cmd.rect.h == 34))
+                ++hovers;
         }
     };
     int base = 0;
@@ -336,6 +344,7 @@ void testPaint() {
     // 悬停第一项 → 多一层圆角底
     MouseEvent mv = move(Point(22, 17));
     tb.mouseMoveEvent(mv);
+    anim::finishAll();  // hover 是渐入动画：把过渡推到终点再看绘制结果
     int hov = 0;
     countRounded(hov);
     expectInt("悬停后 1 层", hov, 1);
@@ -414,18 +423,18 @@ void testWrap() {
     tb.setGeometry(Rect(0, 0, 120, 68));
     expectInt("仍是两行", tb.rows(), 2);
     check(tb.isOverflowing(), "换行也装不下→出溢出按钮", "true");
-    // avail=108，最后一行预留 22+2=24 → 84：32*2+2=66 放得下，第 3 个要 100 放不下
-    expectInt("收进 5 项", tb.hiddenCount(), 5);
-    expectRect("溢出按钮在第二行末端", tb.overflowRect(), Rect(92, 35, 22, 28));
+    // avail=108，溢出条预留 23+2-6=19 → 每行预算 89：32*2+2=66 放得下，第 3 个要 100 放不下
+    expectInt("收进 6 项", tb.hiddenCount(), 6);
+    expectRect("溢出按钮贴右端贯通整高", tb.overflowRect(), Rect(120 - 23, 0, 23, 68));
     check(tb.itemRect(1).right() <= tb.overflowRect().x, "可见项不压溢出按钮", "true");
-    check(tb.itemRect(5).isEmpty(), "第 6 项被收起→无矩形", "true");
+    check(tb.itemRect(4).isEmpty(), "第 5 项被收起→无矩形", "true");
 
     // 行数封顶：高度够三行，但 maxRows=1 就退回"单行 + 溢出"
     tb.setMaxRows(1);
     tb.setGeometry(Rect(0, 0, 120, 98));
     expectInt("maxRows 封顶到一行", tb.rows(), 1);
-    // 高 98 时单行仍在这一块里居中：(98-28)/2 = 35
-    expectRect("单行时的溢出按钮位置", tb.overflowRect(), Rect(120 - 6 - 22, 35, 22, 28));
+    // 单行时溢出条仍贯通整高
+    expectRect("单行时的溢出按钮位置", tb.overflowRect(), Rect(120 - 23, 0, 23, 98));
 
     // preferredRows 决定 sizeHint 的高度（否则外层永远只给一行高，换行无从发生）
     tb.setMaxRows(0);

@@ -1,4 +1,5 @@
 // NakedUI 示例：控件画廊
+#include "showcase.h"
 #include "nakedui/nakedui.h"
 #include "nakedui/widgets/spinbox.h"
 #include "nakedui/widgets/splitter.h"
@@ -29,6 +30,18 @@ namespace {
 
 std::unique_ptr<Window> g_window;
 int g_clicks = 0;
+int g_themeIndex = 0;
+std::vector<Button*> g_themeButtons;
+
+void applyThemeIndex(int index) {
+    if (index < 0 || index >= Theme::builtinThemeCount()) return;
+    g_themeIndex = index;
+    const ThemePresetInfo info = Theme::builtinThemeInfo(index);
+    Application::instance().setTheme(Theme::builtinTheme(index));
+    for (Button* b : g_themeButtons) {
+        if (b) b->setText("主题：" + info.name);
+    }
+}
 Label* g_fpsLabel = nullptr;
 VirtualList* g_vlist = nullptr;
 Widget* g_root = nullptr;
@@ -204,8 +217,9 @@ Panel* makeStyleCard(FadeBox** fadeOut) {
     auto* al = new Layout(Layout::Horizontal, Margins(0), 6);
     actions->setLayout(std::unique_ptr<Layout>(al));
 
-    auto* themeBtn = new Button("换主题", actions);
+    auto* themeBtn = new Button("主题：" + Theme::builtinThemeInfo(g_themeIndex).name, actions);
     themeBtn->setVariant(ButtonVariant::Secondary);
+    g_themeButtons.push_back(themeBtn);
     auto* fadeBtn = new Button("淡入", actions);
     fadeBtn->setVariant(ButtonVariant::Ghost);
     auto* box = new FadeBox(actions);
@@ -216,12 +230,10 @@ Panel* makeStyleCard(FadeBox** fadeOut) {
     al->addWidget(box);
     layout->addWidget(actions);
 
-    // 换主题：现代圆角 ↔ 工业方角。setTheme 会广播给整棵树，
-    // 各控件只把缓存的 Style 标脏，下一帧重新解析（每帧成本不变）。
-    themeBtn->clicked.connect([]() {
-        static bool industrial = false;
-        industrial = !industrial;
-        Application::instance().setTheme(industrial ? Theme::darkIndustrial() : Theme::darkModern());
+    // 换主题：在内置主题之间循环（现代深色 / 工业深色 + 5 亮 5 暗现代主题）。
+// setTheme 会广播给整棵树，各控件只把缓存的 Style 标脏，下一帧重新解析。
+themeBtn->clicked.connect([] {
+        applyThemeIndex((g_themeIndex + 1) % Theme::builtinThemeCount());
     });
 
     fadeBtn->clicked.connect([box]() { box->play(); });
@@ -1441,11 +1453,25 @@ Panel* makeFormCard() {
     combo->setToolTip("点开是浮层列表：下方放不下会自动翻到上方，点外部或 Esc 关闭，↑↓ 可换");
     lay->addWidget(combo);
 
+    // 可输入模式：能直接键入列表外的值，候选随输入过滤（对齐 QComboBox::setEditable）
+    auto* editable = new ComboBox(card);
+    editable->setItems({"暗色 · 现代", "暗色 · 工业", "浅色 · 高对比", "跟随系统", "自定义品牌"});
+    editable->setEditable(true);
+    editable->setCurrentText("暗色 · 现代");
+    editable->setToolTip("可输入下拉：直接打字就能填列表外的值，候选按输入过滤，↑↓ 选、回车确认");
+    lay->addWidget(editable);
+
+    auto* fonts = new FontComboBox(card);
+    fonts->setCurrentFamily(theme().fontFamily);
+    lay->addWidget(fonts);
+
     lay->addStretch(1);
 
     auto* echo = makeLabel("", 9, theme().textSecondary, card);
     lay->addWidget(echo);
     combo->currentIndexChanged.connect([combo, echo](int) { echo->setText("已选：" + combo->currentText()); });
+    editable->textChanged.connect([echo](const std::string& t) { echo->setText("可输入：" + t); });
+    fonts->familyChanged.connect([echo](const std::string& family) { echo->setText("字体：" + family); });
     c2->toggled.connect([echo](bool on) { echo->setText(on ? "网格：开" : "网格：关"); });
 
     return card;
@@ -1979,6 +2005,30 @@ void buildUi(Window* win) {
     });
     bar->addLeadingWidget(wsBtn);
 
+    auto* themeBtn = new Button("主题：" + Theme::builtinThemeInfo(g_themeIndex).name, bar);
+    themeBtn->setVariant(ButtonVariant::Ghost);
+    themeBtn->setFontSize(11);
+    g_themeButtons.push_back(themeBtn);
+    themeBtn->clicked.connect([themeBtn] {
+        Window* win = themeBtn->window();
+        if (!win) return;
+        if (win->topOverlay()) {
+            win->dismissAllOverlays();
+            return;
+        }
+        std::vector<MenuItem> items;
+        for (int i = 0; i < Theme::builtinThemeCount(); ++i) {
+            const ThemePresetInfo info = Theme::builtinThemeInfo(i);
+            items.push_back(MenuItem{info.name + (i == g_themeIndex ? "  ●" : ""), 1000 + i});
+        }
+        Menu* menu = Menu::popup(themeBtn, items, Placement::Below);
+        if (!menu) return;
+        menu->triggered.connect([](int id) {
+            if (id >= 1000) applyThemeIndex(id - 1000);
+        });
+    });
+    bar->addTrailingWidget(themeBtn);
+
     auto* setBtn = new Button("设置", bar);
     setBtn->setVariant(ButtonVariant::Ghost);
     setBtn->setFontSize(11);
@@ -1997,6 +2047,10 @@ void buildUi(Window* win) {
     // 所以滚一帧不触发任何重排。滚动条由 ScrollView 自己画、自己拖、自己吃滚轮。
     auto* scroll = new ScrollArea(win);
     win->layout()->addWidget(scroll, 1);
+    auto* indexButton = new Button("示例索引", bar);
+    indexButton->setVariant(ButtonVariant::Ghost);
+    indexButton->clicked.connect([scroll] { scroll->setScrollOffset(0, 0); });
+    bar->addTrailingWidget(indexButton);
 
     auto* root = new Panel();  // 内容不直接挂窗口：由 setContent 接管所有权
     // 纯容器：底色和边框全关。只要 border 还留着，Panel 就会描一圈 r=12dp 的圆角边框，
@@ -2013,9 +2067,28 @@ void buildUi(Window* win) {
     title->setBold(true);
     rootLayout->addWidget(title);
 
-    auto* subtitle = new Label("零第三方依赖的 C++ UI 库 · 内核软件光栅（抗锯齿 / 预乘 alpha）· Win32 只负责上屏", root);
+    auto* subtitle = new Label("C++20 桌面界面库 · 软件光栅、自研文本排版和 Windows UI Automation", root);
     subtitle->setColor(theme().textSecondary);
     rootLayout->addWidget(subtitle);
+    auto* exampleNav = new Toolbar(Toolbar::Orientation::Horizontal, root);
+    exampleNav->setAccessibleLabel("示例分类");
+    exampleNav->setButtonStyle(Toolbar::ButtonStyle::TextOnly);
+    rootLayout->addWidget(exampleNav);
+    std::vector<Widget*> sections;
+    const auto registerExample = [&](const std::string& title, Widget* target) {
+        sections.push_back(target);
+        exampleNav->addButton(static_cast<int>(sections.size()), title);
+    };
+
+    auto* dialogShowcase = gallery::makeDialogShowcase();
+    rootLayout->addWidget(dialogShowcase);
+    registerExample("对话框与文件", dialogShowcase);
+    auto* effectsShowcase = gallery::makeEffectsShowcase(*win);
+    rootLayout->addWidget(effectsShowcase);
+    registerExample("动画与材质", effectsShowcase);
+    auto* workspaceShowcase = gallery::makeWorkspaceShowcase();
+    rootLayout->addWidget(workspaceShowcase);
+    registerExample("Ribbon 与停靠", workspaceShowcase);
 
     // ---- 按钮行 ----
     auto* row = new Widget(root);
@@ -2046,6 +2119,7 @@ void buildUi(Window* win) {
     rowLayout->addWidget(counter);
     rowLayout->addStretch(1);
     rootLayout->addWidget(row);
+    registerExample("基础控件", row);
 
     primary->clicked.connect([counter]() {
         ++g_clicks;
@@ -2090,13 +2164,17 @@ void buildUi(Window* win) {
     rootLayout->addWidget(makeTabCard());
     rootLayout->addWidget(makeMeterCard());
     rootLayout->addWidget(makeIconCard());
-    rootLayout->addWidget(makeFormCard());
+    auto* formCard = makeFormCard();
+    rootLayout->addWidget(formCard);
+    registerExample("表单与字体", formCard);
     rootLayout->addWidget(makeSpinCard());
     rootLayout->addWidget(makeSplitterCard());
     rootLayout->addWidget(makeToolbarCard());
     rootLayout->addWidget(makeRibbonCard());
     rootLayout->addWidget(makeGridCard());
-    rootLayout->addWidget(makeTableCard());
+    auto* tableCard = makeTableCard();
+    rootLayout->addWidget(tableCard);
+    registerExample("数据视图", tableCard);
     rootLayout->addWidget(makeAutoHeightCard());
     rootLayout->addWidget(makeVisualCard());
 
@@ -2249,6 +2327,7 @@ void buildUi(Window* win) {
     colorState->setText("线色 / 填充 / 标注：点开取色器试试（填充那条带透明度）");
 
     rootLayout->addWidget(colorCard);
+    registerExample("取色与绘制", colorCard);
 
     // ---- 分组：一个控件两种外观（Frame 描边框 / Card 卡片 + 标题带 + 强调条） ----
     auto* groupCard = new Panel(root);
@@ -2312,13 +2391,18 @@ void buildUi(Window* win) {
     collapseRow->setLayout(std::unique_ptr<Layout>(collapseRowLayout));
 
     auto* accordion = new AccordionMenu(collapseRow);
+    accordion->setTitle("导航");
+    accordion->setTitleIcon(IconId::Grid);
     accordion->addSection("常规");
-    accordion->section(0)->addContentWidget(new Button("单位  毫米"));
-    accordion->section(0)->addContentWidget(new Button("精度  0.01"));
+    accordion->setSectionIcon(0, IconId::Settings);
+    accordion->addSectionAction(0, "单位  毫米");
+    accordion->addSectionAction(0, "精度  0.01");
     accordion->addSection("显示");
+    accordion->setSectionIcon(1, IconId::Eye);
     accordion->section(1)->addContentWidget(new Button("栅格  显示"));
     accordion->section(1)->addContentWidget(new Button("捕捉  开启"));
     accordion->addSection("输出");
+    accordion->setSectionIcon(2, IconId::External);
     accordion->section(2)->addContentWidget(new Button("格式  PDF"));
 
     auto* expanderColumn = new Widget(collapseRow);
@@ -2333,11 +2417,15 @@ void buildUi(Window* win) {
     frameExpander->setExpanded(false);
     expanderLayout->addWidget(cardExpander);
     expanderLayout->addWidget(frameExpander);
+    // 让多余高度落到末尾弹簧上：否则父布局会把剩余高度均分给两个 Expander，
+    // 折叠动画写入的 sizeHint 高度被父布局拉回，动画看起来半程就跳到收起态。
+    expanderLayout->addStretch(1);
 
-    collapseRowLayout->addWidget(accordion, 1);
+    collapseRowLayout->addWidget(accordion);
     collapseRowLayout->addWidget(expanderColumn, 1);
     collapseLayout->addWidget(collapseRow);
     rootLayout->addWidget(collapseCard);
+    registerExample("手风琴与导航", collapseCard);
 
     // ---- 容器与导航：ContentPanel / SegmentedControl / BreadcrumbBar / StatusBar ----
     auto* navCard = new Panel(root);
@@ -2441,6 +2529,11 @@ void buildUi(Window* win) {
     g_fpsLabel->setColor(theme().accent);
     footerRow->layout()->addWidget(g_fpsLabel);
     rootLayout->addWidget(footerRow);
+    exampleNav->clicked.connect([scroll, sections = std::move(sections)](int id) {
+        if (id > 0 && id <= static_cast<int>(sections.size())) {
+            scroll->setScrollOffset(0, sections[static_cast<size_t>(id - 1)]->y());
+        }
+    });
 }
 
 // L5 自检：一份高对比的 OverlayStyle，验证"浮层换皮"是否真的落在绘制上。
@@ -2448,6 +2541,9 @@ void buildUi(Window* win) {
 void applyOverlaySkinDemo() {
     OverlayStyle s = g_window->overlayStyle();
     s.cardBg = Color(18, 26, 46);
+    // 对话框现在吃独立的 dialogBg / dialogHeaderBg 两级底，换皮时一并改掉
+    s.dialogBg = Color(18, 26, 46);
+    s.dialogHeaderBg = Color(26, 38, 66);
     s.cardBorder = Color(0, 180, 220);
     s.borderWidth = 3;
     s.text = Color(235, 244, 255);
@@ -2486,11 +2582,14 @@ void applyOverlaySkinDemo() {
 int runApp() {
     Application& app = Application::instance();
     if (!app.init()) return 1;
+    app.setAppName("NakedUI Gallery");
+    Settings::instance().loadDefault();
 
-    // 标题里带 build 日期：截图汇报时能一眼确认跑的是不是最新编译产物
-    g_window = std::make_unique<Window>("NakedUI v1.44 · 零依赖 UI 框架 · build " __DATE__);
+    g_window = std::make_unique<Window>("NakedUI · 控件与工作台示例");
     buildUi(g_window.get());
-    g_window->resize(1760, 1100);
+    const Rect screen = app.screenRect(0);
+    g_window->resize(screen.isEmpty() ? 1280 : std::min(1760, screen.w * 9 / 10),
+                     screen.isEmpty() ? 850 : std::min(1100, screen.h * 9 / 10));
     g_window->centerOnScreen();
     g_window->show();
 
@@ -2502,7 +2601,7 @@ int runApp() {
             dlg->setMessage("卡片底、描边、圆角、投影、标题色、分隔线、按钮区上沿都来自 OverlayStyle；\n"
                             "这一份是 Window::setOverlayStyle 一次性盖到整块窗口的浮层上的。");
             dlg->addButton("知道了", ButtonVariant::Primary, {});
-            dlg->open();
+            dlg->open(std::string(mode) == "native" ? DialogPresentation::NativeWindow : DialogPresentation::Overlay);
         }
         if (std::string(mode) != "dialog") {
             Toast::show(g_window.get(), "Toast 也吃同一份皮：底/边/圆角/左竖条颜色", ToastKind::Success, 60000);
@@ -2510,6 +2609,7 @@ int runApp() {
     }
 
     const int code = app.exec();
+    Settings::instance().sync();
     g_window.reset();
     return code;
 }

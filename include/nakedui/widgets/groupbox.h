@@ -25,6 +25,9 @@ public:
     // ---- 外观 ----
     GroupBoxLook look() const { return look_; }
     void setLook(GroupBoxLook look);
+    // Card / Flat 都是"标题带在上、内容在下"的带式结构（Frame 是标题落在描边框内）。
+    // Flat 只是不画底板/描边/强调条，骨架与 Card 完全相同 —— 折叠件靠它统一算高度。
+    bool isBanded() const { return look_ != GroupBoxLook::Frame; }
 
     const std::string& title() const { return title_; }
     void setTitle(std::string text);
@@ -58,6 +61,11 @@ public:
     void setBandHeight(int dpHeight);
     int bandHeightDp() const { return bandHeightDp_; }
 
+    // 标题左右留白（逻辑像素）；负值（默认）= 跟随样式 titlePadX。
+    // 手风琴段按 PipeUI 的三档密度给（hpad + pagePad = 18 / 16 / 14），标题文字起点才对得上。
+    void setTitlePadX(int dpPad);
+    int titlePadX() const { return titlePadXDp_ >= 0 ? titlePadXDp_ : style().titlePadX; }
+
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
 
@@ -79,8 +87,22 @@ protected:
     // 标题带的 hover/按下高亮 0..1（Card 外观）。Expander 用来做行反馈。
     virtual float headerHighlight01() const { return 0.f; }
     virtual int headerHighlightHeightPx() const { return 0; }
-    // 行反馈的圆角（设备像素）；-1 = 跟卡片圆角走。手风琴用它做 itemCornerRadius。
+    // 行反馈的圆角（逻辑像素）；-1 = 跟卡片圆角走。手风琴用它做 itemCornerRadius。
     virtual int headerHighlightRadiusDp() const { return -1; }
+    // 行反馈是否处于按下态（Flat 用它换 pressed 层色，对齐 PipeUI main4）。
+    virtual bool headerHighlightPressed() const { return false; }
+    // Flat 行反馈左右内缩（设备像素）。手风琴用它做 fillHMargin = pagePad。
+    virtual int headerHighlightInsetPx() const { return 0; }
+    // Flat 行反馈所在段与下一段之间的间距（dp）；用于把 hover 底到上下两条段分隔线的距离算成相等。
+    virtual int headerHighlightSpacingAfterDp() const { return 0; }
+    // 标题带内容（文字/图标/箭头）整体垂直下移量（设备像素）。Flat 段因为分隔线居中基准
+    // 比几何中心低 (线宽+段间距)/2，标题内容要跟着下移，才能和 hover 底片垂直居中。
+    virtual int headerContentOffsetYPx() const { return 0; }
+    // 内容区左侧额外缩进（设备像素）。手风琴的 Flat 段要给子项留出层级缩进。
+    virtual int contentLeftIndentPx() const { return 0; }
+    // 非动画/正常展开态才给空内容兜底 40dp 最小体高；Expander 折叠动画中途关掉它，
+    // 否则高度会被兜底值卡在“一半”处、到动画末尾才跳到标题带高度。
+    virtual bool groupMinHeightFloor() const { return true; }
 
 private:
     bool updateContentMargins();   // 返回边距是否变了
@@ -90,6 +112,7 @@ private:
     bool accentVisible_ = true;
     int contentPadding_ = -1;
     int bandHeightDp_ = 0;   // 0 = 自动
+    int titlePadXDp_ = -1;   // -1 = 跟随样式
 
     mutable GroupBoxStyle style_;
     mutable bool styleDirty_ = true;

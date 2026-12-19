@@ -1,5 +1,6 @@
 #include "nakedui/core/window.h"
 
+#include "nakedui/anim/anim.h"
 #include "nakedui/core/application.h"
 #include "nakedui/core/engine.h"
 #include "nakedui/core/layout.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 namespace nui {
@@ -21,6 +23,22 @@ bool isSelfOrDescendant(const Widget* w, const Widget* root) {
         if (it == root) return true;
     }
     return false;
+}
+
+// 弹出面板的默认投影（逻辑 dp）：两层叠出类似系统窗口的细软阴影——
+// 一圈大模糊环境影 + 一圈贴近边缘的小模糊键影，比单层重阴影更细腻。
+constexpr int kPopupShadowBlur = 12;
+constexpr int kPopupShadowDy = 4;
+constexpr int kPopupShadowSpread = -2;
+constexpr int kPopupKeyBlur = 4;
+constexpr int kPopupKeyDy = 1;
+
+// 与 raster/shadow.cpp 的 shadowPadFor 同口径：3 * round(blur) + 1，再加偏移量。
+int popupShadowExtentFor(int blurPx, int dyPx) {
+    if (blurPx <= 0) return 0;
+    int r = static_cast<int>(static_cast<float>(blurPx) + 0.5f);
+    if (r < 1) r = 1;
+    return 3 * r + 1 + dyPx + 1;
 }
 } // namespace
 
@@ -37,6 +55,12 @@ Window::Window(const std::string& title) : title_(title) {
 }
 
 Window::~Window() {
+    if (modalChild_) {
+        Window* child = std::exchange(modalChild_, nullptr);
+        child->modalOwner_ = nullptr;
+        delete child;
+    }
+    detachModalOwner();
     Application::instance().unregisterWindow(this);
     if (toolTipTimer_) {
         Application::instance().stopTimer(toolTipTimer_);
@@ -51,6 +75,29 @@ Window::~Window() {
     overlayWidgets_.clear();
     overlayPolicies_.clear();
     impl_.reset();
+}
+
+void Window::attachModalOwner(Window& owner) {
+    modalOwner_ = &owner;
+    owner.modalChild_ = this;
+    owner.hideToolTip();
+    owner.clearHover();
+    owner.mouseGrab_ = nullptr;
+    if (impl_ && owner.impl_) {
+        impl_->setModalOwner(owner.impl_.get());
+        owner.impl_->setInputEnabled(false);
+    }
+    owner.overlaysChanged.emit();
+}
+
+void Window::detachModalOwner() {
+    Window* owner = std::exchange(modalOwner_, nullptr);
+    if (!owner) return;
+    owner->modalChild_ = nullptr;
+    if (impl_) impl_->setModalOwner(nullptr);
+    if (owner->impl_) owner->impl_->setInputEnabled(true);
+    if (owner->isShown()) owner->raiseToFront();
+    owner->overlaysChanged.emit();
 }
 
 void Window::setTitle(const std::string& title) {
@@ -76,6 +123,10 @@ void Window::show() {
 }
 
 void Window::raiseToFront() {
+    if (modalChild_) {
+        modalChild_->raiseToFront();
+        return;
+    }
     if (!impl_) return;
     if (!shown_) show();
     detail::platformRaiseWindow(impl_->nativeHandle());
@@ -99,6 +150,10 @@ void Window::setVisible(bool on) {
 }
 
 void Window::close() {
+    if (modalChild_) {
+        modalChild_->raiseToFront();
+        return;
+    }
     if (closing_) return;
     closing_ = true;
     if (!closeRequested()) {
@@ -149,6 +204,7 @@ void Window::setNoActivate(bool on) {
 }
 
 void Window::setOpacity(float alpha) {
+    if (!std::isfinite(alpha)) return;
     opacity_ = alpha < 0.f ? 0.f : (alpha > 1.f ? 1.f : alpha);
     if (impl_) impl_->setOpacity(opacity_);
 }
@@ -182,9 +238,15 @@ void Window::setAcrylicBackdrop(bool on, float opacity) {
 }
 
 void Window::setBackdropBlur(bool on, float radiusDp, float tintOpacity) {
+    if (!std::isfinite(radiusDp) || !std::isfinite(tintOpacity)) return;
+    radiusDp = std::clamp(radiusDp, 0.f, 160.f);
+    tintOpacity = std::clamp(tintOpacity, 0.f, 1.f);
+    if (backdropBlur_ == on && backdropRadiusDp_ == radiusDp && backdropTint_ == tintOpacity) return;
     backdropBlur_ = on;
+    backdropRadiusDp_ = radiusDp;
     backdropTint_ = tintOpacity;
     if (impl_) impl_->setBackdropBlur(on, radiusDp, tintOpacity);
+    invalidateAll();
 }
 
 bool Window::isMaximized() const { return impl_ && impl_->isMaximized(); }
@@ -320,9 +382,17 @@ void Window::addOverlay(Widget* overlay, OverlayPolicy policy) {
     adoptTransient(overlay);
     overlayWidgets_.push_back(overlay);
     overlayPolicies_.push_back(policy);
+    // 默认投影只给真正的弹出面板（点外部关闭的菜单/下拉/选择器）。
+    // 模态对话框自带卡片投影，输入透明提示（Toast/Tooltip）不需要。
+    if (policy == OverlayPolicy::DismissOnOutsideClick) {
+        overlay->setOverlayShadowPad(popupShadowExtentFor(dp(kPopupShadowBlur), dp(kPopupShadowDy)));
+    } else {
+        overlay->setOverlayShadowPad(0);
+    }
     if (policy == OverlayPolicy::Modal) {
         // 记下"弹出之前焦点在哪"：关掉对话框要还回去。
-        modalPrevFocus_ = focus_;
+        modalFocusHistory_.emplace_back(overlay, focus_);
+        mouseGrab_ = nullptr;
         // 已经挂在链上的"压模态"浮层（Toast）要重新抬到最上面，
         // 否则对话框一开就把它们盖住了 —— 它们是提示，不是内容。
         std::vector<Widget*> above;
@@ -349,20 +419,44 @@ void Window::addOverlay(Widget* overlay, OverlayPolicy policy) {
     }
     // 脏区含阴影外扩：只标控件矩形的话，外投影那一圈不会被重画
     Rect dirty = overlay->geometry();
-    const int se = overlay->shadowExtent();
+    const int se = overlay->paintedShadowExtent();
     if (se > 0) dirty = dirty.adjusted(-se, -se, -se, -se);
+    // 默认弹出动画：从触发点（鼠标点击处；键盘触发退化为浮层中心）由小变大。
+    // 模态对话框自带淡入且尺寸大，不套缩放；输入透明提示（Toast/Tooltip）也不动。
+    overlay->setOverlayReveal(1.f);
+    if (policy != OverlayPolicy::Modal && policy != OverlayPolicy::InputTransparent &&
+        overlay->overlayAnimatesOpen() && anim::allowsMotion(overlay)) {
+        Point origin = lastPointer_;
+        const Rect client(0, 0, width(), height());
+        if (!client.contains(origin) || (origin.x == 0 && origin.y == 0)) {
+            origin = Point(overlay->geometry().x + overlay->geometry().w / 2,
+                           overlay->geometry().y + overlay->geometry().h / 2);
+        }
+        overlay->setOverlayOrigin(origin);
+        const int ms = theme().motionEnterMs > 0 ? theme().motionEnterMs : 180;
+        overlay->setOverlayReveal(0.f);
+        anim::tween(&overlay->overlayRevealRef(), 0.f, 1.f, ms, ease::outCubic())->attach(overlay)->start();
+    }
     requestRepaint(dirty);
+    overlaysChanged.emit();
 }
 
 void Window::removeOverlay(Widget* overlay) {
     if (!overlay) return;
     for (size_t i = 0; i < overlayWidgets_.size(); ++i) {
         if (overlayWidgets_[i] != overlay) continue;
+        const bool modal = overlayPolicies_[i] == OverlayPolicy::Modal;
+        const bool wasTopModal = modal && static_cast<int>(i) == topModalIndex();
         overlayWidgets_.erase(overlayWidgets_.begin() + static_cast<long>(i));
         overlayPolicies_.erase(overlayPolicies_.begin() + static_cast<long>(i));
+        if (modal) restoreModalFocus(overlay, wasTopModal);
         pendingDelete_.erase(std::remove(pendingDelete_.begin(), pendingDelete_.end(), overlay), pendingDelete_.end());
         releaseTransient(overlay);
-        requestRepaint(overlay->geometry());
+        Rect dirty = overlay->geometry();
+        const int se = overlay->paintedShadowExtent();
+        if (se > 0) dirty = dirty.adjusted(-se, -se, -se, -se);
+        requestRepaint(dirty);
+        overlaysChanged.emit();
         return;
     }
 }
@@ -378,7 +472,10 @@ void Window::raiseOverlay(Widget* overlay) {
         overlayPolicies_.erase(overlayPolicies_.begin() + static_cast<long>(i));
         overlayWidgets_.push_back(w);
         overlayPolicies_.push_back(pol);
-        requestRepaint(overlay->geometry());
+        Rect dirty = w->geometry();
+        const int se = w->paintedShadowExtent();
+        if (se > 0) dirty = dirty.adjusted(-se, -se, -se, -se);
+        requestRepaint(dirty);
         return;
     }
 }
@@ -393,21 +490,17 @@ void Window::closeOverlay(Widget* overlay) {
     // 关掉后这块要重画主树；阴影覆盖到的外圈同样要还原
     Rect vacatedDirty = vacated;
     {
-        const int se = overlay->shadowExtent();
+        const int se = overlay->paintedShadowExtent();
         if (se > 0) vacatedDirty = vacatedDirty.adjusted(-se, -se, -se, -se);
     }
 
     for (size_t i = 0; i < overlayWidgets_.size(); ++i) {
         if (overlayWidgets_[i] != overlay) continue;
         const OverlayPolicy pol = overlayPolicies_[i];
+        const bool wasTopModal = pol == OverlayPolicy::Modal && static_cast<int>(i) == topModalIndex();
         overlayWidgets_.erase(overlayWidgets_.begin() + static_cast<long>(i));
         overlayPolicies_.erase(overlayPolicies_.begin() + static_cast<long>(i));
-        if (pol == OverlayPolicy::Modal) {
-            // 模态关掉：焦点还给弹出它之前的那个控件（对话框 = "回到我刚才按的按钮"）。
-            Widget* back = modalPrevFocus_;
-            modalPrevFocus_ = nullptr;
-            if (back) setFocusWidget(back);
-        }
+        if (pol == OverlayPolicy::Modal) restoreModalFocus(overlay, wasTopModal);
         break;
     }
     if (isSelfOrDescendant(hover_, overlay)) hover_ = nullptr;
@@ -416,14 +509,34 @@ void Window::closeOverlay(Widget* overlay) {
     if (tooltip_ == overlay) tooltip_ = nullptr;
     if (isSelfOrDescendant(toolTipAnchor_, overlay)) toolTipAnchor_ = nullptr;
 
+    overlay->overlayClosed();
     // 事件分发中途不能直接 delete：控件自己的处理函数可能还在栈上
-    if (inEventDispatch_) {
+    if (eventDispatchDepth_) {
         pendingDelete_.push_back(overlay);
     } else {
         releaseTransient(overlay);
         delete overlay;
     }
     requestRepaint(vacatedDirty);
+    overlaysChanged.emit();
+}
+
+void Window::restoreModalFocus(Widget* overlay, bool wasTopModal) {
+    const auto record = std::find_if(modalFocusHistory_.begin(), modalFocusHistory_.end(),
+                                    [overlay](const auto& item) { return item.first == overlay; });
+    Widget* back = record == modalFocusHistory_.end() ? nullptr : record->second;
+    if (record != modalFocusHistory_.end()) modalFocusHistory_.erase(record);
+    for (auto& item : modalFocusHistory_) {
+        if (isSelfOrDescendant(item.second, overlay)) item.second = back;
+    }
+    if (!wasTopModal) return;
+    const int current = topModalIndex();
+    Widget* modal = current >= 0 ? overlayWidgets_[static_cast<size_t>(current)] : nullptr;
+    if (back && back->isVisible() && back->isEnabled() && (!modal || isSelfOrDescendant(back, modal))) {
+        setFocusWidget(back);
+    } else {
+        setFocusWidget(modal);
+    }
 }
 
 bool Window::dismissTopOverlay() {
@@ -546,7 +659,7 @@ bool Window::focusNextWithin(Widget* root, bool forward) {
 }
 
 void Window::flushPendingOverlayDeletes() {
-    if (pendingDelete_.empty()) return;
+    if (eventDispatchDepth_ || pendingDelete_.empty()) return;
     std::vector<Widget*> doomed;
     doomed.swap(pendingDelete_);
     for (Widget* o : doomed) {
@@ -559,11 +672,120 @@ void Window::flushPendingOverlayDeletes() {
     }
 }
 
+namespace {
+
+struct FocusGlowTarget {
+    Widget* widget = nullptr;
+    Rect rect;
+    Rect clip;
+    int radius = 0;
+    Color color;
+    float strength = 1.f;
+};
+
+// 收集可见树里声明了焦点光晕的控件。坐标统一换算到传入 origin 所在的画布坐标系，
+// 并沿途取祖先 childrenClip 的交集（滚动视口外的控件不发光，视口内按视口裁剪）。
+void collectFocusGlows(Widget* w, const Point& origin, const Rect& visibleClip, std::vector<FocusGlowTarget>& out) {
+    if (!w || !w->isVisible() || visibleClip.isEmpty()) return;
+    Widget::FocusGlowSpec spec;
+    if (w->focusGlow(spec) && spec.strength > 0.001f && !spec.rect.isEmpty()) {
+        const Rect r(origin.x + spec.rect.x, origin.y + spec.rect.y, spec.rect.w, spec.rect.h);
+        if (!r.intersected(visibleClip).isEmpty()) {
+            out.push_back(FocusGlowTarget{w, r, visibleClip, spec.radius, spec.color, spec.strength});
+        }
+    }
+    const Point off = w->childOffset();
+    Rect childClip = visibleClip;
+    if (!w->childrenClip().isEmpty()) {
+        childClip = childClip.intersected(w->childrenClip().translated(origin.x, origin.y));
+        if (childClip.isEmpty()) return;
+    }
+    for (Widget* child : w->children()) {
+        if (!child || !child->isVisible()) continue;
+        const Rect& g = child->geometry();
+        const Point co(origin.x + g.x + off.x, origin.y + g.y + off.y);
+        const Rect cr(co.x, co.y, g.w, g.h);
+        if (cr.intersected(childClip).isEmpty()) continue;
+        collectFocusGlows(child, co, childClip, out);
+    }
+}
+
+// 最外层焦点光晕：参照 PipeUI GlowEffect 的思路，把输入框轮廓的高斯柔光画在窗口/浮层
+// 的最上层，再用圆角轮廓裁掉控件内部并重绘本体 —— 既不会被父控件裁剪、兄弟遮挡，
+// 也不会把输入框内部染色。光晕随控件的 focus01_ 一起淡入淡出，并靠 shadowExtent 保证脏区覆盖。
+void paintFocusGlows(Canvas& canvas, Widget* root, const Point& origin, const Rect& visibleClip, bool glowEnabled) {
+    if (!canvas.caps().shadow || !glowEnabled) return;
+    std::vector<FocusGlowTarget> targets;
+    collectFocusGlows(root, origin, visibleClip, targets);
+    for (const FocusGlowTarget& t : targets) {
+        if (!t.widget || t.rect.isEmpty() || t.strength <= 0.001f) continue;
+        const int baseA = std::clamp(static_cast<int>(t.color.a), 0, 255);
+        const int a = std::clamp(static_cast<int>(std::lround(static_cast<float>(baseA) * t.strength * 0.90f)), 0, 255);
+        if (a <= 0) continue;
+
+        // 目标本体自己绘制时传入的圆角是逻辑值换算后的物理值；这里保持同一口径。
+        const int radius = canvas.dp(t.radius);
+        canvas.save();
+        canvas.clipRect(t.clip);
+        Canvas::ShadowSpec glow;
+        glow.dx = 0.f;
+        glow.dy = 0.f;
+        glow.blur = static_cast<float>(canvas.dp(3));   // sigma≈3dp，外沿自然衰减到约 8~10dp
+        glow.spread = 0.f;
+        glow.color = t.color.withAlpha(a);
+        canvas.drawShadow(t.rect, radius, glow);
+        canvas.restore();
+
+        // 柔光会同时铺满轮廓内部：把整棵目标树在轮廓内按原样重绘一遍盖回去，只留下轮廓外的光晕。
+        // 重绘根而不是只重绘控件自己：Ghost 按钮、无底色的工具条/命令组按钮内部是透明的，
+        // 只重绘自己盖不住光晕，必须把父级背景、选中药丸和兄弟层一起恢复。
+        canvas.save();
+        canvas.clipRect(t.clip);
+        canvas.clipRoundRect(t.rect, radius);
+        // 只还原光晕内部，避免每个发光控件都重绘整个文件列表和预览图。
+        root->paintTreeCulled(canvas, t.rect.intersected(t.clip));
+        canvas.restore();
+    }
+}
+
+} // namespace
+
 void Window::paintOverlays(Canvas& canvas) {
     for (Widget* o : overlayWidgets_) {
         if (!o || !o->isVisible()) continue;
         const Rect r = o->geometry();
-        const int overlayRadius = std::max(0, o->overlayCornerRadius());
+        int overlayRadius = std::max(0, o->overlayCornerRadius());
+        // 兜底：声称走模糊底的浮层如果没给圆角，按默认面板圆角（8dp）裁，
+        // 不能退回直角整块铺底——否则圆角面板外会露出四个方形黑角。
+        if (overlayRadius <= 0 && o->usesBackdropBlur()) overlayRadius = o->dp(8);
+        const float reveal = std::clamp(o->overlayReveal(), 0.f, 1.f);
+        canvas.save();
+        if (reveal < 0.999f) {
+            const Point org = o->overlayOrigin();
+            const float s = 0.90f + 0.10f * reveal;
+            canvas.translate(org.x, org.y);
+            canvas.scale(s, s);
+            canvas.translate(-org.x, -org.y);
+        }
+        // 弹出面板默认投影：在浮层底板下面先铺两层柔和外阴影（随打开缩放一起动），
+        // 不依赖各控件自己声明/绘制，所有通过 addOverlay 弹出的面板自动生效。
+        if (o->overlayShadowPad() > 0 && canvas.caps().shadow) {
+            const int sr = overlayRadius > 0 ? overlayRadius : dp(6);
+            Canvas::ShadowSpec ambient;
+            ambient.dx = 0.f;
+            ambient.dy = static_cast<float>(dp(kPopupShadowDy));
+            ambient.blur = static_cast<float>(dp(kPopupShadowBlur));
+            ambient.spread = static_cast<float>(dp(kPopupShadowSpread));
+            ambient.color = Color(0, 0, 0, 46);
+            canvas.drawShadow(r, sr, ambient);
+            Canvas::ShadowSpec key;
+            key.dx = 0.f;
+            key.dy = static_cast<float>(dp(kPopupKeyDy));
+            key.blur = static_cast<float>(dp(kPopupKeyBlur));
+            key.spread = 0.f;
+            key.color = Color(0, 0, 0, 52);
+            canvas.drawShadow(r, sr, key);
+        }
         canvas.save();
         // 下拉面板 / 菜单 / 右键弹出层：先把窗口的模糊底图裁到浮层矩形里铺一层，
         // 再压深色蒙版，浮层自己的半透明 popupSurface 叠在上面 —— 看起来就是一块
@@ -608,6 +830,11 @@ void Window::paintOverlays(Canvas& canvas) {
         if (overlayRadius > 0) canvas.clipRoundRect(o->rect(), overlayRadius);
         else canvas.clipRect(o->rect());
         o->paintTree(canvas);
+        // 浮层里的输入框（筛选搜索、对话框命名框等）同样在最上层补光晕，
+        // 坐标系已经平移/缩放到浮层本地，直接以浮层左上角为原点收集即可。
+        const bool glowOn = theme().glowEnabled;
+        paintFocusGlows(canvas, o, Point(0, 0), o->rect(), glowOn);
+        canvas.restore();
         canvas.restore();
     }
 }
@@ -623,12 +850,11 @@ bool Window::frameTick(double dtMs) {
     // animate() 内部可能 setAnimated(false) 或删控件，因此先取快照。
     bool active = false;
     if (Widget::animatedCount() > 0) {
-        const std::vector<Widget*> snapshot = Widget::animatedWidgets();
-        for (Widget* w : snapshot) {
-            // 快照里的指针只在"本帧开始时仍存活"这一点上有保证；
-            // animate() 里删掉的控件会在自己的析构里摘表，但当前快照还指着它，
-            // 所以只走"仍在本窗口树上"的那批：window() 对已摘链的控件返回 nullptr。
-            if (!w || !w->isAnimated()) continue;
+        std::vector<std::pair<Widget*, Guard>> snapshot;
+        snapshot.reserve(Widget::animatedWidgets().size());
+        for (Widget* w : Widget::animatedWidgets()) snapshot.emplace_back(w, w->guard());
+        for (const auto& [w, life] : snapshot) {
+            if (!life.alive() || !w->isAnimated()) continue;
             if (w->window() != this) continue;
             if (w->animate(dtMs)) active = true;
         }
@@ -657,10 +883,11 @@ void Window::framePaint(Canvas& canvas, const Size& clientSize) {
     // 背景
     canvas.save();
     canvas.clipRect(full);
+    canvas.fillRect(full, theme().windowBackground);
     bool drewBackdrop = false;
     if (backdropBlur_ && impl_) {
         if (ImageRef img = impl_->backdropImage()) {
-            // 底图是整屏模糊图：按屏幕坐标把它对齐到当前窗口位置（窗口移动时自然跟手）
+            // 按屏幕坐标对齐缓存。窗口刚移出缓存范围时先显示主题底色。
             const Rect scr = impl_->backdropScreenRect();
             const Point org = impl_->screenPosition();
             if (scr.w > 0 && scr.h > 0) {
@@ -673,14 +900,13 @@ void Window::framePaint(Canvas& canvas, const Size& clientSize) {
     if (drewBackdrop) {
         const int a = std::clamp(static_cast<int>(backdropTint_ * 255.f + 0.5f), 0, 255);
         canvas.fillRect(full, Color(10, 12, 16, a));
-    } else {
-        canvas.fillRect(full, theme().windowBackground);
     }
     canvas.restore();
 
     // 主树 + 浮层
     canvas.save();
     paintTree(canvas);
+    paintFocusGlows(canvas, this, Point(0, 0), full, theme().glowEnabled);
     paintOverlays(canvas);
     canvas.restore();
 
@@ -717,6 +943,9 @@ void Window::framePaint(Canvas& canvas, const Size& clientSize) {
 void Window::frameResize(const Size& clientSize) {
     if (clientSize.w <= 0 || clientSize.h <= 0) return;
     Widget::setGeometry(Rect(0, 0, clientSize.w, clientSize.h));
+    for (size_t i = 0; i < overlayWidgets_.size(); ++i) {
+        if (overlayPolicies_[i] == OverlayPolicy::Modal) overlayWidgets_[i]->setGeometry(rect());
+    }
 }
 
 namespace {
@@ -894,6 +1123,7 @@ void Window::showToolTip() {
 
 void Window::framePointer(PointerAction action, const Point& pos, MouseButton button, int buttons, int wheelDelta,
                           int modifiers) {
+    if (modalChild_) return;
     lastPointer_ = pos;
     MouseAction ma = MouseMove;
     switch (action) {
@@ -915,8 +1145,16 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
     }
 
     // 模态浮层之外：一律吞掉。点不到被遮住的控件，也不该点亮它们的悬停态。
-    // 唯一例外是松手 —— 抓取要清掉，否则模态弹出来时按着的那一下会把抓取留给它。
+    // 点遮罩时退出输入状态并收起弹层，不能把焦点交给被遮住的窗口。
     if (hasModalOverlay() && overlayAt(pos) == nullptr) {
+        if (ma == MousePress) {
+            ++eventDispatchDepth_;
+            hideToolTip();
+            dismissAllOverlays();
+            if (int modal = topModalIndex(); modal >= 0) setFocusWidget(overlayWidgets_[modal]);
+            --eventDispatchDepth_;
+            flushPendingOverlayDeletes();
+        }
         mouseGrab_ = nullptr;
         return;
     }
@@ -936,11 +1174,37 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
         }
     }
 
+    // 主树和模态层使用相同的焦点规则。控件按下时主动聚焦的编辑器或
+    // 新弹出的菜单优先；空白区域交还给所在的对话框或清空主窗口焦点。
+    auto focusAfterPress = [this](Widget* accepted, Widget* previous, Widget* previousOverlay) {
+        if (topOverlay() != previousOverlay || (focus_ && focus_ != previous)) return;
+        Widget* f = accepted;
+        while (f && f != this && !f->acceptsFocus()) f = f->parent();
+        if (!f || f == this || !f->isEnabled() || !f->isVisible()) {
+            const int modal = topModalIndex();
+            f = modal >= 0 ? overlayWidgets_[modal] : nullptr;
+        }
+        if (f) f->setFocusVisible(false);
+        setFocusWidget(f);
+    };
+
     // 浮层优先：挡住主树，点外部则关闭
     if (!overlayWidgets_.empty()) {
         Widget* ov = overlayAt(pos);
+        const int modal = topModalIndex();
+        if (ma == MousePress && modal >= 0 && ov && isSelfOrDescendant(ov, overlayWidgets_[modal]) &&
+            overlayPolicy(topOverlay()) == OverlayPolicy::DismissOnOutsideClick) {
+            // 点回对话框也属于点击菜单外部，收起后重新命中，避免使用已关闭的控件。
+            ++eventDispatchDepth_;
+            dismissAllOverlays();
+            --eventDispatchDepth_;
+            flushPendingOverlayDeletes();
+            ov = overlayAt(pos);
+        }
         if (ov) {
-            inEventDispatch_ = true;
+            ++eventDispatchDepth_;
+            Widget* previous = focus_;
+            Widget* previousOverlay = topOverlay();
             Widget* accepted = dispatchMouseTo(mouseGrab_ ? mouseGrab_ : ov, pos, ma, button, buttons, wheelDelta,
                                                modifiers);
             // 同主路径：浮层里的双击没人要时退化成按下，否则连点的第二下会丢
@@ -949,19 +1213,22 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
                 accepted = dispatchMouseTo(mouseGrab_ ? mouseGrab_ : ov, pos, ma, button, buttons, wheelDelta,
                                            modifiers);
             }
-            if (ma == MousePress && accepted) {
+            if (ma == MousePress) {
                 mouseGrab_ = accepted;
+                focusAfterPress(accepted, previous, previousOverlay);
             } else if (ma == MouseRelease) {
                 mouseGrab_ = nullptr;
             }
-            inEventDispatch_ = false;
+            --eventDispatchDepth_;
             flushPendingOverlayDeletes();
             return;
         }
         if (ma == MousePress && !overlayWidgets_.empty()) {
-            // 点击落在浮层外：整条浮层链（含级联子菜单）一起关，本次点击不再下传
-            // （避免"点一下既关菜单又点到被菜单挡住的东西"）
+            // 关闭主窗口的菜单时只转移焦点，避免同时触发底下的按钮。
+            ++eventDispatchDepth_;
             dismissAllOverlays();
+            if (overlayWidgets_.empty()) focusAfterPress(childAt(pos), focus_, nullptr);
+            --eventDispatchDepth_;
             flushPendingOverlayDeletes();
             return;
         }
@@ -970,7 +1237,9 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
     Widget* target = mouseGrab_ ? mouseGrab_ : childAt(pos);
     if (!target) target = this;
 
-    inEventDispatch_ = true;
+    ++eventDispatchDepth_;
+    Widget* previous = focus_;
+    Widget* previousOverlay = topOverlay();
     Widget* accepted = dispatchMouseTo(target, pos, ma, button, buttons, wheelDelta, modifiers);
 
     // 双击没人要 → 退化成按下。
@@ -984,25 +1253,11 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
 
     if (ma == MousePress) {
         mouseGrab_ = accepted;
-        Widget* f = accepted;
-        while (f && f != this && !f->acceptsFocus()) f = f->parent();
-        if (focus_ && hasOverlay(focus_)) {
-            // 浮层在这次按下里把焦点抢走了（点按钮弹出带输入框的面板）：不能再抢回去，
-            // 否则面板里的输入框永远收不到键盘 —— 表现就是"搜索框点不动、打不进字"。
-        } else if (f && f != this && f->acceptsFocus()) {
-            // 鼠标点出来的焦点不画焦点环（focus-visible）：键盘用户才需要那圈提示，
-            // 鼠标用户刚点过自己就知道焦点在哪，多一圈边框只是噪音。
-            f->setFocusVisible(false);
-            f->setFocus();
-        } else {
-            // 点在空白/非交互区：焦点要还回去。否则输入框的光标会一直在闪，
-            // 用户以为还在编辑，敲键盘却打进上一个控件。
-            setFocusWidget(nullptr);
-        }
+        focusAfterPress(accepted, previous, previousOverlay);
     } else if (ma == MouseRelease) {
         mouseGrab_ = nullptr;
     }
-    inEventDispatch_ = false;
+    --eventDispatchDepth_;
     flushPendingOverlayDeletes();
 }
 
@@ -1010,6 +1265,7 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
 // 为什么不走 dispatchMouseTo：那条路会顺手改 hover / 焦点 / 抓取，而"松手放下文件"
 // 不该改变任何输入状态（尤其不能把焦点从正在编辑的输入框里抢走）。
 bool Window::dropFiles(const std::vector<std::string>& files, const Point& clientPos) {
+    if (modalChild_) return false;
     if (files.empty()) return false;
     if (hasModalOverlay()) return false;   // 模态期间不接新文档
 
@@ -1019,7 +1275,7 @@ bool Window::dropFiles(const std::vector<std::string>& files, const Point& clien
     Widget* target = childAt(clientPos);
     if (!target) target = this;
 
-    inEventDispatch_ = true;
+    ++eventDispatchDepth_;
     bool accepted = false;
     for (Widget* w = target; w != nullptr; w = (w == this ? nullptr : w->parent())) {
         const Point origin = (w == this) ? Point(0, 0) : offsetWithinWindow(w, this);
@@ -1029,7 +1285,7 @@ bool Window::dropFiles(const std::vector<std::string>& files, const Point& clien
             break;
         }
     }
-    inEventDispatch_ = false;
+    --eventDispatchDepth_;
     flushPendingOverlayDeletes();
     return accepted;
 }
@@ -1041,10 +1297,10 @@ void Window::leaveDropTarget() {
     dropTarget_ = nullptr;
     if (!target) return;
 
-    inEventDispatch_ = true;
+    ++eventDispatchDepth_;
     DropEvent ev({}, Point(0, 0), 0, DropPhase::Leave);
     target->sendEvent(ev);
-    inEventDispatch_ = false;
+    --eventDispatchDepth_;
     flushPendingOverlayDeletes();
 }
 
@@ -1053,12 +1309,12 @@ unsigned Window::dragEnter(const std::vector<std::string>& files, const Point& c
     // 任何一轮新的 Enter 都意味着上一轮的悬停目标作废了。
     // 为什么不在这里发 Leave：OLE 保证 Enter/Leave 配对，补发反而会让控件收到两次 Leave。
     dropTarget_ = nullptr;
-    if (files.empty() || hasModalOverlay()) return DropEffectNone;
+    if (files.empty() || modalChild_ || hasModalOverlay()) return DropEffectNone;
 
     Widget* target = childAt(clientPos);
     if (!target) target = this;
 
-    inEventDispatch_ = true;
+    ++eventDispatchDepth_;
     unsigned effect = DropEffectNone;
     for (Widget* w = target; w != nullptr; w = (w == this ? nullptr : w->parent())) {
         const Point origin = (w == this) ? Point(0, 0) : offsetWithinWindow(w, this);
@@ -1072,14 +1328,14 @@ unsigned Window::dragEnter(const std::vector<std::string>& files, const Point& c
             break;
         }
     }
-    inEventDispatch_ = false;
+    --eventDispatchDepth_;
     flushPendingOverlayDeletes();
     return effect;
 }
 
 unsigned Window::dragOver(const std::vector<std::string>& files, const Point& clientPos,
                           int modifiers, unsigned allowedEffects) {
-    if (files.empty() || hasModalOverlay()) return DropEffectNone;
+    if (files.empty() || modalChild_ || hasModalOverlay()) return DropEffectNone;
 
     Widget* target = childAt(clientPos);
     if (!target) target = this;
@@ -1096,9 +1352,9 @@ unsigned Window::dragOver(const std::vector<std::string>& files, const Point& cl
     DropEvent ev(files, Point(clientPos.x - origin.x, clientPos.y - origin.y), modifiers,
                  DropPhase::Over, allowedEffects);
 
-    inEventDispatch_ = true;
+    ++eventDispatchDepth_;
     dropTarget_->sendEvent(ev);
-    inEventDispatch_ = false;
+    --eventDispatchDepth_;
     flushPendingOverlayDeletes();
 
     unsigned effect = (ev.dropEffect() != DropEffectNone) ? ev.dropEffect() : DropEffectCopy;
@@ -1121,6 +1377,7 @@ void Window::framePointerLeave() {
 }
 
 void Window::frameKeyPress(int key, int modifiers) {
+    if (modalChild_) return;
     // 0) 前置按键监听先跑：功能区的 Alt 属于窗口级快捷键，不管焦点在哪都该生效。
     //    只消费自己认得的那几个键，别的原样往下发。
     if (!keyListeners_.empty()) {
@@ -1131,24 +1388,28 @@ void Window::frameKeyPress(int key, int modifiers) {
     }
 
     // VK_ESCAPE：浮层的通用关闭键（整条链一起关，子菜单不会残留）
-    if (key == 27 && !overlayWidgets_.empty()) {
-        inEventDispatch_ = true;
+    if (key == Key_Escape && !overlayWidgets_.empty()) {
+        const auto count = overlayWidgets_.size();
+        ++eventDispatchDepth_;
         dismissAllOverlays();
-        inEventDispatch_ = false;
+        --eventDispatchDepth_;
         flushPendingOverlayDeletes();
-        if (overlayWidgets_.empty()) return;
+        // Esc 关闭菜单时不能再传给其下的对话框。
+        if (overlayWidgets_.size() < count) return;
     }
 
     KeyEvent e(key, modifiers, std::string());
-    inEventDispatch_ = true;
+    ++eventDispatchDepth_;
 
     // 模态浮层把焦点锁在自己里面：万一焦点还停在主树上（对话框刚弹出来、或
     // 谁调了 setFocusWidget(nullptr)），先把它拽回来，别让键盘打到被遮住的控件。
     if (const int modal = topModalIndex(); modal >= 0) {
         Widget* box = overlayWidgets_[modal];
         bool inside = false;
-        for (Widget* p = focus_; p; p = p->parent()) {
-            if (p == box) {
+        // 菜单和下拉面板是窗口的独立浮层，允许它们在模态层上接收按键。
+        for (size_t i = static_cast<size_t>(modal); i < overlayWidgets_.size(); ++i) {
+            if (overlayPolicies_[i] != OverlayPolicy::InputTransparent &&
+                isSelfOrDescendant(focus_, overlayWidgets_[i])) {
                 inside = true;
                 break;
             }
@@ -1174,12 +1435,13 @@ void Window::frameKeyPress(int key, int modifiers) {
         handled = focusNext((modifiers & ShiftModifier) == 0);
     }
 
-    inEventDispatch_ = false;
+    --eventDispatchDepth_;
     flushPendingOverlayDeletes();
     (void)handled;
 }
 
 void Window::frameCharInput(const std::string& text) {
+    if (modalChild_) return;
     if (text.empty()) return;
     KeyEvent e(0, 0, text, EventType::CharInput);
     Widget* f = focus_ ? focus_ : this;
@@ -1187,6 +1449,7 @@ void Window::frameCharInput(const std::string& text) {
 }
 
 void Window::frameComposition(const std::string& preedit, bool commit, int cursorUtf16) {
+    if (modalChild_) return;
     Widget* f = focus_ ? focus_ : this;
     if (!f) return;
     f->compositionEvent(preedit, commit);
@@ -1269,7 +1532,7 @@ void Window::setFocusWidget(Widget* w) {
     Widget* old = focus_;
     focus_ = w;
     if (old) old->focusOutEvent();
-    if (focus_) focus_->focusInEvent();
+    if (focus_ && focus_ == w) focus_->focusInEvent();
 }
 
 void Window::forgetWidget(const Widget* w) {
@@ -1284,7 +1547,9 @@ void Window::forgetWidget(const Widget* w) {
         if (tooltip_ && tooltip_ != w) closeOverlay(tooltip_);
     }
     if (tooltip_ == w) tooltip_ = nullptr;
-    if (modalPrevFocus_ && isSelfOrDescendant(modalPrevFocus_, w)) modalPrevFocus_ = nullptr;
+    for (auto& item : modalFocusHistory_) {
+        if (isSelfOrDescendant(item.second, w)) item.second = nullptr;
+    }
 }
 
 } // namespace nui

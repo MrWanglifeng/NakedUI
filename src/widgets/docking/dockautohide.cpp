@@ -1,6 +1,7 @@
 #include "nakedui/widgets/dockautohide.h"
 
 #include "nakedui/graphics/canvas.h"
+#include "nakedui/core/visual.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/graphics/icon.h"
 #include "dockpaint.h"
@@ -10,6 +11,7 @@
 #include "nakedui/core/window.h"
 
 #include "platform/platform.h"
+#include "../motion_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -230,8 +232,10 @@ void DockAutoHideBar::paint(Canvas& c) {
     c.setFont(labelFont(t));
     for (int i = 0; i < cellCount(); ++i) {
         const Rect cell = tabRect(i);
-        if (i == hover_ || cells_[i] == active_ || (i == dropCell_ && !insertMarker_))
-            c.fillRect(cell, ds.railCellHover);
+        if (i == hover_ || cells_[i] == active_ || (i == dropCell_ && !insertMarker_)) {
+            const SurfaceGeometry g = makeSurfaceGeometry(cell, 4, 0, false, c.scaleFactor());
+            c.fillRoundRect(g.fill, g.fillRadius, ds.railCellHover);
+        }
         const auto* page = cells_[i];
         const bool showIcon = labelMode_ != DockAutoHideLabelMode::TextOnly && page->icon() != 0;
         const bool showText = labelMode_ != DockAutoHideLabelMode::IconOnly;
@@ -298,6 +302,8 @@ bool DockAutoHideBar::mouseMoveEvent(MouseEvent& e) {
     const int index = tabAt(e.pos());
     if (index != hover_) {
         hover_ = index;
+        if (index >= 0) lastHover_ = index;
+        detail::animate01(this, hover01_, index >= 0, Motion{theme().motionFastMs, ease::outCubic()});
         setToolTip(index >= 0 ? cells_[index]->title() : std::string{});
         if (index >= 0 && !manager_->isDragging() && !detail::platformLeftButtonDown()) activated.emit(cells_[index]);
         update();
@@ -307,7 +313,25 @@ bool DockAutoHideBar::mouseMoveEvent(MouseEvent& e) {
 
 void DockAutoHideBar::leaveEvent() {
     hover_ = -1;
+    detail::animate01(this, hover01_, false, Motion{theme().motionFastMs, ease::outCubic()});
     update();
+}
+
+bool DockAutoHideBar::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    int idx = hover_;
+    if (idx < 0 && hover01_ > 0.001f) idx = lastHover_;
+    if (idx < 0 || idx >= cellCount()) return false;
+    const Color glow = theme().focusRing;
+    if (glow.a <= 0) return false;
+    const Rect r = tabRect(idx);
+    if (r.isEmpty()) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(tabRect(idx), 4, 0, false, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(0.45f * hover01_, 0.95f);
+    return out.strength > 0.001f;
 }
 
 DockFlyout::DockFlyout(DockManager* manager, DockSide side, DockWidget* dock)

@@ -2,8 +2,10 @@
 
 #include "nakedui/core/application.h"
 #include "nakedui/graphics/font.h"
+#include "nakedui/graphics/path.h"
 #include "nakedui/core/visual.h"
 #include "nakedui/widgets/lineedit.h"
+#include "motion_util.h"
 
 #include <algorithm>
 #include <cctype>
@@ -24,6 +26,7 @@ public:
     std::function<bool(KeyEvent&)> specialKey;
     std::function<void()> blurHook;  // 失焦 = 提交（Qt 里点走就等于确认）
     std::function<void()> clickHook; // 点进来后重定选区（数字段，不带前缀后缀）
+    std::function<void(bool)> focusHook;  // 焦点变化通知 SpinBox 做边框过渡
     bool keyPressEvent(KeyEvent& e) override {
         if (specialKey && specialKey(e)) return true;
         return LineEdit::keyPressEvent(e);
@@ -41,11 +44,13 @@ public:
         // 焦点环画在 SpinBox 上（边框由它画），但焦点变化只通知这个编辑框：
         // 不显式叫父控件重画，就会出现"点进来没有焦点框、鼠标离开才补上一圈"。
         if (Widget* p = parent()) p->update();
+        if (focusHook) focusHook(false);
         if (blurHook) blurHook();
     }
     void focusInEvent() override {
         LineEdit::focusInEvent();
         if (Widget* p = parent()) p->update();
+        if (focusHook) focusHook(true);
         if (clickHook) clickHook();  // Tab 进来也选中数值，直接敲就替换（QSpinBox 同款）
     }
 };
@@ -63,7 +68,7 @@ std::string trim(const std::string& s) {
 SpinBox::SpinBox(Widget* parent) : Widget(parent) {
     auto* f = new SpinField(this);
     edit_ = f;
-    f->setInnerPadding(2);
+    f->setInnerPadding(3);
     f->setCornerRadius(0);
     f->specialKey = [this](KeyEvent& e) -> bool {
         if (!isEnabled()) return false;
@@ -110,6 +115,7 @@ SpinBox::SpinBox(Widget* parent) : Widget(parent) {
         const size_t n0 = prefix_.size();
         edit_->selectRange(n0, n0 + digits.size());
     };
+    f->focusHook = [this](bool on) { detail::animate01(this, focus01_, on, style().focus); };
     applyFieldStyle();
     refreshText();
     placeField();
@@ -180,11 +186,17 @@ bool SpinBox::parseText(const std::string& raw, int& out) const {
 
 void SpinBox::refreshText() {
     if (!edit_) return;
+    // 前缀 / 后缀是只读装饰：光标、选区、删除、粘贴都不能进入这两段，
+    // 只有中间数值区可选中可编辑。
+    edit_->setReadOnlyPrefix(prefix_.size());
+    edit_->setReadOnlySuffix(suffix_.size());
     const std::string want = formatValue(value_);
     if (edit_->text() == want) return;
     syncing_ = true;
     edit_->setText(want);
     syncing_ = false;
+    edit_->setReadOnlyPrefix(prefix_.size());
+    edit_->setReadOnlySuffix(suffix_.size());
     edit_->setCaret(want.size());
 }
 
@@ -287,17 +299,16 @@ void SpinBox::setFontSize(int pointSize) {
 Rect SpinBox::buttonColumnRect() const {
     if (symbols_ == ButtonSymbols::NoButtons) return Rect();
     const SpinBoxStyle& s = style();
-    const int w = dp(s.arrowColW);
-    const int pad = dp(s.arrowColPad);
-    return Rect(width() - w - pad, pad, w, std::max(0, height() - pad * 2));
+    const int w = std::min(width(), dp(s.arrowColW));
+    // 箭头列贴满右侧整高：输入框 / 上箭头 / 下箭头三等分同一块底板，
+    // 不再在列外留 arrowColPad，按钮 hover / 按下底片才能铺满到外边框。
+    return Rect(width() - w, 0, w, height());
 }
 
 Rect SpinBox::fieldRect() const {
     const Rect col = buttonColumnRect();
-    const SpinBoxStyle& s = style();
-    const int pad = dp(s.arrowColPad);
-    const int right = col.isEmpty() ? width() - pad : col.x - dp(1);
-    return Rect(pad, pad, std::max(0, right - pad), std::max(0, height() - pad * 2));
+    if (col.isEmpty()) return Rect(0, 0, width(), height());
+    return Rect(0, 0, std::max(0, col.x), height());
 }
 
 Rect SpinBox::upButtonRect() const {
@@ -336,6 +347,7 @@ bool SpinBox::mousePressEvent(MouseEvent& e) {
     if (b == 0) return false;
     e.accept();
     pressedBtn_ = b;
+    detail::animate01(this, press01_, true, style().press);
     pressButton(b);
     // 按住连发：先等 400ms（避免手抖多跳），之后 60ms 一拍；accelerated 时每拍加速
     repeatTicks_ = 0;
@@ -369,15 +381,27 @@ bool SpinBox::mouseReleaseEvent(MouseEvent& e) {
     if (pressedBtn_ == 0) return false;
     e.accept();
     pressedBtn_ = 0;
+    detail::animate01(this, press01_, false, style().press);
     stopRepeat();
     update();
     return true;
 }
 
 bool SpinBox::mouseMoveEvent(MouseEvent& e) {
+    if (!isEnabled()) {
+        if (hoverBtn_ != 0) {
+            hoverBtn_ = 0;
+            detail::animate01(this, hover01_, false, style().hover);
+            setCursor(CursorShape::Arrow);
+            update();
+        }
+        return false;
+    }
     const int b = buttonAt(e.pos());
     if (b != hoverBtn_) {
         hoverBtn_ = b;
+        if (b != 0) detail::fadeIn01(this, hover01_, style().hover);
+        else detail::animate01(this, hover01_, false, style().hover);
         setCursor(b != 0 ? CursorShape::Hand : CursorShape::Arrow);
         update();
     }
@@ -387,6 +411,7 @@ bool SpinBox::mouseMoveEvent(MouseEvent& e) {
 void SpinBox::leaveEvent() {
     if (hoverBtn_ != 0) {
         hoverBtn_ = 0;
+        detail::animate01(this, hover01_, false, style().hover);
         setCursor(CursorShape::Arrow);
         update();
     }
@@ -421,7 +446,7 @@ Size SpinBox::sizeHint() const {
     const std::string widest = formatValue(std::max(std::abs(min_), std::abs(max_)));
     int tw = measureTextStandalone(widest, f, sc).w;
     tw = std::max(tw, measureTextStandalone(formatValue(value_), f, sc).w);
-    const int extra = symbols_ == ButtonSymbols::NoButtons ? 0 : dp(s.arrowColW + s.arrowColPad);
+    const int extra = symbols_ == ButtonSymbols::NoButtons ? 0 : dp(s.arrowColW);
     const Size want(tw + dp(20) + extra, dp(s.heightLog > 0 ? s.heightLog : t.controlHeight));
     const Size min = minimumSizeHint();
     return Size(std::max(want.w, min.w), std::max(want.h, min.h));
@@ -453,13 +478,29 @@ const SpinBoxStyle& SpinBox::style() const {
     return cached_;
 }
 
+bool SpinBox::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled() || focus01_ <= 0.001f) return false;
+    const SpinBoxStyle& s = style();
+    if (s.borderFocus.a <= 0) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(
+        rect(), s.radiusLog >= 0 ? s.radiusLog : theme().radiusSmall, 0, false, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = s.borderFocus;
+    out.strength = focus01_;
+    return true;
+}
+
 void SpinBox::paint(Canvas& c) {
     const Theme& t = theme();
     const SpinBoxStyle& s = style();
     const Rect r = rect();
-    const int radius = dp(s.radiusLog >= 0 ? s.radiusLog : t.radiusSmall);
     const bool focused = edit_ && edit_->hasFocus();
     const bool on = isEnabled();
+    const Color outerBorder = detail::mix01(s.border, s.borderFocus, focus01_);
+    const SurfaceGeometry g = makeSurfaceGeometry(
+        r, s.radiusLog >= 0 ? s.radiusLog : t.radiusSmall, t.borderWidth,
+        !s.shape && outerBorder.a > 0, c.scaleFactor());
 
     if (s.shape) {
         VisualState vs;
@@ -467,49 +508,72 @@ void SpinBox::paint(Canvas& c) {
         vs.focused = focused;
         s.shape.call(c, r, vs);
     } else {
-        c.fillRoundRect(r, radius, on ? s.bg : s.bgDisabled);
-        c.strokeRoundRect(Rect::fromLTRB(r.left(), r.top(), r.right() - 1, r.bottom() - 1), radius,
-                          focused && on ? s.borderFocus : s.border, visualStroke(c, t.borderWidth));
+        c.fillRoundRect(g.fill, g.fillRadius, on ? s.bg : s.bgDisabled);
     }
 
     const Rect col = buttonColumnRect();
     if (!col.isEmpty()) {
-        // 分隔线 + 上下两个箭头格
-        c.drawLine(Point(col.x, col.y), Point(col.x, col.y + col.h), s.separator, visualStroke(c, 1));
+        const Rect up = upButtonRect();
+        const Rect dn = downButtonRect();
+        const int midY = col.y + col.h / 2;
+        // 按钮底片先铺在圆角框内（裁到外轮廓），再画分隔线，整格填满不留内缩缝。
+        c.save();
+        c.clipRoundRect(r, g.radius);
+        const auto btnBg = [&](const Rect& rr, int which, const Color& full) {
+            const bool hot = pressedBtn_ == which || (hoverBtn_ == which && on);
+            if (!hot) return;
+            const Color col = pressedBtn_ == which
+                                  ? detail::mix01(s.buttonHover, s.buttonPressed, press01_)
+                                  : detail::mix01(Color(full.r, full.g, full.b, 0), full, hover01_);
+            if (col.a > 0) c.fillRect(rr, col);
+        };
+        btnBg(up, 1, s.buttonHover);
+        btnBg(dn, 2, s.buttonHover);
+        c.restore();
+
+        // 把外框分成三段：左侧输入区 | 右侧上箭头 / 下箭头（竖向分隔贯通，横向只跨箭头列）。
+        const int lineW = visualStroke(c, 1);
+        c.drawLine(Point(col.x, r.y), Point(col.x, r.bottom()), s.separator, lineW);
+        c.drawLine(Point(col.x, midY), Point(r.right(), midY), s.separator, lineW);
+
         const Color arrow = on ? s.arrow : s.arrowDisabled;
         const Color arrowHot = on ? s.arrowHover : s.arrowDisabled;
         const int cx = col.x + col.w / 2;
-        const Rect up = upButtonRect();
-        const Rect dn = downButtonRect();
-        if (pressedBtn_ == 1) {
-            c.fillRect(up, s.buttonPressed);
-        } else if (hoverBtn_ == 1 && on) {
-            c.fillRect(up, s.buttonHover);
-        }
-        if (pressedBtn_ == 2) {
-            c.fillRect(dn, s.buttonPressed);
-        } else if (hoverBtn_ == 2 && on) {
-            c.fillRect(dn, s.buttonHover);
-        }
-        const int hw = dp(s.arrowW);
-        const int hh = dp(s.arrowH);
+        const int hw = std::max(2, dp(s.arrowW + 1));
+        const int hh = std::max(2, dp(s.arrowH + 1));
         if (symbols_ == ButtonSymbols::UpDownArrows) {
-            const int uy = up.y + up.h / 2;
-            const Point upPts[3] = {Point(cx - hw, uy + hh / 2), Point(cx, uy - hh), Point(cx + hw, uy + hh / 2)};
-            c.drawPolyline(upPts, 3, hoverBtn_ == 1 ? arrowHot : arrow, visualStroke(c, 1));
-            const int dy = dn.y + dn.h / 2;
-            const Point dnPts[3] = {Point(cx - hw, dy - hh / 2), Point(cx, dy + hh), Point(cx + hw, dy - hh / 2)};
-            c.drawPolyline(dnPts, 3, hoverBtn_ == 2 ? arrowHot : arrow, visualStroke(c, 1));
+            auto drawTriangle = [&](int cy, bool up, const Color& color) {
+                auto p = std::make_shared<PathData>();
+                p->beginContour();
+                if (up) {
+                    p->addPoint(static_cast<float>(cx - hw), static_cast<float>(cy + hh));
+                    p->addPoint(static_cast<float>(cx + hw), static_cast<float>(cy + hh));
+                    p->addPoint(static_cast<float>(cx), static_cast<float>(cy - hh));
+                } else {
+                    p->addPoint(static_cast<float>(cx - hw), static_cast<float>(cy - hh));
+                    p->addPoint(static_cast<float>(cx + hw), static_cast<float>(cy - hh));
+                    p->addPoint(static_cast<float>(cx), static_cast<float>(cy + hh));
+                }
+                p->computeBounds();
+                c.fillPath(PathRef(p), Point(0, 0), color);
+            };
+            drawTriangle(up.y + up.h / 2, true, (on && hoverBtn_ == 1) || pressedBtn_ == 1 ? arrowHot : arrow);
+            drawTriangle(dn.y + dn.h / 2, false, (on && hoverBtn_ == 2) || pressedBtn_ == 2 ? arrowHot : arrow);
         } else if (symbols_ == ButtonSymbols::PlusMinus) {
             const int uy = up.y + up.h / 2;
             const int dy = dn.y + dn.h / 2;
-            c.drawLine(Point(cx - hw, uy), Point(cx + hw, uy), hoverBtn_ == 1 ? arrowHot : arrow,
-                       visualStroke(c, 1));
-            c.drawLine(Point(cx, uy - hh), Point(cx, uy + hh), hoverBtn_ == 1 ? arrowHot : arrow,
-                       visualStroke(c, 1));
-            c.drawLine(Point(cx - hw, dy), Point(cx + hw, dy), hoverBtn_ == 2 ? arrowHot : arrow,
-                       visualStroke(c, 1));
+            const int lineHotW = visualStroke(c, 1);
+            c.drawLine(Point(cx - hw, uy), Point(cx + hw, uy), (on && hoverBtn_ == 1) || pressedBtn_ == 1 ? arrowHot : arrow,
+                       lineHotW);
+            c.drawLine(Point(cx, uy - hh), Point(cx, uy + hh), (on && hoverBtn_ == 1) || pressedBtn_ == 1 ? arrowHot : arrow,
+                       lineHotW);
+            c.drawLine(Point(cx - hw, dy), Point(cx + hw, dy), (on && hoverBtn_ == 2) || pressedBtn_ == 2 ? arrowHot : arrow,
+                       lineHotW);
         }
+    }
+
+    if (!s.shape) {
+        paintSurfaceBorder(c, g, outerBorder);
     }
 
     if (s.decor) {

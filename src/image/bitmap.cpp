@@ -4,6 +4,7 @@
 // unpremultiplied()/colorAt() 这种"对外直通"的出口才换算。
 #include "nakedui/graphics/image.h"
 
+#include "nakedui/core/dispatch.h"
 #include "nakedui/core/engine.h"
 #include "nakedui/data/file.h"
 #include "nakedui/graphics/image_codec.h"
@@ -263,9 +264,9 @@ Bitmap Bitmap::scaled(int w, int h, ImageQuality q) const {
     // 目标缓冲包成 Surface（行紧凑 BGRA），1:1 已在上面的早退里处理
     Surface dst = Surface::fromBuffer(out.data_->pixels.data(), w, h, w, PixelFormat::BGRA8);
     dst.clip = Rect(0, 0, w, h);
-    // parallel=true：调用方（UI 线程造缩略图/缩放大图）不在并行上下文里，按行分带给线程池
+    // 后台缩略图解码与 UI 绘制可同时发生。只有 UI 线程可提交到共享渲染调度器。
     resampleImage(dst, *data_, Rect(0, 0, data_->width, data_->height), Rect(0, 0, w, h), 1.f, nullptr, q,
-                  false, engineConfig().mipmapDownscale, true);
+                  false, engineConfig().mipmapDownscale, isUiThread());
     return out;
 }
 

@@ -25,6 +25,8 @@
 #include "nakedui/theme/style.h"
 #include "visual_paint.h"
 
+#include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace nui {
@@ -42,6 +44,72 @@ inline int visualStroke(const Canvas& c, int v) {
     if (v <= 0) return 0;
     const int n = static_cast<int>(v * c.scaleFactor());
     return n < 1 ? 1 : n;
+}
+
+// ---------------------------------------------------------------------------
+// 统一的表面几何：hover 底色、边框、顶层光晕共用同一套尺寸/圆角算法。
+//
+//   - outer      边框外轮廓，同时也是顶层光晕的目标矩形；
+//   - fill       底色；有边框时四边各内收 borderPx，边框正好比底色每边大 1px；
+//   - radius     逻辑 dp 圆角（直接传给 Canvas::fillRoundRect / strokeRoundRect）；
+//   - fillRadius 底色圆角 = radius - borderWidth，与边框同心；
+//   - glowRadius 传给 FocusGlowSpec::radius：抵消 Window::paintFocusGlows 的现有换算，
+//                让顶层光晕在任意 DPI 下都与 outer / radius 重合。
+// ---------------------------------------------------------------------------
+struct SurfaceGeometry {
+    Rect outer;
+    Rect fill;
+    int radius = 0;
+    int fillRadius = 0;
+    int glowRadius = 0;
+    int borderWidth = 0;
+
+    bool hasBorder() const { return borderWidth > 0; }
+};
+
+inline int surfaceGlowRadius(int radius, float scale) {
+    if (radius <= 0) return 0;
+    const float sc = std::max(0.01f, scale);
+    auto dp = [sc](int v) {
+        const float f = static_cast<float>(v) * sc;
+        return static_cast<int>(f < 0 ? f - 0.5f : f + 0.5f);
+    };
+    const int target = dp(radius);
+    int out = std::max(1, static_cast<int>(std::lround(static_cast<double>(radius) / static_cast<double>(sc))));
+    while (dp(dp(out)) < target) ++out;
+    while (out > 1 && dp(dp(out - 1)) >= target) --out;
+    return out;
+}
+
+inline SurfaceGeometry makeSurfaceGeometry(const Rect& bounds, int radius, int borderWidth, bool showBorder,
+                                           float scale) {
+    SurfaceGeometry g;
+    g.outer = bounds;
+    g.radius = std::max(0, radius);
+    const int bw = (showBorder && borderWidth > 0) ? borderWidth : 0;
+    const float sc = std::max(0.01f, scale);
+    const int bpx = bw > 0 ? std::max(1, static_cast<int>(static_cast<float>(bw) * sc)) : 0;
+    if (bpx > 0 && bounds.w > bpx * 2 && bounds.h > bpx * 2) {
+        g.borderWidth = bw;
+        g.fill = Rect(bounds.x + bpx, bounds.y + bpx, bounds.w - bpx * 2, bounds.h - bpx * 2);
+        g.fillRadius = std::max(0, g.radius - bw);
+    } else {
+        g.borderWidth = 0;
+        g.fill = bounds;
+        g.fillRadius = g.radius;
+    }
+    g.glowRadius = surfaceGlowRadius(g.radius, sc);
+    return g;
+}
+
+inline void paintSurfaceBorder(Canvas& c, const SurfaceGeometry& g, const Color& color) {
+    if (!g.hasBorder() || color.a <= 0) return;
+    c.strokeRoundRect(g.outer, g.radius, color, std::max(1, visualStroke(c, g.borderWidth)));
+}
+
+inline void paintSurfaceBorderEllipse(Canvas& c, const SurfaceGeometry& g, const Color& color) {
+    if (!g.hasBorder() || color.a <= 0) return;
+    c.strokeEllipse(g.outer, color, std::max(1, visualStroke(c, g.borderWidth)));
 }
 
 // 按钮内容：文字 + 可选前置图标 + 排布方式
@@ -73,9 +141,11 @@ void paintSliderVisual(Canvas& c, const Rect& r, const Theme& t, const SliderSty
                        const Color& accent = Color());
 
 // 下拉框（只画按钮部分，不含浮层列表）。hasValue=false 时画 placeholder 色
+// arrowFlip：右侧箭头的翻转进度（0 = 朝下，1 = 朝上，中间值用于打开/收起动画）；
+// 负值 = 按 open 直接取 0/1，兼容旧的静态调用。
 void paintComboVisual(Canvas& c, const Rect& r, const Theme& t, const ComboStyle& s,
                       const VisualState& st, const std::string& text, bool hasValue, bool open,
-                      int fontPtOverride = 0);
+                      int fontPtOverride = 0, float arrowFlip = -1.f);
 
 // 面板底板。shape 非空时由它接管，否则画圆角矩形
 void paintPanelVisual(Canvas& c, const Rect& r, const Theme& t, const PanelStyle& s,
@@ -87,10 +157,14 @@ void paintPanelVisual(Canvas& c, const Rect& r, const Theme& t, const PanelStyle
 // highlightHeight / highlight01：标题带上的行反馈（hover / 按下），
 // 只作用在带内一条、跟着卡片圆角裁；0 = 不画。
 // highlightRadius：行反馈自己的圆角（dp）；-1 = 跟卡片圆角走。
+// highlightInset：Flat 行反馈左右各内缩的设备像素（PipeUI 的 fillHMargin = pagePad），0 = 铺满整行。
+// highlightSpacingAfterDp：该行与下一段之间的间距（dp），Flat 行反馈据此把"到下一段上沿分隔线"的距离
+// 与"到本行上沿分隔线"的距离算成相等。
 void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBoxStyle& s,
                          const VisualState& st, const std::string& title, GroupBoxLook look,
                          int bandHeight, const Rect& titleRect, bool accentVisible,
-                         int highlightHeight = 0, float highlight01 = 0.f, int highlightRadius = -1);
+                         int highlightHeight = 0, float highlight01 = 0.f, int highlightRadius = -1,
+                         int highlightInset = 0, int highlightSpacingAfterDp = 0);
 
 // 勾选框 / 单选框。box 是盒子的矩形（控件里靠左、垂直居中；单元格里由布局给）；
 // check01 是勾选过渡 0..1（半选时也用它淡入）；label 为空时只画盒子。

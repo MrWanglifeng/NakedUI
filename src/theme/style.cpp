@@ -8,6 +8,13 @@
 
 namespace nui {
 
+namespace {
+// hover 淡入统一时长：太短（60~90ms）在 60Hz 上只有 3~5 帧，肉眼基本等同于瞬切。
+Motion hoverMotion(const Theme& t) {
+    return Motion{std::max(200, t.motionNormalMs + 60), ease::outCubic()};
+}
+} // namespace
+
 ButtonStyle resolveButton(const Theme& t, ButtonVariant v) {
     ButtonStyle s;
     s.radius = t.radiusSmall + 2;
@@ -15,7 +22,8 @@ ButtonStyle resolveButton(const Theme& t, ButtonVariant v) {
     s.padY = t.padY;
     s.borderWidth = t.borderWidth;
     s.fontPt = t.fontNormal;
-    s.hover = Motion{t.motionFastMs, t.motionStandard};
+    s.hover = hoverMotion(t);
+    s.press = Motion{std::max(40, t.motionFastMs * 2 / 3), t.motionStandard};
     s.focusRing = t.focusRing;
 
     switch (v) {
@@ -75,11 +83,33 @@ GroupBoxStyle resolveGroupBox(const Theme& t, GroupBoxLook look) {
     s.radius = t.radius;
     s.borderWidth = t.borderWidth;
     s.fontPt = t.fontNormal;
+    s.hover = hoverMotion(t);
+    s.expand = Motion{t.motionLayoutMs, t.motionEnter};
+    s.collapse = Motion{t.motionExitMs, t.motionExit};
+    s.chevron = Motion{std::max(140, t.motionNormalMs), t.motionStandard};
     s.accent = t.accent;
     if (look == GroupBoxLook::Card) {
         s.background = t.surface;
         s.bandBackground = t.surfaceAlt;
         s.title = t.textPrimary;
+    } else if (look == GroupBoxLook::Flat) {
+        // Flat 是一列段共用一块底板里的"一行"：自己不铺底、不描边，标题照样用主文字色，
+        // 靠字重和行高和下面的子项拉开层级（PipeUI 手风琴的段标题口径）。
+        s.background = Color(0, 0, 0, 0);
+        s.bandBackground = Color(0, 0, 0, 0);
+        s.title = t.textPrimary;
+        // PipeUI 手风琴行反馈：hover 底 = backgroundColorMain3 实色（按 hover 进度淡入，
+        // 不是和页面底混一半的灰），按下 = main4；文字 / 图标从 secondaryColor 提亮到
+        // secondaryColorHovered（这里用主文字色向 textOnAccent 提 55% 得到同档亮度差）。
+        s.titleHover = mixColor(t.textPrimary, t.textOnAccent, 0.55f);
+        s.headerHover = t.controlHover;
+        s.headerPressed = t.controlPressed;
+        s.border = Color(0, 0, 0, 0);
+        s.radius = 0;
+        s.borderWidth = 0;
+        s.contentPad = 8;
+        s.titlePadX = 10;
+        s.bandPadY = 0;
     } else {
         // Frame 不铺底：它要能叠在卡片、侧栏、对话框任何一层上而不带出自己的色块。
         s.background = Color(0, 0, 0, 0);
@@ -103,6 +133,7 @@ LineEditStyle resolveLineEdit(const Theme& t) {
     s.padY = t.padY;
     s.borderWidth = t.borderWidth;
     s.fontPt = t.fontNormal;
+    s.focus = Motion{t.motionNormalMs, t.motionStandard};
     s.gutterBg = withAlpha(t.surfaceAlt, 110);
     s.gutterText = t.textDisabled;
     return s;
@@ -121,12 +152,13 @@ CheckStyle resolveCheck(const Theme& t) {
     s.mark = t.textOnAccent;
     s.markDisabled = t.textDisabled;
     s.focusRing = t.focusRing;
-    s.boxSize = 14;
+    s.boxSize = 18;
     s.radius = (t.radiusSmall >= 6 ? 4 : 3);  // 工业主题方一点，现代主题圆一点
     s.gap = t.padX;
     s.fontPt = t.fontNormal;
     s.borderWidth = t.borderWidth;
-    s.hover = Motion{t.motionFastMs, t.motionStandard};
+    s.hover = hoverMotion(t);
+    s.press = Motion{std::max(50, t.motionFastMs), t.motionStandard};
     s.check = Motion{t.motionFastMs + t.motionFastMs / 3, t.motionStandard};  // 勾比悬停慢三分之一
     return s;
 }
@@ -155,7 +187,10 @@ ComboStyle resolveCombo(const Theme& t) {
     s.borderWidth = t.borderWidth;
     s.fontPt = t.fontNormal;
     s.popupPadY = 4;
-    s.hover = Motion{t.motionFastMs, t.motionStandard};
+    s.hover = hoverMotion(t);
+    s.focus = Motion{t.motionNormalMs, t.motionStandard};
+    s.arrowFlip = Motion{t.motionNormalMs, t.motionStandard};
+    s.itemHoverMotion = hoverMotion(t);
     return s;
 }
 
@@ -193,6 +228,9 @@ TabStyle resolveTab(const Theme& t) {
     s.indicatorInset = t.gapSmall;
     s.borderWidth = t.borderWidth;
     s.fontPt = t.fontNormal;
+    s.hover = hoverMotion(t);
+    s.indicatorMotion = Motion{std::max(200, t.motionNormalMs + 60), ease::inOutCubic()};
+    s.close = hoverMotion(t);
     return s;
 }
 
@@ -296,6 +334,12 @@ RibbonStyle resolveRibbon(const Theme& t, RibbonDensity density, float scale, in
     s.compactGroupW = m.compactGroupMinWidth;
     s.scrollArrowW = m.controlSide;
     s.popupPad = m.popupPadding;
+    s.hover = hoverMotion(t);
+    s.tabHover = hoverMotion(t);
+    s.tabIndicatorMotion = Motion{std::max(200, t.motionNormalMs + 60), ease::inOutCubic()};
+    s.pageScroll = Motion{std::max(180, t.motionNormalMs + 40), t.motionStandard};
+    s.galleryPage = s.pageScroll;
+    s.popup = Motion{t.motionNormalMs, t.motionEnter};
     return s;
 }
 
@@ -396,6 +440,8 @@ CommandButtonStyle resolveCommandButton(const Theme& t, float scale, const Ribbo
     s.focusRing = t.focusRing;
     s.radius = t.radiusSmall + 1;   // 逻辑像素；绘制时由控件按 DPI 换算
     s.borderWidth = t.borderWidth;
+    s.hover = hoverMotion(t);
+    s.press = Motion{std::max(40, t.motionFastMs * 2 / 3), t.motionStandard};
 
     if (ribbon) {
         const RibbonMetrics& m = *ribbon;
@@ -480,8 +526,9 @@ CommandGroupStyle resolveCommandGroup(const Theme& t, float scale) {
     s.arrowIconPx = D(14);
     s.arrowExtent = 0;
     s.arrowRadius = D(4);
-    s.hover = Motion{t.motionFastMs, t.motionStandard};
-    s.scroll = Motion{t.motionNormalMs, t.motionStandard};
+    s.hover = hoverMotion(t);
+    s.scroll = Motion{std::max(180, t.motionNormalMs + 40), t.motionStandard};
+    s.pillMotion = Motion{std::max(220, t.motionNormalMs + 80), ease::inOutCubic()};
     return s;
 }
 
@@ -507,8 +554,10 @@ ToolbarStyle resolveToolbar(const Theme& t) {
     s.iconGap = t.gapSmall;
     s.fontSize = t.fontNormal;          // 9pt 的中文在 11px 上会糊成一片，工具条用常规字号
     s.borderWidth = t.borderWidth;
-    s.overflowWidth = 22;
+    s.overflowWidth = 23;
     s.textUnderExtra = 14;
+    s.hover = hoverMotion(t);
+    s.press = Motion{std::max(40, t.motionFastMs * 2 / 3), t.motionStandard};
     return s;
 }
 
@@ -529,6 +578,7 @@ ProgressStyle resolveProgress(const Theme& t) {
     s.stripeWidth = 8;
     s.stripeGap = 8;
     s.indeterminateMs = 1100;
+    s.value = Motion{t.motionNormalMs, t.motionStandard};
     return s;
 }
 
@@ -548,7 +598,8 @@ SwitchStyle resolveSwitch(const Theme& t) {
     s.gap = t.gapSmall + 2;
     s.fontPt = t.fontNormal;
     s.borderWidth = t.borderWidth;
-    s.hover = Motion{t.motionFastMs, t.motionStandard};
+    s.hover = hoverMotion(t);
+    s.press = Motion{std::max(50, t.motionFastMs), t.motionStandard};
     s.knobMove = Motion{t.motionNormalMs, t.motionStandard};
     return s;
 }
@@ -558,11 +609,14 @@ SliderStyle resolveSlider(const Theme& t) {
     s.track = t.track;
     s.filled = t.accent;
     s.knob = t.knob;
+    s.knobHover = mixColor(t.knob, t.accent, 0.26f);
     s.disabled = t.textDisabled;
     s.focusRing = t.focusRing;
     s.trackHeight = 5;
     s.knobRadius = 9;
     s.ringWidth = t.focusRingWidth;
+    s.hover = hoverMotion(t);
+    s.press = Motion{t.motionFastMs, t.motionStandard};
     return s;
 }
 
@@ -580,6 +634,8 @@ TitleBarStyle resolveTitleBar(const Theme& t) {
     s.buttonGlyphActive = t.textPrimary;
     s.height = t.controlHeight + 8;
     s.fontPt = t.fontNormal;
+    s.hover = hoverMotion(t);
+    s.press = Motion{std::max(40, t.motionFastMs * 2 / 3), t.motionStandard};
     return s;
 }
 
@@ -600,6 +656,7 @@ MenuStyle resolveMenu(const Theme& t) {
     s.padX = t.padX;
     s.arrowRoom = 22;
     s.fontPt = t.fontNormal;
+    s.hover = hoverMotion(t);
     return s;
 }
 
@@ -636,6 +693,8 @@ SegmentedStyle resolveSegmented(const Theme& t) {
     s.padX = 10;
     s.fontPt = t.fontNormal;
     s.borderWidth = t.borderWidth;
+    s.hover = hoverMotion(t);
+    s.thumbMotion = Motion{std::max(220, t.motionNormalMs + 80), ease::inOutCubic()};
     return s;
 }
 
@@ -652,10 +711,11 @@ BreadcrumbStyle resolveBreadcrumb(const Theme& t) {
     s.height = 26;
     s.padX = 6;
     s.gap = 2;
-    s.fontSize = std::max(8, t.fontNormal - 1);
+    s.fontSize = t.fontNormal;
     s.iconSize = 12;
     s.radius = 4;
     s.overflowWidth = 22;
+    s.hover = hoverMotion(t);
     return s;
 }
 
@@ -700,6 +760,7 @@ SidebarStyle resolveSidebar(const Theme& t) {
     s.gripTrackPadY = 10;
     s.gripRadius = 3;
     s.collapse = Motion{t.motionSlowMs, t.motionStandard};
+    s.hover = hoverMotion(t);
     return s;
 }
 
@@ -719,6 +780,7 @@ FilterPanelStyle resolveFilterPanel(const Theme& t) {
     s.barThumb = t.textSecondary.withAlpha(150);
     s.barThumbActive = t.textSecondary;
     s.barWidth = 4;
+    s.hover = hoverMotion(t);
     return s;
 }
 
@@ -729,6 +791,7 @@ ScrollBarStyle resolveScrollBar(const Theme& t) {
     s.thumbHover = t.accent;
     // 显形时长跟主题的"快速"档走：滚动条显形属于"跟随光标"的即时反馈
     s.reveal = Motion{t.motionFastMs + t.motionFastMs / 3, t.motionStandard};
+    s.hover = hoverMotion(t);
     return s;
 }
 
@@ -744,6 +807,9 @@ SpinBoxStyle resolveSpinBox(const Theme& t) {
     s.arrowDisabled = t.textDisabled;
     s.buttonHover = t.controlHover;
     s.buttonPressed = t.controlPressed;
+    s.hover = hoverMotion(t);
+    s.press = Motion{std::max(40, t.motionFastMs * 2 / 3), t.motionStandard};
+    s.focus = Motion{t.motionNormalMs, t.motionStandard};
     return s;
 }
 
@@ -759,6 +825,7 @@ SplitterStyle resolveSplitter(const Theme& t) {
     s.handleHover = t.controlHover;
     s.gripIdle = t.textDisabled;
     s.gripHover = t.textSecondary;
+    s.hover = hoverMotion(t);
     return s;
 }
 
@@ -787,6 +854,9 @@ TreeViewStyle resolveTreeView(const Theme& t) {
     s.dropLine = t.accent;
     s.rubberBg = withAlpha(t.accent, 36);
     s.rubberBorder = t.accent;
+    s.hover = hoverMotion(t);
+    s.expand = Motion{t.motionNormalMs + 30, ease::outCubic()};
+    s.drop = Motion{t.motionFastMs, t.motionStandard};
     return s;
 }
 
@@ -806,6 +876,9 @@ ItemViewStyle resolveItemView(const Theme& t) {
     s.gridLine = t.border;
     s.text = t.textPrimary;
     s.textDisabled = t.textDisabled;
+    s.hover = hoverMotion(t);
+    s.selection = Motion{t.motionNormalMs, t.motionStandard};
+    s.sort = Motion{t.motionNormalMs, t.motionStandard};
     return s;
 }
 
@@ -867,6 +940,9 @@ TableViewStyle resolveTableView(const Theme& t) {
     s.badge = t.accent;
     s.badgeDisabled = t.border;
     s.badgeText = t.textOnAccent;
+    s.hover = hoverMotion(t);
+    s.sort = Motion{t.motionNormalMs, t.motionStandard};
+    s.selection = Motion{t.motionNormalMs, t.motionStandard};
     return s;
 }
 
@@ -880,6 +956,7 @@ DockStyle resolveDock(const Theme& t) {
     s.titleDivider = t.border;
     s.titleBottomLine = t.border;
     s.tabHover = t.controlHover;
+    s.tabIndicator = t.accent;
     s.tabText = t.textPrimary;
     s.tabTextActive = t.accent;
     s.tabIcon = t.textPrimary;
@@ -920,6 +997,9 @@ DockStyle resolveDock(const Theme& t) {
     s.floatBorder = t.border;
     s.floatButtonHover = t.controlHover;
     s.windowBg = t.windowBackground;
+    s.hover = hoverMotion(t);
+    s.tab = hoverMotion(t);
+    s.drop = Motion{t.motionNormalMs, t.motionEnter};
     return s;
 }
 
@@ -931,6 +1011,10 @@ OverlayStyle resolveOverlay(const Theme& t) {
     OverlayStyle s;
     s.cardBg = t.surfaceAlt;
     s.cardBorder = t.border;
+    // 对话框照 PipeUI Dialog / FramelessWindow：正文 backgroundColorMain1（= surface），
+    // 标题栏 backgroundColorMain2 再提一档（= surfaceAlt）；toast 继续吃 cardBg。
+    s.dialogBg = t.surface;
+    s.dialogHeaderBg = t.surfaceAlt;
     s.text = t.textPrimary;
     s.textMuted = t.textSecondary;
     s.borderWidth = t.borderWidth;
@@ -945,13 +1029,18 @@ OverlayStyle resolveOverlay(const Theme& t) {
     s.shadowPad = 2;
     s.shadowDx = 0;
     s.shadowDy = 2;
+    s.enter = motion(t.motionEnterMs, t.motionEnter);
+    s.leave = motion(t.motionExitMs, t.motionExit);
+    s.dialogShadowBlur = t.dialogShadowBlur;
+    s.dialogBackdropBlur = t.dialogBackdropBlur;
 
     s.scrim = t.overlay;
     s.titleText = t.textPrimary;
-    s.closeHoverBg = t.controlHover;
+    // PipeUI TitleBarButton：常态图标 iconColor，hover 整格 danger 底 + 前景色（白）图标
+    s.closeHoverBg = t.danger;
     s.closeGlyph = t.textSecondary;
-    s.closeGlyphHover = t.danger;
-    s.headerLine = t.border;
+    s.closeGlyphHover = t.textOnAccent;
+    s.headerLine = withAlpha(t.border, 0.85f);
     s.footerLine = t.border;
     s.footerSeparator = false;
 

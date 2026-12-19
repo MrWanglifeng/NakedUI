@@ -237,6 +237,7 @@ public:
         s.titleDivider = Color(72, 92, 130);
         s.titleBottomLine = Color(96, 148, 255);
         s.tabHover = Color(52, 66, 94);
+        s.tabIndicator = Color(255, 214, 120);
         s.tabText = Color(178, 196, 226);
         s.tabTextActive = Color(255, 214, 120);
         s.tabIcon = Color(150, 172, 208);
@@ -271,6 +272,7 @@ public:
         s.previewLitGlyph = Color(255, 214, 120);
         s.previewIdleGlyph = Color(150, 172, 208, 140);
         dock_->setStyle(s);
+        if (workspace_) workspace_->setStyle(s);
         message("已套用自定义 DockStyle");
     }
 
@@ -447,6 +449,7 @@ private:
         const int themeGroup = view->addGroup("外观");
         view->addMediumButton(themeGroup, 21, "深色现代", IconId::Eye);
         view->addMediumButton(themeGroup, 22, "工业方角", IconId::Grid);
+        view->addMediumButton(themeGroup, 25, "下一主题", IconId::Refresh);
         const int perspective = view->addGroup("透视");
         view->addMediumButton(perspective, 23, "存为透视", IconId::Save);
         view->addMediumButton(perspective, 24, "删除透视", IconId::Trash);
@@ -483,6 +486,13 @@ private:
                 case 12: message("查找（示例）"); break;
                 case 21: Application::instance().setTheme(Theme::darkModern()); break;
                 case 22: Application::instance().setTheme(Theme::darkIndustrial()); break;
+                case 25: {
+                    static int themeIndex = 0;
+                    themeIndex = (themeIndex + 1) % Theme::builtinThemeCount();
+                    Application::instance().setTheme(Theme::builtinTheme(themeIndex));
+                    message("主题：" + Theme::builtinThemeInfo(themeIndex).name);
+                    break;
+                }
                 case 23: savePerspective(); break;
                 case 24: removePerspective(); break;
                 default: break;
@@ -495,13 +505,28 @@ private:
 
     // ---------------------------------------------------------------- 停靠区
     void buildPanels() {
-        // 中央画布（文档页签），其余面板都相对它劈分
-        auto* documents = new TabWidget();
-        documents->addTab("P-003 管段 ISO 图", page("P-003 · 600# · A335-P11", "管段长度 1240 mm，坡度 1:100。"));
-        documents->addTab("弯头 R=1.5D 详图", page("弯头 R=1.5D", "编号 EL-002"));
-        documents->addTab("等级库 600# 校核", page("等级库 600#", "校核状态：已复核"));
-        documents->setCurrentIndex(0);
-        canvas_ = panel(DockManager::CentralDockId, "画布", IconId::File, documents, DockSide::Right);
+        // 中央：内层 DockManager 作为工作区（“画布”外壳里再装一套停靠世界），
+    // 三篇文档是工作区里的 DockWidget，可以在工作区内拖动重排 / 停靠 / 劈分。
+    workspace_ = new DockManager();
+    dock_->setWorkspaceManager(workspace_);
+    canvas_ = dock_->dockWidget(DockManager::CentralDockId);
+    if (canvas_) {
+        canvas_->setTitle("画布");
+        canvas_->setIcon(static_cast<int>(IconId::File));
+    }
+    auto addDocument = [this](const char* id, const char* title, Widget* content, DockArea* ref) {
+        auto* doc = new DockWidget(id, title);
+        doc->setIcon(static_cast<int>(IconId::File));
+        doc->setContent(content);
+        return workspace_->addDockWidget(DockSide::Center, doc, ref);
+    };
+    auto* iso = addDocument("P-003", "P-003 管段 ISO 图",
+                            page("P-003 · 600# · A335-P11", "管段长度 1240 mm，坡度 1:100。"), nullptr);
+    addDocument("EL-002", "弯头 R=1.5D 详图", page("弯头 R=1.5D", "编号 EL-002"),
+                iso && iso->area() ? iso->area() : nullptr);
+    addDocument("SPEC-600", "等级库 600# 校核", page("等级库 600#", "校核状态：已复核"),
+                iso && iso->area() ? iso->area() : nullptr);
+    if (iso && iso->area()) iso->area()->setCurrentIndex(0);
 
         // 底部：输出日志
         auto* output = panel("output", "输出", IconId::Info, page("操作日志", "工作台已就绪"), DockSide::Bottom, canvas_->area());
@@ -658,6 +683,7 @@ private:
     Widget* body_ = nullptr;
     Sidebar* sidebar_ = nullptr;
     DockManager* dock_ = nullptr;
+    DockManager* workspace_ = nullptr;
     DockWidget* canvas_ = nullptr;
     DockWidget* properties_ = nullptr;
     StatusBar* status_ = nullptr;

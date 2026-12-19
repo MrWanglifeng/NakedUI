@@ -1,6 +1,9 @@
 #include "nakedui/widgets/tabwidget.h"
 
+#include "nakedui/anim/anim.h"
+#include "nakedui/core/color_util.h"
 #include "nakedui/core/visual.h"
+#include "motion_util.h"
 
 #include <algorithm>
 
@@ -28,7 +31,10 @@ int TabWidget::insertTab(int index, const std::string& text, Widget* page) {
         addChild(page);          // 接管所有权（已在 children_ 里时是空操作）
         page->setVisible(false); // 只有当前页可见，先按不可见挂上去
     }
-    if (current_ >= index) ++current_;  // 插在当前页左边：当前页跟着往右挪一位
+    if (current_ >= index) {
+        ++current_;  // 插在当前页左边：当前页跟着往右挪一位
+        snapSelectionAnim();
+    }
 
     invalidateTabs();
     const bool autoSelect = (current_ < 0 && count() > 0);
@@ -69,6 +75,10 @@ Widget* TabWidget::removeTab(int index) {
     closeHover_ = false;
     pressedTab_ = -1;
     pressedClose_ = -1;
+    snapSelectionAnim();
+    anim::stopTransition(this, &hoverProgress_);
+    hoverProgress_ = 0.f;
+    hoverAnimIndex_ = -1;
     syncPages();
     updateGeometry();
     update();
@@ -90,6 +100,10 @@ void TabWidget::clearTabs() {
     closeHover_ = false;
     pressedTab_ = -1;
     pressedClose_ = -1;
+    snapSelectionAnim();
+    anim::stopTransition(this, &hoverProgress_);
+    hoverProgress_ = 0.f;
+    hoverAnimIndex_ = -1;
     invalidateTabs();
     updateGeometry();
     update();
@@ -99,8 +113,29 @@ void TabWidget::clearTabs() {
 void TabWidget::setCurrentIndex(int index) {
     if (index != -1 && !validTab(index)) return;  // 越界当没听见，不发信号
     if (index == current_) return;
+    const int prev = current_;
+    const Rect fromRect = validTab(prev) ? tabRect(prev) : Rect();
     current_ = index;
     syncPages();
+
+    const Rect toRect = validTab(index) ? tabRect(index) : Rect();
+    if (!fromRect.isEmpty() && !toRect.isEmpty() && window() && isVisible() && anim::allowsMotion(this)) {
+        anim::stopTransition(this, &indicatorProgress_);
+        selFrom_ = fromRect;
+        selTo_ = toRect;
+        indicatorFadeFrom_ = prev;
+        indicatorProgress_ = 0.f;
+        const Motion m = style().indicatorMotion;
+        anim::tween(&indicatorProgress_, 0.f, 1.f, m.ms, m.ease)
+            ->attach(this)
+            ->onFinished([this]() {
+                indicatorFadeFrom_ = -1;
+                update();
+            })
+            ->start();
+    } else {
+        snapSelectionAnim();
+    }
     update();
     currentChanged.emit(current_);
 }
@@ -118,6 +153,41 @@ Rect TabWidget::pageRect() const {
 }
 
 int TabWidget::tabBarHeight() const { return dp(std::max(1, style().barHeight)); }
+
+Rect TabWidget::indicatorRectFor(const Rect& tabR) const {
+    if (tabR.isEmpty()) return Rect();
+    const TabStyle& s = style();
+    const int ih = std::max(1, dp(s.indicatorHeight));
+    const int inset = dp(std::max(0, s.indicatorInset));
+    const int barH = tabBarHeight();
+    return Rect(tabR.x + inset, barH - ih - dp(1), std::max(0, tabR.w - inset * 2), ih);
+}
+
+Rect TabWidget::selectedTabRect() const {
+    const Rect cur = tabRect(current_);
+    if (indicatorProgress_ < 0.999f && !selFrom_.isEmpty() && !selTo_.isEmpty()) {
+        const float t = std::clamp(indicatorProgress_, 0.f, 1.f);
+        const auto lerpI = [t](int a, int b) {
+            return a + static_cast<int>(static_cast<float>(b - a) * t + 0.5f);
+        };
+        return Rect(lerpI(selFrom_.x, selTo_.x), lerpI(selFrom_.y, selTo_.y),
+                    lerpI(selFrom_.w, selTo_.w), lerpI(selFrom_.h, selTo_.h));
+    }
+    return cur;
+}
+
+Rect TabWidget::selectedIndicatorRect() const {
+    if (!validTab(current_)) return Rect();
+    return indicatorRectFor(selectedTabRect());
+}
+
+void TabWidget::snapSelectionAnim() {
+    anim::stopTransition(this, &indicatorProgress_);
+    indicatorProgress_ = 1.f;
+    selFrom_ = Rect();
+    selTo_ = Rect();
+    indicatorFadeFrom_ = -1;
+}
 
 void TabWidget::syncPages() {
     for (int i = 0; i < count(); ++i) {
@@ -171,6 +241,7 @@ void TabWidget::setTabEnabled(int index, bool on) {
     if (!on && hovered_ == index) {
         hovered_ = -1;
         closeHover_ = false;
+        updateHoverIndex(-1);
     }
     update();
 }
@@ -399,7 +470,30 @@ void TabWidget::paint(Canvas& c) {
     font.family = theme().fontFamily;
     font.pointSize = fontSize_ > 0 ? fontSize_ : s.fontPt;
 
-    // 2) 标签
+    // 2) 指示条：先画在文字下面。
+    //    选中滑块和 hover 下划线是同一层级，选中滑块永远在上；不铺点击/选中底色，
+    //    也不给标签画边框，只靠底部色条区分状态。
+    if (validTab(current_)) {
+        const Rect ind = selectedIndicatorRect();
+        if (!ind.isEmpty()) {
+            const int ih = std::max(1, dp(s.indicatorHeight));
+            c.fillRoundRect(ind, std::max(1, ih / 2), s.indicator);
+        }
+    }
+    // hover 下划线：宽度按 hoverProgress_ 从中心展开 / 向中心收缩（PipeUI 同款 OutCubic）
+    if (hoverAnimIndex_ >= 0 && hoverAnimIndex_ != current_ && hoverProgress_ > 0.01f &&
+        validTab(hoverAnimIndex_) && en && tabs_[static_cast<size_t>(hoverAnimIndex_)].enabled) {
+        const Rect tr = tabRect(hoverAnimIndex_);
+        const Rect full = indicatorRectFor(tr);
+        if (full.w > 0) {
+            const float p = std::clamp(hoverProgress_, 0.f, 1.f);
+            const int w = std::max(1, static_cast<int>(static_cast<float>(full.w) * p + 0.5f));
+            const Rect hr(full.x + (full.w - w) / 2, full.y, std::min(full.w, w), full.h);
+            c.fillRoundRect(hr, std::max(1, full.h / 2), s.hoverUnderline);
+        }
+    }
+
+    // 3) 标签文字 / 图标 / 关闭按钮
     for (int i = 0; i < count(); ++i) {
         const Rect tr = tabRect(i);
         if (tr.isEmpty()) continue;  // 放不下的标签：不画（键盘仍可达）
@@ -407,31 +501,24 @@ void TabWidget::paint(Canvas& c) {
         const bool sel = (i == current_);
         const bool tabEn = en && tab.enabled;
         const bool hov = tabEn && hovered_ == i;
-        const Color fg = !tabEn ? s.textDisabled : (sel ? s.textSelected : s.text);
 
-        if (sel) {
-            if (s.tabBgSelected.a > 0) c.fillRect(tr, s.tabBgSelected);
-            // 选中指示条：底部一条圆头短线。整块底色的方案在"标签条和页面同色"时看不出来，
-            // 这条线换个主题也只是换 token，不会脏
-            const int ih = std::max(1, dp(s.indicatorHeight));
-            const int inset = dp(std::max(0, s.indicatorInset));
-            const Rect ind(tr.x + inset, barH - ih - dp(1), std::max(0, tr.w - inset * 2), ih);
-            if (ind.w > 0) c.fillRoundRect(ind, ih / 2, s.indicator);
-        } else {
-            // 未选中：悬停只画一条灰色下划线（与选中指示条同几何、同内缩），
-            // 不铺整块底片 —— 整块高亮和选中态抢注意力，标签条也显脏。
-            // 按下仍给一次底片反馈，按下去和划过要有区别。
-            if (pressedTab_ == i) {
-                const int v = dp(std::max(0, s.hoverInset));
-                const Rect chip(tr.x + v, v, std::max(0, tr.w - v * 2), std::max(0, barH - v * 2));
-                if (chip.w > 0 && chip.h > 0)
-                    c.fillRoundRect(chip, dp(std::max(0, s.radius)), s.tabBgPressed);
-            } else if (hov) {
-                const int ih = std::max(1, dp(s.indicatorHeight));
-                const int inset = dp(std::max(0, s.indicatorInset));
-                const Rect ind(tr.x + inset, barH - ih - dp(1), std::max(0, tr.w - inset * 2), ih);
-                if (ind.w > 0) c.fillRoundRect(ind, ih / 2, s.hoverUnderline);
-            }
+        // 选中文字颜色随滑块进度渐变：新选中由普通色→选中色，旧选中反向退回
+        float selW = sel ? 1.f : 0.f;
+        if (indicatorProgress_ < 0.999f) {
+            if (sel) selW = indicatorProgress_;
+            else if (i == indicatorFadeFrom_) selW = 1.f - indicatorProgress_;
+        }
+        Color fg = s.text;
+        if (!tabEn) {
+            fg = s.textDisabled;
+        } else if (selW >= 0.999f) {
+            fg = s.textSelected;
+        } else if (selW > 0.001f) {
+            fg = mixColor(s.text, s.textSelected, selW);
+        } else if (hoverAnimIndex_ == i && hoverProgress_ > 0.001f) {
+            // hover 文字略微向选中色靠拢，和逐渐展开的灰下划线同步
+            const Color hoverCol = mixColor(s.text, s.textSelected, 0.5f);
+            fg = mixColor(s.text, hoverCol, std::clamp(hoverProgress_, 0.f, 1.f));
         }
 
         // 图标 + 文字：图标靠左，文字在"图标之后、关闭按钮之前"这块里居中
@@ -453,27 +540,22 @@ void TabWidget::paint(Canvas& c) {
         // 关闭按钮（常显：隐藏到 hover 才出会让命中区不可预期）
         const Rect cr = closeRect(i);
         if (!cr.isEmpty()) {
-            if (closeHover_ && hovered_ == i) c.fillRoundRect(cr, dp(3), s.closeBgHover);
+            if (closeHover_ && hovered_ == i) {
+                const Color& cb = s.closeBgHover;
+                c.fillRoundRect(cr, dp(3), detail::mix01(Color(cb.r, cb.g, cb.b, 0), cb, close01_));
+            }
             const int cp = dp(std::max(1, s.closePx));
             if (const PathRef x = iconGeometry(IconId::Close, cp, std::max(1.5f, cp * 0.09f))) {
-                c.fillPath(x, Point(static_cast<float>(cr.x), static_cast<float>(cr.y)),
-                           !tabEn ? s.textDisabled : (closeHover_ && hovered_ == i ? s.closeGlyphHover : s.closeGlyph));
+                const Color g = !tabEn ? s.textDisabled
+                                       : (closeHover_ && hovered_ == i
+                                              ? detail::mix01(s.closeGlyph, s.closeGlyphHover, close01_)
+                                              : s.closeGlyph);
+                c.fillPath(x, Point(static_cast<float>(cr.x), static_cast<float>(cr.y)), g);
             }
         }
     }
 
-    // 3) 标签条与页面之间的那根线
-    const int bw = visualStroke(c, s.borderWidth);
-    if (bw > 0 && s.divider.a > 0) c.fillRect(Rect(0, barH - bw, r.w, bw), s.divider);
-
-    // 4) 焦点环：只框当前标签，和表格的 focus 语义一致（键盘进来才画）
-    if (hasFocus() && focusVisible() && validTab(current_)) {
-        const Rect tr = tabRect(current_);
-        if (!tr.isEmpty()) {
-            c.strokeRoundRect(tr.adjusted(1, 1, 1, 1), dp(std::max(0, s.radius)), s.focusRing,
-                              visualStroke(c, theme().focusRingWidth));
-        }
-    }
+    // 3) 标签条与页面之间不画分隔边框，标签只保留底部色条。
 
     if (s.decor) s.decor.call(c, Rect(0, 0, r.w, barH), st);
 }
@@ -481,8 +563,9 @@ void TabWidget::paint(Canvas& c) {
 // ------------------------------------------------------------------ 事件
 
 void TabWidget::resizeEvent(const Size& oldSize) {
-    (void)oldSize;
-    // 标签宽要按新宽度重算（压缩档和铺满都跟宽度有关）
+    // 标签宽只跟控件宽度有关。切页时页面 sizeHint 变化往往只改变高度，
+    // 此时标签矩形并没变，不能打断正在进行的选中指示条滑动动画。
+    if (oldSize.w != width()) snapSelectionAnim();
     invalidateTabs();
     syncPages();
 }
@@ -532,15 +615,84 @@ bool TabWidget::mouseMoveEvent(MouseEvent& e) {
     const int idx = tabAt(e.pos());
     const bool hot = idx >= 0 && isEnabled() && tabs_[static_cast<size_t>(idx)].enabled &&
                      closeRect(idx).contains(e.pos());
-    if (idx == hovered_ && hot == closeHover_) {
-        e.accept();
-        return true;
+    if (idx != hovered_ || hot != closeHover_) {
+        hovered_ = idx;
+        if (hot != closeHover_) {
+            closeHover_ = hot;
+            if (hot) {
+                lastCloseTab_ = idx;
+                detail::fadeIn01(this, close01_, style().close);
+            } else {
+                detail::animate01(this, close01_, false, style().close);
+            }
+        }
+        setCursor(idx >= 0 && tabs_[static_cast<size_t>(idx)].enabled ? CursorShape::Hand : CursorShape::Arrow);
+        updateHoverIndex(idx);
+        update();
     }
-    hovered_ = idx;
-    closeHover_ = hot;
-    setCursor(idx >= 0 && tabs_[static_cast<size_t>(idx)].enabled ? CursorShape::Hand : CursorShape::Arrow);
-    update();
     e.accept();
+    return true;
+}
+
+bool TabWidget::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const TabStyle& s = style();
+    const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
+    if (glow.a <= 0) return false;
+
+    Rect target;
+    int radius = 0;
+    float strength = 0.f;
+    int closeIdx = -1;
+    if (pressedClose_ >= 0) {
+        closeIdx = pressedClose_;
+        strength = 0.85f;
+    } else if (closeHover_ && hovered_ >= 0) {
+        closeIdx = hovered_;
+        strength = std::max(close01_ * 0.45f, 0.45f * close01_);
+    } else if (close01_ > 0.001f && lastCloseTab_ >= 0) {
+        closeIdx = lastCloseTab_;
+        strength = close01_ * 0.45f;
+    }
+    if (closeIdx >= 0) {
+        target = closeRect(closeIdx);
+        if (target.isEmpty()) return false;
+        radius = 3;
+    } else {
+        int tabIdx = -1;
+        if (hoverProgress_ > 0.001f) {
+            if (hoverAnimIndex_ >= 0) tabIdx = hoverAnimIndex_;
+            else if (hovered_ >= 0) tabIdx = hovered_;
+        }
+        if (tabIdx < 0) tabIdx = hovered_;
+        if (pressedTab_ >= 0) {
+            const Rect tr = tabRect(pressedTab_);
+            if (tr.isEmpty()) return false;
+            const int inset = dp(s.hoverInset);
+            target = Rect(tr.x + inset, tr.y + inset,
+                          std::max(0, tr.w - inset * 2), std::max(1, tr.h - inset * 2));
+            radius = std::max(0, s.radius);
+            strength = 0.85f;
+        } else {
+            if (tabIdx < 0) return false;
+            // hover 态的颜色条就是底部指示条：光晕取同一宽度（随展开进度同步），
+            // 不能再框住整个标签，否则会比可见的 hover 色条大一圈。
+            const Rect tr = tabRect(tabIdx);
+            if (tr.isEmpty()) return false;
+            const Rect full = indicatorRectFor(tr);
+            if (full.w <= 0) return false;
+            const float p = std::clamp(hoverProgress_, 0.f, 1.f);
+            const int w = std::max(1, static_cast<int>(static_cast<float>(full.w) * p + 0.5f));
+            target = Rect(full.x + (full.w - w) / 2, full.y, std::min(full.w, w), full.h);
+            radius = std::max(1, dp(s.indicatorHeight) / 2);
+            strength = hoverProgress_ * 0.45f;
+        }
+    }
+    if (target.isEmpty() || strength <= 0.001f) return false;
+    out.rect = target;
+    out.radius = radius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
     return true;
 }
 
@@ -581,11 +733,66 @@ bool TabWidget::keyPressEvent(KeyEvent& e) {
 void TabWidget::enterEvent() { update(); }
 
 void TabWidget::leaveEvent() {
-    if (hovered_ < 0 && !closeHover_) return;
-    hovered_ = -1;
-    closeHover_ = false;
-    setCursor(CursorShape::Arrow);
+    if (hovered_ >= 0 || closeHover_) {
+        hovered_ = -1;
+        if (closeHover_) detail::animate01(this, close01_, false, style().close);
+        closeHover_ = false;
+        setCursor(CursorShape::Arrow);
+        updateHoverIndex(-1);
+    }
     update();
+}
+
+void TabWidget::updateHoverIndex(int index) {
+    const bool eligible = index >= 0 && validTab(index) && isEnabled() &&
+                          tabs_[static_cast<size_t>(index)].enabled;
+    const int target = eligible ? index : -1;
+    if (target == hoverAnimIndex_) {
+        if (target >= 0 && hoverProgress_ < 0.999f) {
+            // 又回到正在收缩 / 展开的那枚：从当前进度接着走完，不闪回 0
+            if (window() && isVisible() && anim::allowsMotion(this)) {
+                anim::stopTransition(this, &hoverProgress_);
+                const Motion m = style().hover;
+                anim::tween(&hoverProgress_, hoverProgress_, 1.f, m.ms, m.ease)
+                    ->attach(this)
+                    ->start();
+            } else {
+                hoverProgress_ = 1.f;
+            }
+        }
+        return;
+    }
+    if (target < 0) {
+        if (hoverAnimIndex_ < 0) return;
+        anim::stopTransition(this, &hoverProgress_);
+        if (!window() || !isVisible() || !anim::allowsMotion(this)) {
+            hoverProgress_ = 0.f;
+            hoverAnimIndex_ = -1;
+            return;
+        }
+        const Motion m = style().hover;
+        anim::tween(&hoverProgress_, hoverProgress_, 0.f, m.ms, m.ease)
+            ->attach(this)
+            ->onFinished([this]() {
+                if (hovered_ < 0) {
+                    hoverAnimIndex_ = -1;
+                    hoverProgress_ = 0.f;
+                    update();
+                }
+            })
+            ->start();
+        return;
+    }
+    // 进入（或换到）另一枚标签：下划线从中心重新展开（PipeUI updateHoverIndex 口径）
+    anim::stopTransition(this, &hoverProgress_);
+    hoverAnimIndex_ = target;
+    if (!window() || !isVisible() || !anim::allowsMotion(this)) {
+        hoverProgress_ = 1.f;
+        return;
+    }
+    hoverProgress_ = 0.f;
+    const Motion m = style().hover;
+    anim::tween(&hoverProgress_, 0.f, 1.f, m.ms, m.ease)->attach(this)->start();
 }
 
 int TabWidget::nextEnabled(int from, int dir, bool wrap) const {

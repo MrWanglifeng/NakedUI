@@ -253,14 +253,14 @@ public:
                                 floating_->isMaximized() ? IconId::Restore : IconId::Maximize, IconId::Close};
         for (int i = 0; i < 4; ++i) {
             const Rect box = button(i);
-            if (i == hover_) c.fillRect(box, ds.floatButtonHover);
+            if (isEnabled() && i == hover_) c.fillRect(box, ds.floatButtonHover);
             detail::paintDockButtonIcon(c, icons[i], box, ds.floatTitleText);
         }
         c.fillRect(Rect(0, height() - 1, width(), 1), ds.floatBorder);
     }
 
     bool mousePressEvent(MouseEvent& e) override {
-        if (e.button() != MouseButton::Left) return false;
+        if (!isEnabled() || e.button() != MouseButton::Left) return false;
         if (!manager_->isDragging()) moving_ = false;
         pressed_ = true;
         start_ = e.globalPos();
@@ -289,7 +289,7 @@ public:
             if (moving_) setToolTip({});
             return moving_;
         }
-        hover_ = hit(e.pos());
+        hover_ = isEnabled() ? hit(e.pos()) : -1;
         const char* labels[] = {"停靠", "最小化", "最大化或还原", "关闭"};
         setToolTip(hover_ >= 0 ? labels[hover_] : "");
         update();
@@ -696,6 +696,8 @@ void DockManager::setWorkspaceManager(DockManager* mgr) {
     if (mgr == this) return;
     workspace_ = mgr;
     if (!mgr) return;
+    mgr->workspaceTabBar_ = true;
+    mgr->update();
     setCentralWidget(mgr);
     // 工作区那枚面板自己不许关、不许浮、不许收边：它只是种"容器"，关的是里面的文档页
     if (centralDock_) centralDock_->setClosable(false);
@@ -721,11 +723,15 @@ bool DockManager::isManagedOutsideContainer(const DockArea* area) const {
 }
 
 bool DockManager::canFloatArea(const DockArea* area) const {
+    // 工作区是固定区域：内部的文档页/区域都不能浮出成独立窗口
+    if (workspaceTabBar_) return false;
     return area && area->count() > 0 && !isCentralArea(area) &&
            std::ranges::all_of(area->docks(), [](const DockWidget* d) { return d->hasFeature(DockFeature::Floatable); });
 }
 
 bool DockManager::canAutoHideArea(const DockArea* area) const {
+    // 工作区不支持自动隐藏收边
+    if (workspaceTabBar_) return false;
     return area && area->count() > 0 && !isCentralArea(area) &&
            std::ranges::all_of(area->docks(), [](const DockWidget* d) { return d->hasFeature(DockFeature::AutoHideable); });
 }
@@ -791,7 +797,7 @@ DockAreaPlacement DockManager::resolveOrigin(const FloatOrigin& origin) const {
 }
 
 void DockManager::setDockWidgetFloating(DockWidget* dock, bool on) {
-    if (!dock || !dock->area()) return;
+    if (!dock || !dock->area() || workspaceTabBar_) return;
     if (!on) {
         if (isFloating(dock)) dockAreaBack(dock->area());
         return;
@@ -1001,7 +1007,7 @@ void DockManager::setDockWidgetAutoHidden(DockWidget* dock, bool on) {
 }
 
 void DockManager::setDockWidgetAutoHidden(DockWidget* dock, bool on, DockSide side) {
-    if (!dock || dock->owner_ != this || (side != DockSide::None && !barForSide(side))) return;
+    if (!dock || dock->owner_ != this || workspaceTabBar_ || (side != DockSide::None && !barForSide(side))) return;
     if (!on) {
         if (isAutoHidden(dock)) restoreAutoHideDockArea(dock->area());
         return;
@@ -1377,15 +1383,16 @@ void DockManager::updateDockDrag(const Point& globalPos) {
         return;
     }
 
-    // ③ 离开页签带 = 立刻脱成真浮窗，再算落点
-    if (dragWholeArea_ || dragging_->hasFeature(DockFeature::Floatable)) detachDragWindow(globalPos);
+    // ③ 离开页签带 = 立刻脱成真浮窗，再算落点（工作区不允许脱窗，只在区内换位/停靠）
+    if (!workspaceTabBar_ && (dragWholeArea_ || dragging_->hasFeature(DockFeature::Floatable)))
+        detachDragWindow(globalPos);
     refreshDragTarget(globalPos);
 }
 
 // 脱成真浮窗：走既有 setDockWidgetFloating（记 placements_ / floatOrigin_ / 建窗 / 注册），
 // 位置给光标、尺寸保持原样，免得"起手先弹到别处再跟过来"。
 void DockManager::detachDragWindow(const Point& globalPos) {
-    if (!dragging_ || dragWindow_) return;
+    if (!dragging_ || dragWindow_ || workspaceTabBar_) return;
     DockArea* area = dragging_->area();
     if (!area) return;
 
@@ -2223,9 +2230,14 @@ void DockManager::showDockContextMenu(DockWidget* dock, const Point& globalPos) 
         it.separator = true;
         items.push_back(it);
     };
-    add("浮动", 1);
-    add("自动隐藏", 2);
-    addSeparator();
+    // 工作区管理器的页签只保留"关闭/关闭其他/关闭全部"，
+// 不提供浮出与自动隐藏入口（工作区是固定区域）。
+    const bool workspace = workspaceTabBar_;
+    if (!workspace) {
+        add("浮动", 1);
+        add("自动隐藏", 2);
+        addSeparator();
+    }
     add("关闭", 3);
     add("关闭其他", 4);
     add("关闭全部", 5);
@@ -2234,7 +2246,7 @@ void DockManager::showDockContextMenu(DockWidget* dock, const Point& globalPos) 
     Menu* menu = Menu::popupAt(this, Rect(local.x, local.y, 1, 1), items);
     if (!menu) return;
     const auto idForDock = dockId(dock);
-    menu->triggered.connect([this, idForDock](int id) {
+    menu->triggered.connect([this, idForDock, workspace](int id) {
         auto* dock = dockWidget(idForDock);
         if (!dock) return;
         switch (id) {
@@ -2245,21 +2257,21 @@ void DockManager::showDockContextMenu(DockWidget* dock, const Point& globalPos) 
             setDockWidgetAutoHidden(dock, !isAutoHidden(dock));
             break;
         case 3:
-            if (dock->hasFeature(DockFeature::Closable)) dock->close();
+            if (workspace || dock->hasFeature(DockFeature::Closable)) dock->close();
             break;
         case 4: {
             DockArea* area = dock->area();
             if (!area) break;
             const std::vector<DockWidget*> others = area->docks();
             for (DockWidget* d : others) {
-                if (d && d != dock && d->hasFeature(DockFeature::Closable)) d->close();
+                if (d && d != dock && (workspace || d->hasFeature(DockFeature::Closable))) d->close();
             }
             break;
         }
         case 5: {
             const std::vector<DockWidget*> all = docks_;
             for (DockWidget* d : all) {
-                if (d && d->hasFeature(DockFeature::Closable)) d->close();
+                if (d && (workspace || d->hasFeature(DockFeature::Closable))) d->close();
             }
             break;
         }

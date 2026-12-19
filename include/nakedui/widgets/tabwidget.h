@@ -85,6 +85,8 @@ public:
     void leaveEvent() override;
     void focusInEvent() override { update(); }
     void focusOutEvent() override { update(); }
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
     Signal<int> currentChanged;     // (index) -1 表示一页都不剩
     Signal<int> tabClicked;         // (index) 每次点到标签都发，含本来就选中的那个
@@ -113,6 +115,13 @@ private:
     void syncPages();            // 页面几何 + 可见性（切页/增删页/改尺寸都走这里）
     int nextEnabled(int from, int dir, bool wrap) const;
 
+    // 滑块 / hover 动画的几何与状态
+    Rect indicatorRectFor(const Rect& tabR) const;
+    Rect selectedTabRect() const;
+    Rect selectedIndicatorRect() const;
+    void snapSelectionAnim();
+    void updateHoverIndex(int index);
+
     std::vector<Tab> tabs_;
     int current_ = -1;
     bool closableAll_ = false;
@@ -124,8 +133,19 @@ private:
 
     int hovered_ = -1;      // 光标压着的标签
     bool closeHover_ = false;
+    float close01_ = 0.f;   // 关闭按钮 hover 渐入系数（TabStyle.close）
     int pressedTab_ = -1;
     int pressedClose_ = -1;
+    int lastCloseTab_ = -1;
+
+    // 选中滑块（底部指示条 + 可选选中底片）从上一次选中的标签滑到当前标签
+    Rect selFrom_, selTo_;
+    float indicatorProgress_ = 1.f;
+    int indicatorFadeFrom_ = -1;  // 动画中旧标签文字颜色逐渐退回普通色
+
+    // 未选中标签的 hover 下划线：进入时从中心展开，离开时向中心收缩
+    int hoverAnimIndex_ = -1;
+    float hoverProgress_ = 0.f;
 
     mutable TabStyle style_;
     mutable bool styleDirty_ = true;

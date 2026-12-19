@@ -4,6 +4,16 @@
 
 namespace nui {
 
+void VirtualList::setAccessibleRows(std::function<std::string(int)> names) {
+    accessibleRows_ = std::move(names);
+    ++accessibleRevision_;
+    accessibleRowsChanged.emit();
+}
+
+std::string VirtualList::accessibleRowName(int row) const {
+    return accessibleRows_ && row >= 0 && row < itemCount_ ? accessibleRows_(row) : std::string();
+}
+
 VirtualList::VirtualList(Widget* parent) : ScrollView(parent) {}
 
 // ------------------------------------------------------------------ 配置
@@ -18,6 +28,10 @@ void VirtualList::setItemCount(int count) {
     setScrollOffset(scrollX(), scrollY());  // 行数变少后要夹回范围
     updateRows();
     update();
+    if (accessibleRows_) {
+        ++accessibleRevision_;
+        accessibleRowsChanged.emit();
+    }
 }
 
 void VirtualList::setRowHeight(int h) {
@@ -244,6 +258,7 @@ void VirtualList::onViewportResized() {
 
 int VirtualList::wheelStep() const { return std::max(1, rowH_ * 3); }
 int VirtualList::lineStep() const { return std::max(1, rowH_); }
+// 注意：滚轮实际位移在 ScrollView::wheelEvent 里按小数累积（不再丢小 delta）
 
 void VirtualList::ensureVisible(int index) {
     if (index < 0 || index >= itemCount_) return;

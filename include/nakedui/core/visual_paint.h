@@ -33,6 +33,7 @@ struct VisualState {
     bool pressed = false;
     bool focused = false;
     float hover01 = 0.f;  // 0..1：hover 过渡系数（没有过渡时直接给 0 或 1）
+    float press01 = 1.f;  // 0..1：按下过渡系数（未做按下动画的调用方保持 1 = 立即按下态）
     float checkT = 0.f;   // 0..1：勾选/选中过渡（勾选框、开关类控件用）
     float open01 = 0.f;   // 0..1：展开/打开过渡（下拉、折叠头用）
 };

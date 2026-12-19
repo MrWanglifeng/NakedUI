@@ -70,6 +70,11 @@ public:
     // 当前行：键盘上下、点击都会改它，paint 里可以用 currentIndex() 画选中态
     int currentIndex() const { return current_; }
     void setCurrentIndex(int index, bool ensureScroll = true);
+    void setAccessibleRows(std::function<std::string(int)> names);
+    bool hasAccessibleRows() const { return static_cast<bool>(accessibleRows_); }
+    std::string accessibleRowName(int row) const;
+    int accessibleRowsRevision() const { return accessibleRevision_; }
+    Signal<> accessibleRowsChanged;
 
     Signal<int> itemClicked;     // 左键点击（按下与松开落在同一行）
     Signal<int> itemActivated;   // 双击 / 回车
@@ -89,6 +94,8 @@ protected:
     bool mouseDoubleClickEvent(MouseEvent& e) override;
 
 private:
+    std::function<std::string(int)> accessibleRows_;
+    int accessibleRevision_ = 0;
     void rebuildMetrics();
     void clearPool();
     void updateRows();

@@ -154,8 +154,7 @@ void RibbonForm::notifyStyleChanged() {
 void RibbonForm::setCommandRegistry(RibbonCommandRegistry* registry) {
     if (!registry) return;
     // 一次性下发：功能区持有一份自己的表（页里只记 id），之后用 commandRegistry() 改即可。
-    ribbon_->commands().clear();
-    for (const RibbonCommand& c : registry->commands()) ribbon_->commands().add(c);
+    ribbon_->commands().replaceFrom(*registry);
 }
 
 RibbonCommandRegistry* RibbonForm::commandRegistry() const {

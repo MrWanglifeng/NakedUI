@@ -1,6 +1,7 @@
 #include "nakedui/core/widget.h"
 
 #include "nakedui/anim/anim.h"
+#include "nakedui/core/application.h"
 #include "nakedui/core/layout.h"
 #include "nakedui/core/window.h"
 
@@ -144,7 +145,7 @@ void Widget::setGeometry(const Rect& r) {
     if (Window* win = window()) {
         // 阴影画在控件矩形外面，脏区照样要含它（和 update() 里同一套口径）
         Rect vac = oldWindowRect;
-        const int e = shadowExtent();
+        const int e = paintedShadowExtent();
         if (e > 0) vac = vac.adjusted(-e, -e, -e, -e);
         win->requestRepaint(vac);
     }
@@ -289,7 +290,7 @@ void Widget::update() {
         // 只标自身矩形的话那一圈永远轮不到重画（菜单的阴影就是因此整圈不出现，
         // 只有偶尔整窗重绘时才在角落露出一点，看着像"黑三角"）。
         Rect wr = windowRect();
-        const int e = shadowExtent();
+        const int e = paintedShadowExtent();
         // adjusted(l,t,r,b) 的右/下是“从右/下边往里收”，要外扩就四个方向都给负值。
         if (e > 0) wr = wr.adjusted(-e, -e, -e, -e);
         w->requestRepaint(wr);
@@ -329,6 +330,15 @@ void Widget::releaseTransient(Widget* child) {
 }
 
 int Widget::animatedCount() { return s_animatedCount; }
+
+bool Widget::motionEnabled() const {
+    const Application& app = Application::instance();
+    if (!app.animationsEnabled() || app.reducedMotion()) return false;
+    for (const Widget* widget = this; widget; widget = widget->parent()) {
+        if (!widget->motionEnabled_) return false;
+    }
+    return true;
+}
 
 void Widget::setAnimated(bool on) {
     if (animated_ == on) return;
@@ -610,7 +620,8 @@ void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
                 c.save();
                 if (clipKids) c.clipRect(childrenClip_);
                 c.translate(child->geo_.x + off.x, child->geo_.y + off.y);
-                c.clipRect(child->rect());
+                const int extend = child->paintedShadowExtent();
+                c.clipRect(extend > 0 ? child->rect().adjusted(-extend, -extend, -extend, -extend) : child->rect());
                 child->paintTreeCulled(c, Rect());  // 层内不裁：整层本来就全在视口里
                 c.restore();
             }
@@ -635,8 +646,14 @@ void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
     for (Widget* child : children_) {
         if (!child->visible_) continue;
         if (clipKids && child->geo_.translated(off).intersected(childrenClip_).isEmpty()) continue;
-        // 视口外：连指令都不录，这是滚动视图最省的一刀
-        if (!cull.isEmpty() && child->geo_.intersected(cull).isEmpty()) continue;
+        // 视口外：连指令都不录，这是滚动视图最省的一刀。
+        // 子控件若声明了外扩绘制（阴影/焦点光晕），判断也要按外扩后的矩形来。
+        const int childExtent = child->paintedShadowExtent();
+        const Rect childPaintGeo = childExtent > 0
+                                       ? child->geo_.translated(off).adjusted(-childExtent, -childExtent,
+                                                                              -childExtent, -childExtent)
+                                       : child->geo_.translated(off);
+        if (!cull.isEmpty() && childPaintGeo.intersected(cull).isEmpty()) continue;
         // cull 是"本控件坐标系"里的可见区，下传前必须换算到子控件坐标系，
         // 否则子控件会拿自己的本地 rect 跟父坐标系的 cull 比（滚动过一屏后全判不可见）
         Rect childCull;
@@ -646,7 +663,10 @@ void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
         c.save();
         if (clipKids) c.clipRect(childrenClip_);
         c.translate(child->geo_.x + off.x, child->geo_.y + off.y);
-        c.clipRect(child->rect());
+        // 声明了外扩绘制量（shadowExtent，例如输入框的焦点光晕）的子控件：
+        // 裁剪框跟着外扩，否则光晕/投影会被切在控件矩形边上。
+        const int extend = child->paintedShadowExtent();
+        c.clipRect(extend > 0 ? child->rect().adjusted(-extend, -extend, -extend, -extend) : child->rect());
         child->paintTreeCulled(c, childCull);
         c.restore();
     }

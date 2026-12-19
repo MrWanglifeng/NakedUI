@@ -86,6 +86,9 @@ public:
     // 管理器本身仍由调用方持有；存盘 / 透视会连带它一起存（快照里多一段 "workspace"）。
     void setWorkspaceManager(DockManager* mgr);
     DockManager* workspaceManager() const { return workspace_; }
+    // 工作区内部页签采用精简样式：不铺状态底色/不画边框，只保留底部色条。
+    // 普通 Dock 页签仍沿用完整状态样式。
+    bool isWorkspaceTabBarStyle() const { return workspaceTabBar_; }
 
     // ---- 视图模式 ----
     ViewMode viewMode(const DockWidget* dock) const;
@@ -243,7 +246,8 @@ private:
     bool hasStyle_ = false;
     Widget* central_ = nullptr;
     DockWidget* centralDock_ = nullptr;
-    DockManager* workspace_ = nullptr;   // 工作区里那套内层停靠世界（可空）
+    DockManager* workspace_ = nullptr;
+    bool workspaceTabBar_ = false;   // 工作区里那套内层停靠世界（可空）
     DockFeatures centralFeatures_ = 0;
     std::vector<DockWidget*> docks_;
     std::vector<DockAutoHideBar*> bars_;

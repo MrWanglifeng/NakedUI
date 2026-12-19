@@ -4,6 +4,7 @@
 #include "nakedui/theme/style.h"
 #include "nakedui/core/visual.h"
 #include "nakedui/widgets/lineedit.h"
+#include "motion_util.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -402,7 +403,13 @@ void FilterPanel::paint(Canvas& c) {
             const Rect row = rowRect(i);
             if (row.bottom() < lr.y || row.y > lr.bottom()) continue;
             const bool hov = (i == hoverRow_);
-            if (hov) c.fillRoundRect(row.adjusted(dp(2), 0, dp(2), 0), dp(fs.rowHoverRadius), fs.rowHover);
+            if (hov) {
+                const Color& hb = fs.rowHover;
+                const SurfaceGeometry g = makeSurfaceGeometry(
+                    row.adjusted(dp(2), 0, dp(2), 0), fs.rowHoverRadius, 0, false, c.scaleFactor());
+                c.fillRoundRect(g.fill, g.fillRadius,
+                                detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_));
+            }
 
             // 勾选框（复用外观函数，只有盒子，文字自己画以便裁剪）
             const int box = dp(kBoxSize);
@@ -496,6 +503,47 @@ void FilterPanel::paint(Canvas& c) {
     }
 }
 
+bool FilterPanel::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const FilterPanelStyle& fs = style();
+    const Color glow = theme().focusRing;
+    if (glow.a <= 0) return false;
+    Rect target;
+    int radius = 3;
+    float strength = 0.f;
+    if (pressedFooter_ >= 0) {
+        target = footerButtonRect(pressedFooter_);
+        strength = 0.85f;
+    } else if (hoverFooter_ >= 0) {
+        target = footerButtonRect(hoverFooter_);
+        strength = 0.45f;
+    } else if (pressedTool_ >= 0) {
+        target = toolsButtonRect(pressedTool_);
+        strength = 0.85f;
+    } else if (hoverTool_ >= 0) {
+        target = toolsButtonRect(hoverTool_);
+        strength = 0.45f;
+    } else if (hoverRow_ >= 0 && hoverRow_ < static_cast<int>(shown_.size())) {
+        const Rect row = rowRect(hoverRow_);
+        if (hoverOnly_ || pressedOnly_) {
+            target = onlyButtonRect(row, std::string(kOnlyText));
+            strength = pressedOnly_ ? 0.85f : 0.45f;
+        } else if (hover01_ > 0.001f) {
+            target = row.adjusted(dp(2), 0, -dp(2), 0);
+            radius = std::max(1, fs.rowHoverRadius);
+            strength = hover01_ * 0.45f;
+        }
+    }
+    if (target.isEmpty() || strength <= 0.001f) return false;
+    if (target.intersected(rect()).isEmpty()) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(target, radius, 0, false, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
+}
+
 void FilterPanel::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
     if (!search_) return;
@@ -558,6 +606,10 @@ bool FilterPanel::mouseMoveEvent(MouseEvent& e) {
     bool onOnly = false;
     const int row = rowOfPoint(e.pos(), &onOnly);
     if (row != hoverRow_ || onOnly != hoverOnly_) {
+        if (row != hoverRow_) {
+            if (row >= 0) detail::fadeIn01(this, hover01_, style().hover);
+            else detail::animate01(this, hover01_, false, style().hover);
+        }
         hoverRow_ = row;
         hoverOnly_ = onOnly;
         update();
@@ -572,6 +624,7 @@ bool FilterPanel::mouseMoveEvent(MouseEvent& e) {
 
 void FilterPanel::leaveEvent() {
     if (hoverRow_ < 0 && !hoverOnly_ && hoverTool_ < 0 && hoverFooter_ < 0) return;
+    if (hoverRow_ >= 0) detail::animate01(this, hover01_, false, style().hover);
     hoverRow_ = -1;
     hoverOnly_ = false;
     hoverTool_ = -1;

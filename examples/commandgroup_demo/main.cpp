@@ -95,9 +95,29 @@ void buildUi(Window* win) {
     root->setLayout(std::unique_ptr<Layout>(lay));
     scroll->setContent(root);
 
-    auto* title = makeLabel("命令组 · CommandGroup（组里是真正的 CommandButton 控件）", 13, theme().textPrimary, root);
+    auto* header = new Widget(root);
+    auto* headerLay = new Layout(Layout::Horizontal, Margins(0), 8);
+    header->setLayout(std::unique_ptr<Layout>(headerLay));
+    auto* title = makeLabel("命令组 · CommandGroup（组里是真正的 CommandButton 控件）", 13, theme().textPrimary, header);
     title->setBold(true);
-    lay->addWidget(title);
+    headerLay->addWidget(title);
+    headerLay->addStretch(1);
+    auto* themeBtn = new Button("主题：" + Theme::builtinThemeInfo(0).name, header);
+    themeBtn->setVariant(ButtonVariant::Secondary);
+    themeBtn->clicked.connect([win]() {
+        static int themeIndex = 0;
+        themeIndex = (themeIndex + 1) % Theme::builtinThemeCount();
+        Application::instance().setTheme(Theme::builtinTheme(themeIndex));
+        // 示例里有些底板/文字色在构建时取了 theme() 快照：换主题后延后重建整棵 UI。
+        post([win]() {
+            win->setLayout(std::unique_ptr<Layout>(new Layout(Layout::Vertical, Margins(0), 0)));
+            const auto old = win->children();
+            for (Widget* child : old) delete child;
+            buildUi(win);
+        });
+    });
+    headerLay->addWidget(themeBtn);
+    lay->addWidget(header);
 
     auto* desc = new Label(
         "Auto 档从大到小依次优先：装得下 Large（图标上、文字下）就用 Large，装不下降 Medium（图标左、文字右），"

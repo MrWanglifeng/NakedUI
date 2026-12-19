@@ -2,6 +2,7 @@
 #include "nakedui/widgets/treeview.h"
 #include "nakedui/core/visual.h"
 #include "nakedui/core/window.h"
+#include "../motion_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -215,6 +216,12 @@ Rect TreeView::labelRect(const RowGeom& geom, int id, int col) const {
     return Rect(x, cell.y, std::max(0, cell.right() - x - dp(kCellPadLogical)), cell.h);
 }
 
+Rect TreeView::cellLabelRect(int id, int col) const {
+    const int row = rowOfId(id);
+    if (row < 0 || col < 0 || col >= columnCount() || isColumnHidden(col)) return {};
+    return labelRect(geomOfRow(row, columnWidths(), viewport().w), id, col);
+}
+
 Rect TreeView::cellRect(int id, int col) const {
     const int row = rowOfId(id);
     if (row < 0 || col < 0 || col >= columnCount() || isColumnHidden(col)) return {};
@@ -360,20 +367,54 @@ void TreeView::paintTreeColumn(Canvas& c, const RowGeom& geom, int id, bool sele
     if (model_->hasChildren(id)) {
         // 与 ComboBox 同一个 chevron：展开朝下、折叠朝右；用填充路径而不是 1px 折线，
         // 小字号下才不发虚（折线在 125%/150% 缩放上会被取整成断断续续的毛边）。
+        // 箭头本身是绘制内容（不是实体控件），展开/收起时按 TreeViewStyle.expand 旋转过渡。
+        const bool open = isOpen(id);
+        const float wantOpen = open ? 1.f : 0.f;
+        auto [it, inserted] = chevronAnim01_.try_emplace(id, wantOpen);
+        if (!inserted) detail::animateTo01(this, it->second, wantOpen, ts.expand);
         const int px = dp(kChevronGlyphLogical);
         const int gx = geom.chevron.x + (geom.chevron.w - px) / 2;
         const int gy = geom.chevron.y + (geom.chevron.h - px) / 2;
-        const PathRef g = iconGeometry(isOpen(id) ? IconId::ChevronDown : IconId::ChevronRight, px, 2.f);
-        if (g) c.fillPath(g, Point(gx, gy), selected ? ts.chevronSelected : ts.chevron);
+        const PathRef g = iconGeometry(IconId::ChevronRight, px, 2.f);
+        if (g) {
+            const Color color = selected ? ts.chevronSelected : ts.chevron;
+            if (it->second <= 0.001f) {
+                c.fillPath(g, Point(gx, gy), color);
+            } else if (it->second >= 0.999f) {
+                const PathRef down = iconGeometry(IconId::ChevronDown, px, 2.f);
+                if (down) c.fillPath(down, Point(gx, gy), color);
+            } else {
+                c.save();
+                c.translate(gx + px / 2, gy + px / 2);
+                c.rotate(it->second * 90.f);
+                c.fillPath(g, Point(-px / 2, -px / 2), color);
+                c.restore();
+            }
+        }
     }
     if (geom.check.isEmpty()) return;
-    // 勾选框直接复用 CheckBox 的那套外观：实心底 + 图标对勾，和下拉框、属性栏里的勾选框一致
+    // 勾选框直接复用 CheckBox 的那套外观：实心底 + 图标对勾，和下拉框、属性栏里的勾选框一致。
+    // 同样是绘制内容，勾选进度按 TreeViewStyle.expand 淡入淡出。
     const CheckState state = checkState(id);
+    const float want = state == CheckState::Unchecked ? 0.f : 1.f;
+    auto [it, inserted] = checkAnim01_.try_emplace(id, want);
+    if (!inserted) detail::animateTo01(this, it->second, want, ts.expand);
     const CheckStyle cs = resolveCheck(th);
     VisualState vs;
     vs.enabled = isEnabled();
-    paintCheckVisual(c, geom.check, th, cs, vs, state == CheckState::Unchecked ? 0.f : 1.f,
+    const bool hovPart = hoverPartId_ == id && hoverPartKind_ == 2 && hoverPart01_ > 0.001f;
+    const bool prsPart = pressPartId_ == id && pressPartKind_ == 2 && pressPart01_ > 0.001f;
+    vs.hovered = hovPart;
+    vs.hover01 = hovPart ? hoverPart01_ : 0.f;
+    vs.pressed = prsPart;
+    vs.press01 = prsPart ? pressPart01_ : 0.f;
+    paintCheckVisual(c, geom.check, th, cs, vs, it->second,
                      state == CheckState::Partial, CheckShape::Box, std::string(), Rect(), 0);
+}
+
+void TreeView::paintCellIcon(Canvas& c, const Rect& bounds, int, int, IconId icon, Color fg) {
+    const auto path = iconGeometry(icon, bounds.w, std::max(1.f, static_cast<float>(bounds.w) / 12.f));
+    if (path) c.fillPath(path, Point(bounds.x, bounds.y), fg);
 }
 
 void TreeView::paintCell(Canvas& c, const RowGeom& geom, int id, int col, bool selected,
@@ -393,10 +434,7 @@ void TreeView::paintCell(Canvas& c, const RowGeom& geom, int id, int col, bool s
     if (icon != IconId::None) {
         const int size = dp(kIconLogical);
         const int x = col == 0 ? geom.labelX : cell.x + dp(kCellPadLogical);
-        if (const PathRef path = iconGeometry(icon, size, std::max(1.f, static_cast<float>(size) / 12.f))) {
-            const int y = cell.y + (cell.h - size) / 2;
-            c.fillPath(path, Point(x, y), fg);
-        }
+        paintCellIcon(c, Rect(x, cell.y + (cell.h - size) / 2, size, size), id, col, icon, fg);
     }
 
     const auto decorator = decorators_.find(col);
@@ -442,13 +480,14 @@ void TreeView::paintContent(Canvas& c, const Rect& view) {
                 vs.enabled = isEnabled();
                 vs.hovered = hovered;
                 vs.focused = id == current_ && hasFocus();
-                vs.hover01 = hovered ? 1.f : 0.f;
+                vs.hover01 = hovered ? hover01_ : 0.f;
                 vs.checkT = selected ? 1.f : 0.f;   // 选中程度走 checkT，外观函数据此决定"整行高亮"还是"左侧色条"
                 s.rowShape.call(c, geom.row, vs);
             } else if (selected) {
                 c.fillRect(geom.row, s.rowSelected);
             } else if (hovered) {
-                c.fillRect(geom.row, s.rowHover);
+                const Color& hb = s.rowHover;
+                c.fillRect(geom.row, detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_));
             } else if (id == current_ && hasFocus()) {
                 // 键盘移动当前行但未选中：用一层淡色代替原来的焦点描边
                 c.fillRect(geom.row, s.rowCurrent);

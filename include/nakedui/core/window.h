@@ -41,6 +41,7 @@ public:
     // 用户关窗（Alt+F4 / 系统菜单 / close()）都会发一次，先发信号再真正销毁。
     // 浮窗靠它把自己的区域停回主容器，不用每帧轮询 isShown()。
     Signal<> aboutToClose;
+    Signal<> overlaysChanged;
     // 换屏 / 缩放变化：事件已经投递给整棵树了，这两条信号是给宿主（App 层）接的。
     // 参数：(屏序号, 屏矩形, 缩放) / (旧缩放, 新缩放)
     Signal<int, Rect, float> screenChanged;
@@ -53,6 +54,8 @@ public:
     void setVisible(bool on) override;
     void close();
     bool isShown() const { return shown_; }
+    bool isBlockedByModalWindow() const { return modalChild_ != nullptr; }
+    Window* modalChildWindow() const { return modalChild_; }
 
     void resize(int w, int h) override;
     void setGeometry(const Rect& r) override;
@@ -288,11 +291,17 @@ protected:
     void setFrameBorder(detail::WindowFrameBorder border);
 
 private:
+    friend class Dialog;
+    void attachModalOwner(Window& owner);
+    void detachModalOwner();
+    Window* modalOwner_ = nullptr;
+    Window* modalChild_ = nullptr;
     Size minimumWindowSize_{360, 260};
     bool resizable_ = true;
     bool maximizable_ = true;
     bool titleBarDoubleClick_ = true;
     bool backdropBlur_ = false;
+    float backdropRadiusDp_ = 28.f;
     float backdropTint_ = 0.60f;
     detail::WindowFrameBorder frameBorder_ = detail::WindowFrameBorder::Client;
     Widget* dispatchMouseTo(Widget* target, const Point& windowPos, MouseAction action, MouseButton button, int buttons,
@@ -341,12 +350,13 @@ private:
     Widget* tooltip_ = nullptr;
     Point lastPointer_;
     // 模态浮层弹出前的焦点：关掉模态时还给它（对话框关完，焦点该回到打开它的按钮上）
-    Widget* modalPrevFocus_ = nullptr;
+    std::vector<std::pair<Widget*, Widget*>> modalFocusHistory_;
+    void restoreModalFocus(Widget* overlay, bool wasTopModal);
 
     std::vector<Widget*> overlayWidgets_;
     std::vector<OverlayPolicy> overlayPolicies_;
     std::vector<Widget*> pendingDelete_;
-    bool inEventDispatch_ = false;
+    int eventDispatchDepth_ = 0;
 
     // 本次拖放的目标控件：Enter 时定下来，Over / Leave 只发给它。
     // 平台的 DragOver 每几十毫秒来一次，每次都从头冒泡问一遍"你接不接受"没有意义。

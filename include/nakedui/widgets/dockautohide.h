@@ -51,6 +51,8 @@ public:
     bool mouseMoveEvent(MouseEvent& e) override;
     bool mouseDoubleClickEvent(MouseEvent& e) override;
     void leaveEvent() override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
     // 点标签：请求管理器弹出
     Signal<DockWidget*> activated;
@@ -65,6 +67,8 @@ private:
     bool rotated() const;
     int cellExtent(int index) const;
     int hover_ = -1;
+    int lastHover_ = -1;
+    float hover01_ = 0.f;
     int dropCell_ = -1;
     bool insertMarker_ = false;
     DockWidget* active_ = nullptr;

@@ -289,7 +289,20 @@ void CommandGroup::setCurrentIndex(int index) {
     const int n = count();
     const int v = (index < 0 || index >= n) ? -1 : index;
     if (v == current_) return;
+    const Rect oldPill = current_ >= 0 ? buttonRect(current_) : Rect();
     current_ = v;
+    const Rect newPill = current_ >= 0 ? buttonRect(current_) : Rect();
+    if (window() && isVisible() && !oldPill.isEmpty() && !newPill.isEmpty() && anim::allowsMotion(this)) {
+        anim::stopTransition(this, &pillProgress_);
+        pillFrom_ = oldPill;
+        pillTo_ = newPill;
+        pillProgress_ = 0.f;
+        const Motion m = style().pillMotion;
+        anim::tween(&pillProgress_, 0.f, 1.f, m.ms, m.ease)->attach(this)->start();
+    } else {
+        anim::stopTransition(this, &pillProgress_);
+        pillProgress_ = 1.f;
+    }
     syncChecked();
     update();
     currentIndexChanged.emit(current_);
@@ -305,6 +318,7 @@ void CommandGroup::syncChecked() {
     int n = 0;
     for (const Item& it : items_) {
         if (!it.button) continue;
+        it.button->setGroupPill(true);
         it.button->setChecked(n == current_);
         ++n;
     }
@@ -678,7 +692,7 @@ void CommandGroup::scrollBy(int px) {
     if (target == scrollTarget_ && scrollAnimMs_ < 0.f) return;
     scrollTarget_ = target;
     const CommandGroupStyle& s = style();
-    if (s.scroll.ms <= 0) {
+    if (s.scroll.ms <= 0 || !motionEnabled()) {
         // 样式里把时长设成 0：直接落位，不留动画
         scrollAnimMs_ = -1.f;
         if (scrollOffset_ != scrollTarget_) {
@@ -778,6 +792,8 @@ void CommandGroup::relayout() {
 
 void CommandGroup::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
+    anim::stopTransition(this, &pillProgress_);
+    pillProgress_ = 1.f;
     relayout();
     clampScroll();
 }
@@ -876,6 +892,29 @@ void CommandGroup::paint(Canvas& c) {
     st.pressed = false;
     st.focused = hasFocus() && focusVisible();
     if (s.shape) s.shape.call(c, r, st);
+
+    // 组内按钮的选中底片由组统一绘制（滑动的药丸），按钮只负责内容
+    for (const Item& it : items_)
+        if (it.button) it.button->setGroupPill(true);
+
+    // ---- 1.5 选中药丸底片（PipeUI CommandGroup _pillAnimation 口径）----
+    if (current_ >= 0) {
+        Rect pill;
+        if (pillProgress_ < 0.999f && !pillFrom_.isEmpty() && !pillTo_.isEmpty()) {
+            const float t = clampInt(static_cast<int>(pillProgress_ * 1000.f + 0.5f), 0, 1000) / 1000.f;
+            const auto lerp = [t](int a, int b) {
+                return a + static_cast<int>(static_cast<float>(b - a) * t + 0.5f);
+            };
+            pill = Rect(lerp(pillFrom_.x, pillTo_.x), lerp(pillFrom_.y, pillTo_.y),
+                        lerp(pillFrom_.w, pillTo_.w), lerp(pillFrom_.h, pillTo_.h));
+        } else {
+            pill = buttonRect(current_);
+        }
+        if (!pill.isEmpty()) {
+            const int pr = std::max(1, dp(itemStyle().radius));
+            c.fillRoundRect(pill, pr, itemStyle().bgChecked);
+        }
+    }
 
     // ---- 2. 分割线（贯通交叉方向，两端内缩）----
     const int inset = std::max(0, s.separatorInset);

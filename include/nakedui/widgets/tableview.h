@@ -17,6 +17,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace nui {
@@ -281,6 +282,8 @@ protected:
     bool mouseReleaseEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
     bool mouseDoubleClickEvent(MouseEvent& e) override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
     // 编辑态的 LineEdit 是 ScrollView 里唯一的真子控件，命中要能落到它身上
     Widget* hitTestContent(const Point& contentPos) const override;
     // 滚动条边缘带在表头那一段要让位给"拖列宽"：表头的列边界优先
@@ -328,6 +331,7 @@ private:
     void paintCellNode(Canvas& c, const CellLayout& lay, int index, const Rect& cell, int row, int col);
     void clearPartHover();
     void updateHeaderBand();   // 只脏表头那一条（漏斗悬停用）
+    void setHeaderHoverCol(int col);
 
     // 列宽：按模式重算 widths_（Qt 的 resizeSections）。storedWidth 是"这一列存着的宽度"
     int storedWidth(int col) const;
@@ -387,8 +391,11 @@ private:
     bool verticalGrid_ = true;
     int selected_ = -1;
     int hover_ = -1;
+    float hover01_ = 0.f;   // 行 hover 渐入系数（TableViewStyle.hover）
     int hoverCol_ = -1;      // 悬停高亮只落在这一格（不再整行铺色）
     int headerHoverCol_ = -1;  // 表头漏斗的悬停列：只给那枚图标垫一层底
+    int lastHeaderHoverCol_ = -1;
+    float headerHover01_ = 0.f;
     int pressed_ = -1;
 
     // 框选：锚点（按下那格）与活动角（拖到那格），矩形由两者规范化得到
@@ -427,6 +434,16 @@ private:
     int pressPartRow_ = -1;
     int pressPartCol_ = -1;
     int pressPartId_ = 0;
+    // 移出/松开后保留最后一个部件坐标，让 hover/按下的淡出动画还有对象可画。
+    int lastHoverPartRow_ = -1;
+    int lastHoverPartCol_ = -1;
+    int lastHoverPartId_ = 0;
+    int lastPressPartRow_ = -1;
+    int lastPressPartCol_ = -1;
+    int lastPressPartId_ = 0;
+    float hoverPart01_ = 0.f;
+    float pressPart01_ = 0.f;
+    std::unordered_map<std::uint64_t, float> checkAnim01_;   // 勾选淡入淡出（按 行/列/节点 id）
 
     int changedConn_ = 0;
     int cellConn_ = 0;

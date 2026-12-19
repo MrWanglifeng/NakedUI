@@ -1,6 +1,7 @@
 #include "nakedui/widgets/colorpicker.h"
 
 #include "color_internal.h"
+#include "../motion_util.h"
 #include "nakedui/theme/theme.h"
 #include "nakedui/core/visual.h"
 #include "nakedui/core/window.h"
@@ -10,10 +11,14 @@
 namespace nui {
 
 namespace {
-constexpr int kGap = 12;      // 面板与数值编辑之间的间距
-constexpr int kSwatchW = 40;  // 色块宽
+constexpr int kGap = 10;   // PipeUI ColorPickerPanel 栏间距
+constexpr int kPad = 8;    // PipeUI ColorPickerPanel 外边距
+constexpr int kSwatchW = 28;  // 色块宽
 constexpr int kBtnH = 26;
-constexpr int kArrowW = 12;
+constexpr int kArrowW = 10;
+constexpr int kBtnPadX = 8;   // 内容组与按钮左右边框的留白（左右对称，整组居中）
+constexpr int kBtnGap = 6;    // 色块 / 文本 / 箭头之间的间距
+constexpr int kSwatchInsetY = 4;
 } // namespace
 
 // ---------------------------------------------------------------- 组合浮层
@@ -50,16 +55,19 @@ Size ColorPickerPopup::sizeHint() const {
     if (!panel_ || !editor_) return Size(0, 0);
     const Size p = panel_->sizeHint();
     const Size e = editor_->sizeHint();
-    return Size(p.w + dp(kGap) + e.w, std::max(p.h, e.h));
+    return Size(std::max(dp(365), p.w + dp(kGap) + e.w + dp(kPad) * 2),
+                std::max(dp(248), std::max(p.h, e.h) + dp(kPad) * 2));
 }
 
 void ColorPickerPopup::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
     if (!panel_ || !editor_) return;
     const Size p = panel_->sizeHint();
-    panel_->setGeometry(Rect(0, 0, std::min(p.w, width()), std::min(p.h, height())));
-    editor_->setGeometry(Rect(p.w + dp(kGap), 0, std::max(0, width() - p.w - dp(kGap)),
-                              std::min(editor_->sizeHint().h, height())));
+    const Size e = editor_->sizeHint();
+    const int pad = dp(kPad);
+    panel_->setGeometry(Rect(pad, pad, std::min(p.w, width() - pad * 2), std::min(p.h, height() - pad * 2)));
+    editor_->setGeometry(Rect(p.w + pad + dp(kGap), pad, std::min(e.w, std::max(0, width() - p.w - pad * 2 - dp(kGap))),
+                             std::min(e.h, height() - pad * 2)));
 }
 
 void ColorPickerPopup::syncFromPanel(const Color& c) {
@@ -127,46 +135,108 @@ void ColorButton::setShowHex(bool on) {
     update();
 }
 
+int ColorButton::hexTextWidthPx() const {
+    if (!showHex_) return 0;
+    FontSpec f;
+    f.family = theme().fontMono;
+    f.pointSize = theme().fontSmall;
+    // 不透明时只显示六位：满屏 "#2FC18CFF" 里的 FF 是噪音
+    const bool withAlpha = showAlpha_ && color_.a < 255;
+    return measureTextStandalone(formatHexColor(color_, withAlpha), f, scaleFactor()).w;
+}
+
 Rect ColorButton::swatchRect() const {
-    return Rect(0, 0, dp(kSwatchW), height());
+    const int tw = hexTextWidthPx();
+    const int gap = dp(kBtnGap);
+    const int total = dp(kSwatchW) + gap + dp(kArrowW) + (tw > 0 ? gap + tw : 0);
+    const int x = std::max(0, (width() - total) / 2);
+    const int sh = std::max(dp(10), height() - dp(kSwatchInsetY * 2));
+    return Rect(x, std::max(0, (height() - sh) / 2), dp(kSwatchW), sh);
 }
 
 Rect ColorButton::arrowRect() const {
-    return Rect(std::max(0, width() - dp(kArrowW)), 0, dp(kArrowW), height());
+    const int tw = hexTextWidthPx();
+    const int gap = dp(kBtnGap);
+    const int total = dp(kSwatchW) + gap + dp(kArrowW) + (tw > 0 ? gap + tw : 0);
+    const int x = std::max(0, (width() - total) / 2);
+    const int ax = x + dp(kSwatchW) + gap + (tw > 0 ? tw + gap : 0);
+    return Rect(ax, 0, dp(kArrowW), height());
 }
 
 Size ColorButton::sizeHint() const {
-    int w = dp(kSwatchW) + dp(8) + dp(kArrowW);
-    if (showHex_) {
-        FontSpec f;
-        f.family = theme().fontMono;
-        f.pointSize = theme().fontSmall;
-        // 不透明时只显示六位：满屏 "#2FC18CFF" 里的 FF 是噪音
-        const bool withAlpha = showAlpha_ && color_.a < 255;
-        w += measureTextStandalone(formatHexColor(color_, withAlpha), f, scaleFactor()).w + dp(6);
-    }
-    return Size(w, dp(kBtnH));
+    const int tw = hexTextWidthPx();
+    const int gap = dp(kBtnGap);
+    const int content = dp(kSwatchW) + gap + dp(kArrowW) + (tw > 0 ? gap + tw : 0);
+    return Size(dp(kBtnPadX) * 2 + content, dp(kBtnH));
+}
+
+void ColorButton::animateHover(bool on) {
+    if (!isEnabled()) on = false;
+    if (hovered_ == on) return;
+    hovered_ = on;
+    detail::animate01(this, hover01_, on, Motion{theme().motionFastMs, ease::outCubic()});
+    update();
+}
+
+void ColorButton::animatePress(bool on) {
+    if (!isEnabled()) on = false;
+    if (pressed_ == on) return;
+    pressed_ = on;
+    detail::animate01(this, press01_, on, Motion{theme().motionFastMs, ease::outCubic()});
+    update();
+}
+
+void ColorButton::enterEvent() { animateHover(true); }
+
+void ColorButton::leaveEvent() {
+    animateHover(false);
+    animatePress(false);
+}
+
+bool ColorButton::mouseMoveEvent(MouseEvent& e) {
+    animateHover(isEnabled() && rect().contains(e.pos()));
+    return false;
+}
+
+bool ColorButton::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const float strength = std::max(hover01_ * 0.45f, press01_ * 0.85f);
+    if (strength <= 0.001f) return false;
+    const Color glow = theme().focusRing;
+    if (glow.a <= 0) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(rect(), 6, 1, theme().border.a > 0, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    return true;
 }
 
 void ColorButton::paint(Canvas& c) {
     const Theme& t = theme();
     const Rect r = rect();
-    const int radius = dp(6);
-    c.fillRoundRect(r, radius, t.controlBg);
-    c.strokeRoundRect(Rect::fromLTRB(r.left(), r.top(), r.right() - 1, r.bottom() - 1), radius, t.border,
-                      visualStroke(c, 1));
+    const bool en = isEnabled();
+    Color bg = en ? detail::mix01(t.controlBg, t.controlHover, hover01_) : t.surfaceAlt;
+    if (en && press01_ > 0.001f) bg = detail::mix01(bg, t.controlPressed, press01_);
+    const SurfaceGeometry g = makeSurfaceGeometry(r, 6, 1, t.border.a > 0, c.scaleFactor());
+    c.fillRoundRect(g.fill, g.fillRadius, bg);
+    // 边框恢复绘制：外沿与光晕同矩形/同圆角，底色内收 1px，边框比底色每边大 1px。
+    paintSurfaceBorder(c, g, t.border);
 
-    // 色块：半透明时先铺棋盘格，再盖色（棋盘格的语义就是"这里是透明的"）
+    // 色块：半透明时先铺棋盘格，再盖色（棋盘格的语义就是"这里是透明的"）。
+    // 色块与箭头连同中间的 Hex 文本作为一个整体在按钮内居中，左右到边框留白相同。
     const Rect sw = swatchRect();
-    const Rect inner(sw.x + dp(3), sw.y + dp(3), sw.w - dp(6), sw.h - dp(6));
+    const int swR = dp(4);
     if (color_.a < 255) {
         c.save();
-        c.clipRoundRect(inner, dp(3));
-        detail::paintChecker(c, inner, dp(5));
+        c.clipRoundRect(sw, swR);
+        detail::paintChecker(c, sw, dp(5));
         c.restore();
     }
-    c.fillRoundRect(inner, dp(3), color_);
-    c.strokeRoundRect(inner, dp(3), t.borderStrong, visualStroke(c, 1));
+    // 色块纯色填充，不描边
+    c.fillRoundRect(sw, swR, color_);
+
+    const Rect ar = arrowRect();
 
     // 十六进制文本
     if (showHex_) {
@@ -174,18 +244,21 @@ void ColorButton::paint(Canvas& c) {
         f.family = t.fontMono;
         f.pointSize = t.fontSmall;
         c.setFont(f);
-        const Rect textRect(sw.right() + dp(6), 0, std::max(0, arrowRect().left() - sw.right() - dp(6)), height());
-        c.drawText(textRect, formatHexColor(color_, showAlpha_ && color_.a < 255), t.textPrimary,
-                   AlignLeft | AlignVCenter | TextEllipsis);
+        const int gap = dp(kBtnGap);
+        const int tx = sw.right() + gap;
+        const int tw = std::max(0, ar.left() - gap - tx);
+        const Rect textRect(tx, 0, tw, height());
+        c.drawText(textRect, formatHexColor(color_, showAlpha_ && color_.a < 255),
+                   en ? t.textPrimary : t.textDisabled, AlignLeft | AlignVCenter | TextEllipsis);
     }
 
     // 下拉箭头（chevron，和 ComboBox 同一手感）
-    const Rect ar = arrowRect();
     const int cx = ar.x + ar.w / 2;
     const int cy = ar.y + ar.h / 2;
     const int stroke = visualStroke(c, 1);
-    c.drawLine(Point(cx - dp(3), cy - dp(2)), Point(cx, cy + dp(1)), t.textSecondary, stroke);
-    c.drawLine(Point(cx, cy + dp(1)), Point(cx + dp(3), cy - dp(2)), t.textSecondary, stroke);
+    const Color arrowCol = en ? t.textSecondary : t.textDisabled;
+    c.drawLine(Point(cx - dp(3), cy - dp(2)), Point(cx, cy + dp(1)), arrowCol, stroke);
+    c.drawLine(Point(cx, cy + dp(1)), Point(cx + dp(3), cy - dp(2)), arrowCol, stroke);
 }
 
 ColorPickerPopup* ColorButton::findMine() const {
@@ -227,13 +300,26 @@ void ColorButton::closePopup() {
 }
 
 bool ColorButton::mousePressEvent(MouseEvent& e) {
-    if (e.button() != MouseButton::Left) return false;
+    if (!isEnabled() || e.button() != MouseButton::Left) return false;
+    animateHover(true);
+    animatePress(true);
     openPopup();
     e.accept();
     return true;
 }
 
+bool ColorButton::mouseReleaseEvent(MouseEvent& e) {
+    if (!isEnabled() || e.button() != MouseButton::Left) return false;
+    const bool was = pressed_;
+    animatePress(false);
+    animateHover(rect().contains(e.pos()));
+    if (!was) return false;
+    e.accept();
+    return true;
+}
+
 bool ColorButton::keyPressEvent(KeyEvent& e) {
+    if (!isEnabled()) return false;
     const bool openKey = e.key() == Key_Space || e.key() == Key_Return ||
                          (e.key() == Key_Down && (e.modifiers() & AltModifier) != 0);
     if (!openKey) return false;

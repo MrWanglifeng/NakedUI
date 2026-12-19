@@ -53,6 +53,7 @@ public:
     Size minimumSizeHint() const override;
     bool acceptsFocus() const override { return true; }
     int shadowExtent() const override;   // 底部硬阴影
+    bool focusGlow(FocusGlowSpec& out) const override;
 
     void paint(Canvas& c) override;
 
@@ -133,6 +134,7 @@ private:
     std::string searchText_;
 
     int hoverRow_ = -1;              // shown_ 下标
+    float hover01_ = 0.f;            // 当前行 hover 渐入系数（FilterPanelStyle.hover）
     bool hoverOnly_ = false;         // 悬停落在「仅筛选此项」上
     bool pressedOnly_ = false;
     int pressedRow_ = -1;            // values_ 下标

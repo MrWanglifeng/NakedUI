@@ -19,6 +19,8 @@ namespace nui {
 // 密度档：不是另一套控件，只是 metric 的一组预设
 enum class Density { Compact, Normal, Comfortable };
 
+struct ThemePresetInfo;
+
 // 语义 token。字段名就是控件里读到的名字，并且带派生能力（换 accent 自动算 hover/pressed）。
 struct Theme {
     // ---- 表面 ----
@@ -72,7 +74,7 @@ struct Theme {
 
     // ---- 度量（逻辑像素）----
     int radiusSmall = 4;
-    int radius = 8;
+    int radius = 6;
     int radiusLarge = 14;
     int radiusPill = 999;
     int borderWidth = 1;
@@ -92,9 +94,17 @@ struct Theme {
     int motionFastMs = 90;
     int motionNormalMs = 150;
     int motionSlowMs = 240;
+    int motionLayoutMs = 210;
+    int motionEnterMs = 180;
+    int motionExitMs = 140;
     Easing motionStandard = ease::cubicBezier(0.4f, 0.f, 0.2f, 1.f);
     Easing motionEnter = ease::outCubic();
     Easing motionExit = ease::inQuad();
+    int dialogShadowBlur = 12;
+    int dialogBackdropBlur = 0; // 0 = 只使用遮罩，适合频繁更新的内容
+    // 顶层光晕总开关：同时控制输入框焦点光晕，以及按钮（Button / CommandButton / Ribbon / Toolbar）的
+    // hover / 按下光晕。false 时所有控件都不再绘制外发光，只保留常规边框与底色反馈。
+    bool glowEnabled = true;
 
     // 换主色：hover / pressed / 其上文字全部自动派生，品牌方只改一个值
     void setAccent(const Color& c);
@@ -104,8 +114,32 @@ struct Theme {
     bool checkContrast(float minRatio = 4.5f) const;
 
     // ---- 官方主题 ----
-    static Theme darkModern();      // 现代圆角：radius 8、强调蓝、控件 34 高
-    static Theme darkIndustrial();  // 工业方角：radius 2、紧凑 28 高、青灰强调
+static Theme darkModern();      // 现代圆角：radius 8、强调蓝、控件 34 高
+static Theme darkIndustrial();  // 工业方角：radius 2、紧凑 28 高、青灰强调
+
+// ---- 10 套现代主题（5 亮色 + 5 暗色）----
+static Theme lightCloud();      // 云白蓝：干净白底 + 钴蓝
+static Theme lightWarm();       // 暖沙琥珀：暖纸底 + 琥珀棕
+static Theme lightMist();       // 薄雾青：冷雾底 + 深青
+static Theme lightRose();       // 樱雾玫瑰：粉雾底 + 玫瑰红
+static Theme lightSage();       // 苔原绿：鼠尾草绿底 + 橄榄绿
+static Theme darkMidnight();    // 午夜蓝：深海军蓝 + 星蓝
+static Theme darkGraphite();    // 曜石绿：石墨底 + 薄荷绿
+static Theme darkForest();      // 深林青：墨绿底 + 青柠
+static Theme darkPlum();        // 暮紫：深紫底 + 紫罗兰
+static Theme darkEmber();       // 熔岩橙：暖炭棕 + 琥珀
+
+// 内置主题列表：0=darkModern，1=darkIndustrial，2..11=上述 10 套现代主题
+static int builtinThemeCount();
+static ThemePresetInfo builtinThemeInfo(int index);
+static Theme builtinTheme(int index);
+};
+
+// 内置主题描述：用于主题选择器/画廊列出名称，不携带 Theme 对象本身（按 index 现取）。
+struct ThemePresetInfo {
+    std::string id;
+    std::string name;
+    bool dark = true;
 };
 
 } // namespace nui

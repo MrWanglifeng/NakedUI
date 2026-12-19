@@ -47,7 +47,7 @@ std::uint64_t fileSize(const std::string& path);
 std::vector<std::string> listDir(const std::string& path, const std::string& ext = {});
 
 // 已知目录。id 取："LocalAppData" / "RoamingAppData" / "Documents" / "Desktop" /
-// "Temp" / "Home" / "Current"。取不到返回空串。
+// "Downloads" / "Pictures" / "Music" / "Videos" / "OneDrive" / "Temp" / "Home" / "Current"。取不到返回空串。
 std::string knownFolder(const std::string& id);
 
 // 路径拼装/拆解（'/' 与 '\\' 都认，输出分隔符按平台）

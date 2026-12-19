@@ -146,6 +146,7 @@ public:
 
 // 全局字体引擎（由后端在 Application::init 时注入）
 FontEngine* fontEngine();
+std::vector<std::string> installedFontFamilies();
 void setFontEngine(FontEngine* engine);
 
 // 便捷入口：把 utf8 里出现的字符做成子集字体（自动去重，含 ASCII 基础字符）

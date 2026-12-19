@@ -161,6 +161,8 @@ private:
 
     int scrollX_ = 0;
     int scrollY_ = 0;
+    // 滚轮小数像素累积：高精度触控板/小 delta 也能连续滚动，不再被整数 notch 截断
+    float wheelAccumPx_ = 0.f;
     int step_ = 60;
     BarPolicy policyV_ = BarPolicy::AsNeeded;
     BarPolicy policyH_ = BarPolicy::AsNeeded;

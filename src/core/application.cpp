@@ -74,6 +74,13 @@ void Application::setTheme(const Theme& t) {
     }
 }
 
+void Application::setGlowEnabled(bool on) {
+    if (theme_.glowEnabled == on) return;
+    Theme t = theme_;
+    t.glowEnabled = on;
+    setTheme(t);
+}
+
 void Application::setThemeDensity(Density d) {
     theme_.setDensity(d);
     for (Window* w : windowRegistry()) {
@@ -91,6 +98,16 @@ void Application::setAnimationsEnabled(bool on) {
     if (on) return;
     // 关闭：进行中的动画当场落到终态。先收 tween（属性层），再收控件帧回调（结构层）；
     // 顺序不能反——结构动画里常常在结束回调里发起新的属性过渡。
+    anim::finishAll();
+    for (Window* w : windowRegistry()) {
+        if (w) w->finishAnimations();
+    }
+}
+
+void Application::setReducedMotion(bool on) {
+    if (reducedMotion_ == on) return;
+    reducedMotion_ = on;
+    if (!on) return;
     anim::finishAll();
     for (Window* w : windowRegistry()) {
         if (w) w->finishAnimations();

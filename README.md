@@ -48,6 +48,9 @@
 - **`Toolbar`**：自绘条目 + `»` 溢出收纳 + 自动换行 + 真控件槽位；DropDown 主体点击只发 `clicked`、箭头弹菜单，两块按下态互不干扰
 - **`LineEdit`**：回显模式 `Normal / NoEcho / Password`（掩码按原码点字节数替换，正文、选区、剪贴板、输入法全按原文）
 - 模态 `Dialog`（焦点锁定 + Tab 循环）与不挡鼠标的 `Toast`
+- `Dialog::open(DialogPresentation::NativeWindow)` 可在独立的系统窗口中使用同一套正文、按钮与结果回调。窗口关闭后恢复宿主窗体输入。消息框、确认框和文件浏览器也可指定该模式。
+- **`showFileDialog`**：窗口内自绘文件浏览器，支持打开、保存、选目录、异步搜索、详情和图标视图，以及新建目录、改名与回收站操作。需要跨进程记忆目录时，由宿主加载并保存 `Settings`。
+- **`FontComboBox`**：系统字体枚举、搜索、最近使用和虚拟化预览。手风琴支持可收起标题、命令按钮和键盘窄轨导航。
 
 ![Ribbon 功能区](docs/images/readme-ribbon.png)
 
@@ -64,12 +67,41 @@ Ribbon 的密度三档、组折叠与「»」溢出；图标几何来自作者�
 - `setAccent()` / `setDensity()` / `checkContrast()` 用于品牌化与可读性自检；`setThemeOverride()` 可让某棵子树挂另一套 token
 - 14 条内置缓动（含 `cubicBezier`），`tween(&f, a, b, ms, ease)->attach(w)->start()`
 - 帧时钟由平台按 `DwmFlush` 对齐显示器刷新率；没有动画时线程睡在消息队列上
+- `anim::transition` 从当前值替换同一属性的旧动画。`Application::setReducedMotion` 与 `Widget::setMotionEnabled` 提供减少动效及子树开关。
 
 ### 窗口
 
 - 无边框窗口：`WS_OVERLAPPEDWINDOW` + `WM_NCCALCSIZE` 削掉标题栏，DWM 的圆角、投影、贴边吸附、双击最大化、Snap Layouts 全部原生可用
 - 自绘标题栏 34dp，可放 leading / trailing 插槽控件；三键位置上交平台层，Win11 的 Snap Layouts 悬停浮窗才会弹出
 - Per-Monitor V2 高 DPI，`Canvas::dp()` 做逻辑像素换算，字体按 DPI 生成并缓存
+
+## 文件对话框
+
+在 UI 线程中传入窗口或已挂到窗口的控件。静态方法同步返回 UTF-8 路径，取消时返回空字符串或空列表。默认使用 NakedUI 自绘独立窗口。
+
+```cpp
+using nui::FileDialog;
+auto file = FileDialog::getOpenFileName(this);
+auto files = FileDialog::getOpenFileNames(this, "打开图片", "D:/Images",
+    "图片 (*.png *.jpg *.bmp);;所有文件 (*.*)", FileDialog::SystemNative);
+auto save = FileDialog::getSaveFileName(this, "另存为", "报告.txt", "文本 (*.txt)");
+auto dir = FileDialog::getExistingDirectory(this, FileDialog::Overlay);
+```
+
+四个方法都可省略显示方式，或直接传 `FileDialog::CustomWindow`、`FileDialog::Overlay`、`FileDialog::SystemNative` 作为第二个参数。选择目录只返回实际路径。另存为仅确认目标路径，写入由调用方负责。
+
+两种自绘界面跟随应用主题。按 `Ctrl+L` 编辑地址，按 `Ctrl+F` 输入关键词后回车搜索。用 `Alt+左/右` 后退或前进，`Alt+上` 返回上一级，`Alt+P` 切换预览。窗口变窄时先收起预览，再将导航树替换为“位置”按钮。系统原生方式由 Windows 管理。
+
+需要异步回调或记住位置、视图和筛选条件时，使用 `nui::showFileDialog` 与 `FileDialogOptions`，默认仍为浮层。跨进程记忆需由宿主同步 `Settings`。
+
+在 Gallery 的“对话框与文件”中可以切换显示方式并试用四个入口。集成测试在自己的临时目录里创建、复制、移动和改名文件。下面的命令从构建目录执行。
+
+```powershell
+.\ut\file_dialog_test.exe
+.\ut\file_picker_test.exe --snapshots --system
+```
+
+`--snapshots` 将两个主题和两种自绘窗口的截图写入当前目录。`--system` 会打开 Windows 原生对话框并自动确认或取消。系统剪贴板非空或已有所有者时跳过实际写入，内存中的 Unicode 文件列表转换始终会测试。
 
 ## 构建
 
@@ -85,6 +117,8 @@ cmake --build build
 ```
 
 单测产物在 `build\ut\`，例如 `layout_test.exe`、`table_view_test.exe`、`dock_test.exe`，全部打印 `fails=`。
+
+打开 `gallery` 后可通过「示例索引」直达对话框与文件、动画与材质、Ribbon 与停靠、表单与字体、数据视图、取色与绘制、手风琴与导航。对话框示例可对比窗口内表单和独立模态表单，文件浏览器可切换显示形式，Ribbon 工作台可拖出面板并恢复初始布局。
 
 `build.ps1` 是作者机器上的一键脚本，里面写死了工具链路径，按自己的环境改。
 
@@ -172,7 +206,7 @@ docs/      OVERVIEW / HANDOFF / CANVAS-GAP / DIRECTORY-PLAN 等
 
 ## 状态与路线
 
-内核、控件树、样式体系、无边框窗口、Ribbon、Dock、TreeView、字体引擎都已打通，43 个控件可用。`TreeView` 已补到高级档（惰性加载、过滤/排序代理、多选、列头、行内编辑、内嵌控件、拖拽换序、可变行高、状态持久化），下一步主线是 `PlainTextEdit` 与取色系；UIA 已写好 provider，回归测试暂时挂起。欠账与优先级见 `docs/OVERVIEW.md`。
+内核、控件树、样式体系、无边框窗口、Ribbon、Dock、TreeView 和字体引擎均可用。`TreeView` 支持惰性加载、排序与过滤代理、行内编辑和虚拟化。Windows UIA 已接入 Ribbon、TreeView、对话框、按钮、单行输入、折叠段、下拉框及提供行名称的虚拟列表。对应自动化入口为 `treeview_uia_test.exe`。
 
 ## 平台
 

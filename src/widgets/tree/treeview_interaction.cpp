@@ -3,6 +3,7 @@
 
 #include "nakedui/widgets/menu.h"
 #include "nakedui/core/window.h"
+#include "../motion_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -118,11 +119,19 @@ bool TreeView::mousePressEvent(MouseEvent& e) {
     if (id != 0 && col == 0) {
         const auto geom = geomOfRow(row, widths, viewport().w);
         if (geom.chevron.contains(content) && model_->hasChildren(id)) {
+            pressPartId_ = lastPressPartId_ = id;
+            pressPartKind_ = lastPressPartKind_ = 1;
+            detail::animateTo01(this, pressPart01_, 1.f, style().hover);
+            update();
             e.accept();
             setExpanded(id, !isExpanded(id));
             return true;
         }
         if (geom.check.contains(content)) {
+            pressPartId_ = lastPressPartId_ = id;
+            pressPartKind_ = lastPressPartKind_ = 2;
+            detail::animateTo01(this, pressPart01_, 1.f, style().hover);
+            update();
             e.accept();
             toggleCheck(id);
             return true;
@@ -224,6 +233,14 @@ bool TreeView::mouseMoveEvent(MouseEvent& e) {
 bool TreeView::mouseReleaseEvent(MouseEvent& e) {
     if (ScrollView::mouseReleaseEvent(e)) return true;
     if (e.button() != MouseButton::Left) return false;
+    if (pressPartId_ != 0 || pressPart01_ > 0.001f) {
+        pressPartId_ = 0;
+        pressPartKind_ = 0;
+        detail::animate01(this, pressPart01_, false, style().hover);
+        update();
+        e.accept();
+        return true;
+    }
     if (resizedColumn_ >= 0) {
         resizedColumn_ = -1;
         updatePointer(e.pos());
@@ -263,18 +280,49 @@ void TreeView::updatePointer(const Point& local) {
     const int row = viewport().contains(local) ? rowAtContentY(content.y) : -1;
     if (row != hoverRow_) {
         hoverRow_ = row;
+        if (row >= 0) detail::fadeIn01(this, hover01_, style().hover);
+        else detail::animate01(this, hover01_, false, style().hover);
         update();
     }
+    auto setPartHover = [this](int id, int kind) {
+        if (id == hoverPartId_ && kind == hoverPartKind_) return;
+        hoverPartId_ = id;
+        hoverPartKind_ = kind;
+        if (id != 0) {
+            lastHoverPartId_ = id;
+            lastHoverPartKind_ = kind;
+            detail::fadeIn01(this, hoverPart01_, style().hover);
+        } else {
+            detail::animate01(this, hoverPart01_, false, style().hover);
+        }
+        update();
+    };
     if (columnBoundaryAt(local) >= 0) setCursor(CursorShape::SizeWE);
     else setCursor(CursorShape::Arrow);
 
     const int id = idAtRow(row);
     if (id == 0 || childConsumesAt(local)) {
+        setPartHover(0, 0);
         clearCellToolTip();
         return;
     }
     const auto widths = columnWidths();
     const int col = columnAtX(content.x, widths);
+    {
+        int pid = 0;
+        int pkind = 0;
+        if (col == 0) {
+            const auto geom = geomOfRow(row, widths, viewport().w);
+            if (geom.check.contains(content)) {
+                pid = id;
+                pkind = 2;
+            } else if (geom.chevron.contains(content) && model_->hasChildren(id)) {
+                pid = id;
+                pkind = 1;
+            }
+        }
+        setPartHover(pid, pkind);
+    }
     if (col < 0 || decorators_.contains(col)) {
         clearCellToolTip();
         return;
@@ -311,8 +359,74 @@ void TreeView::leaveEvent() {
     if (resizedColumn_ < 0 && !draggingNode_) setCursor(CursorShape::Arrow);
     if (hoverRow_ != -1) {
         hoverRow_ = -1;
+        detail::animate01(this, hover01_, false, style().hover);
         update();
     }
+    if (hoverPartId_ != 0 || hoverPart01_ > 0.001f) {
+        hoverPartId_ = 0;
+        hoverPartKind_ = 0;
+        detail::animate01(this, hoverPart01_, false, style().hover);
+        update();
+    }
+}
+
+Rect TreeView::partGlowRect(int id, int kind) const {
+    if (id == 0 || (kind != 1 && kind != 2)) return Rect();
+    const auto it = rowIndex_.find(id);
+    if (it == rowIndex_.end() || it->second < 0) return Rect();
+    const int row = it->second;
+    const auto geom = geomOfRow(row, columnWidths(), viewport().w);
+    Rect r = kind == 1 ? geom.chevron : geom.check;
+    if (r.isEmpty()) return Rect();
+    const Point off = childOffset();
+    return r.translated(off.x, off.y);
+}
+
+bool TreeView::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    const Color glow = theme().focusRing;
+    if (glow.a <= 0) return false;
+    struct Cand {
+        bool ok = false;
+        Rect rect;
+        int kind = 0;
+        float strength = 0.f;
+    };
+    auto cand = [&](int id, int kind, float strength) -> Cand {
+        Cand c;
+        // 展开/折叠箭头只保留 hover/按下视觉反馈，不再绘制顶层光晕。
+        if (kind != 2 || strength <= 0.001f) return c;
+        Rect r = partGlowRect(id, kind);
+        if (r.isEmpty() || r.intersected(rect()).isEmpty()) return c;
+        c.ok = true;
+        c.rect = r;
+        c.kind = kind;
+        c.strength = std::min(strength, 0.95f);
+        return c;
+    };
+    const int activePid = pressPartId_ != 0 ? pressPartId_ : lastPressPartId_;
+    const int activePkind = pressPartId_ != 0 ? pressPartKind_ : lastPressPartKind_;
+    Cand press = cand(activePid, activePkind, pressPart01_ * 0.85f);
+    const int activeHid = hoverPartId_ != 0 ? hoverPartId_ : lastHoverPartId_;
+    const int activeHkind = hoverPartId_ != 0 ? hoverPartKind_ : lastHoverPartKind_;
+    Cand hover = cand(activeHid, activeHkind, hoverPart01_ * 0.45f);
+    Cand best = press;
+    if (hover.ok && hover.strength > 0.001f &&
+        (!best.ok || hover.strength > best.strength || hover.rect == best.rect)) {
+        if (best.ok && hover.rect == best.rect) hover.strength = std::max(hover.strength, best.strength);
+        best = hover;
+    }
+    if (!best.ok || best.strength <= 0.001f) return false;
+    out.rect = best.rect;
+    if (best.kind == 1) {
+        const float sc = std::max(0.01f, scaleFactor());
+        out.radius = std::max(1, static_cast<int>(std::lround(static_cast<float>(best.rect.w) * 0.5f / sc)));
+    } else {
+        out.radius = resolveCheck(theme()).radius;
+    }
+    out.color = glow;
+    out.strength = best.strength;
+    return true;
 }
 
 void TreeView::focusOutEvent() {

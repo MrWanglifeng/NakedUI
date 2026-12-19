@@ -117,18 +117,25 @@ void testPanelLayout() {
     const Rect al = p.alphaRect();
     check(sv.bottom() < hue.top(), "色板在色相条上方");
     check(hue.bottom() < al.top(), "色相条在透明度条上方");
-    checkInt("预设 16 格", p.presetCount(), 16);
+    checkInt("SV 最小宽（PipeUI 口径）", sv.w, p.dp(240));
+    checkInt("SV 最小高（PipeUI 口径）", sv.h, p.dp(180));
+    checkInt("默认不带预设（对齐 PipeUI）", p.presetCount(), 0);
+    checkInt("面板高度 = SV+8+30+8+30", hint.h, p.dp(180 + 8 + 30 + 8 + 30));
+
+    std::vector<Color> many;
+    for (int i = 0; i < 16; ++i) many.push_back(Color::fromHex(0x112233 + static_cast<unsigned>(i) * 0x010101));
+    p.setPresets(many);
     const Rect p0 = p.presetRect(0);
     const Rect p15 = p.presetRect(15);
-    check(p0.y > al.bottom(), "预设色格在透明度条下方");
-    check(p15.bottom() <= hint.h, "最后一行预设不越界");
-    checkInt("面板高度即 sizeHint 高度", hint.h, p15.bottom());
+    check(p0.y > al.bottom(), "显式预设色格在透明度条下方");
+    check(p15.bottom() <= p.sizeHint().h, "最后一行预设不越界");
+    checkInt("带预设时高度即 sizeHint", p.sizeHint().h, p15.bottom());
     check(std::abs((p0.y + p0.h / 2) - (p.presetRect(8).y + p0.h / 2)) > 0, "预设分两行");
 
     p.setAlphaVisible(false);
-    check(p.sizeHint().h < hint.h, "关掉透明度条后变矮");
-    checkInt("关掉后预设顶到色相条下面", p.presetRect(0).y, p.hueRect().bottom() + p.dp(12));
+    check(p.sizeHint().h < p.dp(180 + 8 + 30 + 8 + 30 + 40), "关掉透明度条后变矮");
     p.setAlphaVisible(true);
+    p.setPresets({});
 }
 
 // ---------------------------------------------------------------- 3. 面板交互
@@ -139,6 +146,11 @@ void testPanelInteraction() {
     const Size hint = p.sizeHint();
     p.setGeometry(Rect(0, 0, hint.w, hint.h));
     p.setColor(Color::rgba(30, 40, 50, 128));
+    std::vector<Color> palette;
+    for (int i = 0; i < 16; ++i) palette.push_back(Color::fromHex(0x112233 + static_cast<unsigned>(i) * 0x010101));
+    p.setPresets(palette);
+    const Size hint2 = p.sizeHint();
+    p.setGeometry(Rect(0, 0, hint2.w, hint2.h));
 
     int changed = 0;
     int committed = 0;
@@ -179,7 +191,7 @@ void testPanelInteraction() {
     const Color want = p.presets()[5];
     press(p, cell.x + cell.w / 2, cell.y + cell.h / 2);
     check(p.color() == want, "点预设取到精确色值");
-    checkInt("预设点击也发 committed", committed, 4);
+    checkInt("点预设点击也发 committed", committed, 4);
 }
 
 // ---------------------------------------------------------------- 4. 数值编辑
@@ -203,30 +215,21 @@ void testEditor() {
     checkInt("改 R 生效", ed.color().r, 255);
     check(ed.hexField()->text() == "#FF8DFF", "改 R 后 Hex 同步 " + ed.hexField()->text());
 
-    ed.setModel(ColorModel::Hsv);
-    const Hsv before = rgbToHsv(ed.color());
-    check(std::abs(std::stof(ed.numberField(0)->text()) - before.h) < 1.f, "切 HSV 后 H 对齐");
-    ed.numberField(1)->setText("50");
-    check(std::abs(rgbToHsv(ed.color()).s - 0.5f) < 0.02f, "改 S=50% 生效");
-
-    ed.hexField()->setText("#112233");
-    check(ed.color().r == 0x11 && ed.color().g == 0x22 && ed.color().b == 0x33, "Hex 输入生效");
-    checkInt("六位 Hex 保留 alpha", ed.color().a, 255);
     ed.alphaFieldWidget()->setText("128");
     checkInt("A 输入生效", ed.color().a, 128);
+    ed.hexField()->setText("#112233");
+    check(ed.color().r == 0x11 && ed.color().g == 0x22 && ed.color().b == 0x33, "Hex 输入生效");
+    checkInt("六位 Hex 保留 alpha", ed.color().a, 128);
     ed.hexField()->setText("#44556680");
     checkInt("八位 Hex 带 alpha", ed.color().a, 0x80);
     check(ed.color().r == 0x44 && ed.color().b == 0x66, "八位 Hex 的 RGB");
-    check(changed >= 5, "每次有效编辑发一次 colorChanged（" + std::to_string(changed) + "）");
+    check(changed >= 4, "每次有效编辑发一次 colorChanged（" + std::to_string(changed) + "）");
 
     // 非法输入不能把颜色改坏
     const Color keep = ed.color();
     ed.hexField()->setText("#12");
     ed.numberField(0)->setText("abc");
     check(ed.color() == keep, "非法输入保留原色");
-
-    ed.setModel(ColorModel::Rgb);
-    check(ed.numberField(0)->text() == "68", "切回 RGB 后 R 回填 " + ed.numberField(0)->text());
 }
 
 // ---------------------------------------------------------------- 5. Popover

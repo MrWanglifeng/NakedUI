@@ -4,6 +4,7 @@
 
 #include "nakedui/graphics/icon.h"
 #include "nakedui/core/window.h"
+#include "motion_util.h"
 
 #include <algorithm>
 
@@ -15,6 +16,7 @@ constexpr int kMinWidth = 150;
 // 一行有图标、一行没有时不腾格子的话，文字会一高一低地左右错开。
 constexpr int kIconColumn = 20;
 constexpr int kIconGlyph = 16;
+constexpr int kScrollArrowH = 22;
 
 bool hasIconColumn(const std::vector<MenuItem>& items) {
     for (const MenuItem& it : items)
@@ -96,7 +98,7 @@ Size Menu::sizeHint() const {
 }
 
 Rect Menu::rowRect(int index) const {
-    int y = dp(6);
+    int y = scrollInset() + dp(6);
     for (int i = 0; i < index && i < static_cast<int>(items_.size()); ++i) {
         y += items_[static_cast<size_t>(i)].separator ? dp(9) : rowHeight();
     }
@@ -106,7 +108,7 @@ Rect Menu::rowRect(int index) const {
 }
 
 int Menu::indexAt(const Point& localPos) const {
-    int y = dp(6) - scrollY_;
+    int y = scrollInset() + dp(6) - scrollY_;
     for (size_t i = 0; i < items_.size(); ++i) {
         const int h = items_[i].separator ? dp(9) : rowHeight();
         if (localPos.y >= y && localPos.y < y + h) return static_cast<int>(i);
@@ -115,21 +117,33 @@ int Menu::indexAt(const Point& localPos) const {
     return -1;
 }
 
-// 项多到撑不下窗口高度时菜单自己滚：maxScroll() = 内容高 - 可视高
+bool Menu::overflowing() const { return sizeHint().h > height(); }
+
+int Menu::scrollInset() const { return overflowing() ? dp(kScrollArrowH) : 0; }
+
+// 项多到撑不下时：内容高 + 上下两条箭头带 - 可视高
 int Menu::maxScroll() const {
-    const int content = sizeHint().h;
-    return std::max(0, content - height());
+    if (!overflowing()) return 0;
+    return std::max(0, sizeHint().h + scrollInset() * 2 - height());
+}
+
+Rect Menu::scrollArrowRect(bool up) const {
+    if (maxScroll() <= 0) return Rect();
+    const Rect r = rect();
+    const int band = scrollInset();
+    return up ? Rect(0, 0, r.w, band) : Rect(0, r.h - band, r.w, band);
 }
 
 void Menu::ensureRowVisible(int index) {
     if (index < 0 || index >= static_cast<int>(items_.size())) return;
     const Rect row = rowRect(index);
-    const int top = scrollY_;
-    const int bottom = scrollY_ + height();
+    const int inset = scrollInset();
+    const int top = scrollY_ + inset;
+    const int bottom = scrollY_ + height() - inset;
     if (row.y < top + dp(4)) {
-        scrollY_ = std::max(0, row.y - dp(6));
+        scrollY_ = std::max(0, row.y - inset - dp(6));
     } else if (row.y + row.h > bottom - dp(4)) {
-        scrollY_ = std::min(maxScroll(), row.y + row.h - height() + dp(6));
+        scrollY_ = std::min(maxScroll(), row.y + row.h - height() + inset + dp(6));
     }
     scrollY_ = std::max(0, std::min(scrollY_, maxScroll()));
     update();
@@ -265,6 +279,10 @@ void Menu::overlayClosing() {
     }
 }
 
+void Menu::overlayClosed() {
+    closed.emit();
+}
+
 // ---------------------------------------------------------------- 激活
 
 void Menu::activate(int index) {
@@ -298,67 +316,35 @@ void Menu::setCheckable(bool on) {
     update();
 }
 
-// 滚动条的绘制只有 3dp 宽（细），但命中区要宽得多——3dp 的滑块鼠标根本抓不住。
-// 所以"看得见的轨道/滑块"和"抓得住的击区"分成两套几何：这里给击区。
-Rect Menu::scrollTrackRect() const {
-    if (maxScroll() <= 0) return Rect();
-    const Rect r = rect();
-    const int hitW = dp(12);
-    return Rect(r.right() - hitW - dp(2), dp(6), hitW, std::max(dp(16), r.h - dp(14)));
-}
-
-Rect Menu::scrollThumbRect() const {
-    const Rect tr = scrollTrackRect();
-    if (tr.isEmpty()) return Rect();
-    const int maxS = maxScroll();
-    const int content = sizeHint().h;
-    int thumbH = tr.h * rect().h / std::max(1, content);
-    thumbH = std::max(dp(24), std::min(thumbH, tr.h));
-    const int thumbY = tr.y + (tr.h - thumbH) * scrollY_ / std::max(1, maxS);
-    // 平时细（4dp），鼠标压到滚动条上 / 正在拖的时候加宽到 8dp —— 和表格一个口径：
-    // 画得细不挡内容，抓得住靠击区 + 悬停加宽。
-    const int w = (hoverScroll_ || draggingThumb_) ? dp(8) : dp(4);
-    return Rect(tr.x + (tr.w - w) / 2, thumbY, w, thumbH);
-}
-
-// 滑块顶放到 thumbY 时对应的 scrollY_（拖拽/点轨道都走这一条换算）
-int Menu::scrollFromThumbY(int thumbY) const {
-    const Rect tr = scrollTrackRect();
-    if (tr.isEmpty()) return 0;
-    const int th = scrollThumbRect().h;
-    const int span = tr.h - th;
-    if (span <= 0) return 0;
-    const int y = std::max(tr.y, std::min(tr.y + span, thumbY));
-    return maxScroll() * (y - tr.y) / span;
-}
-
 // ---------------------------------------------------------------- 事件
 
 bool Menu::mouseMoveEvent(MouseEvent& e) {
-    // 拖着滑块：鼠标 y 直接换成 scrollY_，不再走 hover/子菜单逻辑
-    if (draggingThumb_) {
-        scrollY_ = scrollFromThumbY(e.pos().y - dragOffsetY_);
-        update();
-        e.accept();
-        return true;
+    int arrow = -1;
+    if (maxScroll() > 0) {
+        if (scrollArrowRect(true).contains(e.pos())) arrow = 0;
+        else if (scrollArrowRect(false).contains(e.pos())) arrow = 1;
     }
-    // 鼠标压在滚动条击区上时不改悬停行（否则拖的时候整列行都在闪），
-    // 但要把滑块加宽 —— 细滑块好看不好抓，跟表格的滚动条一个做法。
-    if (maxScroll() > 0 && scrollTrackRect().contains(e.pos())) {
-        if (!hoverScroll_) {
-            hoverScroll_ = true;
-            update();
+    if (arrow != hoverArrow_) {
+        hoverArrow_ = arrow;
+        update();
+    }
+    if (arrow >= 0) {
+        if (hovered_ >= 0) {
+            hovered_ = -1;
+            detail::animate01(this, hover01_, false, style().hover);
         }
         e.accept();
         return true;
     }
-    if (hoverScroll_) {
-        hoverScroll_ = false;
-        update();
-    }
     const int i = indexAt(e.pos());
     if (i != hovered_) {
         hovered_ = i;
+        if (i >= 0) {
+            lastHovered_ = i;
+            detail::fadeIn01(this, hover01_, style().hover);
+        } else {
+            detail::animate01(this, hover01_, false, style().hover);
+        }
         update();
     }
     if (itemEnabled(i)) {
@@ -379,22 +365,21 @@ bool Menu::mouseMoveEvent(MouseEvent& e) {
 
 bool Menu::mousePressEvent(MouseEvent& e) {
     if (e.button() != MouseButton::Left) return false;
-    // 滚动条：先判击区再判行，两者重叠时滚动条优先（它在最右，本来就该吃掉这一条）
+    // 上下箭头按钮：内容放不下时显示，点一下滚一行；鼠标滚轮仍然可用。
     if (maxScroll() > 0) {
-        const Rect thumb = scrollThumbRect();
-        const Rect track = scrollTrackRect();
-        if (thumb.contains(e.pos())) {
-            draggingThumb_ = true;
-            dragOffsetY_ = e.pos().y - thumb.y;
+        if (scrollArrowRect(true).contains(e.pos())) {
+            if (scrollY_ > 0) {
+                scrollY_ = std::max(0, scrollY_ - rowHeight());
+                update();
+            }
             e.accept();
             return true;
         }
-        if (track.contains(e.pos())) {
-            // 点在轨道的空白处：滑块中心瞬移到点击点，然后接着可以拖
-            draggingThumb_ = true;
-            dragOffsetY_ = thumb.h / 2;
-            scrollY_ = scrollFromThumbY(e.pos().y - dragOffsetY_);
-            update();
+        if (scrollArrowRect(false).contains(e.pos())) {
+            if (scrollY_ < maxScroll()) {
+                scrollY_ = std::min(maxScroll(), scrollY_ + rowHeight());
+                update();
+            }
             e.accept();
             return true;
         }
@@ -423,7 +408,6 @@ bool Menu::mousePressEvent(MouseEvent& e) {
 }
 
 bool Menu::mouseReleaseEvent(MouseEvent& e) {
-    draggingThumb_ = false;
     // 松开还在同一行才算选中（按下后拖到别处松手 = 取消）
     const int hit = pressedItem_;
     pressedItem_ = -1;
@@ -436,8 +420,9 @@ bool Menu::mouseReleaseEvent(MouseEvent& e) {
 }
 
 void Menu::leaveEvent() {
+    if (hovered_ >= 0) detail::animate01(this, hover01_, false, style().hover);
     hovered_ = -1;
-    hoverScroll_ = false;
+    hoverArrow_ = -1;
     update();
 }
 
@@ -520,6 +505,39 @@ int Menu::shadowExtent() const {
     return 0;
 }
 
+bool Menu::focusGlow(FocusGlowSpec& out) const {
+    if (!isVisible() || !isEnabled()) return false;
+    int idx = -1;
+    bool pressed = false;
+    if (pressedItem_ >= 0) {
+        idx = pressedItem_;
+        pressed = true;
+    } else if (hovered_ >= 0) {
+        idx = hovered_;
+    } else if (hover01_ > 0.001f) {
+        idx = lastHovered_;
+    }
+    if (idx < 0 || idx >= static_cast<int>(items_.size())) return false;
+    const MenuItem& it = items_[static_cast<size_t>(idx)];
+    if (it.separator || !it.enabled) return false;
+    const float strength = std::max(hover01_ * 0.45f, pressed ? 0.85f : 0.f);
+    if (strength <= 0.001f) return false;
+    const Color glow = theme().focusRing;
+    if (glow.a <= 0) return false;
+    const MenuStyle& st = style();
+    const Rect row = rowRect(idx).translated(0, -scrollY_);
+    const Rect r = rect();
+    const Rect target = Rect(dp(4), row.y + 1, std::max(0, r.w - dp(8)), std::max(1, row.h - 2));
+    if (target.isEmpty()) return false;
+    const SurfaceGeometry g = makeSurfaceGeometry(target, 5, 0, false, scaleFactor());
+    out.rect = g.outer;
+    out.radius = g.glowRadius;
+    out.color = glow;
+    out.strength = std::min(strength, 0.95f);
+    (void)st;
+    return true;
+}
+
 void Menu::paint(Canvas& c) {
     const Theme& t = theme();
     const MenuStyle& st = style();
@@ -549,14 +567,16 @@ void Menu::paint(Canvas& c) {
     const int checkW = anyChecked ? dp(16) : 0;
     // 图标列：任意一行带图标就整列让位；没图标的行留空，不画占位图（空着就是占位）。
     const int iconW = hasIconColumn(items_) ? dp(kIconColumn) : 0;
-    // 要滚的时候右侧让出一条滚动条通道：行底片、分隔线、文字都收在这条通道左边，
-    // 否则滑块会压着文字画（"清单项做窄一点，右侧给滚动条空间"就是这个意思）。
-    const bool scrolling = maxScroll() > 0;
-    const int sbRoom = scrolling ? dp(14) : 0;
-
-    // 项多时的滚动：整内容按 scrollY_ 上移，并裁到面板内区（圆角以内）。
+    // 项多时的滚动：上下各留一条箭头带，内容裁在中间区域滚动，不再画滚动条。
+    const int inset = scrollInset();
     c.save();
-    c.clipRoundRect(Rect(r.x + dp(1), r.y + dp(1), std::max(0, r.w - dp(2)), std::max(0, r.h - dp(2))), radius);
+    if (inset > 0) {
+        c.clipRect(Rect(r.x + dp(1), r.y + inset, std::max(0, r.w - dp(2)),
+                        std::max(0, r.h - inset * 2)));
+    } else {
+        c.clipRoundRect(Rect(r.x + dp(1), r.y + dp(1), std::max(0, r.w - dp(2)), std::max(0, r.h - dp(2))),
+                        radius);
+    }
     if (scrollY_ > 0) c.translate(0, -scrollY_);
 
     for (size_t i = 0; i < items_.size(); ++i) {
@@ -565,7 +585,7 @@ void Menu::paint(Canvas& c) {
         if (row.bottom() > scrollY_ + r.h + dp(8) || row.y + row.h < scrollY_ - dp(8)) continue;
 
         if (it.separator) {
-            c.fillRect(Rect(dp(8), row.y + row.h / 2, std::max(0, r.w - dp(16) - sbRoom), 1), st.separator);
+            c.fillRect(Rect(dp(8), row.y + row.h / 2, std::max(0, r.w - dp(16)), 1), st.separator);
             continue;
         }
 
@@ -573,8 +593,15 @@ void Menu::paint(Canvas& c) {
         const bool hi = static_cast<int>(i) == selected_ || static_cast<int>(i) == hovered_;
 
         if (hi && en) {
-            c.fillRoundRect(Rect(dp(4), row.y + 1, std::max(0, r.w - dp(8) - sbRoom), row.h - 2), dp(5),
-                            st.itemHover);
+            const bool isHover = static_cast<int>(i) == hovered_;
+            const bool isSel = static_cast<int>(i) == selected_;
+            const Color bg = isHover && !isSel
+                                 ? detail::mix01(Color(st.itemHover.r, st.itemHover.g, st.itemHover.b, 0),
+                                                 st.itemHover, hover01_)
+                                 : (isHover ? detail::mix01(st.itemHover, st.itemHover, hover01_) : st.itemHover);
+            const Rect rowBg = Rect(dp(4), row.y + 1, std::max(0, r.w - dp(8)), row.h - 2);
+            const SurfaceGeometry g = makeSurfaceGeometry(rowBg, 5, 0, false, c.scaleFactor());
+            c.fillRoundRect(g.fill, g.fillRadius, bg);
         }
 
         // 勾选框直接调外观层：paintCheckVisual 就是 CheckBox/RadioButton/表格单元格
@@ -610,7 +637,7 @@ void Menu::paint(Canvas& c) {
             }
         }
 
-        c.drawText(Rect(textX, row.y, std::max(0, r.w - textX - dp(st.arrowRoom) - sbRoom), row.h), it.label,
+        c.drawText(Rect(textX, row.y, std::max(0, r.w - textX - dp(st.arrowRoom)), row.h), it.label,
                    en ? st.text : st.textDisabled, AlignLeft | AlignVCenter);
 
         if (!it.submenu.empty()) {
@@ -637,16 +664,39 @@ void Menu::paint(Canvas& c) {
     }
     c.restore();
 
-    // 需要滚动时在右侧画一条细滚动条：细轨 + 按比例滑动的滑块。
-    // 没有它用户只看得到"一屏"，不知道下面还有（快速访问栏的自定义列表就是这种长列表）。
-    // 几何统一走 scrollTrackRect / scrollThumbRect：画出来的位置必须和鼠标命中区一致，
-    // 否则"看得见的地方抓不到"。击区比 3dp 的轨道宽得多，见 scrollTrackRect。
-    if (maxScroll() > 0) {
-        const Rect tr = scrollTrackRect();
-        const Rect th = scrollThumbRect();
-        const int w = th.w;
-        c.fillRoundRect(Rect(th.x, tr.y, w, tr.h), w / 2, withAlpha(st.text, 32));
-        c.fillRoundRect(th, w / 2, withAlpha(st.text, draggingThumb_ ? 190 : (hoverScroll_ ? 160 : 120)));
+    // 溢出时只在上下两端显示滚动箭头（内容放得下时不显示）。
+    if (inset > 0) {
+        const int glyphPx = dp(12);
+        for (int side = 0; side < 2; ++side) {
+            const bool up = side == 0;
+            const Rect band = scrollArrowRect(up);
+            if (band.isEmpty()) continue;
+            c.fillRect(band, st.background);
+            const bool can = up ? scrollY_ > 0 : scrollY_ < maxScroll();
+            if (hoverArrow_ == side && can) {
+                c.fillRoundRect(band.adjusted(dp(3), dp(2), dp(3), dp(2)), dp(4), st.itemHover);
+            }
+            const Color fg = can ? st.arrow : st.textDisabled;
+            const PathRef glyph = iconGeometry(up ? IconId::ChevronUp : IconId::ChevronDown, glyphPx, 1.8f);
+            if (glyph) {
+                const Rect ib = glyph->bounds;
+                const float cy = static_cast<float>(band.y) + static_cast<float>(band.h) / 2.f;
+                const float cx = static_cast<float>(r.x) + static_cast<float>(r.w) / 2.f;
+                c.fillPath(glyph, Point(cx - static_cast<float>(ib.w) / 2.f - ib.x,
+                                        cy - static_cast<float>(ib.h) / 2.f - ib.y),
+                           fg);
+            } else {
+                const Point ctr(band.x + band.w / 2, band.y + band.h / 2);
+                const int s = dp(4);
+                if (up) {
+                    c.drawLine(Point(ctr.x - s, ctr.y + s / 2), Point(ctr.x, ctr.y - s / 2), fg, std::max(1, dp(1)));
+                    c.drawLine(Point(ctr.x, ctr.y - s / 2), Point(ctr.x + s, ctr.y + s / 2), fg, std::max(1, dp(1)));
+                } else {
+                    c.drawLine(Point(ctr.x - s, ctr.y - s / 2), Point(ctr.x, ctr.y + s / 2), fg, std::max(1, dp(1)));
+                    c.drawLine(Point(ctr.x, ctr.y + s / 2), Point(ctr.x + s, ctr.y - s / 2), fg, std::max(1, dp(1)));
+                }
+            }
+        }
     }
 }
 

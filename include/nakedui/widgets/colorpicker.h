@@ -52,6 +52,9 @@ public:
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
     bool mouseReleaseEvent(MouseEvent& e) override;
+    void leaveEvent() override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
     Signal<Color> colorChanged;    // 拖动过程中连续发
     Signal<Color> colorCommitted;  // 松手 / 点预设后发一次
@@ -65,6 +68,8 @@ private:
     void syncFromColor(const Color& c);
     Color computeColor() const;
     int presetColumns() const { return 8; }
+    int partAt(const Point& p, int* presetIndex) const;
+    void updateHoverAt(const Point& p);
 
     Hsv hsv_;
     int alpha_ = 255;
@@ -72,6 +77,11 @@ private:
     bool alphaVisible_ = true;
     Grab grab_ = Grab::None;
     std::vector<Color> presets_;
+    int hoverPart_ = 0;          // 0 无 / 1 SV 光标 / 2 色相滑块 / 3 透明度滑块
+    int hoverPreset_ = -1;
+    int lastHoverPart_ = 0;      // 淡出期间保留最后一个发光目标
+    int lastHoverPreset_ = -1;
+    float hover01_ = 0.f;
 };
 
 // ---------------------------------------------------------------- 数值编辑
@@ -104,6 +114,11 @@ public:
     Size sizeHint() const override;
     void paint(Canvas& c) override;
     bool mousePressEvent(MouseEvent& e) override;
+    bool mouseMoveEvent(MouseEvent& e) override;
+    bool mouseReleaseEvent(MouseEvent& e) override;
+    void leaveEvent() override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
     void resizeEvent(const Size& oldSize) override;
     void notifyStyleChanged() override;
 
@@ -115,9 +130,11 @@ private:
     void commitNumbers();
     void commitHex();
     void commitAlpha();
+    void beginPick();
     void applyColor(const Color& c, bool emit);
     void applyHsv(const Hsv& h, bool emit);
     std::string fieldText(int index) const;
+    Rect pickRect() const;
 
     ColorModel model_ = ColorModel::Rgb;
     Color color_;
@@ -125,6 +142,10 @@ private:
     int alpha_ = 255;
     bool alphaVisible_ = true;
     bool syncing_ = false;
+    bool hoverPick_ = false;
+    bool pressedPick_ = false;
+    float hover01_ = 0.f;
+    float press01_ = 0.f;
 
     LineEdit* fields_[3] = {nullptr, nullptr, nullptr};
     LineEdit* hex_ = nullptr;
@@ -189,18 +210,31 @@ public:
     Size sizeHint() const override;
     void paint(Canvas& c) override;
     bool mousePressEvent(MouseEvent& e) override;
+    bool mouseReleaseEvent(MouseEvent& e) override;
+    bool mouseMoveEvent(MouseEvent& e) override;
+    void enterEvent() override;
+    void leaveEvent() override;
     bool keyPressEvent(KeyEvent& e) override;
+    bool focusGlow(FocusGlowSpec& out) const override;
+    int shadowExtent() const override { return dp(10); }
 
     Signal<Color> colorChanged;
 
 private:
     Rect swatchRect() const;
     Rect arrowRect() const;
+    int hexTextWidthPx() const;
     ColorPickerPopup* findMine() const;
+    void animateHover(bool on);
+    void animatePress(bool on);
 
     Color color_;
     bool showAlpha_ = true;
     bool showHex_ = true;
+    bool hovered_ = false;
+    bool pressed_ = false;
+    float hover01_ = 0.f;
+    float press01_ = 0.f;
 };
 
 } // namespace nui

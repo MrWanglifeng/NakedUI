@@ -5,6 +5,7 @@
 #include "nakedui/core/color_util.h"
 #include "nakedui/core/window.h"
 #include "platform/platform.h"
+#include "../motion_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -93,22 +94,42 @@ void LineEdit::setText(const std::string& text) {
     textChanged.emit(text_);
 }
 
+size_t LineEdit::editableStart() const {
+    return std::min(readOnlyPrefix_, text_.size());
+}
+
 size_t LineEdit::editableEnd() const {
-    return text_.size() > readOnlySuffix_ ? text_.size() - readOnlySuffix_ : 0;
+    const size_t start = editableStart();
+    const size_t suffixStart = text_.size() > readOnlySuffix_ ? text_.size() - readOnlySuffix_ : 0;
+    return std::max(start, suffixStart);
 }
 
 size_t LineEdit::clampEditable(size_t byte) const {
-    return std::min(byte, editableEnd());
+    return std::clamp(byte, editableStart(), editableEnd());
+}
+
+void LineEdit::setReadOnlyPrefix(size_t byteCount) {
+    readOnlyPrefix_ = std::min(byteCount, text_.size());
+    const size_t lo = editableStart();
+    const size_t hi = editableEnd();
+    caret_ = std::clamp(caret_, lo, hi);
+    anchorByte_ = std::clamp(anchorByte_, lo, hi);
+    selBegin_ = std::clamp(selBegin_, lo, hi);
+    selEnd_ = std::clamp(selEnd_, lo, hi);
+    if (selBegin_ > selEnd_) std::swap(selBegin_, selEnd_);
+    ensureCaretVisible();
+    update();
 }
 
 void LineEdit::setReadOnlySuffix(size_t byteCount) {
     readOnlySuffix_ = std::min(byteCount, text_.size());
-    const size_t limit = editableEnd();
-    caret_ = std::min(caret_, limit);
-    anchorByte_ = std::min(anchorByte_, limit);
-    selBegin_ = std::min(selBegin_, limit);
-    selEnd_ = std::min(selEnd_, limit);
-    if (selBegin_ > selEnd_) selBegin_ = selEnd_;
+    const size_t lo = editableStart();
+    const size_t hi = editableEnd();
+    caret_ = std::clamp(caret_, lo, hi);
+    anchorByte_ = std::clamp(anchorByte_, lo, hi);
+    selBegin_ = std::clamp(selBegin_, lo, hi);
+    selEnd_ = std::clamp(selEnd_, lo, hi);
+    if (selBegin_ > selEnd_) std::swap(selBegin_, selEnd_);
     ensureCaretVisible();
     update();
 }
@@ -123,7 +144,7 @@ void LineEdit::setCaret(size_t byteIndex) {
 }
 
 void LineEdit::selectAll() {
-    selBegin_ = 0;
+    selBegin_ = editableStart();
     selEnd_ = editableEnd();
     caret_ = selEnd_;
     anchorByte_ = selBegin_;
@@ -523,9 +544,10 @@ void LineEdit::moveLine(int delta, bool extend) {
 }
 
 void LineEdit::replaceSelection(const std::string& s, bool mergeTyping) {
+    const size_t start = editableStart();
     const size_t limit = editableEnd();
-    size_t from = std::min(selBegin_, limit);
-    size_t to = std::min(selEnd_, limit);
+    size_t from = std::clamp(selBegin_, start, limit);
+    size_t to = std::clamp(selEnd_, start, limit);
     if (from > to) std::swap(from, to);
     if (s.empty() && from == to) return;   // 空插入又没选区：不产生编辑，也不占一帧撤销
     pushUndoSnapshot(mergeTyping);
@@ -533,7 +555,7 @@ void LineEdit::replaceSelection(const std::string& s, bool mergeTyping) {
         text_.erase(from, to - from);
         caret_ = from;
     } else {
-        caret_ = std::min(caret_, limit);
+        caret_ = std::clamp(caret_, start, limit);
     }
     text_.insert(caret_, s);
     caret_ += s.size();
@@ -564,10 +586,11 @@ void LineEdit::pushUndoSnapshot(bool mergeTyping) {
 
 void LineEdit::restoreSnapshot(const EditSnapshot& s) {
     text_ = s.text;
-    const size_t n = editableEnd();
-    caret_ = std::min(s.caret, n);
-    selBegin_ = std::min(s.selBegin, n);
-    selEnd_ = std::min(s.selEnd, n);
+    const size_t lo = editableStart();
+    const size_t hi = editableEnd();
+    caret_ = std::clamp(s.caret, lo, hi);
+    selBegin_ = std::clamp(s.selBegin, lo, hi);
+    selEnd_ = std::clamp(s.selEnd, lo, hi);
     if (selBegin_ > selEnd_) std::swap(selBegin_, selEnd_);
     anchorByte_ = caret_;
     composition_.clear();
@@ -610,9 +633,10 @@ void LineEdit::clearUndoHistory() {
 
 void LineEdit::deleteSelection() {
     if (!hasSelection()) return;
+    const size_t start = editableStart();
     const size_t limit = editableEnd();
-    const size_t from = std::min(selBegin_, limit);
-    const size_t to = std::min(selEnd_, limit);
+    const size_t from = std::clamp(selBegin_, start, limit);
+    const size_t to = std::clamp(selEnd_, start, limit);
     if (from >= to) return;
     pushUndoSnapshot(false);
     text_.erase(from, to - from);
@@ -632,9 +656,10 @@ void LineEdit::backspace() {
         return;
     }
     caret_ = clampEditable(caret_);
-    if (caret_ == 0) return;
+    const size_t start = editableStart();
+    if (caret_ <= start) return;
     pushUndoSnapshot(false);
-    const size_t from = prevBoundary(text_, caret_);
+    const size_t from = std::max(prevBoundary(text_, caret_), start);
     text_.erase(from, caret_ - from);
     caret_ = from;
     anchorByte_ = caret_;
@@ -653,7 +678,7 @@ void LineEdit::deleteForward() {
         return;
     }
     const size_t limit = editableEnd();
-    caret_ = std::min(caret_, limit);
+    caret_ = clampEditable(caret_);
     if (caret_ >= limit) return;
     const size_t to = std::min(nextBoundary(text_, caret_), limit);
     if (to <= caret_) return;
@@ -684,21 +709,22 @@ void LineEdit::moveCaret(size_t byteIndex, bool extend) {
 }
 
 void LineEdit::moveBy(int dir, bool extend, bool byWord) {
+    const size_t start = editableStart();
     const size_t limit = editableEnd();
-    size_t target = std::min(caret_, limit);
+    size_t target = std::clamp(caret_, start, limit);
     if (byWord && dir < 0) {
         size_t i = target;
-        while (i > 0) {  // 先跳过左侧的非词字符
+        while (i > start) {  // 先跳过左侧的非词字符
             const size_t p = prevBoundary(text_, i);
             if (isWordChar(decodeOne(text_, p, utf8Len(static_cast<unsigned char>(text_[p]))))) break;
             i = p;
         }
-        while (i > 0) {  // 再吃掉一整段词
+        while (i > start) {  // 再吃掉一整段词
             const size_t p = prevBoundary(text_, i);
             if (!isWordChar(decodeOne(text_, p, utf8Len(static_cast<unsigned char>(text_[p]))))) break;
             i = p;
         }
-        target = i;
+        target = std::max(i, start);
     } else if (byWord) {
         size_t i = target;
         while (i < limit) {
@@ -712,7 +738,7 @@ void LineEdit::moveBy(int dir, bool extend, bool byWord) {
         target = std::min(i, limit);
     } else {
         target = dir < 0 ? prevBoundary(text_, target) : nextBoundary(text_, target);
-        target = std::min(target, limit);
+        target = std::clamp(target, start, limit);
     }
     moveCaret(target, extend);
 }
@@ -743,8 +769,10 @@ void LineEdit::paint(Canvas& c) {
     const bool focused = hasFocus();
 
     c.fillRoundRect(r, radius, s.bg);
+    const float emphasis = isEnabled() ? std::max(focus01_, hover01_ * .36f) : 0.f;
+    const Color borderCol = detail::mix01(s.border, s.borderFocus, emphasis);
     c.strokeRoundRect(Rect::fromLTRB(r.left(), r.top(), r.right() - 1, r.bottom() - 1), radius,
-                      focused ? s.borderFocus : s.border, visualStroke(c, s.borderWidth));
+                      borderCol, visualStroke(c, s.borderWidth));
 
     c.setFont(editFontSpec());
 
@@ -897,11 +925,12 @@ bool LineEdit::mouseMoveEvent(MouseEvent& e) {
 bool LineEdit::mouseDoubleClickEvent(MouseEvent& e) {
     if (e.button() != MouseButton::Left) return false;
     const Rect area = textArea();
+    const size_t start = editableStart();
     const size_t limit = editableEnd();
     const size_t at = clampEditable(byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area)));
     size_t a = at;
     size_t b = at;
-    while (a > 0) {
+    while (a > start) {
         const size_t p = prevBoundary(text_, a);
         if (!isWordChar(decodeOne(text_, p, utf8Len(static_cast<unsigned char>(text_[p]))))) break;
         a = p;
@@ -1024,13 +1053,37 @@ bool LineEdit::keyPressEvent(KeyEvent& e) {
     return false;
 }
 
+bool LineEdit::focusGlow(FocusGlowSpec& out) const {
+    const float strength = std::max(focus01_, hover01_ * .36f);
+    if (!isVisible() || !isEnabled() || strength <= 0.001f) return false;
+    const LineEditStyle& s = style();
+    if (s.borderFocus.a <= 0) return false;
+    out.rect = rect();
+    out.radius = radiusOverride_ >= 0 ? radiusOverride_ : s.radius;
+    out.color = s.borderFocus;
+    out.strength = strength;
+    return true;
+}
+
+void LineEdit::enterEvent() {
+    detail::animate01(this, hover01_, true, style().focus);
+    update();
+}
+
+void LineEdit::leaveEvent() {
+    detail::animate01(this, hover01_, false, style().focus);
+    update();
+}
+
 void LineEdit::focusInEvent() {
     metricsDirty_ = true;
+    detail::animate01(this, focus01_, true, style().focus);
     startBlink();
     update();
 }
 
 void LineEdit::focusOutEvent() {
+    detail::animate01(this, focus01_, false, style().focus);
     stopBlink();
     blink_ = false;
     composition_.clear();
