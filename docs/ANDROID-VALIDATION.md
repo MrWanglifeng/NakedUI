@@ -1,6 +1,6 @@
 # Android 后端验证记录
 
-2026-12-20，Android 分支从 `5e314ec` 更新到 Gitee master `55de2f01156728acef08bf144976e86b091578aa`。以下结果对应修复分隔条默认样式和 MinGW 编译问题后的源码 `d5ea464`。两个示例均为本地调试签名。双架构打包、静态检查和 Windows 侧针对性回归通过。**Android 设备运行验收待补**，当前结论不能用于发布签核。接入方法与平台限制见 [Android 接入指南](ANDROID.md)。
+2026-12-20，Android 分支已合入 Gitee master `efa0206088b7042ae659d19a23b54a24d3248075`。以下结果对应合并后的应用源码 `7b28fe5` 及新增编辑回归 `10d9e59`。两个示例均为本地调试签名。双架构打包、静态检查和 Windows 侧针对性回归通过。**Android 设备运行验收待补**，当前结论不能用于发布签核。接入方法与平台限制见 [Android 接入指南](ANDROID.md)。
 
 ## 六阶段结果
 
@@ -11,7 +11,7 @@
 | 独立与嵌入 | 页面双向消息、状态隔离、冲突标识、模型失效、越界、密码排除、滚动恢复和回调抑制测试通过 | Activity 生命周期、焦点、动画、弹层、移除再添加、锁屏和进程回收 |
 | 触摸与手势 | C++ 触点测试覆盖延迟点按、滑动取消、并行滑块、双指、目标销毁与嵌套滚动。Windows 事件回归通过 | 系统父容器拦截、嵌套滚动、惯性和多指实操 |
 | 编辑与输入法 | C++ 编辑范围、UTF-16、组合串、选区、撤销、只读边界和焦点代次回归通过 | 真正的中文输入法、软键盘、手柄、菜单、剪贴板、跨视图切换 |
-| 回归与交付 | Gradle 清理后重建通过，4 个模块 lint 无错误，29 个 Windows 测试程序通过。设备测试 APK 已构建并校验签名和目标包 | ARM64 性能、设备内存、设备测试和下方手工用例 |
+| 回归与交付 | Gradle 清理后重建通过，4 个模块 lint 无错误，30 个 Windows 测试程序通过。设备测试 APK 已构建并校验签名和目标包 | ARM64 性能、设备内存、设备测试和下方手工用例 |
 
 ### 产物核对
 
@@ -19,8 +19,8 @@
 
 | 本次文件 | 字节 | SHA-256 |
 | --- | ---: | --- |
-| `standalone-debug.apk` | 16266625 | `E2E95835F1A70E0A9A2EAB616671663E27B27D76CE44763E652A68337288CE16` |
-| `embedded-debug.apk` | 16266985 | `3919CC5EAC01CB2431044DC996F443E1798190431DAD14205A00955947D00C69` |
+| `standalone-debug.apk` | 16269361 | `87738AAAEC4A91654F82D98680EB5DD317D71F088372C3366F324ED4825E1261` |
+| `embedded-debug.apk` | 16269721 | `1B50E56275141386055F94B310845E827F726A24F01C5D4D2C2CBBCC02DE1558` |
 | `nakedui-debug.aar` | 34016 | `D3931A16B23154D07682FE6845E1CF29C6175811D3F96E4DB6AFAE868780546F` |
 | `embedded-debug-androidTest.apk` | 10874 | `CFD2ED7672D6DB247F9B9C8B0E877F462FD6B26092D89CD082CBEEF9B8B72859` |
 
@@ -51,7 +51,7 @@ $tests = @(
     'file_dialog_test','font_catalog_test','icon_dpi_test','tabwidget_test','switch_test',
     'font_engine_test','color_glyph_test','font_fallback_test','font_match_test',
     'table_model_test','table_range_test','table_view_test','treeview_test',
-    'splitter_test','toolbar_test','accordion_window_test'
+    'splitter_test','toolbar_test','accordion_window_test','commandgroup_test'
 )
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE) { throw 'CMake configure failed' }
@@ -67,9 +67,11 @@ foreach ($test in $tests) {
 
 ### 合入主线后的回归
 
-上游 `55de2f0` 的原版分隔条测试以及合入后的首轮测试都报告两次握把点计数错误，预期 3 次圆角填充，实际 5 次。新增的两个胶囊颜色字段默认构造为不透明黑色。改为默认透明后，原断言通过。新增用例显式设置底色和边框，并分别核对三颗点、一次底色和一次边框绘制。
+主线 `efa0206` 已为普通窗体设置透明的胶囊默认色，并为 Acrylic 窗体增加胶囊底色及悬停效果。该分支直接保留主线分隔条实现。旧测试会把胶囊外圈和内圈计入握把点，已改为分别检查三颗点的尺寸、位置和颜色，以及同色边框、底色和拉线。在旧版 `55de2f0` 上单独替换测试也能通过，受控减少一颗点时可以检出错误。
 
-使用 MinGW-w64 GCC 16.1 编译上游时，默认 Windows 头文件未声明 `WS_EX_NOREDIRECTIONBITMAP`。仅给该编译单元指定 `WINVER=0x0602` 后，上游测试得以运行并复现上述计数问题。修复后使用默认 MinGW 配置单独编译 `win32_backend.cpp` 通过。29 项完整回归使用 MSVC x64 Release 执行。桌面 Acrylic 的缩放及系统动画尚未人工复核。
+输入框同时保留主线的图标和清空按钮，以及 Android 的 UTF-16 编辑接口。新增的 `android_editor_test` 用例检查图标占位后的光标和触点位置、触摸取消、组合输入中清空、焦点保持和撤销。命令组和表格的回归程序也已通过。
+
+使用 MinGW-w64 GCC 16.1 编译 `55de2f0` 时，默认 Windows 头文件未声明 `WS_EX_NOREDIRECTIONBITMAP`。仅给该编译单元指定 `WINVER=0x0602` 后，上游测试得以运行并复现上述计数问题。修复后使用默认 MinGW 配置单独编译 `win32_backend.cpp` 通过。本轮 30 项回归使用 MSVC x64 Release 执行。桌面 Acrylic 的缩放、系统动画和悬停效果尚未人工复核。
 
 ### 同面积绘制开销
 
@@ -77,8 +79,8 @@ foreach ($test in $tests) {
 
 | 布局 | 构造绘制列表和光栅化 | BGRA 转换 | 两份像素缓冲合计 |
 | --- | ---: | ---: | ---: |
-| 单视图 1080 × 1920 | 1038 µs | 1296 µs | 16,588,800 字节 |
-| 双视图各 1080 × 960 | 1212 µs | 1269 µs | 16,588,800 字节 |
+| 单视图 1080 × 1920 | 1012 µs | 1292 µs | 16,588,800 字节 |
+| 双视图各 1080 × 960 | 1246 µs | 1301 µs | 16,588,800 字节 |
 
 ## 设备验证与阻塞原因
 

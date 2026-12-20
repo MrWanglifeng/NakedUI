@@ -27,4 +27,4 @@
 
 ## 本轮结果
 
-合入 Gitee master `55de2f0` 后，两个调试 APK、Java 宿主 AAR 和设备检查 APK 已重新构建。双 ABI 链接、16 KB 静态对齐和 29 项 Windows 回归通过。当前设备未连接，两个系统版本的模拟器启动受阻，运行验收待补。详见 [接入与平台能力](ANDROID.md) 和 [逐阶段验证与复测清单](ANDROID-VALIDATION.md)。本机原始证据在 `docs/artifacts/android-5e314ec/`，未加入版本控制。
+合入 Gitee master `efa0206` 后，两个调试 APK、Java 宿主 AAR 和设备检查 APK 已重新构建。双 ABI 链接、16 KB 静态对齐和 30 项 Windows 回归通过。当前设备未连接，两个系统版本的模拟器启动受阻，运行验收待补。详见 [接入与平台能力](ANDROID.md) 和 [逐阶段验证与复测清单](ANDROID-VALIDATION.md)。
