@@ -83,7 +83,17 @@ public:
     void setCompositionCursor(size_t utf16Offset);
     size_t compositionCursor() const { return compositionCursor_; }
     bool hasSelection() const { return selBegin_ != selEnd_; }
+    size_t selectionStart() const { return selBegin_; }
+    size_t selectionEnd() const { return selEnd_; }
+    enum class Keyboard { Text, Number, Decimal };
+    void setKeyboard(Keyboard kind) { keyboard_ = kind; }
+    Keyboard keyboard() const { return keyboard_; }
     std::string selectedText() const;
+    // 平台选区以 UTF-16 码元计，命中与定位保持原有 UTF-8 字节和窗口坐标。
+    void replaceSelectionFromPlatform(const std::string& text);
+    void setSelectionUtf16(size_t start, size_t end);
+    size_t textOffsetAt(Point windowPoint);
+    Rect textPositionRect(size_t byte) const;
     void selectAll();
     void clearSelection();
     void selectRange(size_t from, size_t to);
@@ -228,6 +238,7 @@ private:
     bool wrap_ = false;
     bool readOnly_ = false;
     EchoMode echo_ = EchoMode::Normal;
+    Keyboard keyboard_ = Keyboard::Text;
     bool blink_ = true;
     int blinkTimer_ = 0;
     bool dragging_ = false;

@@ -61,6 +61,11 @@ public:
     int selectionEnd() const;
     bool hasSelection() const;
     std::string selectedText() const;
+    // 平台选区以 UTF-16 码元计，命中与定位保持原有 UTF-8 字节和窗口坐标。
+    void replaceSelectionFromPlatform(const std::string& text);
+    void setSelectionUtf16(size_t start, size_t end);
+    int textOffsetAt(Point windowPoint);
+    Rect textPositionRect(int byte);
     void selectAll();
     void clearSelection();
     void selectRange(int fromByte, int toByte);
@@ -191,6 +196,7 @@ private:
     int lineOfRow(int row);                // 视觉行号 -> 逻辑行
     int rowInLine(int line, int col);      // 行内第 col 个字节所在的视觉行
     int caretX() const;
+    int displayCaretCp() const;
     int caretContentY();                   // 光标顶端的内容 y
     int cpIndexAt(int line, int col) const;   // 行内字节 -> 码点下标（排版口径）
     int colAtCp(int line, int cp) const;      // 码点下标 -> 行内字节

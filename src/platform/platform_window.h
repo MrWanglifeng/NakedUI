@@ -25,6 +25,8 @@ public:
     virtual void show() = 0;
     virtual void hide() = 0;
     virtual void close() = 0;
+    // 嵌入式宿主拥有消息循环，移除最后一个视图不应使宿主退出。
+    virtual bool quitOnLastWindowClosed() const { return true; }
     virtual void setClientSize(const Size& size) = 0;
     virtual void setFrame(const Rect& frame) = 0;
     virtual void centerOnScreen() = 0;

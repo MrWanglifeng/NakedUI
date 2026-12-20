@@ -34,6 +34,7 @@ public:
 
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseReleaseEvent(MouseEvent& e) override;
+    void cancelDrag();
     bool mouseMoveEvent(MouseEvent& e) override;
     bool keyPressEvent(KeyEvent& e) override;
     void enterEvent() override;

@@ -1,5 +1,7 @@
 # NakedUI
 
+Android 8.0+ 后端已提供独立应用和原生多视图嵌入示例，支持 `arm64-v8a` 与 `x86_64`。参见 [Android 接入与平台能力](docs/ANDROID.md) 和 [构建与验证记录](docs/ANDROID-VALIDATION.md)。
+
 **零第三方依赖的 C++20 桌面 UI 库。** 自带软件光栅化内核、TTF 字体引擎、SVG 图标、Ribbon 功能区、Dock 停靠系统、手风琴窗体与 Windows 11 原生 Acrylic 半透明窗口；Windows 下只用系统 API 做三件事——拿字形轮廓、提供原生窗口/材质、把像素贴到屏幕上，其余像素全部由内核自己算。
 
 设计参照 Qt 的骨架（保留模式控件树、盒式布局、信号槽、浮层链），但去掉了 moc、元对象系统、QML 和样式表。
@@ -144,7 +146,7 @@ auto dir = FileDialog::getExistingDirectory(this, "选择目录", "", FileDialog
 
 `--snapshots` 将两个主题和两种自绘窗口的截图写入当前目录。`--system` 会打开 Windows 原生对话框并自动确认或取消。系统剪贴板非空或已有所有者时跳过实际写入，内存中的 Unicode 文件列表转换始终会测试。
 
-## 构建
+## Windows 构建
 
 需要 CMake ≥ 3.20、支持 C++20 的编译器（MinGW-w64 与 MSVC 均可），Ninja 可选。Windows 平台层使用 DWM、DirectComposition、D3D11/DXGI、UIAutomation、WIC 等系统组件，均随系统提供，无第三方库依赖。
 
@@ -233,6 +235,8 @@ src/
   text/               字体引擎适配、排版、字体目录扫描
   image/              PNG / BMP 解码、缩放、九宫格、SVG 路径解析
   platform/win32/     Win32 平台层：窗口、DComp 合成、上屏、字体轮廓、UIA、输入法
+  platform/android/   Android 平台层、JNI、Bitmap、输入与系统服务
+android/              Gradle 库、共用 C++ 页面、独立与嵌入示例
   widgets/            控件；成组的进子目录（docking / ribbon / tree / table / scroll / text / color）
 nkfont/   自研 TTF 字体子模块（只依赖标准库）
 examples/NakedUIDemo/  三个独立示例：通用组件 / Ribbon+Dock / 手风琴
@@ -255,7 +259,7 @@ Windows 11 Acrylic 半透明已做到库级可用：主窗使用原生材质，�
 
 ## 平台
 
-目前只有 Windows 10/11 的平台层实现（Win32 + DWM + DirectComposition）。内核、光栅器、字体引擎、控件全部与平台无关，移植只需要按 `include/nakedui/core/window.h` 的帧协议补一份平台层。
+Windows 10/11 使用 Win32、DWM 和 DirectComposition。Android 8.0+ 由原生 View 承载，复用同一套 C++ 控件、软件光栅器和字体引擎。两个后端遵循 `include/nakedui/core/window.h` 的帧协议，Android 系统交互仍待设备验收。
 
 ## 许可证
 

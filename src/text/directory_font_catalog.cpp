@@ -42,7 +42,7 @@ fs::path widenPath(const std::string& utf8) {
 #endif
 }
 
-std::string envDir(const char* name) {
+[[maybe_unused]] std::string envDir(const char* name) {
 #if defined(_WIN32)
     // getenv 拿到的是 ANSI（GBK）：既转不出 UTF-8，也会让上面的 widenPath 收到非法字节。
     // 宽字符版本直接按 UTF-16 取，再交给 filesystem 转 UTF-8。
@@ -167,6 +167,10 @@ std::vector<std::string> DirectoryFontCatalog::defaultRoots() {
     if (const std::string la = envDir("LOCALAPPDATA"); !la.empty()) {
         roots.push_back(la + "\\Microsoft\\Windows\\Fonts");  // 用户级安装（免管理员）
     }
+#elif defined(__ANDROID__)
+    roots.push_back("/system/fonts");
+    roots.push_back("/product/fonts");
+    roots.push_back("/vendor/fonts");
 #elif defined(__APPLE__)
     roots.push_back("/System/Library/Fonts");
     roots.push_back("/System/Library/Fonts/Supplemental");

@@ -440,6 +440,7 @@ void PlainTextEdit::compositionEvent(const std::string& preedit, bool commit) {
     }
     if (composition_ == preedit) return;
     composition_ = preedit;
+    invalidateRowsFrom(selBegin().line);
     compositionCursor_ = nui::utf16Length(composition_);
     ensureVisiblePos(caret_);
     resetBlink();
@@ -468,6 +469,7 @@ void PlainTextEdit::focusOutEvent() {
     detail::animate01(this, focus01_, false, style().focus);
     stopBlink();
     blink_ = false;
+    if (!composition_.empty()) invalidateRowsFrom(selBegin().line);
     composition_.clear();
     compositionCursor_ = 0;
     breakTypingMerge();

@@ -401,6 +401,17 @@ void PlainTextEdit::setCursorPosition(int byteOffset) {
 
 int PlainTextEdit::selectionStart() const { return byteOf(selBegin()); }
 int PlainTextEdit::selectionEnd() const { return byteOf(selEnd()); }
+
+void PlainTextEdit::replaceSelectionFromPlatform(const std::string& text) {
+    if (readOnly_) return;
+    replaceSelectionWith(normalizeNewlines(text), false);
+}
+
+void PlainTextEdit::setSelectionUtf16(size_t start, size_t end) {
+    const std::string text = plainText();
+    anchor_ = posOfByte(static_cast<int>(nui::utf16ToUtf8Byte(text, start)));
+    setCaretPos(posOfByte(static_cast<int>(nui::utf16ToUtf8Byte(text, end))), true);
+}
 bool PlainTextEdit::hasSelection() const { return cmpPos(caret_, anchor_) != 0; }
 
 std::string PlainTextEdit::selectedText() const {
@@ -781,9 +792,13 @@ std::string PlainTextEdit::displayLine(int line) const {
     std::string out;
     out.reserve(src.size() + composition_.size());
     for (char ch : src) out.push_back(ch == '\t' ? ' ' : ch);
-    if (!composition_.empty() && line == caret_.line) {
-        const size_t at = static_cast<size_t>(std::min(caret_.col, static_cast<int>(out.size())));
-        out.insert(at, composition_);
+    if (!composition_.empty()) {
+        const auto first = selBegin(), last = selEnd();
+        if (line == first.line) {
+            out.replace(first.col, first.line == last.line ? last.col-first.col : std::string::npos, composition_);
+        } else if (line > first.line && line <= last.line) {
+            out.erase(0, line == last.line ? last.col : std::string::npos);
+        }
     }
     return out;
 }
@@ -901,7 +916,8 @@ void PlainTextEdit::ensureCursorVisible() { ensureVisiblePos(caret_); }
 void PlainTextEdit::ensureVisiblePos(const Pos& p, bool centerIfFar) {
     const Rect a = areaRect();
     const int lh = lineHeight();
-    const int top = rowBefore(p.line) * lh + rowInLine(p.line, p.col) * lh;
+    const bool preedit = !composition_.empty() && cmpPos(p, caret_) == 0;
+    const int top = preedit ? caretContentY() : rowBefore(p.line) * lh + rowInLine(p.line, p.col) * lh;
 
     if (centerIfFar && (top < scrollY_ || top + lh > scrollY_ + a.h)) {
         scrollY_ = top - a.h / 2 + lh / 2;
@@ -912,7 +928,7 @@ void PlainTextEdit::ensureVisiblePos(const Pos& p, bool centerIfFar) {
     if (wrap_) {
         scrollX_ = 0;
     } else {
-        const int x = xAt(p.line, p.col);
+        const int x = preedit ? caretX() : xAt(p.line, p.col);
         if (x < scrollX_) scrollX_ = x;
         if (x + dp(4) > scrollX_ + a.w) scrollX_ = x + dp(4) - a.w;
     }
@@ -983,13 +999,25 @@ PlainTextEdit::Pos PlainTextEdit::posAt(int x, int y) {
     return Pos{line, colAtCp(line, cp)};
 }
 
+int PlainTextEdit::displayCaretCp() const {
+    if (composition_.empty()) return cpIndexAt(caret_.line, caret_.col);
+    const auto start = selBegin();
+    return cpIndexAt(start.line, start.col) + cpCount(composition_, 0,
+            nui::utf16ToUtf8Byte(composition_, compositionCursor_));
+}
+
 int PlainTextEdit::caretX() const {
-    const TextLayout l = layoutLine(caret_.line);
+    const TextLayout l = layoutLine(composition_.empty() ? caret_.line : selBegin().line);
     if (l.lines.empty()) return 0;
-    return static_cast<int>(std::lround(caretRect(l, cpIndexAt(caret_.line, caret_.col)).x));
+    return static_cast<int>(std::lround(caretRect(l, displayCaretCp()).x));
 }
 
 int PlainTextEdit::caretContentY() {
+    if (!composition_.empty()) {
+        const int line = selBegin().line;
+        const auto l = layoutLine(line);
+        return rowBefore(line) * lineHeight() + caretRect(l, displayCaretCp()).y;
+    }
     return rowBefore(caret_.line) * lineHeight() + rowInLine(caret_.line, caret_.col) * lineHeight();
 }
 
@@ -1158,14 +1186,14 @@ void PlainTextEdit::paintText(Canvas& c, const Rect& area, const LineEditStyle& 
         }
 
         // 输入法组合串：只在自己那一行加下划线
-        if (composing && line == caret_.line) {
+        if (composing && line == sb.line) {
             const TextLayout l = layoutLine(line);
             if (!l.lines.empty()) {
-                const int cp0 = cpIndexAt(line, caret_.col);
+                const int cp0 = cpIndexAt(line, sb.col);
                 const int cp1 = cp0 + cpCount(composition_, 0, composition_.size());
                 const float x0 = caretRect(l, cp0).x;
                 const float x1 = caretRect(l, cp1).x;
-                const int row = rowInLine(line, caret_.col);
+                const int row = rowInLine(line, sb.col);
                 c.fillRect(Rect(static_cast<int>(x0), top + row * lh + lh - dp(3),
                                 std::max(1, static_cast<int>(x1 - x0)), dp(1)),
                            s.borderFocus);
@@ -1181,9 +1209,9 @@ void PlainTextEdit::paintText(Canvas& c, const Rect& area, const LineEditStyle& 
 
     // 插入光标（组合期间也画：输入法会把光标放在候选串中间）
     if (hasFocus() && (blink_ || composing)) {
-        const TextLayout l = layoutLine(caret_.line);
+        const TextLayout l = layoutLine(composing ? sb.line : caret_.line);
         if (!l.lines.empty()) {
-            const Rect cr = caretRect(l, cpIndexAt(caret_.line, caret_.col));
+            const Rect cr = caretRect(l, displayCaretCp());
             const int h = std::max(dp(10), cr.h > 0 ? cr.h : lh);
             c.fillRect(Rect(static_cast<int>(std::lround(cr.x)), caretContentY(), std::max(1, cr.w), h), s.caret);
         }
@@ -1311,6 +1339,21 @@ bool PlainTextEdit::onBarDrag(const Point& p) {
         return true;
     }
     return false;
+}
+
+int PlainTextEdit::textOffsetAt(Point point) {
+    const Rect wr = windowRect(), a = areaRect();
+    return byteOf(posAt(point.x - wr.x - a.x + scrollX_, point.y - wr.y - a.y + scrollY_));
+}
+
+Rect PlainTextEdit::textPositionRect(int byte) {
+    const Pos pos = posOfByte(std::clamp(byte, 0, byteLength()));
+    const Rect wr = windowRect(), a = areaRect();
+    const auto layout = layoutLine(pos.line);
+    const Rect cr = caretRect(layout, cpIndexAt(pos.line, pos.col));
+    const int row = rowBefore(pos.line) + rowInLine(pos.line, pos.col);
+    return Rect(wr.x + a.x + cr.x - scrollX_, wr.y + a.y + row * lineHeight() - scrollY_,
+                std::max(1, dp(1)), lineHeight());
 }
 
 Rect PlainTextEdit::inputMethodRect() const {

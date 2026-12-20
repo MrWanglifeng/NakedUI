@@ -142,6 +142,9 @@ public:
     bool motionEnabled() const;
     void setAccessibleLabel(std::string label) { accessibleLabel_ = std::move(label); }
     const std::string& accessibleLabel() const { return accessibleLabel_; }
+    // 稳定状态键，供 Android 重建和宿主快照使用。空键不参与保存。
+    void setStateId(std::string id) { stateId_ = std::move(id); }
+    const std::string& stateId() const { return stateId_; }
     // 全库正在动画态的控件数。调度层靠它判断"要不要进帧驱动"，
     // 也用它省掉"已经没人动还每轮消息都走一遍树"的浪费。
     static int animatedCount();
@@ -375,6 +378,7 @@ protected:
     bool animated_ = false;
     bool motionEnabled_ = true;
     std::string accessibleLabel_;
+    std::string stateId_;
     static int s_animatedCount;
     static std::vector<Widget*> s_animWidgets;
     VisualPaint decor_;

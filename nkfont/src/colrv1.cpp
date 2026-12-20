@@ -154,10 +154,9 @@ bool parsePaint(const Reader& r, const ColorData& cd, uint32_t off, PaintNode& o
             out.b = r.fixed16_16(tr + 4);
             out.c = r.fixed16_16(tr + 8);
             out.d = r.fixed16_16(tr + 12);
-            // Affine2x2 只有 xx/yx/xy/yy 四个 Fixed（16 字节），没有平移分量；
-            // 平移在 COLR v1 里由独立的 PaintTranslate 节点表达。
-            out.e = 0.f;
-            out.f = 0.f;
+            // OpenType COLR Affine2x3 与 VarAffine2x3 的前六个 Fixed 都含 dx、dy。
+            out.e = r.fixed16_16(tr + 16);
+            out.f = r.fixed16_16(tr + 20);
             PaintNode child;
             if (!parseChild(r, cd, off, u24(r, off + 1), child, depth + 1, budget, why)) return false;
             out.children.push_back(std::move(child));

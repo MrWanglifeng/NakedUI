@@ -247,7 +247,7 @@ std::string LineEdit::displayText() const {
         shown.swap(masked);
     }
     if (composition_.empty()) return shown;
-    return shown.substr(0, caret_) + composition_ + shown.substr(caret_);
+    return shown.substr(0, selBegin_) + composition_ + shown.substr(selEnd_);
 }
 
 void LineEdit::setEchoMode(EchoMode m) {
@@ -260,12 +260,12 @@ void LineEdit::setEchoMode(EchoMode m) {
 
 // 组合期插入符落在 preedit 内部（IMM32 的 GCS_CURSORPOS 可以指到串中间）
 size_t LineEdit::displayCaret() const {
-    return caret_ + nui::utf16ToUtf8Byte(composition_, compositionCursor_);
+    return composition_.empty() ? caret_ : selBegin_ + nui::utf16ToUtf8Byte(composition_, compositionCursor_);
 }
 
 size_t LineEdit::caretUtf16() const {
     // 显示位置 = 插入符之前的正文 + preedit 内光标
-    return nui::utf8ByteToUtf16(text_, caret_) + compositionCursor_;
+    return nui::utf8ByteToUtf16(text_, composition_.empty() ? caret_ : selBegin_) + compositionCursor_;
 }
 
 void LineEdit::setCaretUtf16(size_t offset) {
@@ -817,9 +817,9 @@ void LineEdit::paint(Canvas& c) {
 
         // 输入法组合串：下划线只画在它自己那一行
         if (composing) {
-            const int l = lineOf(caret_);
-            const int x0 = xAtByte(caret_);
-            const int x1 = xAtByte(caret_ + composition_.size());
+            const int l = lineOf(selBegin_);
+            const int x0 = xAtByte(selBegin_);
+            const int x1 = xAtByte(selBegin_ + composition_.size());
             c.fillRect(Rect(area.x + x0, top + l * lh + lh - dp(3), std::max(1, x1 - x0), dp(1)),
                        s.borderFocus);
         }
@@ -837,6 +837,19 @@ void LineEdit::paint(Canvas& c) {
 }
 
 // ---------------------------------------------------------------- 输入法
+
+size_t LineEdit::textOffsetAt(Point point) {
+    const Rect wr = windowRect(), area = textArea();
+    return clampEditable(byteAtPoint(point.x - wr.x - area.x + scrollX_, contentY(point.y - wr.y, area)));
+}
+
+Rect LineEdit::textPositionRect(size_t byte) const {
+    const Rect wr = windowRect(), area = textArea();
+    refreshMetrics();
+    const Rect cr = caretRect(metrics_.layout, static_cast<int>(cpOfByte(clampEditable(byte))));
+    return Rect(wr.x + area.x + cr.x - scrollX_, wr.y + textTop(area) + cr.y - (wrap_ ? scrollY_ : 0),
+                std::max(1, dp(1)), std::max(dp(10), cr.h > 0 ? cr.h : lineHeight()));
+}
 
 Rect LineEdit::inputMethodRect() const {
     if (!hasFocus()) return Rect();
@@ -873,6 +886,22 @@ void LineEdit::compositionEvent(const std::string& preedit, bool commit) {
 void LineEdit::compositionCursorEvent(int utf16Offset) {
     if (readOnly_ || composition_.empty() || utf16Offset < 0) return;
     setCompositionCursor(static_cast<size_t>(utf16Offset));
+}
+
+void LineEdit::replaceSelectionFromPlatform(const std::string& text) {
+    if (readOnly_) return;
+    replaceSelection(text, false);
+}
+
+void LineEdit::setSelectionUtf16(size_t start, size_t end) {
+    const size_t a = nui::utf16ToUtf8Byte(text_, start);
+    const size_t b = nui::utf16ToUtf8Byte(text_, end);
+    selectRange(a, b);
+    if (a > b) {
+        caret_ = selBegin_;
+        anchorByte_ = selEnd_;
+        ensureCaretVisible();
+    }
 }
 
 // ---------------------------------------------------------------- 事件

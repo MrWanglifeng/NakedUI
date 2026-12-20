@@ -1,0 +1,15 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'org.nakedui.standalone'
+    compileSdk 36
+    ndkVersion '27.3.13750724'
+    defaultConfig {
+        applicationId 'org.nakedui.standalone'
+        minSdk 26
+        targetSdk 36
+        versionCode 1
+        versionName '1.0'
+    }
+}
+dependencies { implementation project(':sample-pages') }

@@ -33,6 +33,18 @@ public:
 
     Signal() : alive_(std::make_shared<std::atomic<bool>>(true)) {}
 
+    // 在模型还原等同步操作中只屏蔽指定信号，不影响其他控件和已有连接。
+    class Blocker {
+    public:
+        explicit Blocker(Signal& signal) : signal_(signal) { ++signal_.blockDepth_; }
+        ~Blocker() { --signal_.blockDepth_; }
+        Blocker(const Blocker&) = delete;
+        Blocker& operator=(const Blocker&) = delete;
+    private:
+        Signal& signal_;
+    };
+    [[nodiscard]] Blocker block() { return Blocker(*this); }
+
     // ---------------- 连接 ----------------
 
     // 返回连接 ID，用于断开
@@ -97,7 +109,7 @@ public:
     // emit 是 const 的：守卫剔除只改内部数组，不动"这条信号代表什么"。
     // Queued/Blocking/Unique 需要拷贝实参；实参不可拷贝时自动退化为 Direct（编译期判断）。
     void emit(Args... args) const {
-        if (slots_.empty()) return;
+        if (blockDepth_ || slots_.empty()) return;
 
         const std::vector<Entry> snapshot = slots_;
         bool pruned = false;
@@ -203,6 +215,7 @@ private:
 
     // emit 是 const，但守卫剔除要写数组：mutable 只服务于这一件事
     mutable std::vector<Entry> slots_;
+    unsigned blockDepth_ = 0;
     int nextId_ = 1;
     // 给 Connection 判活用的：Signal 先析构 → weak_ptr 失效 → 不再回调 disconnect
     std::shared_ptr<std::atomic<bool>> alive_;

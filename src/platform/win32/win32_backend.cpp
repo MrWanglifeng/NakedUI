@@ -1,4 +1,8 @@
 #include "platform/win32/dcomp_presenter.h"
+// DComp 引入的 rpcndr.h 将 small 定义为 char，和主题字段名冲突。
+#ifdef small
+#undef small
+#endif
 #include "platform/win32/screen_target.h"
 #include "platform/win32/win32_font.h"
 #include "platform/win32/win32_font_catalog.h"

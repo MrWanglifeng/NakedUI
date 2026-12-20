@@ -184,6 +184,13 @@ bool Slider::mouseReleaseEvent(MouseEvent& e) {
     return true;
 }
 
+void Slider::cancelDrag() {
+    if (!dragging_) return;
+    dragging_ = false;
+    tweenPress(0.f);
+    update();
+}
+
 bool Slider::keyPressEvent(KeyEvent& e) {
     const int step = (e.modifiers() & ShiftModifier) ? 10 : 1;
     if (e.key() == Key_Left || e.key() == Key_Down) {

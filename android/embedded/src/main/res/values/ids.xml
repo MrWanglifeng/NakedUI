@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="palette" type="id" />
+    <item name="native_color" type="id" />
+    <item name="controls" type="id" />
+    <item name="toggle_palette" type="id" />
+    <item name="resize_palette" type="id" />
+    <item name="apply_color" type="id" />
+</resources>

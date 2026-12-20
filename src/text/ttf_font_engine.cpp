@@ -172,7 +172,7 @@ const char* const kMongolianChain[] = {"Mongolian Baiti", "Segoe UI", nullptr};
 const char* const kYiChain[] = {"Microsoft Yi Baiti", "Segoe UI", nullptr};
 #else
 // 其他平台走 Noto 系（Linux 发行版与 macOS 上最可能装齐的一组）；缺了自动往后落。
-const char* const kLatinChain[] = {"Noto Sans", "DejaVu Sans", "Liberation Sans", "Helvetica", nullptr};
+const char* const kLatinChain[] = {"Noto Sans", "Roboto", "DejaVu Sans", "Liberation Sans", "Helvetica", nullptr};
 const char* const kGreekChain[] = {"Noto Sans", "DejaVu Sans", "Liberation Sans", nullptr};
 const char* const kCyrillicChain[] = {"Noto Sans", "DejaVu Sans", "Liberation Sans", nullptr};
 const char* const kHebrewChain[] = {"Noto Sans Hebrew", "Noto Sans", "DejaVu Sans", nullptr};
@@ -1523,6 +1523,10 @@ std::vector<ColorLayer> TtfFontEngine::colorLayers(FontId id, GlyphId glyphId) {
         base.c = 0.f;
         base.d = -scale;
         appendPaint(*face, tree, pal, fg, scale, base, base, 1.f, 0, 0, out);
+        // COLR 的图层号属于当前 face。交给 outline() 前补回原字形的回退槽位，
+        // 否则混排时会把表情的图层号当成主字体里的汉字编号。
+        for (auto& layer : out)
+            layer.glyph = encodeGlyph(glyphSlot(glyphId), glyphIndexInSlot(layer.glyph));
         if (!out.empty()) return out;
     }
 
@@ -1532,7 +1536,7 @@ std::vector<ColorLayer> TtfFontEngine::colorLayers(FontId id, GlyphId glyphId) {
         out.reserve(v0.size());
         for (const nfont::ColorLayer& layer : v0) {
             ColorLayer cl;
-            cl.glyph = layer.gid;
+            cl.glyph = encodeGlyph(glyphSlot(glyphId), layer.gid);
             cl.brush = Brush::solid(paletteColor(pal, layer.paletteIndex, fg));
             cl.alpha = 1.f;
             out.push_back(std::move(cl));

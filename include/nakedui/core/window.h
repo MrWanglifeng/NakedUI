@@ -2,6 +2,7 @@
 #pragma once
 
 #include "widget.h"
+#include "touch.h"
 #include "dirty.h"
 #include "nakedui/graphics/image.h"
 #include "nakedui/theme/style.h"
@@ -193,6 +194,7 @@ public:
     // 焦点 / 鼠标捕获（框架内部）
     void setFocusWidget(Widget* w);
     Widget* focusWidget() const { return focus_; }
+    uint64_t focusGeneration() const { return focusGeneration_; }
     void setMouseGrab(Widget* w) { mouseGrab_ = w; }
     Widget* mouseGrab() const { return mouseGrab_; }
     // 控件析构时调：把指向它（含后代）的裸指针一律摘掉。
@@ -342,6 +344,11 @@ public:
     void framePointer(PointerAction action, const Point& pos, MouseButton button, int buttons, int wheelDelta,
                       int modifiers);
     void framePointerLeave();
+    // 触摸按下暂不触发鼠标操作，等到明确点按或拖动。滚动返回已消费的像素。
+    TouchResponse frameTouch(const TouchEvent& event);
+    Point frameTouchScroll(Point delta);
+    void frameTouchCancel();
+    bool touchActive() const;
     void frameKeyPress(int key, int modifiers);
     void frameCharInput(const std::string& text);
     // 输入法：preedit 是组合串（空串=清空），commit 是已确认文本。
@@ -428,7 +435,10 @@ private:
     float opacity_ = 1.f;
     float scale_ = 1.0f;
     Widget* focus_ = nullptr;
+    uint64_t focusGeneration_ = 1;
     Widget* mouseGrab_ = nullptr;
+    struct TouchState;
+    std::unique_ptr<TouchState> touch_;
     Widget* hover_ = nullptr;
     std::vector<std::pair<int, std::function<void(const Point&)>>> pressListeners_;
     std::vector<std::pair<int, std::function<bool(int, int)>>> keyListeners_;

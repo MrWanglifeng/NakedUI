@@ -18,7 +18,7 @@ endif()
 #                     （后者决定宽指令内核能不能编，见 src/raster/isa_caps.h）
 #   NAKEDUI_ISA       编哪些宽指令 TU；内核内部还有一层运行期 CPUID 分发
 #
-# 目前只有 Windows 后端有实现。其余平台在配置阶段就明确报错 ——
+# 已提供 Windows 和 Android 后端。其余平台在配置阶段就明确报错 ——
 # 宁可"配置失败"，也不要出现"编过了但每帧都崩"的假绿灯。
 
 set(NAKEDUI_PLATFORM "" CACHE STRING "目标平台：windows | macos | linux | android（空 = 自动探测）")
@@ -92,6 +92,9 @@ set(NUI_SOURCES_CORE
     src/core/layout.cpp
     src/core/placement.cpp
     src/core/tooltip.cpp
+    src/core/touch.cpp
+    src/core/touch_gesture.cpp
+    src/core/view_state.cpp
     src/core/widget.cpp
     src/core/window.cpp
     src/data/file.cpp
@@ -260,9 +263,16 @@ elseif(NAKEDUI_PLATFORM STREQUAL "linux")
         "Linux 后端尚未实现。platform.h 的接口已就位，需要新增 src/platform/linux/ 实现它"
         "（X11/Wayland 窗口 + FreeType 字体 + libjpeg 图像）。在此之前请在 Windows 上构建。")
 elseif(NAKEDUI_PLATFORM STREQUAL "android")
-    message(FATAL_ERROR
-        "Android 后端尚未实现。需要新增 src/platform/android/ 实现 platform.h，"
-        "外加 JNI 入口与 NativeActivity 宿主。在此之前请在 Windows 上构建。")
+    # NDK r27 的兼容工具链设置 CMAKE_SYSTEM_VERSION=1，实际 API 由 ANDROID_PLATFORM 指定。
+    string(REGEX REPLACE "^android-" "" nui_android_api "${ANDROID_PLATFORM}")
+    if(NOT ANDROID OR NOT nui_android_api MATCHES "^[0-9]+$" OR nui_android_api LESS 26
+       OR NOT ANDROID_ABI MATCHES "^(arm64-v8a|x86_64)$")
+        message(FATAL_ERROR "Android 后端需要 NDK 工具链、API 26+ 和 arm64-v8a 或 x86_64")
+    endif()
+    list(APPEND NUI_SOURCES_PLATFORM
+        src/platform/android/backend.cpp
+        src/platform/android/services.cpp
+    )
 else()
     message(FATAL_ERROR "未知目标平台：${NAKEDUI_PLATFORM}")
 endif()
@@ -285,7 +295,10 @@ target_include_directories(nakedui
 if(NAKEDUI_PLATFORM STREQUAL "windows")
     target_compile_definitions(nakedui PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     target_link_libraries(nakedui PUBLIC user32 gdi32 imm32 shell32 d3d11 dxgi dcomp)
-    target_link_libraries(nakedui PRIVATE uiautomationcore oleaut32 ole32 windowscodecs uuid mpr)
+    target_link_libraries(nakedui PRIVATE uiautomationcore oleaut32 ole32 windowscodecs uuid mpr dxguid)
+elseif(NAKEDUI_PLATFORM STREQUAL "android")
+    target_link_libraries(nakedui PUBLIC android log jnigraphics)
+    set_target_properties(nakedui nkfont PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
 
 # 字体解析库由内核侧 TtfFontEngine 使用；头文件目录随 PUBLIC 一起带出去
@@ -309,6 +322,12 @@ else()
     # 不关掉 fp-contract 就会被收缩成 fma（最低位变、像素差 1）。整数内核不受影响。
     set_source_files_properties(src/raster/blend_simd.cpp
         PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+
+if(NAKEDUI_PLATFORM STREQUAL "android")
+    # JNI 符号直接编入应用的共享库，避免静态链接器裁掉只由 Java 调用的入口。
+    include(cmake/NakedUIAndroid.cmake)
+    return()
 endif()
 
 # GUI 目标的声明方式随平台变：Windows 是 WIN32 子系统，macOS 是 bundle，其余无
@@ -370,6 +389,14 @@ endfunction()
 # ---- core：控件树 / 事件 / 布局 / 模型 / 并发 ----
 nui_unit_test(layout_test           tests/core/layout_test.cpp)
 nui_unit_test(dispatch_test         tests/core/dispatch_test.cpp)
+nui_unit_test(android_state_test    tests/core/android_state_test.cpp)
+nui_unit_test(android_touch_test    tests/core/android_touch_test.cpp)
+nui_unit_test(android_editor_test   tests/core/android_editor_test.cpp)
+nui_unit_test(android_pixels_test   tests/core/android_pixels_test.cpp)
+if(WIN32)
+    nui_unit_test(android_pages_test tests/core/android_pages_test.cpp)
+    target_sources(android_pages_test PRIVATE android/sample-pages/src/main/cpp/pages.cpp)
+endif()
 nui_unit_test(event_test            tests/core/event_test.cpp)
 nui_unit_test(screen_event_test     tests/core/screen_event_test.cpp)
 nui_unit_test(json_test             tests/core/json_test.cpp)

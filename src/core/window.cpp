@@ -1,4 +1,5 @@
 #include "nakedui/core/window.h"
+#include "touch_state.h"
 
 #include "nakedui/anim/anim.h"
 #include "nakedui/core/application.h"
@@ -88,6 +89,8 @@ Window::~Window() {
     }
     overlayWidgets_.clear();
     overlayPolicies_.clear();
+    // 释放 Widget 子树前断开窗口身份，避免基类析构时回访已销毁的窗口成员。
+    isWindow_ = false;
     impl_.reset();
 }
 
@@ -497,7 +500,8 @@ void Window::close() {
     }
     aboutToClose.emit();   // 浮窗在这里把区域停回主容器（信号里还能安全改父子关系）
     hide();
-    if (!Application::instance().hasVisibleWindow()) Application::instance().quit();
+    if (impl_ && impl_->quitOnLastWindowClosed() && !Application::instance().hasVisibleWindow())
+        Application::instance().quit();
 }
 
 void Window::resize(int w, int h) {
@@ -887,7 +891,7 @@ void Window::closeOverlay(Widget* overlay) {
         break;
     }
     if (isSelfOrDescendant(hover_, overlay)) hover_ = nullptr;
-    if (isSelfOrDescendant(focus_, overlay)) focus_ = nullptr;
+    if (isSelfOrDescendant(focus_, overlay)) { focus_ = nullptr; ++focusGeneration_; }
     if (isSelfOrDescendant(mouseGrab_, overlay)) mouseGrab_ = nullptr;
     if (tooltip_ == overlay) tooltip_ = nullptr;
     if (isSelfOrDescendant(toolTipAnchor_, overlay)) toolTipAnchor_ = nullptr;
@@ -1932,6 +1936,7 @@ void Window::setFocusWidget(Widget* w) {
     if (focus_ == w) return;
     Widget* old = focus_;
     focus_ = w;
+    ++focusGeneration_;
     if (old) old->focusOutEvent();
     if (focus_ && focus_ == w) focus_->focusInEvent();
 }
@@ -1940,7 +1945,7 @@ void Window::forgetWidget(const Widget* w) {
     if (!w) return;
     // 只在"确实指向它"时才动，避免打断别的控件的悬停/焦点状态。
     // 这里不调任何事件：调用点在某控件析构里，让被杀控件再收一次 focusOut 只会再踩一次雷。
-    if (isSelfOrDescendant(focus_, w)) focus_ = nullptr;
+    if (isSelfOrDescendant(focus_, w)) { focus_ = nullptr; ++focusGeneration_; }
     if (isSelfOrDescendant(mouseGrab_, w)) mouseGrab_ = nullptr;
     if (isSelfOrDescendant(hover_, w)) hover_ = nullptr;
     if (isSelfOrDescendant(toolTipAnchor_, w)) {

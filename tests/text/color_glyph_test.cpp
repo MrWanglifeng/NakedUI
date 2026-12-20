@@ -114,6 +114,21 @@ int main() {
         }
     }
 
+    // 中文正文中回退得到的 emoji，每个图层必须沿用回退字体的字形编号空间。
+    {
+        FontSpec spec;
+        spec.family = "Microsoft YaHei UI";
+        const FontId font = engine.createFont(spec, 1.f);
+        const auto emoji = engine.glyph(font, 0x1F600);
+        const auto source = engine.glyphSource(font, emoji);
+        const auto layers = engine.colorLayers(font, emoji);
+        check(!layers.empty(), "中文正文中的表情命中彩色字体");
+        bool sameFace = true;
+        for (const auto& layer : layers)
+            sameFace &= engine.glyphSource(font, layer.glyph) == source;
+        check(sameFace, "回退字形和 COLR 图层来自同一字体");
+    }
+
     // ---- 3. 普通文本不该被彩色路径吃掉 ----
     {
         Offscreen c(96, 64);
