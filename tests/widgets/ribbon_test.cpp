@@ -128,8 +128,18 @@ void testTabs() {
 
     // 点页签切页
     changed = -1;
+    MouseEvent tabHover = move(Point(tab0.x + 6, tab0.y + 6));
+    bar.mouseMoveEvent(tabHover);
+    {
+        Widget::FocusGlowSpec spec;
+        check(!bar.focusGlow(spec), "页签 hover 不产生光晕（只保留色条）", "false");
+    }
     MouseEvent mp = press(Point(tab0.x + 6, tab0.y + 6));
     bar.mousePressEvent(mp);
+    {
+        Widget::FocusGlowSpec spec;
+        check(!bar.focusGlow(spec), "页签按下不产生光晕", "false");
+    }
     MouseEvent mr = release(Point(tab0.x + 6, tab0.y + 6));
     bar.mouseReleaseEvent(mr);
     expectInt("点第一个页签切回", bar.currentIndex(), 0);

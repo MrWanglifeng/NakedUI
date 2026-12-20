@@ -32,6 +32,7 @@
 #include "nakedui/widgets/commandgroup.h"
 #include "nakedui/widgets/chiprow.h"
 #include "../motion_util.h"
+#include "../page_transition.h"
 
 #include <algorithm>
 #include <cctype>
@@ -478,6 +479,14 @@ public:
             placeOverlay(anchorRect, want, Size(w->width(), w->height()), Placement::Below, 0, dpMargin(p));
         p->setGeometry(Rect(pr.pos.x, pr.pos.y, want.w, want.h));
         w->addOverlay(p, Window::OverlayPolicy::DismissOnOutsideClick);
+        const Rect ow = owner->windowRect();
+        const Rect anchorLocal(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h);
+        w->trackOverlayAnchor(p, owner, anchorLocal, [p, w](const Rect& ar) {
+            const Size sz = p->sizeHint();
+            const PlacementResult next =
+                placeOverlay(ar, sz, Size(w->width(), w->height()), Placement::Below, 0, dpMargin(p));
+            p->setGeometry(Rect(next.pos.x, next.pos.y, sz.w, sz.h));
+        });
         return p;
     }
 
@@ -780,6 +789,15 @@ public:
                                                 Placement::Below, 0, p->dp(8));
         p->setGeometry(Rect(pr.pos.x, pr.pos.y, want.w, want.h));
         w->addOverlay(p, Window::OverlayPolicy::DismissOnOutsideClick);
+        const Rect ow = owner->windowRect();
+        const Rect anchorLocal(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h);
+        w->trackOverlayAnchor(p, owner, anchorLocal, [p, w](const Rect& ar) {
+            const Size sz = p->sizeHint();
+            const PlacementResult next =
+                placeOverlay(ar, sz, Size(w->width(), w->height()), Placement::Below, 0, p->dp(8));
+            p->setGeometry(Rect(next.pos.x, next.pos.y, sz.w, sz.h));
+            p->layoutFieldEditors();
+        });
         p->ensureFieldEditors();
         p->layoutFieldEditors();
         return p;
@@ -5448,7 +5466,7 @@ private:
     std::function<void()> onDismiss_;
 };
 
-RibbonBar::RibbonBar(Widget* parent) : Widget(parent) {
+RibbonBar::RibbonBar(Widget* parent) : Widget(parent), pageSlide_(new detail::PageSlide) {
     setClipRadius(0);
     // 放大镜自己就能干活：库内部挂上命令面板，宿主不用接线也能用
     commandSearchRequested.connect([this] { openCommandPalette(); });
@@ -5905,10 +5923,60 @@ RibbonPage* RibbonBar::page(int index) const {
 void RibbonBar::setCurrentIndex(int index) {
     if (index < -1 || index >= pageCount()) return;
     if (index == current_) return;
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
     const int prev = current_;
+    RibbonPage* const oldPage = page(prev);
+    RibbonPage* const newPage = page(index);
     const Rect fromRect = (prev >= 0 && prev < pageCount()) ? tabRect(prev) : Rect();
     current_ = index;
-    layoutPages();
+    const Rect pr = pageRect();
+    const bool canSlide = prev >= 0 && index >= 0 && oldPage && newPage && oldPage != newPage &&
+                          !collapsed_ && collapseAnimMs_ < 0.f && oldPage != previewPage_ &&
+                          newPage != previewPage_ && isVisible() && window() && window()->isShown() &&
+                          anim::allowsMotion(this) && !pr.isEmpty();
+    if (canSlide) {
+        const Guard oldG = oldPage->guard();
+        const Guard newG = newPage->guard();
+        for (int i = 0; i < pageCount(); ++i) {
+            RibbonPage* p = page(i);
+            if (!p || p == oldPage || p == newPage) continue;
+            p->setVisible(false);
+            p->setGeometry(pr);
+        }
+        oldPage->setVisible(true);
+        newPage->setVisible(true);
+        newPage->setGeometry(pr);
+        const int dir = index > prev ? 1 : -1;
+        // 整页宽度推入/推出：旧页与新页首尾相接不重叠，避免透明页叠画混色。
+        const int distance = std::max(0, pr.w);
+        const Motion m = style().tabIndicatorMotion;
+        setChildrenClip(Rect(pr.x, 0, pr.w, height()));
+        pageSlide_->start(this, oldPage, newPage, dir, distance, m.ms, m.ease,
+                          [this, oldG, newG, dir, distance](float t) {
+                              const Rect a = pageRect();
+                              setChildrenClip(Rect(a.x, 0, a.w, height()));
+                              const float offNew = (dir >= 0 ? 1.f : -1.f) * (1.f - t) * static_cast<float>(distance);
+                              const float offOld = (dir >= 0 ? -1.f : 1.f) * t * static_cast<float>(distance);
+                              for (int i = 0; i < pageCount(); ++i) {
+                                  RibbonPage* p = page(i);
+                                  if (!p) continue;
+                                  if (p->guard().sameSource(oldG)) {
+                                      p->setGeometry(Rect(a.x + static_cast<int>(std::lround(offOld)), a.y, a.w, a.h));
+                                      p->setVisible(t < 0.999f);
+                                  } else if (p->guard().sameSource(newG)) {
+                                      p->setGeometry(Rect(a.x + static_cast<int>(std::lround(offNew)), a.y, a.w, a.h));
+                                      p->setVisible(true);
+                                  }
+                              }
+                          },
+                          [this]() {
+                              setChildrenClip(Rect());
+                              layoutPages();
+                              update();
+                          });
+    } else {
+        layoutPages();
+    }
     ensureCurrentTabVisible();
     const Rect toRect = (index >= 0 && index < pageCount()) ? tabRect(index) : Rect();
     if (!fromRect.isEmpty() && !toRect.isEmpty() && window() && isVisible() && anim::allowsMotion(this)) {
@@ -5968,6 +6036,7 @@ void RibbonBar::snapTabAnim() {
 
 void RibbonBar::removePage(int index) {
     if (index < 0 || index >= pageCount()) return;
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
     if (previewOverlay_ || previewPage_) closeCollapsePreviewNow();
     const Tab t = tabs_[static_cast<size_t>(index)];
     tabs_.erase(tabs_.begin() + index);
@@ -6021,6 +6090,7 @@ Rect RibbonBar::collapseButtonRect() const {
 
 void RibbonBar::setCollapsed(bool on) {
     if (collapsed_ == on) return;
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
     // 正在折叠态浮层预览：先收回预览（页要还回本控件再参与动画）。
     if (previewOverlay_ || previewPage_) closeCollapsePreviewNow();
     if (!collapsed_) {
@@ -6851,6 +6921,10 @@ Rect RibbonBar::pageRect() const {
 }
 
 void RibbonBar::layoutPages() {
+    if (pageSlide_ && pageSlide_->running()) {
+        pageSlide_->update();
+        return;
+    }
     const Rect pr = pageRect();
     if (!collapsed_ && collapseProgress_ >= 0.999f && height() > 0) {
         const int th = tabHeight();
@@ -6988,6 +7062,7 @@ static void wrapLargeLabel(Canvas& c, const FontSpec& font, float sc, const std:
 }
 
 void RibbonBar::paint(Canvas& c) {
+    if (pageSlide_) pageSlide_->update();
     ensureKeyListener();   // 第一次绘制时必定已经在窗口里：顺手挂上 Alt 的窗口级监听
     const RibbonStyle& s = style();
     const bool en = isEnabled();
@@ -7369,11 +7444,9 @@ bool RibbonBar::focusGlow(FocusGlowSpec& out) const {
         target = quickAccessDropRect();
         radius = smallRadius(target);
         strength = 0.85f;
-    } else if (pressed_ >= 0) {
-        target = tabRect(pressed_);
-        radius = 6;
-        strength = 0.85f;
     }
+    // 页签本身不参与光晕：hover / 按下只显示页签下方的色条（选中指示条与 hover 下划线
+    // 已由 RibbonBar::paint 绘制），避免整枚页签外围出现一圈额外光晕。
 
     if (target.isEmpty()) {
         if (hoveredTabClose_ >= 0) {
@@ -7404,12 +7477,6 @@ bool RibbonBar::focusGlow(FocusGlowSpec& out) const {
             target = quickAccessDropRect();
             radius = smallRadius(target);
             strength = 0.45f;
-        } else if (hovered_ >= 0 && hovered_ < pageCount()) {
-            target = tabRect(hovered_);
-            radius = 6;
-            float p = 1.f;
-            if (tabHoverAnim_ == hovered_) p = std::clamp(tabHoverProgress_, 0.f, 1.f);
-            strength = 0.45f * (0.35f + 0.65f * p);
         }
     }
     if (target.isEmpty() || strength <= 0.001f) return false;
@@ -7874,6 +7941,15 @@ public:
                                           p->dp(8));
         p->setGeometry(Rect(pr.pos.x, pr.pos.y, want.w, want.h));
         w->addOverlay(p, Window::OverlayPolicy::DismissOnOutsideClick);
+        const Rect ow = owner->windowRect();
+        const Rect anchorLocal(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h);
+        w->trackOverlayAnchor(p, owner, anchorLocal, [p, w](const Rect& ar) {
+            const Size sz = p->sizeHint();
+            const PlacementResult next =
+                placeOverlay(ar, sz, Size(w->width(), w->height()), Placement::Below, 0, p->dp(8));
+            p->setGeometry(Rect(next.pos.x, next.pos.y, sz.w, sz.h));
+            p->layoutEdit();
+        });
         p->layoutEdit();
         if (p->edit_) p->edit_->setFocus();
         else p->setFocus();

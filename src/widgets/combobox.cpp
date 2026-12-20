@@ -109,7 +109,8 @@ public:
         const Rect r = rect();
         // Canvas 圆角参数是逻辑 dp；Window 的 overlayCornerRadius 仍按设备像素单独返回。
         const int radius = std::max(0, style_.radius);
-        c.fillRoundRect(r, radius, style_.popupBg);
+        // 只有下拉列表卡片表面底色参与派生透明度；行高亮、滚动指示、文字、勾号、边框保持原样。
+        c.fillRoundRect(r, radius, c.deriveSurfaceFill(style_.popupBg));
         c.save();
         c.clipRoundRect(r, radius);
 
@@ -880,6 +881,14 @@ void ComboBox::openPopup() {
         placeOverlay(windowRect(), want, Size(w->width(), w->height()), Placement::Below, dp(4));
     p->setGeometry(Rect(pr.pos.x, pr.pos.y, want.w, want.h));
     w->addOverlay(p, Window::OverlayPolicy::DismissOnOutsideClick);
+    w->trackOverlayAnchor(p, this, Rect(0, 0, std::max(1, width()), std::max(1, height())),
+                          [this, w](const Rect& ar) {
+                              if (!popup_ || window() != w) return;
+                              const Size sz = popup_->wantedSize(width());
+                              const PlacementResult next =
+                                  placeOverlay(ar, sz, Size(w->width(), w->height()), Placement::Below, dp(4));
+                              popup_->setGeometry(Rect(next.pos.x, next.pos.y, sz.w, sz.h));
+                          });
     // 浮层默认会抢焦点；可输入模式不能让它拿走，否则后续按键就打不进编辑框了
     if (editable_ && edit_) edit_->setFocus();
     tweenArrow(1.f, std::max(140, theme().motionNormalMs));

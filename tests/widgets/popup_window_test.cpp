@@ -204,7 +204,7 @@ int main() {
     scroll->setGeometry(Rect(0, 0, 420, 260));
     auto* content = new Box(Size(400, 900));
     auto* follower = new Widget(content);
-    follower->setGeometry(Rect(40, 240, 150, 32));
+    follower->setGeometry(Rect(40, 150, 150, 32));
     auto* comboInScroll = new ComboBox(content);
     comboInScroll->setGeometry(Rect(40, 60, 160, 30));
     comboInScroll->addItem("甲");
@@ -281,6 +281,38 @@ int main() {
         check(comboInScroll->isPopupOpen(), "ComboBox 关闭后可立即再次点击打开", "");
         comboInScroll->closePopup();
     }
+
+    // ---- 2.46 窗口内浮层同样跟随滚动区域 ----
+    std::printf("\n[2.46] 窗口内浮层跟随滚动区域滚动\n");
+    followWin.setPopupPanelMode(Window::PopupPanelMode::Overlay);
+    scroll->setScrollOffset(0, 0);
+    Menu* ovMenu = Menu::popup(follower, followItems, Placement::Below);
+    check(ovMenu && !ovMenu->isTopLevel() && followWin.overlays().size() == 1,
+          "Overlay 模式下滚动区菜单进入窗口浮层链", std::to_string(followWin.overlays().size()));
+    if (ovMenu) {
+        const Rect before = ovMenu->geometry();
+        scroll->setScrollOffset(0, 70);
+        const Rect after = ovMenu->geometry();
+        check(after.x == before.x && after.y == before.y - 70, "窗口内菜单浮层随滚动同步上移",
+              rectStr(before) + " -> " + rectStr(after));
+        KeyEvent esc2(Key_Escape, NoModifier, std::string());
+        ovMenu->keyPressEvent(esc2);
+    }
+    check(followWin.overlays().empty(), "窗口内菜单浮层关闭后清空", std::to_string(followWin.overlays().size()));
+
+    scroll->setScrollOffset(0, 0);
+    comboInScroll->openPopup();
+    check(comboInScroll->isPopupOpen() && followWin.overlays().size() == 1,
+          "Overlay 模式下滚动区 ComboBox 下拉进入窗口浮层链", std::to_string(followWin.overlays().size()));
+    if (followWin.overlays().size() == 1) {
+        const Rect before = followWin.overlays().back()->geometry();
+        scroll->setScrollOffset(0, 60);
+        const Rect after = followWin.overlays().back()->geometry();
+        check(after.x == before.x && after.y == before.y - 60, "窗口内 ComboBox 下拉随滚动同步上移",
+              rectStr(before) + " -> " + rectStr(after));
+    }
+    comboInScroll->closePopup();
+    check(followWin.overlays().empty(), "窗口内 ComboBox 浮层关闭后清空", std::to_string(followWin.overlays().size()));
 
     // ---- 2.5 可选真机上屏冒烟：NAKEDUI_POPUP_LIVE=1 时才显示窗口 ----
     if (std::getenv("NAKEDUI_POPUP_LIVE")) {

@@ -48,7 +48,7 @@ public:
 
     // 内容布局：往里加控件。等价于 layout()，只是为了和 CardGroupBox 的用法对齐。
     Layout* contentLayout() const;
-    void addContentWidget(Widget* widget, int stretch = 0);
+    virtual void addContentWidget(Widget* widget, int stretch = 0);
 
     // ---- 样式 ----
     // 显式样式覆盖（优先级高于主题解析）
@@ -78,6 +78,8 @@ protected:
     int titleRowHeight() const;    // 标题一行的高度（设备像素）
     int bandHeightPx() const;      // 标题区总高：Card = 标题行 + 上下留白；Frame = 标题行
     int contentPadPx() const;
+    // 标题字体覆盖（点字号 > 0 生效；bold < 0 表示跟随样式）。手风琴用它把段标题加粗放大。
+    void setTitleFontOverride(int pointSize, int bold);
     // 绘制时标题带占的高度。Expander 收起时让整张卡都是标题带（标题垂直居中）。
     virtual int paintBandHeightPx() const { return bandHeightPx(); }
     // 标题右侧要给别的元素留出的宽度（设备像素）。Expander 的折叠箭头占这里。
@@ -117,6 +119,8 @@ private:
     mutable GroupBoxStyle style_;
     mutable bool styleDirty_ = true;
     bool hasStyle_ = false;
+    int titleFontPtOverride_ = 0;    // 0 = 跟随样式
+    int titleBoldOverride_ = -1;     // -1 = 跟随样式
 
     // 标题行高缓存：按缩放比失效（窗口拖到另一块屏时 scaleFactor 会变）
     mutable int cachedTitleH_ = 0;

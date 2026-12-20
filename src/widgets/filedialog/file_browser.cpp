@@ -185,8 +185,7 @@ class FileList final : public TreeView {
 public:
     FileList(Widget* parent, FileImages& images) : TreeView(parent), images_(images) {
         // 与 TableView 示例一致：滚动条以半透明浮层绘制，不占列宽/表头宽度。
-        setBarPlacement(ScrollView::BarPlacement::Overlay);
-    }
+            }
     Signal<int> renameClick;
 
     void paintCellIcon(Canvas& canvas, const Rect& bounds, int id, int col, IconId icon, Color fg) override {
@@ -331,13 +330,7 @@ public:
         };
         refreshBtn_ = commandTool(IconId::Refresh, "刷新", "刷新 (F5)", [this] { command(Refresh); });
         newBtn_ = commandTool(IconId::Plus, "新建文件夹", "新建文件夹 (Ctrl+Shift+N)", [this] { command(NewFolder); });
-        // 常用文件操作从右键菜单移到下方操作栏横排，随手可点；右键菜单保留视图/排序/属性等。
-        cutBtn_ = commandTool(IconId::Trim, "剪切", "剪切 (Ctrl+X)", [this] { command(Cut); });
-        copyBtn_ = commandTool(IconId::Copy, "复制", "复制 (Ctrl+C)", [this] { command(Copy); });
-        pasteBtn_ = commandTool(IconId::Paste, "粘贴", "粘贴 (Ctrl+V)", [this] { command(Paste); });
-        renameBtn_ = commandTool(IconId::Text, "重命名", "重命名 (F2)", [this] { command(Rename); });
-        deleteBtn_ = commandTool(IconId::Trash, "删除", "移到回收站 (Delete)", [this] { command(Recycle); });
-        for (Button* b : {cutBtn_, copyBtn_, pasteBtn_, renameBtn_, deleteBtn_}) b->setEnabled(false);
+        // 剪切/复制/粘贴/重命名/删除放进右键菜单顶部的横向快捷操作条，不再占底部独立一行。
         organize_ = tool("组织 ▾", "组织", [this] { menuAt(organize_); });
         viewBtn_ = commandTool(IconId::Grid, "图标", "切换详细信息和图标视图", [this] { setIconView(!iconView_); });
         previewBtn_ = commandTool(IconId::Eye, "预览", "预览窗格 (Alt+P)", [this] { togglePreview(); });
@@ -536,7 +529,7 @@ public:
         const auto split = split_->geometry();
         // 文件区域通栏铺色，不再画圆角描边与上下分隔线。
         c.fillRect(panel_, t.surfaceAlt);
-        c.fillRect(Rect(0, split.y, width(), split.h), t.surface);
+        // 分隔条两侧由 Splitter 按相邻面板底色绘制，这里不再整条铺单一 surface。
         const auto center = center_->geometry().translated(split.x, split.y);
         c.fillRect(center, t.windowBackground);
     }
@@ -621,26 +614,7 @@ public:
         panel_ = Rect(0, navHeight, w, std::max(1, bottom - navHeight - gap - pad));
         status_->setVisible(statusH > 0);
         status_->setGeometry(Rect(dp(10), panel_.bottom()-statusH, w-dp(20), statusH));
-        // 底部操作栏：剪切/复制/粘贴/重命名/删除横排，内容区在它上方结束。
-        const int actionGap = dp(4);
-        const int actionH = std::max(dp(22), row);
-        const int actionY = std::max(midTop, panel_.bottom() - statusH - actionH - (statusH > 0 ? actionGap : 0));
-        Widget* actions[] = {cutBtn_, copyBtn_, pasteBtn_, renameBtn_, deleteBtn_};
-        const int actionCount = 5;
-        const int natW[] = {dp(62), dp(62), dp(62), dp(76), dp(76)};
-        int natTotal = 0;
-        for (int i = 0; i < actionCount; ++i) natTotal += natW[i] + (i ? gap : 0);
-        const int availW = std::max(1, w - pad * 2 - gap * (actionCount - 1));
-        const bool useNatural = natTotal <= w - pad * 2;
-        const int equalW = std::max(dp(24), availW / actionCount);
-        int ax = pad;
-        for (int i = 0; i < actionCount; ++i) {
-            const int bw = useNatural ? natW[i] : equalW;
-            actions[i]->setVisible(w >= dp(260));
-            actions[i]->setGeometry(Rect(ax, actionY, std::max(1, bw), actionH));
-            ax += bw + gap;
-        }
-        const int splitBottom = std::max(midTop, actionY - actionGap);
+        const int splitBottom = std::max(midTop + 1, panel_.bottom() - statusH);
         const auto oldSizes = split_->sizes();
         if (showTree_ && oldSizes.size() == 3 && oldSizes[0] > 0) navWidth_ = oldSizes[0];
         if (showPreview_ && oldSizes.size() == 3 && oldSizes[2] > 0) previewWidth_ = oldSizes[2];
@@ -834,23 +808,6 @@ private:
             dialog_.setButtonEnabled(1, usable);
         }
         updatePreview();
-        updateActions();
-    }
-
-    void updateActions() {
-        if (!cutBtn_ || !copyBtn_ || !pasteBtn_ || !renameBtn_ || !deleteBtn_) return;
-        const auto ids = list_->selectedIds();
-        int realCount = 0;
-        for (int id : ids) {
-            if (!model_ || !model_->contains(id)) continue;
-            if (!virtualLocation(model_->data(id))) ++realCount;
-        }
-        const bool writable = !directory_.empty() && !virtualLocation(directory_);
-        cutBtn_->setEnabled(writable && realCount > 0);
-        copyBtn_->setEnabled(writable && realCount > 0);
-        pasteBtn_->setEnabled(writable);
-        renameBtn_->setEnabled(writable && realCount == 1);
-        deleteBtn_->setEnabled(writable && realCount > 0);
     }
 
     static std::string displayPath(const std::string& path) {
@@ -970,8 +927,7 @@ private:
         list_->setEditable(!virtualLocation(directory_));
         if (changed && !saving()) writeName("");
         dialog_.setButtonEnabled(1, canAccept());
-        updateActions();
-        load(false);
+                load(false);
     }
 
     std::vector<std::string> extensions() const {
@@ -1018,8 +974,7 @@ private:
         loading_ = true;
         images_.reset();
         resetEntries();
-        updateActions();
-        preview_->showSelection({});
+                preview_->showSelection({});
         list_->setEnabled(incremental);
         grid_->setEnabled(incremental);
         directoryQueue(remote(directory_) || directory_ == network)
@@ -1104,8 +1059,7 @@ private:
             restoreSelection(previous);
         }
         editPath_.clear();
-        updateActions();
-    }
+            }
 
     void restoreSelection(const std::vector<std::string>& previous) {
         if (!previous.empty() && !edited_) {
@@ -1260,17 +1214,43 @@ private:
             list_->setSelectedIds({id});
         }
         const Point point = pos - window()->mapToGlobal(Point());
-        menuAt(iconView_ ? static_cast<Widget*>(grid_) : list_, Rect(point.x, point.y, 1, 1));
+        menuAt(iconView_ ? static_cast<Widget*>(grid_) : list_, Rect(point.x, point.y, 1, 1), true);
     }
 
-    void menuAt(Widget* anchor, Rect where = {}) {
+    std::vector<MenuQuickAction> quickActions() const {
+        const auto ids = list_->selectedIds();
+        int realCount = 0;
+        for (int id : ids) {
+            if (!model_ || !model_->contains(id)) continue;
+            if (!virtualLocation(model_->data(id))) ++realCount;
+        }
+        const bool writable = !directory_.empty() && !virtualLocation(directory_);
+        auto action = [](int id, IconId icon, const char* tip, bool on = true, float rotation = 0.f) {
+            MenuQuickAction a;
+            a.id = id;
+            a.icon = icon;
+            a.tooltip = tip;
+            a.enabled = on;
+            a.iconRotationDeg = rotation;
+            return a;
+        };
+        return {action(Cut, IconId::WinCut, "剪切 (Ctrl+X)", writable && realCount > 0),
+                action(Copy, IconId::WinCopy, "复制 (Ctrl+C)", writable && realCount > 0),
+                action(Paste, IconId::WinPaste, "粘贴 (Ctrl+V)", writable),
+                action(Rename, IconId::WinRename, "重命名 (F2)", writable && realCount == 1),
+                action(Recycle, IconId::WinDelete, "删除 (Delete)", writable && realCount > 0)};
+    }
+
+    void menuAt(Widget* anchor, Rect where = {}, bool withQuickActions = false) {
         auto count = list_->selectedIds().size();
         sort_ = std::max(0, list_->sortColumn());
         ascending_ = list_->sortAscending();
         auto items = fileMenu(count != 0, count == 1, !directory_.empty() && !virtualLocation(directory_),
                               iconView_, sort_, ascending_);
-        auto* menu = where.isEmpty() ? Menu::popup(anchor, std::move(items))
-                                     : Menu::popupAt(anchor, where, std::move(items));
+        auto quick = withQuickActions ? quickActions() : std::vector<MenuQuickAction>{};
+        auto* menu = where.isEmpty() ? Menu::popup(anchor, std::move(items), Placement::Auto, std::move(quick))
+                                     : Menu::popupAt(anchor, where, std::move(items), Placement::Auto,
+                                                     std::move(quick));
         if (menu)
             menu->triggered.connect(guard(), [this](int id) {
                 post([this, life = guard(), id] {
@@ -1407,12 +1387,7 @@ private:
     Button* newBtn_ = nullptr;
     BrowserTool* viewBtn_ = nullptr;
     Button* refreshBtn_ = nullptr;
-    Button* cutBtn_ = nullptr;
-    Button* copyBtn_ = nullptr;
-    Button* pasteBtn_ = nullptr;
-    Button* renameBtn_ = nullptr;
-    Button* deleteBtn_ = nullptr;
-    Button* locationBtn_ = nullptr;
+        Button* locationBtn_ = nullptr;
     Button* clearBtn_ = nullptr;
     Button* previewBtn_ = nullptr;
     Button* organize_ = nullptr;

@@ -10,6 +10,7 @@
 #include "nakedui/core/application.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/core/layout.h"
+#include "nakedui/core/window.h"
 #include "nakedui/widgets/button.h"
 #include "nakedui/widgets/expander.h"
 #include "raster/display_list_canvas.h"
@@ -426,20 +427,20 @@ void testDensityAndRail() {
     acc.addSection("二");
     const int normalBand = acc.section(0)->headerHeightPx();
 
-    // 数字照 PipeUI metricsFor：标题 30/36/42、段间距 2/3/4、图标 15/17/19、留白 6/8/10
+    // 图标按需放大：标题 30/36/42、段间距 2/3/4、图标 20/22/24、留白 6/8/10
     acc.setDensity(AccordionMenu::Density::Compact);
     checkInt("Compact 标题带高度", acc.section(0)->headerHeightPx(), acc.dp(30));
     checkInt("Compact 内容留白", acc.section(0)->contentPadding(), 6);
     checkInt("Compact 段间距", acc.sectionSpacing(), 2);
-    checkInt("Compact 图标尺寸", acc.sectionIconSize(), 15);
+    checkInt("Compact 图标尺寸", acc.sectionIconSize(), 20);
     checkInt("Compact 子项缩进", acc.section(0)->contentIndent(), 12);
 
     acc.setDensity(AccordionMenu::Density::Comfortable);
     checkInt("Comfortable 标题带高度", acc.section(0)->headerHeightPx(), acc.dp(42));
     checkInt("Comfortable 内容留白", acc.section(0)->contentPadding(), 10);
     checkInt("Comfortable 段间距", acc.sectionSpacing(), 4);
-    checkInt("Comfortable 图标尺寸", acc.sectionIconSize(), 19);
-    check(acc.section(0)->headerIconSize() == 19, "Comfortable 把图标尺寸同步给段");
+    checkInt("Comfortable 图标尺寸", acc.sectionIconSize(), 24);
+    check(acc.section(0)->headerIconSize() == 24, "Comfortable 把图标尺寸同步给段");
     checkInt("Comfortable 子项缩进", acc.section(0)->contentIndent(), 16);
 
     acc.setDensity(AccordionMenu::Density::Normal);
@@ -468,51 +469,61 @@ void testDensityAndRail() {
     acc.setSectionSeparatorsVisible(true);
 
     std::printf("- 窄轨\n");
-    AccordionMenu rail;
-    rail.addSection("图层");
-    rail.addSection("属性");
-    rail.addSection("视图");
-    rail.setSectionIcon(0, IconId::Layers);
-    rail.setSectionIcon(1, IconId::Settings);
-    rail.setGeometry(Rect(0, 0, 240, 300));
+    Window railHost("expander-rail");
+    railHost.resize(800, 500);
+    railHost.setPopupPanelMode(Window::PopupPanelMode::Overlay);
+    auto* rail = new AccordionMenu(&railHost);
+    rail->addSection("图层");
+    rail->addSection("属性");
+    rail->addSection("视图");
+    rail->setSectionIcon(0, IconId::Layers);
+    rail->setSectionIcon(1, IconId::Settings);
+    Button* sectionAction = rail->addSectionAction(1, "网格设置");
+    rail->setGeometry(Rect(0, 0, 240, 300));
     int collapsedSignals = 0;
     bool lastCollapsed = false;
-    rail.collapsedChanged.connect([&](bool on) {
+    rail->collapsedChanged.connect([&](bool on) {
         ++collapsedSignals;
         lastCollapsed = on;
     });
 
-    check(!rail.isCollapsed(), "默认展开态");
-    check(rail.railWidth() > 0 && rail.railWidth() < 60, "窄轨宽度是个窄条");
-    checkInt("窄轨宽度 = 图标 + 留白", rail.railWidth(), rail.dp(17) + rail.dp(12));
+    check(!rail->isCollapsed(), "默认展开态");
+    check(rail->sectionIconSize() == 22, "Normal 默认段图标 22dp");
+    check(rail->railWidth() >= rail->dp(44), "窄轨宽度随图标放大");
+    checkInt("窄轨宽度 = 44dp（图标 + 留白）", rail->railWidth(), rail->dp(44));
 
-    rail.setCollapsed(true);
-    check(rail.isCollapsed(), "setCollapsed(true) 生效");
+    rail->setCollapsed(true);
+    check(rail->isCollapsed(), "setCollapsed(true) 生效");
     checkInt("collapsedChanged 发一次", collapsedSignals, 1);
     check(lastCollapsed, "collapsedChanged 带 true");
-    for (int i = 0; i < rail.sectionCount(); ++i) {
-        check(!rail.section(i)->isVisible(), "窄轨里第 " + std::to_string(i) + " 段隐藏");
+    for (int i = 0; i < rail->sectionCount(); ++i) {
+        check(!rail->section(i)->isVisible(), "窄轨里第 " + std::to_string(i) + " 段隐藏");
     }
-    checkInt("窄轨 sizeHint 宽 = railWidth", rail.sizeHint().w, rail.railWidth());
-    checkInt("窄轨 sizeHint 高 = 各段标题带相加", rail.sizeHint().h,
-             rail.section(0)->headerHeightPx() * 3 + rail.dp(rail.sectionSpacing()) * 2);
+    checkInt("窄轨 sizeHint 宽 = railWidth", rail->sizeHint().w, rail->railWidth());
+    checkInt("窄轨 sizeHint 高 = 各段标题带相加", rail->sizeHint().h,
+             rail->section(0)->headerHeightPx() * 3 + rail->dp(rail->sectionSpacing()) * 2);
 
-    const int row0 = rail.section(0)->headerHeightPx();
-    const int y = row0 + rail.dp(rail.sectionSpacing()) + rail.section(1)->headerHeightPx() / 2;
-    const Point p(rail.railWidth() / 2, y);
+    const int row0 = rail->section(0)->headerHeightPx();
+    const int y = row0 + rail->dp(rail->sectionSpacing()) + rail->section(1)->headerHeightPx() / 2;
+    const Point p(rail->railWidth() / 2, y);
     MouseEvent down(MousePress, p, p, MouseButton::Left, LeftButton, 0, NoModifier);
-    check(rail.mousePressEvent(down), "窄轨命中行");
+    check(rail->mousePressEvent(down), "窄轨命中行");
     MouseEvent up(MouseRelease, p, p, MouseButton::Left, NoButton, 0, NoModifier);
-    check(rail.mouseReleaseEvent(up), "窄轨松手生效");
-    check(!rail.isCollapsed(), "点图标把整列展开");
-    checkInt("点图标切到该段", rail.expandedSection(), 1);
-    check(rail.section(1)->isVisible(), "展开后段重新可见");
+    check(rail->mouseReleaseEvent(up), "窄轨松手生效");
+    check(rail->isCollapsed(), "点图标不再自动展开整列");
+    checkInt("点击不改变展开段", rail->expandedSection(), 0);
+    checkInt("窄轨点击弹出该段内容面板", static_cast<int>(railHost.overlays().size()), 1);
+    check(sectionAction && sectionAction->parent() != rail->section(1) && sectionAction->isVisible(),
+          "该段内容迁入弹出面板并可见");
+    railHost.dismissTopOverlay();
+    checkInt("关闭弹出面板后浮层清空", static_cast<int>(railHost.overlays().size()), 0);
+    check(sectionAction && sectionAction->parent() == rail->section(1) && !sectionAction->isVisible(),
+          "关闭后内容迁回折叠段并保持隐藏");
 
-    rail.setCollapsed(true);
-    const Point miss(2, rail.section(0)->headerHeightPx() * 3 + rail.dp(rail.sectionSpacing()) * 3);
+    const Point miss(2, rail->section(0)->headerHeightPx() * 3 + rail->dp(rail->sectionSpacing()) * 3);
     MouseEvent missDown(MousePress, miss, miss, MouseButton::Left, LeftButton, 0, NoModifier);
-    check(!rail.mousePressEvent(missDown), "窄轨空白处不命中");
-    check(rail.isCollapsed(), "空白处点击不改状态");
+    check(!rail->mousePressEvent(missDown), "窄轨空白处不命中");
+    check(rail->isCollapsed(), "空白处点击不改状态");
 }
 
 

@@ -728,7 +728,7 @@ StatusBarStyle resolveStatusBar(const Theme& t) {
     s.textDisabled = t.textDisabled;
     s.height = 26;
     s.padX = 10;
-    s.gap = 10;
+    s.gap = 4;
     s.fontPt = std::max(8, t.fontNormal - 1);
     s.borderWidth = t.borderWidth;
     return s;
@@ -752,8 +752,9 @@ SidebarStyle resolveSidebar(const Theme& t) {
     s.gripDotHover = t.accent;
     s.gripTrack = Color(0, 0, 0, 0);
     s.gripActive = Color(0, 0, 0, 0);
-    s.gripLine = t.windowFrame;
-    s.gripLineHover = t.textSecondary;
+    // 抓手竖线沿用侧栏边框的粗细/颜色，悬停只让三颗点变主色，不再给线单独换色。
+    s.gripLine = t.border;
+    s.gripLineHover = t.border;
     s.frameBorder = t.border;
     s.dividerWidth = 1;
     s.closeRadius = 4;

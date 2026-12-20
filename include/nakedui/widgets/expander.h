@@ -18,6 +18,7 @@
 namespace nui {
 
 class Button;
+class Popover;
 
 class Expander : public GroupBox {
 public:
@@ -27,6 +28,9 @@ public:
     bool isExpanded() const { return expanded_; }
     void setExpanded(bool on);
     void toggleExpanded() { setExpanded(!expanded_); }
+    // 展开态变化后才新增的内容部件也要立刻跟随当前显隐状态，
+    // 否则收起段里的新控件会留在可见状态并画到段落外面。
+    void addContentWidget(Widget* widget, int stretch = 0) override;
 
     // 标题右侧的折叠箭头（默认显示）。关掉后只能靠代码 / 键盘切换。
     bool isChevronVisible() const { return chevronVisible_; }
@@ -42,7 +46,11 @@ public:
     // 行反馈（hover / 按下那条提亮）的圆角（逻辑像素）；负值 = 跟卡片圆角走。
     int headerHighlightRadius() const { return headerRadius_; }
     void setHeaderHighlightRadius(int dpRadius);
-    // 本段与下一段之间的间距（dp），手风琴按 sectionSpacing 注入，用于 Flat 行反馈上下等距。
+    // 段标题字体（手风琴折叠栏）：标题字号 / 加粗覆盖，0 = 跟随样式。
+    void setTitleFontPointSize(int pointSize);
+    void setTitleBold(bool on);
+
+// 本段与下一段之间的间距（dp），手风琴按 sectionSpacing 注入，用于 Flat 行反馈上下等距。
     void setHeaderHighlightSpacingAfterDp(int dp) { headerHighlightSpacingAfterDp_ = std::max(0, dp); }
 
     // 行 hover 进度 0..1（Flat 外观下由它驱动整行底色 / 文字提亮；动画 140ms outCubic）。
@@ -96,6 +104,7 @@ protected:
 private:
     bool hitHeader(const Point& p) const;
     void applyContentVisibility();
+    void updateAnimationClip();
     void animateHoverTo(float target);
     void animateChevronTo(float target);
     int collapsedHeightPx() const;
@@ -116,6 +125,8 @@ private:
     int headerRadius_ = -1;
     int headerHighlightSpacingAfterDp_ = 0;
     int contentIndent_ = 0;
+    int titleFontPt_ = 0;      // 0 = 跟随样式
+    int titleBold_ = -1;       // -1 = 跟随样式
 };
 
 class AccordionMenu : public Widget {
@@ -125,6 +136,7 @@ public:
     enum class Density { Compact, Normal, Comfortable };
 
     explicit AccordionMenu(Widget* parent = nullptr);
+    ~AccordionMenu() override;
 
     void setTitle(std::string title);
     const std::string& title() const { return title_; }
@@ -146,9 +158,16 @@ public:
     // 段标题左侧图标（PipeUI AccordionMenu::setSectionIcon）。None 表示只显示文字。
     IconId sectionIcon(int index) const;
     void setSectionIcon(int index, IconId icon);
-    // 段图标边长（逻辑像素）；0 = 隐藏全部段图标。默认 14。
+    // 段图标边长（逻辑像素）；0 = 隐藏全部段图标。默认 22。
     int sectionIconSize() const { return sectionIconSize_; }
     void setSectionIconSize(int dpSize);
+
+    // ---- 折叠栏 / 内部菜单项字号（point size）----
+    // 折叠栏（段标题）加粗，字号默认 = theme().fontNormal + 2；内部菜单项不加粗，字号比折叠栏小 2。
+    // 传 0 恢复跟随主题默认；显式设置后所有段标题与 addSectionAction 生成的菜单项同步更新。
+    int sectionFontSize() const;
+    void setSectionFontSize(int pointSize);
+    int itemFontSize() const;
 
     // 段外观。默认 Flat：一列段共用一块底板，段标题是平铺行 + 通长分割线
     // （PipeUI AccordionMenu 的形状）。Frame 塞进表单里用；Card 是每段各自一张卡。
@@ -180,18 +199,21 @@ public:
     void setSectionSeparatorsVisible(bool on);
 
     // ---- 窄轨折叠（PipeUI 的 collapsed rail）----
-    // 收起后整列缩成图标轨：段标题退化成图标钮、内容全部隐藏，
-    // 点图标会展开整列并切到该段。宽度不会自己改（布局会覆盖），宿主要按
-    // railWidth() 同步宽度；collapsedChanged 用来通知宿主。
+    // 收起后整列缩成图标轨：段标题退化成图标钮、内容全部隐藏。
+    // 窄轨下点击图标不再自动展开整列，而是用弹出面板显示该段的内容；
+    // 宽度不会自己改（布局会覆盖），宿主要按 railWidth() 同步宽度，
+    // collapsedChanged 用来通知宿主。
     bool isCollapsed() const { return collapsed_; }
     void setCollapsed(bool on);
     // 收窄轨的宽度（逻辑像素）：图标 + 左右留白。
     int railWidth() const;
+    float railProgress() const { return railProgress_; }   // 0 = 展开宽，1 = 窄轨（驱动宿主联动动画）
 
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
 
     void resizeEvent(const Size& oldSize) override;
+    void notifyStyleChanged() override;
     void paint(Canvas& c) override;
     bool animate(double dtMs) override;
     bool mousePressEvent(MouseEvent& e) override;
@@ -216,8 +238,12 @@ private:
     void onSectionToggled(Expander* who, bool on);
     void reflow();
     void applySectionStyle();
+    void applySectionFonts();
     void applyRailState();
     bool activateRailSection(int index, bool keyboard);
+    bool showRailPopup(int index);
+    void restoreRailPopup();
+    void closeRailPopup();
     int nextRailSection(int index, int direction) const;
     bool hasHeader() const;
     int titleHeight() const;
@@ -225,6 +251,7 @@ private:
     Rect toggleRect() const;
     void paintHeader(Canvas& c);
     Rect railRowRect(int index) const;
+    Rect railButtonRect(int index) const;
     int railRowAt(const Point& p) const;
 
     std::vector<Expander*> sections_;
@@ -241,7 +268,8 @@ private:
     bool autoCollapse_ = true;
     bool syncing_ = false;
     int sectionSpacing_ = 3;
-    int sectionIconSize_ = 17;
+    int sectionIconSize_ = 22;
+    int sectionFontSize_ = 0;   // 0 = 跟随主题（fontNormal + 2）
     int itemCornerRadius_ = 6;
     bool sectionSeparators_ = true;
     Density density_ = Density::Normal;
@@ -254,6 +282,24 @@ private:
     int railPressedIndex_ = -1;
     int railCurrent_ = -1;
     GroupBoxLook sectionLook_ = GroupBoxLook::Flat;
+
+    // 窄轨弹出面板：打开期间把对应段的内容控件临时托管到弹出面板里，
+    // 关闭时按原顺序和 stretch 迁回 Expander，保证控件状态/信号不丢。
+    struct RailPopupItem {
+        Widget* widget = nullptr;
+        Guard guard;
+        int stretch = 0;
+    };
+    struct RailPopupState {
+        bool active = false;
+        Popover* popover = nullptr;
+        Guard popoverGuard;
+        Widget* panel = nullptr;
+        Guard panelGuard;
+        int sectionIndex = -1;
+        std::vector<RailPopupItem> items;
+    };
+    RailPopupState railPopup_;
 };
 
 } // namespace nui

@@ -15,6 +15,7 @@ namespace {
 // 圆形滑块半径 12（直径 24）；左列各块垂直间距 8。
 constexpr int kPanelW = 240;
 constexpr int kBoardH = 180;
+constexpr int kBoardFrame = 3;    // 取色板外侧留给外边框的紧贴空间（dp），边框画在板外不盖住渐变色
 constexpr int kLeftGap = 8;
 constexpr int kSliderH = 30;
 constexpr int kGrooveH = 16;
@@ -63,25 +64,28 @@ void ColorPickerPanel::setPresets(std::vector<Color> colors) {
 // ---------------------------------------------------------------- 几何
 
 Rect ColorPickerPanel::svRect() const {
-    return Rect(0, 0, dp(kPanelW), dp(kBoardH));
+    const int frame = dp(kBoardFrame);
+    return Rect(frame, frame, dp(kPanelW), dp(kBoardH));
 }
 
 namespace {
-Rect sliderBoxRect(int topPx, int widthPx, int sliderH, int grooveH) {
+Rect sliderBoxRect(int leftPx, int topPx, int widthPx, int sliderH, int grooveH) {
     const int gy = topPx + (sliderH - grooveH) / 2;
-    return Rect(0, gy, widthPx, grooveH);
+    return Rect(leftPx, gy, widthPx, grooveH);
 }
 } // namespace
 
 Rect ColorPickerPanel::hueRect() const {
-    const int top = svRect().bottom() + dp(kLeftGap);
-    return sliderBoxRect(top, dp(kPanelW), dp(kSliderH), dp(kGrooveH));
+    const Rect sv = svRect();
+    const int top = sv.bottom() + dp(kLeftGap);
+    return sliderBoxRect(sv.x, top, sv.w, dp(kSliderH), dp(kGrooveH));
 }
 
 Rect ColorPickerPanel::alphaRect() const {
-    const int hueBoxTop = svRect().bottom() + dp(kLeftGap);
+    const Rect sv = svRect();
+    const int hueBoxTop = sv.bottom() + dp(kLeftGap);
     const int alphaBoxTop = hueBoxTop + dp(kSliderH) + dp(kLeftGap);
-    return sliderBoxRect(alphaBoxTop, dp(kPanelW), dp(kSliderH), dp(kGrooveH));
+    return sliderBoxRect(sv.x, alphaBoxTop, sv.w, dp(kSliderH), dp(kGrooveH));
 }
 
 int ColorPickerPanel::presetCount() const {
@@ -90,8 +94,9 @@ int ColorPickerPanel::presetCount() const {
 
 Rect ColorPickerPanel::presetRect(int index) const {
     if (index < 0 || index >= presetCount()) return Rect();
+    const Rect sv = svRect();
     const int cols = presetColumns();
-    const int margin = (dp(kPanelW) - (cols * dp(kCell) + (cols - 1) * dp(kCellGap))) / 2;
+    const int margin = sv.x + (sv.w - (cols * dp(kCell) + (cols - 1) * dp(kCellGap))) / 2;
     const Rect last = alphaVisible_ ? alphaRect() : hueRect();
     const int top = last.y + dp(kGrooveH) / 2 + dp(kSliderH) / 2 + dp(kPresetGapTop);
     const int col = index % cols;
@@ -108,7 +113,7 @@ Size ColorPickerPanel::sizeHint() const {
         const int rows = (n + presetColumns() - 1) / presetColumns();
         h += dp(kPresetGapTop) + rows * dp(kCell) + (rows - 1) * dp(kCellGap);
     }
-    return Size(dp(kPanelW), h);
+    return Size(dp(kPanelW) + dp(kBoardFrame) * 2, h);
 }
 
 // ---------------------------------------------------------------- 状态
@@ -204,10 +209,10 @@ void ColorPickerPanel::paint(Canvas& c) {
     c.fillRoundRect(sv, svR, Brush::linear(sv, true)
                                    .stop(0.f, Color::rgba(0, 0, 0, 0))
                                    .stop(1.f, Color::rgba(0, 0, 0, 255)));
-    c.strokeRoundRect(Rect::fromLTRB(sv.left(), sv.top(), sv.right() - 1, sv.bottom() - 1), svR,
-                      Color::rgba(0, 0, 0, 110), visualStroke(c, 1));
-    c.strokeRoundRect(Rect(sv.x + 1, sv.y + 1, sv.w - 2, sv.h - 2), std::max(0, svR - 1),
-                      Color::rgba(255, 255, 255, 60), visualStroke(c, 1));
+    // 外框画在取色板外侧（Outer）：内沿紧贴渐变色板，边框完全在板外，不再压住取色区域。
+    // 宽度按逻辑 2dp 传入，由 Canvas 的 Outer 路径统一乘缩放因子，高 DPI 下保持 2dp。
+    const int svBorderPx = 2;
+    c.strokeRoundRect(sv, svR, t.border, svBorderPx, StrokeAlign::Outer);
 
     // 选择光标：圆半径 7，白色 2px 描边 + 内填当前色 + 暗描边（PipeUI SvPickArea）
     const int cr = dp(kSvCircleR);

@@ -119,8 +119,10 @@ void testPanelLayout() {
     check(hue.bottom() < al.top(), "色相条在透明度条上方");
     checkInt("SV 最小宽（PipeUI 口径）", sv.w, p.dp(240));
     checkInt("SV 最小高（PipeUI 口径）", sv.h, p.dp(180));
+    check(sv.x == sv.y && sv.x >= p.dp(2), "取色板外侧留出边框落位间隙");
+    checkInt("面板宽度 = 色板 + 两侧边框间隙", hint.w, sv.w + sv.x * 2);
     checkInt("默认不带预设（对齐 PipeUI）", p.presetCount(), 0);
-    checkInt("面板高度 = SV+8+30+8+30", hint.h, p.dp(180 + 8 + 30 + 8 + 30));
+    checkInt("面板高度 = 顶部间隙 + SV+8+30+8+30", hint.h, p.dp(3 + 180 + 8 + 30 + 8 + 30));
 
     std::vector<Color> many;
     for (int i = 0; i < 16; ++i) many.push_back(Color::fromHex(0x112233 + static_cast<unsigned>(i) * 0x010101));

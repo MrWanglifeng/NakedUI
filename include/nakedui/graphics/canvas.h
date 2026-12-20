@@ -224,6 +224,26 @@ public:
     virtual void setFillRule(FillRule r) { (void)r; }
     virtual FillRule fillRule() const { return FillRule::NonZero; }
 
+    // ---- 派生表面填充透明度 ----
+    // 当前控件树沿袭下来的“表面填充派生强度”（默认 1 = 不派生）。
+    // 本值不再由 Canvas 自动套用到所有 fill*：各控件在自己的 paint() 分支里只对真正的
+    // 表面底色调用 deriveSurfaceFill()，边框、文字、图标、交互指示器等保持不透明。
+    // save/restore 会一并回滚。
+    virtual void setSurfaceFillOpacity(float alpha) { (void)alpha; }
+    virtual float surfaceFillOpacity() const { return 1.f; }
+
+    // 按 surfaceFillOpacity() 派生一个表面填充色：只衰减完全不透明的实心底色，
+    // 半透明叠层（hover 反馈、着色层）保持原样。供各控件的 paint() 显式调用。
+    Color deriveSurfaceFill(const Color& fill) const {
+        const float k = surfaceFillOpacity();
+        if (k >= 0.999f || fill.a < 255) return fill;
+        const float clamped = k <= 0.f ? 0.f : k;
+        int a = static_cast<int>(255.f * clamped + 0.5f);
+        if (a < 0) a = 0;
+        if (a > 255) a = 255;
+        return fill.withAlpha(a);
+    }
+
     // 任意几何描边（带当前描边样式）。默认实现什么都不画——
     // 只有真正实现了轮廓笔画的后端才该响应，静默退化成"少画一条线"比画错好。
     virtual void strokePath(const PathRef& path, const Point& at, const Color& c, int width) {

@@ -49,8 +49,13 @@ public:
     // 否则会在不可见/退场期间持续吞掉主窗点击，表现为按钮“过一会儿才能点”。
     void setPopupBlocksOwnerInput(bool on) { popupBlocksOwnerInput_ = on; }
     bool popupBlocksOwnerInput() const { return popupBlocksOwnerInput_; }
-    // 滚动等使锚点控件位置变化后，通知所有顶层弹窗按新锚点重新贴合。
+    // 滚动等使锚点控件位置变化后，通知所有顶层弹窗与窗口内浮层按新锚点重新贴合。
     void refreshTrackedPopups();
+    // 窗口内浮层（overlay）跟随锚点控件：anchorLocal 是锚点控件本地坐标中的锚点矩形，
+    // 滚动/布局使锚点在窗口客户区中的位置变化时，用新的客户区矩形调用 reposition。
+    void trackOverlayAnchor(Widget* overlay, Widget* anchor, const Rect& anchorLocal,
+                            std::function<void(const Rect&)> reposition);
+    void untrackOverlayAnchor(Widget* overlay);
     void setPopupContent(Widget* content);
     // 卡片矩形永远铺满弹窗自身，阴影由独立的分层伴生窗承担，不再占用内容/窗口矩形。
     void setPopupPadding(int px) { popupPadding_ = px; }
@@ -112,9 +117,17 @@ public:
     bool isTitleBarDoubleClickEnabled() const { return titleBarDoubleClick_; }
 
     // ---- 毛玻璃（Windows 11 Acrylic）----
-    // 打开后窗口使用系统 Acrylic 背景模糊，并以 opacity 整体半透明呈现。
-    // Win10/不支持 SYSTEMBACKDROP_TYPE 的系统上自动退化为“整体半透明”，不会失败。
+    // 打开后窗口使用系统 Acrylic 背景材质。Windows 11 22H2+ 走非分层窗口 +
+    // DirectComposition 透明合成；旧系统自动退化为整体半透明路径，不会失败。
+    // opacity 表示表面着色强度（0.25..1，越小越透出系统材质）。
     void setAcrylicBackdrop(bool on, float opacity = 0.88f);
+    // 平台确认当前窗口正在使用原生 Acrylic（Win11 + 透明合成呈现器可用）。
+    // 控件绘制半透明表面时用它判断是否进入“透出背景”的着色模式。
+    bool acrylicBackdropActive() const;
+    float acrylicBackdropOpacity() const { return acrylicOpacity_; }
+    // 把主题里的不透明表面色转换成 Acrylic 表面色：保留 RGB，alpha 按窗口着色强度与
+    // 控件层级系数折算；非 Acrylic 窗口原样返回。
+    Color acrylicTint(const Color& base, float factor = 1.f) const;
 
     // ---- 高斯模糊毛玻璃背景 ----
     // 抓取窗口背后的桌面，降采样后用三次盒式模糊近似高斯，再以 tintOpacity 的深色底
@@ -146,6 +159,9 @@ public:
     void startDrag();
     void toggleMaximize();
     bool isMaximized() const;
+    // 原生窗体当前的实际圆角（逻辑 dp）。Win11 普通状态 8dp、最大化 0dp、Win10/弹窗 0dp；
+    // 铺满客户区的自绘窗体据此让自己的圆角与系统外轮廓一致。
+    int cornerRadius() const;
     void minimize();
     // TitleBar 用它把三个系统按钮的位置交给平台层（客户区坐标）：
     // 平台层在 WM_NCHITTEST 里报 RTREDUCE/HTZOOM/HTCLOSE，
@@ -412,6 +428,16 @@ private:
 
     std::vector<Widget*> overlayWidgets_;
     std::vector<OverlayPolicy> overlayPolicies_;
+    struct OverlayAnchorTracking {
+        Widget* overlay = nullptr;
+        Guard overlayGuard;
+        Widget* anchor = nullptr;
+        Guard anchorGuard;
+        Rect anchorLocal;
+        Rect lastWindowRect;
+        std::function<void(const Rect&)> reposition;
+    };
+    std::vector<OverlayAnchorTracking> overlayAnchors_;
     // 已从浮层链摘除、正在播关闭缩放动画的浮层；动画结束后再释放。
     std::vector<Widget*> closingOverlays_;
     std::vector<Window*> popupWindows_;
@@ -421,6 +447,8 @@ private:
     bool popupBlocksOwnerInput_ = true;
     bool popupShadow_ = true;
     bool popupBackdrop_ = true;
+    bool acrylicBackdrop_ = false;
+    float acrylicOpacity_ = 0.88f;
     int popupPadding_ = 0;
     int popupRadiusDp_ = 8;
     float popupReveal_ = 1.f;

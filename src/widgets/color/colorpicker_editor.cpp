@@ -265,7 +265,8 @@ void ColorEditor::paint(Canvas& c) {
     Color pickBg = en ? detail::mix01(t.controlBg, t.controlHover, hover01_) : t.surfaceAlt;
     if (en && press01_ > 0.001f) pickBg = detail::mix01(pickBg, t.controlPressed, press01_);
     const SurfaceGeometry g = makeSurfaceGeometry(pick, 6, 1, t.border.a > 0, c.scaleFactor());
-    c.fillRoundRect(g.fill, g.fillRadius, pickBg);
+    // “拾取”按钮属于表面控件：只派生底色填充；边框、文字、颜色预览保持原样。
+    c.fillRoundRect(g.fill, g.fillRadius, c.deriveSurfaceFill(pickBg));
     paintSurfaceBorder(c, g, t.border);
     FontSpec f;
     f.family = t.fontFamily;

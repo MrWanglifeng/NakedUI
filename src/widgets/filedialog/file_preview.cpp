@@ -218,7 +218,8 @@ void Preview::showSelection(const std::vector<std::string>& paths) {
 
 void Preview::paint(Canvas& canvas) {
     const auto& t = theme();
-    canvas.fillRoundRect(rect(), t.radius, t.surfaceAlt);
+    // 预览区保持直角，与文件区域、分割条直接拼合，不再切圆角。
+    canvas.fillRect(rect(), t.surfaceAlt);
     FontSpec font;
     font.family = t.fontFamily;
     font.pointSize = t.fontNormal;

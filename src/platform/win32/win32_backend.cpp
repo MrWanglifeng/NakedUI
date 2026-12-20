@@ -1,3 +1,4 @@
+#include "platform/win32/dcomp_presenter.h"
 #include "platform/win32/screen_target.h"
 #include "platform/win32/win32_font.h"
 #include "platform/win32/win32_font_catalog.h"
@@ -48,6 +49,26 @@ namespace {
 
 constexpr const wchar_t* kWindowClass = L"NakedUI.WindowClass";
 constexpr const wchar_t* kMessageClass = L"NakedUI.MessageClass";
+
+// Windows 11 22H2（build 22621）起才有稳定的 DWMWA_SYSTEMBACKDROP_TYPE +
+// 非分层 DirectComposition 透明合成组合。用 RtlGetVersion 读取真实版本号，
+// 不受应用程序 manifest 里的兼容性版本影响。
+bool supportsWin11NativeAcrylic() {
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    static const bool supported = [] {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (!ntdll) return false;
+        void* proc = reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion"));
+        if (!proc) return false;
+        const auto getVersion = reinterpret_cast<RtlGetVersionFn>(proc);
+        OSVERSIONINFOW info{};
+        info.dwOSVersionInfoSize = sizeof(info);
+        if (getVersion(&info) != 0) return false;
+        return info.dwMajorVersion > 10 ||
+               (info.dwMajorVersion == 10 && info.dwBuildNumber >= 22621);
+    }();
+    return supported;
+}
 
 // 定时器：**不用 SetTimer/WM_TIMER**。WM_TIMER 是队列里优先级最低的合成消息，
 // 只有在消息队列真正为空时才会被 GetMessage/PeekMessage 生成；而「每帧 InvalidateRect
@@ -263,11 +284,19 @@ public:
     void startSystemMove() override;
     void toggleMaximize() override;
     bool isMaximized() const override { return hwnd_ && IsZoomed(hwnd_) != FALSE; }
+    int windowCornerRadius() const override {
+        // Windows 11 的 DWM 圆角约 8 个逻辑像素；最大化/贴边时系统会把圆角压成直角。
+        // 只有 DWMWA_WINDOW_CORNER_PREFERENCE 真正生效时才认为系统圆角存在，
+        // 避免在 Win10 上把方角窗口误当圆角。
+        if (popupWindow_ || !nativeRoundCorner_ || !hwnd_ || IsZoomed(hwnd_)) return 0;
+        return 8;
+    }
     void minimize() override;
     void setResizable(bool on) override;
     void setMaximizable(bool on) override;
     void setTitleBarDoubleClickEnabled(bool on) override;
     void setAcrylicBackdrop(bool on, float opacity) override;
+    bool nativeAcrylicActive() const override;
     void setBackdropBlur(bool on, float radiusDp, float tintOpacity) override;
     ImageRef backdropImage() const override { return backdropImage_; }
     Rect backdropScreenRect() const override { return backdropScreenRect_; }
@@ -322,6 +351,14 @@ private:
     void applyAcrylic();
     void applyWindowOpacity();
     void applyAccentBlur();
+    // Win11 原生 Acrylic：非分层窗口 + DirectComposition 透明呈现
+    bool enableNativeAcrylic();
+    void disableNativeAcrylic(bool removeNorideredir);
+    bool presentNativeAcrylic();
+    bool ensureNativeAcrylicPresenter();
+    // WS_EX_NOREDIRECTIONBITMAP 只能在创建窗口时指定，运行期 SetWindowLongPtr 会返回
+    // ERROR_INVALID_PARAMETER；切换 Acrylic 模式时按需重建 HWND 并保留样式/位置/标题/图标。
+    bool recreateWindowForAcrylic(bool noRedirection);
     // 抓取窗口背后的桌面 → 降采样 → 三次盒式模糊，生成高斯模糊底图
     void captureBackdrop();
     void refreshBackdropIfOutside();
@@ -329,6 +366,7 @@ private:
 
     Window* owner_ = nullptr;
     HWND hwnd_ = nullptr;
+    std::wstring title_ = L"NakedUI";
     std::unique_ptr<Win32Automation> automation_;
     double scale_ = 1.0;
     // 上一次"确定归属"的显示器：换屏判定只比这个句柄（拖动窗口时
@@ -379,6 +417,9 @@ private:
     float windowOpacity_ = 1.f;
     int lastLayeredAlpha_ = -1;
     bool nativeBackdropApplied_ = false;
+    bool acrylicNative_ = false;
+    bool suppressDestroyQuit_ = false;
+    std::unique_ptr<win32::DcompPresenter> acrylicPresenter_;
     bool backdropBlur_ = false;
     float backdropRadiusDp_ = 28.f;
     float backdropTintOpacity_ = 0.60f;
@@ -389,6 +430,7 @@ private:
     bool backdropRefreshPending_ = false;
     WindowFrameBorder frameBorder_ = WindowFrameBorder::Client;
     bool nativeBorderApplied_ = false;
+    bool nativeRoundCorner_ = false;
     Color lastFrameColor_{};
     // 自绘标题栏的三个系统按钮（客户区坐标），NCHITTEST 用
     Rect capMin_;
@@ -508,7 +550,8 @@ Win32WindowImpl::~Win32WindowImpl() {
 }
 
 void Win32WindowImpl::setTitle(const std::string& title) {
-    if (hwnd_) SetWindowTextW(hwnd_, toWide(title).c_str());
+    title_ = toWide(title);
+    if (hwnd_) SetWindowTextW(hwnd_, title_.c_str());
 }
 
 // 预乘 BGRA(0xAARRGGBB) → 直通 BGRA(0xAARRGGBB)。HICON 的 32bpp 色图要直通值。
@@ -617,6 +660,13 @@ void Win32WindowImpl::show() {
     // 上屏前先把样式与 DWM 外观"重申"一遍：窗口第一次显示时系统会用自己的默认值
     // 初始化非客户区与窗口外观（圆角 ROUND、可见边框 1px、caption 位），
     // 构造期设过的东西会被盖掉。幂等调用，重复执行没有副作用。
+    if (acrylic_ && supportsWin11NativeAcrylic() && !nativeAcrylicActive()) {
+        if (enableNativeAcrylic()) {
+            applyDwmChrome();
+            applyWindowOpacity();
+            applyAccentBlur();
+        }
+    }
     setFrameless(frameless_);
     ShowWindow(hwnd_, SW_SHOWNORMAL);
     applyDwmChrome();
@@ -888,7 +938,13 @@ void Win32WindowImpl::setOpacity(float alpha) {
 
 void Win32WindowImpl::applyWindowOpacity() {
     if (!hwnd_) return;
-    const float a = windowOpacity_ * (acrylic_ ? acrylicOpacity_ : 1.f);
+    // 原生 Acrylic 不能用 WS_EX_LAYERED 整窗 alpha（会触发 WCA 回退并让文字一起变透明）；
+    // 背景透明度由像素 alpha + DComp 合成负责。只有显式 setOpacity（拖拽跟手等）才分层。
+    const bool nativeAcrylic = nativeAcrylicActive();
+    // 原生 Acrylic 下任何 WS_EX_LAYERED 都会让系统材质与透明合成失效，因此忽略
+    // setOpacity 的整窗 alpha（消失/拖拽跟手请用像素透明度或动画），保证文字不透明；
+    // 关闭原生 Acrylic 后 applyWindowOpacity 会恢复用户设定的 windowOpacity_。
+    const float a = nativeAcrylic ? 1.f : windowOpacity_ * (acrylic_ ? acrylicOpacity_ : 1.f);
     LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
     if (a >= 0.999f) {
         // 回到不透明：把 LAYERED 摘掉，交给 DWM 正常合成（圆角/阴影不受影响）
@@ -962,6 +1018,7 @@ void Win32WindowImpl::applyDwmChrome() {
     const DWORD kCornerPreference = 33;   // DWMWA_WINDOW_CORNER_PREFERENCE
     const int roundCorner = 2;            // DWMWCP_ROUND
     const int noRoundCorner = 1;          // DWMWCP_DONOTROUND
+    nativeRoundCorner_ = false;
     if (popupWindow_) {
         // 独立弹窗自带透明圆角/阴影层，不让 DWM 再按窗口矩形补一圈系统圆角与外框。
         setAttr(hwnd_, kCornerPreference, &noRoundCorner, sizeof(noRoundCorner));
@@ -969,7 +1026,8 @@ void Win32WindowImpl::applyDwmChrome() {
         const int ncDisabled = 1;            // DWMNCRP_DISABLED
         setAttr(hwnd_, kNcRenderingPolicy, &ncDisabled, sizeof(ncDisabled));
     } else {
-        setAttr(hwnd_, kCornerPreference, &roundCorner, sizeof(roundCorner));
+        nativeRoundCorner_ =
+            SUCCEEDED(setAttr(hwnd_, kCornerPreference, &roundCorner, sizeof(roundCorner)));
     }
 
     const DWORD kBorderColor = 34;        // DWMWA_BORDER_COLOR
@@ -988,7 +1046,12 @@ void Win32WindowImpl::applyDwmChrome() {
         const DWORD kSystemBackdropType = 38;
         const DWORD kUseImmersiveDarkMode = 20;
         const int acrylicBackdrop = acrylic_ ? 3 : 1; // TRANSIENTWINDOW / NONE
-        const BOOL darkMode = TRUE;
+        BOOL darkMode = TRUE;
+        if (owner_) {
+            const Color bg = owner_->theme().windowBackground;
+            const int luma = (bg.r * 77 + bg.g * 150 + bg.b * 29) / 256;
+            darkMode = luma < 128 ? TRUE : FALSE;
+        }
         setAttr(hwnd_, kUseImmersiveDarkMode, &darkMode, sizeof(darkMode));
         const HRESULT backdropResult = setAttr(hwnd_, kSystemBackdropType, &acrylicBackdrop, sizeof(acrylicBackdrop));
         nativeBackdropApplied_ = acrylic_ && SUCCEEDED(backdropResult);
@@ -1048,6 +1111,8 @@ void Win32WindowImpl::setFrameless(bool on) {
     } else {
         style |= WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     }
+    // 原生 Acrylic 期间去掉 WS_CAPTION，避免 DWM 在透明表面后绘制系统标题栏按钮。
+    if (acrylicNative_) style &= ~static_cast<LONG_PTR>(WS_CAPTION);
     // 固定窗口：去掉可拖拽边框与最大化盒；setFrameless 在 show() 会重新执行，所以每次都要按当前能力裁剪
     if (!resizable_) style &= ~WS_THICKFRAME;
     if (!resizable_ || !maximizable_) style &= ~WS_MAXIMIZEBOX;
@@ -1096,6 +1161,8 @@ void Win32WindowImpl::applyWindowCapabilities() {
     else style &= ~WS_THICKFRAME;
     if (resizable_ && maximizable_) style |= WS_MAXIMIZEBOX;
     else style &= ~WS_MAXIMIZEBOX;
+    // 原生 Acrylic 窗口不带 WS_CAPTION，能力切换后也要保持，避免系统标题栏按钮重新透出。
+    if (acrylicNative_) style &= ~static_cast<LONG_PTR>(WS_CAPTION);
     SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -1117,13 +1184,156 @@ void Win32WindowImpl::setTitleBarDoubleClickEnabled(bool on) {
     titleBarDoubleClick_ = on;
 }
 
+bool Win32WindowImpl::recreateWindowForAcrylic(bool noRedirection) {
+    if (!hwnd_ || popupWindow_ || !IsWindow(hwnd_)) return false;
+    const LONG_PTR currentEx = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    const bool hasNoRedir = (currentEx & static_cast<LONG_PTR>(WS_EX_NOREDIRECTIONBITMAP)) != 0;
+    if (hasNoRedir == noRedirection) return true;
+
+    HWND oldHwnd = hwnd_;
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    GetWindowPlacement(oldHwnd, &wp);
+    const bool wasVisible = IsWindowVisible(oldHwnd) != FALSE;
+    const bool wasMaximized = IsZoomed(oldHwnd) != FALSE;
+    RECT rc{};
+    GetWindowRect(oldHwnd, &rc);
+    if (wasMaximized || wp.showCmd == SW_SHOWMAXIMIZED) rc = wp.rcNormalPosition;
+    const int width = std::max(1, static_cast<int>(rc.right - rc.left));
+    const int height = std::max(1, static_cast<int>(rc.bottom - rc.top));
+
+    const LONG_PTR oldStyle = GetWindowLongPtrW(oldHwnd, GWL_STYLE);
+    DWORD style = static_cast<DWORD>(oldStyle & ~static_cast<LONG_PTR>(WS_VISIBLE));
+    LONG_PTR ex = currentEx;
+    ex &= ~(static_cast<LONG_PTR>(WS_EX_LAYERED) | static_cast<LONG_PTR>(WS_EX_NOREDIRECTIONBITMAP));
+    if (noRedirection) {
+        ex |= static_cast<LONG_PTR>(WS_EX_NOREDIRECTIONBITMAP);
+        // 标准 WS_OVERLAPPEDWINDOW 自带的非客户区标题栏按钮仍会被 DWM 绘制；
+        // DirectComposition 透明表面会让它们透过半透明自绘标题栏露出“重影”。
+        // 只在原生 Acrylic 期间去掉 WS_CAPTION（保留 WS_THICKFRAME / 最小化 / 最大化 / 系统菜单，
+        // 窗口阴影、缩放与最大化动画仍由系统提供）；退出 Acrylic 时恢复。
+        style &= ~static_cast<DWORD>(WS_CAPTION);
+    } else {
+        style |= static_cast<DWORD>(WS_CAPTION);
+    }
+
+    HWND ownerHwnd = GetWindow(oldHwnd, GW_OWNER);
+    const bool wasForeground = GetForegroundWindow() == oldHwnd;
+
+    // 旧窗口先解绑拖放与 UIA，避免销毁时把新建窗口的状态一起带走。
+    win32drop::uninstall(oldHwnd);
+    automation_.reset();
+    SetWindowLongPtrW(oldHwnd, GWLP_USERDATA, 0);
+    hwnd_ = nullptr;
+
+    HWND fresh = CreateWindowExW(static_cast<DWORD>(ex), kWindowClass, title_.c_str(), style, rc.left, rc.top,
+                                 width, height, ownerHwnd, nullptr, GetModuleHandleW(nullptr), this);
+    if (!fresh) {
+        hwnd_ = oldHwnd;
+        SetWindowLongPtrW(oldHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        win32drop::install(oldHwnd, owner_);
+        return false;
+    }
+    hwnd_ = fresh;
+
+    // 旧窗口销毁期间抑制 PostQuitMessage，否则应用消息循环会被提前退出。
+    suppressDestroyQuit_ = true;
+    DestroyWindow(oldHwnd);
+    suppressDestroyQuit_ = false;
+
+    DragAcceptFiles(hwnd_, TRUE);
+    win32drop::install(hwnd_, owner_);
+    if (bigIcon_) SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon_));
+    if (smallIcon_) SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon_));
+
+    const GetDpiForWindowFn getDpi = resolveGetDpiForWindow();
+    if (getDpi) {
+        const UINT dpi = getDpi(hwnd_);
+        if (dpi > 0) scale_ = static_cast<double>(dpi) / 96.0;
+    }
+    lastMonitor_ = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    savedIme_ = nullptr;
+    imeDetached_ = false;
+    lastLayeredAlpha_ = -1;
+
+    if (wasVisible) {
+        ShowWindow(hwnd_, wasMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNA);
+        if (wasForeground) SetForegroundWindow(hwnd_);
+    }
+    return true;
+}
+
+bool Win32WindowImpl::ensureNativeAcrylicPresenter() {
+    if (acrylicPresenter_ && acrylicPresenter_->valid()) return true;
+    auto presenter = std::make_unique<win32::DcompPresenter>();
+    if (!presenter->initialize(hwnd_)) return false;
+    acrylicPresenter_ = std::move(presenter);
+    return true;
+}
+
+bool Win32WindowImpl::enableNativeAcrylic() {
+    if (!hwnd_ || popupWindow_ || !supportsWin11NativeAcrylic()) return false;
+    // 非分层窗口 + DComp 透明交换链：透明像素由 DWM 的 Acrylic 材质填充。
+    // WS_EX_NOREDIRECTIONBITMAP 必须建窗时带，运行期切不了，所以先按需重建 HWND。
+    if (!recreateWindowForAcrylic(true)) return false;
+    if (!ensureNativeAcrylicPresenter()) {
+        recreateWindowForAcrylic(false);
+        return false;
+    }
+    lastLayeredAlpha_ = -1;
+    acrylicNative_ = true;
+    return true;
+}
+
+void Win32WindowImpl::disableNativeAcrylic(bool removeNorideredir) {
+    acrylicNative_ = false;
+    acrylicPresenter_.reset();
+    if (removeNorideredir) recreateWindowForAcrylic(false);
+}
+
+bool Win32WindowImpl::nativeAcrylicActive() const {
+    return acrylic_ && !popupWindow_ && acrylicNative_ && acrylicPresenter_ && acrylicPresenter_->valid();
+}
+
+bool Win32WindowImpl::presentNativeAcrylic() {
+    if (!nativeAcrylicActive()) return false;
+    Surface surface = target_.surface();
+    if (acrylicPresenter_->present(surface)) return true;
+    // 设备丢失/交换链失效：重建一次；仍失败就退回旧路径，至少不让窗口黑屏。
+    acrylicPresenter_.reset();
+    if (ensureNativeAcrylicPresenter()) {
+        surface = target_.surface();
+        if (acrylicPresenter_->present(surface)) return true;
+    }
+    disableNativeAcrylic(true);
+    applyDwmChrome();
+    applyWindowOpacity();
+    applyAccentBlur();
+    if (owner_) owner_->invalidateAll();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return false;
+}
+
 void Win32WindowImpl::setAcrylicBackdrop(bool on, float opacity) {
     if (!std::isfinite(opacity)) return;
     const float alpha = std::clamp(opacity, 0.25f, 1.f);
     if (acrylic_ == on && acrylicOpacity_ == alpha) return;
+    const bool wasNative = acrylicNative_;
     acrylic_ = on;
     acrylicOpacity_ = alpha;
+
+    if (on && !popupWindow_ && supportsWin11NativeAcrylic() && enableNativeAcrylic()) {
+        applyDwmChrome();
+        applyWindowOpacity();
+        applyAccentBlur();
+        if (owner_) owner_->invalidateAll();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if (wasNative) disableNativeAcrylic(true);
     applyAcrylic();
+    if (owner_) owner_->invalidateAll();
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void Win32WindowImpl::applyAcrylic() {
@@ -1166,7 +1376,7 @@ void Win32WindowImpl::captureBackdrop() {
     // 在窗体四周保留卷积采样与短距离移动的余量。
     const int padding = static_cast<int>(std::ceil(std::max(96.f, backdropRadiusDp_ * 3.f) * scale_));
     const Rect capture = Rect(origin.x, origin.y, client.right, client.bottom)
-        .adjusted(-padding, -padding, padding, padding).intersected(desktop);
+        .adjusted(-padding, -padding, -padding, -padding).intersected(desktop);
     const int vx = capture.x;
     const int vy = capture.y;
     const int vw = capture.w;
@@ -1375,7 +1585,9 @@ void Win32WindowImpl::applyAccentBlur() {
     AccentPolicy policy{};
     const bool layered = (GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
     // Win11 原生材质优先；旧系统或整窗 alpha 使用 Accent 退回路径。
-    policy.AccentState = acrylic_ && (!nativeBackdropApplied_ || layered) ? 4 : 0;
+    // 原生 Acrylic 已由 DWM 材质负责，必须把 Accent 置 0，避免叠加两层模糊。
+    policy.AccentState =
+        acrylic_ && !nativeAcrylicActive() && (!nativeBackdropApplied_ || layered) ? 4 : 0;
     policy.AccentFlags = 2;          // draw all borders
     policy.GradientColor = 0x9914110F;  // AABBGGRR：深色底（主题 0x0F1114），alpha 0x99
     WcaData data{19 /*WCA_ACCENT_POLICY*/, &policy, sizeof(policy)};
@@ -1424,6 +1636,7 @@ void Win32WindowImpl::paintWith(HDC dc, bool externalPrint) {
     // 帧协议：先由窗口定下本帧脏区（tile 对齐），再记录指令、只光栅化这些区域
     const bool full = owner_->beginFrame(Size(w, h));
     const std::vector<Rect>& regions = owner_->frameDirtyRects();
+    const bool nativeAcrylic = nativeAcrylicActive();
 
     Surface surface = target_.surface();
     list_.clear();
@@ -1442,8 +1655,19 @@ void Win32WindowImpl::paintWith(HDC dc, bool externalPrint) {
         // UpdateLayeredWindow 只提交伴生阴影窗，不影响卡片窗尺寸。
         updateShadowLayer();
     } else {
+        // Acrylic 透明背景：重绘区域必须从透明底重新合成，否则半透明底色会在
+        // 旧像素上反复叠加，alpha 越来越不透明。
+        if (nativeAcrylic) {
+            if (full) {
+                target_.clear(0);
+            } else if (!regions.empty()) {
+                target_.clearRects(regions, 0);
+            }
+        }
         renderer_.render(surface, list_, regions);
-        if (full) {
+        if (nativeAcrylic && !externalPrint && presentNativeAcrylic()) {
+            // 已提交到 DirectComposition 交换链，不用再 BitBlt 到窗口 DC。
+        } else if (full) {
             target_.present(dc, w, h);
         } else {
             target_.present(dc, regions);
@@ -1670,8 +1894,14 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         // 标题栏空白区：交给系统的 caption 拖动，双击最大化、贴边吸附都原生可用。
         // 用整条标题栏矩形判定；拿不到时退回按钮高度（兼容没调 setCaptionBarRect 的旧布局）。
-        if (!self->capBar_.isEmpty() && hitRect(self->capBar_)) return HTCAPTION;
-        if (!self->capMin_.isEmpty() && pt.y >= 0 && pt.y < self->capMin_.bottom()) return HTCAPTION;
+        if (!self->capBar_.isEmpty()) {
+            if (hitRect(self->capBar_)) return HTCAPTION;
+        } else if (!self->capMin_.isEmpty() && pt.y >= 0 && pt.y < self->capMin_.bottom()) {
+            // 旧布局没有标题栏矩形才走整条顶部兜底；一旦报了 capBar_，就必须严格限定在
+            // 标题栏自己的矩形内。否则多列布局（手风琴边栏 + 右侧标题栏）里，整个窗口顶部
+            // 这一条都会被当成 HTCAPTION，压在左侧手风琴头部的折叠键上就点不动了。
+            return HTCAPTION;
+        }
 
         return HTCLIENT;
     }
@@ -2153,7 +2383,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
     case WM_DESTROY: {
         self->automation_.reset();
-        if (!self->popupWindow_) PostQuitMessage(0);
+        if (!self->popupWindow_ && !self->suppressDestroyQuit_) PostQuitMessage(0);
         return 0;
     }
 

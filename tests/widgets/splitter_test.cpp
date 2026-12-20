@@ -208,7 +208,8 @@ void testHandleBackground() {
         fills = 0;
         dots = 0;
         for (const DrawCmd& cmd : list.cmds) {
-            if (cmd.type == CmdType::FillRect && cmd.rect == hr) ++fills;
+            // 底色可能按左右两侧面板底色各铺一半，所以按覆盖面积统计总填充面积。
+            if (cmd.type == CmdType::FillRect && hr.contains(cmd.rect)) fills += cmd.rect.w * cmd.rect.h;
             // 握把点画在握把矩形里面（半径 3dp，不会溢出）
             if (cmd.type == CmdType::FillRoundRect && hr.contains(Point(cmd.rect.x + cmd.rect.w / 2,
                                                                        cmd.rect.y + cmd.rect.h / 2))) {
@@ -219,8 +220,9 @@ void testHandleBackground() {
 
     int fills = 0;
     int dots = 0;
+    const int handleArea = hr.w * hr.h;
     countOnHandle(fills, dots);
-    expectInt("默认画一块底色", fills, 1);
+    expectInt("默认画一块底色", fills, handleArea);
     expectInt("三颗握把点", dots, 3);
 
     sp.setHandleBackgroundVisible(false);
@@ -232,7 +234,7 @@ void testHandleBackground() {
 
     sp.setHandleBackgroundVisible(true);
     countOnHandle(fills, dots);
-    expectInt("再打开恢复底色", fills, 1);
+    expectInt("再打开恢复底色", fills, handleArea);
 }
 
 }  // namespace

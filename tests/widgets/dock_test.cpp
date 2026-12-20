@@ -8,6 +8,7 @@
 //   7) 对话框（模态阻断 + Tab 焦点锁 + Esc）
 //   8) Toast（不挡鼠标）
 // 期望输出末行 fails=0。
+#include "nakedui/anim/anim.h"
 #include "nakedui/theme/theme.h"
 #include "nakedui/widgets/button.h"
 #include "nakedui/widgets/dialog.h"
@@ -1071,6 +1072,36 @@ void testWorkspace() {
     win.close();
 }
 
+// ---------------------------------------------------------------- 19. 页签翻页动画
+
+void testScrollPaginationAnimation() {
+    std::printf("\n[19] 页签溢出翻页动画\n");
+    Window win;
+    win.resize(360, 420);
+    auto* mgr = new DockManager(&win);
+    mgr->setGeometry(Rect(0, 0, 360, 420));
+    for (int i = 0; i < 7; ++i) {
+        std::string id = "p" + std::to_string(i);
+        std::string title = "页签标题 " + std::to_string(i + 1);
+        auto* d = makeDock(mgr, id.c_str(), title.c_str());
+        mgr->addDockWidget(DockSide::Center, d);
+    }
+    auto areas = mgr->container()->areas();
+    DockTitleBar* tb = areas.empty() ? nullptr : areas[0]->titleBar();
+    check(tb != nullptr && tb->scrollNeeded(), "窄区域页签溢出出翻页键", "");
+    if (tb) {
+        tb->ensureTabVisible(0);
+        check(!tb->scrollAnimating(), "初始静止", "");
+        tb->scrollBy(1);
+        check(tb->scrollAnimating(), "点击右翻页后进入滑动动画", "");
+        anim::finishAll();
+        check(!tb->scrollAnimating(), "动画结束后落位静止", "");
+        const int atCenter = tb->tabAt(Point(tb->tabStripRect().x + tb->dp(60), tb->height() / 2));
+        check(atCenter >= 0, "翻页后页签仍可正常命中", std::to_string(atCenter));
+    }
+    win.close();
+}
+
 }  // namespace
 
 int main() {
@@ -1092,6 +1123,7 @@ int main() {
     testFloatSplitTabs();
     testGroupLifecycleAndSnapshots();
     testWorkspace();
+    testScrollPaginationAnimation();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

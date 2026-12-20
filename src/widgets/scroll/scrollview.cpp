@@ -29,6 +29,9 @@ ScrollView::ScrollView(Widget* parent) : Widget(parent) {
     h_.setThickness(barIdleLogical_, barShownLogical_);
     v_.setHitThickness(barHitLogical_);
     h_.setHitThickness(barHitLogical_);
+    // 默认浮层模式：滚动条不占视口，内部条子必须同步为 overlay 状态。
+    v_.setOverlay(placement_ == BarPlacement::Overlay);
+    h_.setOverlay(placement_ == BarPlacement::Overlay);
     // 条子自己算出"该滚到哪"，容器只负责把它变成滚动偏移（夹范围、通知派生类）
     v_.valueChanged.connect([this](int value) { setScrollOffset(scrollX_, value); });
     h_.valueChanged.connect([this](int value) { setScrollOffset(value, scrollY_); });
@@ -178,7 +181,9 @@ void ScrollView::setScrollOffset(int x, int y) {
         w->refreshHover(true);
         // 顶层弹出面板独立于主窗，滚动只改画布平移、不移动弹窗窗口：
         // 让所有跟随锚点控件的弹窗按新的锚点屏幕位置重新贴合。
-        w->popupFamilyRoot()->refreshTrackedPopups();
+        // 先刷新当前窗口内的 overlay 浮层；若当前身处顶层弹窗内，再刷新主窗顶层弹窗家族。
+        w->refreshTrackedPopups();
+        if (Window* root = w->popupFamilyRoot(); root && root != w) root->refreshTrackedPopups();
     }
     scrolled.emit(scrollX_, scrollY_);
 }
@@ -290,7 +295,8 @@ void ScrollView::paint(Canvas& c) {
         vs.enabled = isEnabled();
         s.shape.call(c, rect(), vs);
     } else if (s.background.a > 0) {
-        c.fillRect(rect(), s.background);
+        // 只有视口兜底表面底色参与派生透明度。
+        c.fillRect(rect(), c.deriveSurfaceFill(s.background));
     }
 }
 

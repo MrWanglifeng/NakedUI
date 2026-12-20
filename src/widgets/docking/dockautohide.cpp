@@ -28,6 +28,7 @@ constexpr int kIconBox = 16;   // 图标方框边长
 constexpr int kIconGapV = 2;   // 竖排：图标与文字的缝（文字块自带行首空白，这里压到视觉上正好）
 constexpr int kIconGapH = 5;   // 横排：图标与文字的缝
 constexpr int kIconInk = 14;   // 图标墨迹目标边长
+constexpr int kRailButtonInset = 3;  // 收起条按钮四周留白（dp），给 hover 光晕留间隙
 
 bool sideIsVertical(DockSide side) {
     return side == DockSide::Left || side == DockSide::Right;
@@ -232,8 +233,10 @@ void DockAutoHideBar::paint(Canvas& c) {
     c.setFont(labelFont(t));
     for (int i = 0; i < cellCount(); ++i) {
         const Rect cell = tabRect(i);
+        const Rect cellButton = cell.adjusted(dp(kRailButtonInset), dp(kRailButtonInset),
+                                              dp(kRailButtonInset), dp(kRailButtonInset));
         if (i == hover_ || cells_[i] == active_ || (i == dropCell_ && !insertMarker_)) {
-            const SurfaceGeometry g = makeSurfaceGeometry(cell, 4, 0, false, c.scaleFactor());
+            const SurfaceGeometry g = makeSurfaceGeometry(cellButton, 4, 0, false, c.scaleFactor());
             c.fillRoundRect(g.fill, g.fillRadius, ds.railCellHover);
         }
         const auto* page = cells_[i];
@@ -324,9 +327,10 @@ bool DockAutoHideBar::focusGlow(FocusGlowSpec& out) const {
     if (idx < 0 || idx >= cellCount()) return false;
     const Color glow = theme().focusRing;
     if (glow.a <= 0) return false;
-    const Rect r = tabRect(idx);
+    const Rect r = tabRect(idx).adjusted(dp(kRailButtonInset), dp(kRailButtonInset),
+                                                          dp(kRailButtonInset), dp(kRailButtonInset));
     if (r.isEmpty()) return false;
-    const SurfaceGeometry g = makeSurfaceGeometry(tabRect(idx), 4, 0, false, scaleFactor());
+    const SurfaceGeometry g = makeSurfaceGeometry(r, 4, 0, false, scaleFactor());
     out.rect = g.outer;
     out.radius = g.glowRadius;
     out.color = glow;

@@ -253,8 +253,27 @@ void Splitter::paint(Canvas& c) {
             vs.hover01 = hot ? hover01_ : 0.f;
             s.shape.call(c, r, vs);
         } else if (handleBg_) {
-            const Color bg = detail::mix01(s.handleIdle, s.handleHover, hot ? hover01_ : 0.f);
-            if (bg.a > 0) c.fillRect(r, bg);
+            const Color leftBg = i < count() ? panes_[size_t(i)]->backgroundColor() : Color();
+            const Color rightBg = i + 1 < count() ? panes_[size_t(i + 1)]->backgroundColor() : Color();
+            const bool hasPaneBg = leftBg.a > 0 || rightBg.a > 0;
+            if (hasPaneBg) {
+                // 两侧分别取自相邻面板底色：左右/上下分栏都在把手处按中线切开，
+                // 面板颜色在视觉上直接接到把手边缘，不再出现一条异色灰条。
+                const Color l = leftBg.a > 0 ? leftBg : s.handleIdle;
+                const Color rgt = rightBg.a > 0 ? rightBg : s.handleIdle;
+                if (orientation_ == Orientation::Horizontal) {
+                    const int mid = r.x + r.w / 2;
+                    if (mid > r.x) c.fillRect(Rect(r.x, r.y, mid - r.x, r.h), l);
+                    if (r.right() > mid) c.fillRect(Rect(mid, r.y, r.right() - mid, r.h), rgt);
+                } else {
+                    const int mid = r.y + r.h / 2;
+                    if (mid > r.y) c.fillRect(Rect(r.x, r.y, r.w, mid - r.y), l);
+                    if (r.bottom() > mid) c.fillRect(Rect(r.x, mid, r.w, r.bottom() - mid), rgt);
+                }
+            } else {
+                const Color bg = detail::mix01(s.handleIdle, s.handleHover, hot ? hover01_ : 0.f);
+                if (bg.a > 0) c.fillRect(r, bg);
+            }
         }
         if (s.showGrip) {
             // 抓握点：横分隔条排成一行点，竖分隔条排成一列点

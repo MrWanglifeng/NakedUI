@@ -3,13 +3,16 @@
 #include "nakedui/anim/anim.h"
 #include "nakedui/core/color_util.h"
 #include "nakedui/core/visual.h"
+#include "nakedui/core/window.h"
 #include "motion_util.h"
+#include "page_transition.h"
 
 #include <algorithm>
 
 namespace nui {
 
-TabWidget::TabWidget(Widget* parent) : Widget(parent) { setCursor(CursorShape::Arrow); }
+TabWidget::TabWidget(Widget* parent) : Widget(parent), pageSlide_(new detail::PageSlide) { setCursor(CursorShape::Arrow); }
+TabWidget::~TabWidget() = default;
 
 // ------------------------------------------------------------------ 页
 
@@ -114,9 +117,26 @@ void TabWidget::setCurrentIndex(int index) {
     if (index != -1 && !validTab(index)) return;  // 越界当没听见，不发信号
     if (index == current_) return;
     const int prev = current_;
+    Widget* const oldPage = prev >= 0 ? pageAt(prev) : nullptr;
+    Widget* const newPage = index >= 0 ? pageAt(index) : nullptr;
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
     const Rect fromRect = validTab(prev) ? tabRect(prev) : Rect();
+    const bool canSlide = oldPage && newPage && oldPage != newPage && isVisible() && window() &&
+                          window()->isShown() && anim::allowsMotion(this);
     current_ = index;
-    syncPages();
+    const Motion m = style().indicatorMotion;
+    if (canSlide && m.ms > 0) {
+        // 非当前页保持隐藏；旧页与目标页由切页过渡接管几何与可见性。
+        for (int i = 0; i < count(); ++i) {
+            Widget* p = pageAt(i);
+            if (!p || p == oldPage || p == newPage) continue;
+            p->setVisible(false);
+            p->setGeometry(pageRect());
+        }
+        startPageSlide(oldPage, newPage, index > prev ? 1 : -1, m.ms, m.ease);
+    } else {
+        syncPages();
+    }
 
     const Rect toRect = validTab(index) ? tabRect(index) : Rect();
     if (!fromRect.isEmpty() && !toRect.isEmpty() && window() && isVisible() && anim::allowsMotion(this)) {
@@ -125,7 +145,6 @@ void TabWidget::setCurrentIndex(int index) {
         selTo_ = toRect;
         indicatorFadeFrom_ = prev;
         indicatorProgress_ = 0.f;
-        const Motion m = style().indicatorMotion;
         anim::tween(&indicatorProgress_, 0.f, 1.f, m.ms, m.ease)
             ->attach(this)
             ->onFinished([this]() {
@@ -138,6 +157,65 @@ void TabWidget::setCurrentIndex(int index) {
     }
     update();
     currentChanged.emit(current_);
+}
+
+void TabWidget::startPageSlide(Widget* oldPage, Widget* newPage, int direction, int ms, Easing ease) {
+    if (!pageSlide_ || !oldPage || !newPage) {
+        syncPages();
+        return;
+    }
+    const Guard oldG = oldPage->guard();
+    const Guard newG = newPage->guard();
+    // 整页推入/推出：旧页向左(-)/右(+)滑出一整页宽，新页从另一侧同步滑入一整页宽。
+    // 两页几何始终首尾相接、互不重叠，页面透明处只会露出容器自己的底色，
+    // 不会再出现新旧页叠在一起把背景混花。用整页距离而不是 22dp 小位移。
+    const int distance = std::max(1, pageRect().w);
+    oldPage->setVisible(true);
+    newPage->setVisible(true);
+    newPage->setGeometry(pageRect());
+    setChildrenClip(pageRect());
+    pageSlide_->start(this, oldPage, newPage, direction, distance, ms, ease,
+                     [this, oldG, newG, direction, distance](float t) {
+                         const Rect area = pageRect();
+                         const float offNew = (direction >= 0 ? 1.f : -1.f) * (1.f - t) * static_cast<float>(distance);
+                         const float offOld = (direction >= 0 ? -1.f : 1.f) * t * static_cast<float>(distance);
+                         if (oldG.alive()) {
+                             Widget* p = nullptr;
+                             for (int i = 0; i < count(); ++i) {
+                                 if (pageAt(i) && pageAt(i)->guard().sameSource(oldG)) { p = pageAt(i); break; }
+                             }
+                             if (p) {
+                                 p->setGeometry(Rect(area.x + static_cast<int>(std::lround(offOld)), area.y, area.w, area.h));
+                                 p->setVisible(t < 0.999f);
+                             }
+                         }
+                         if (newG.alive()) {
+                             Widget* p = nullptr;
+                             for (int i = 0; i < count(); ++i) {
+                                 if (pageAt(i) && pageAt(i)->guard().sameSource(newG)) { p = pageAt(i); break; }
+                             }
+                             if (p) {
+                                 p->setGeometry(Rect(area.x + static_cast<int>(std::lround(offNew)), area.y, area.w, area.h));
+                                 p->setVisible(true);
+                             }
+                         }
+                     },
+                     [this, oldG, newG]() {
+                         setChildrenClip(Rect());
+                         for (int i = 0; i < count(); ++i) {
+                             Widget* p = pageAt(i);
+                             if (!p) continue;
+                             p->setGeometry(pageRect());
+                             const bool isOld = p->guard().sameSource(oldG);
+                             const bool isNew = p->guard().sameSource(newG);
+                             if (isOld) {
+                                 if (i != current_) p->setVisible(false);
+                             } else if (isNew) {
+                                 p->setVisible(i == current_);
+                             }
+                         }
+                         update();
+                     });
 }
 
 Widget* TabWidget::currentPage() const { return pageAt(current_); }
@@ -190,6 +268,7 @@ void TabWidget::snapSelectionAnim() {
 }
 
 void TabWidget::syncPages() {
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
     for (int i = 0; i < count(); ++i) {
         Tab& t = tabs_[static_cast<size_t>(i)];
         if (!t.page) continue;
@@ -448,6 +527,7 @@ Size TabWidget::minimumSizeHint() const {
 // ------------------------------------------------------------------ 绘制
 
 void TabWidget::paint(Canvas& c) {
+    if (pageSlide_) pageSlide_->update();
     const TabStyle& s = style();
     const Rect r = rect();
     const int barH = tabBarHeight();
@@ -463,7 +543,8 @@ void TabWidget::paint(Canvas& c) {
     if (s.shape) {
         s.shape.call(c, Rect(0, 0, r.w, barH), st);
     } else if (s.barBg.a > 0) {
-        c.fillRect(Rect(0, 0, r.w, barH), s.barBg);
+        // 只有标签条表面底色参与派生透明度；指示条、文字、图标、关闭按钮保持原样。
+        c.fillRect(Rect(0, 0, r.w, barH), c.deriveSurfaceFill(s.barBg));
     }
 
     FontSpec font;
@@ -569,7 +650,12 @@ void TabWidget::resizeEvent(const Size& oldSize) {
     // 此时标签矩形并没变，不能打断正在进行的选中指示条滑动动画。
     if (oldSize.w != width()) snapSelectionAnim();
     invalidateTabs();
-    syncPages();
+    if (pageSlide_ && pageSlide_->running()) {
+        setChildrenClip(pageRect());
+        pageSlide_->update();
+    } else {
+        syncPages();
+    }
 }
 
 bool TabWidget::mousePressEvent(MouseEvent& e) {

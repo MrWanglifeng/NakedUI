@@ -6,6 +6,7 @@
 #include "nakedui/graphics/icon.h"
 #include "nakedui/graphics/surface.h"
 #include "nakedui/core/window.h"
+#include "nakedui/core/dispatch.h"
 #include "motion_util.h"
 #include "raster/display_list_canvas.h"
 #include "raster/renderer.h"
@@ -22,6 +23,11 @@ constexpr int kMinWidth = 150;
 constexpr int kIconColumn = 20;
 constexpr int kIconGlyph = 16;
 constexpr int kScrollArrowH = 22;
+// 顶部横向快捷操作条（dp）：上下各 4、按钮 28、底部分隔线 1。
+constexpr int kQuickRowH = 44;
+constexpr int kQuickBtn = 34;
+constexpr int kQuickGap = 6;
+constexpr int kQuickPadX = 10;
 
 bool hasIconColumn(const std::vector<MenuItem>& items) {
     for (const MenuItem& it : items)
@@ -34,6 +40,100 @@ Renderer& menuTextRenderer() {
     return renderer;
 }
 } // namespace
+
+// 顶部快捷操作按钮：纯图标 + 原生 tooltip，不抢菜单行的鼠标/键盘焦点。
+// 作为 Menu 的普通子控件存在，Window 的命中、悬停和 tooltip 会自然落在它上面。
+class Menu::QuickButton final : public Widget {
+public:
+    QuickButton(Menu* menu, int index, IconId icon, float rotationDeg, std::string tip)
+        : Widget(menu), menu_(menu), index_(index), icon_(icon), rotation_(rotationDeg) {
+        setToolTip(std::move(tip));
+        setAccessibleLabel(toolTip());
+        setCursor(CursorShape::Hand);
+    }
+
+    void setActionEnabled(bool on) { setEnabled(on); }
+
+    void paint(Canvas& c) override {
+        if (!menu_) return;
+        const MenuStyle& st = menu_->style();
+        const bool en = isEnabled();
+        if (en && (hover01_ > 0.001f || pressed_)) {
+            const Color bg = detail::mix01(Color(st.itemHover.r, st.itemHover.g, st.itemHover.b, 0),
+                                           st.itemHover, std::max(hover01_, pressed_ ? 1.f : 0.f));
+            const Rect r = rect().adjusted(dp(2), dp(2), dp(2), dp(2));
+            c.fillRoundRect(r, dp(5), bg);
+        }
+        const int px = dp(20);
+        const float stroke = std::max(1.2f, static_cast<float>(px) / 12.f);
+        const PathRef g = iconPaintGeometry(icon_, px, stroke);
+        if (!g) return;
+        const Rect ib = g->bounds;
+        const Point origin(static_cast<int>(std::lround((width() - ib.w) * 0.5f - ib.x)),
+                           static_cast<int>(std::lround((height() - ib.h) * 0.5f - ib.y)));
+        const Color fg = en ? st.text : st.textDisabled;
+        c.save();
+        if (std::fabs(rotation_) > 0.001f) {
+            c.translate(width() * 0.5f, height() * 0.5f);
+            c.rotate(rotation_);
+            c.translate(-width() * 0.5f, -height() * 0.5f);
+        }
+        c.fillPath(g, origin, fg);
+        c.restore();
+    }
+
+    bool mousePressEvent(MouseEvent& e) override {
+        if (e.button() != MouseButton::Left || !isEnabled()) return false;
+        pressed_ = true;
+        update();
+        e.accept();
+        return true;
+    }
+
+    bool mouseReleaseEvent(MouseEvent& e) override {
+        const bool was = pressed_;
+        pressed_ = false;
+        update();
+        if (was && e.button() == MouseButton::Left && rect().contains(e.pos()) && isEnabled() && menu_) {
+            Menu* m = menu_;
+            const int id = quickId();
+            const Guard life = m->guard();
+            // 激活会关掉整条菜单链，延迟到事件返回后再执行，避免在子按钮自己的事件里自毁。
+            post([m, life, id]() {
+                if (life.alive()) m->activateQuick(id);
+            });
+        }
+        e.accept();
+        return true;
+    }
+
+    void enterEvent() override {
+        if (menu_) detail::fadeIn01(this, hover01_, menu_->style().hover);
+        if (onHover) onHover();
+        update();
+    }
+
+    void leaveEvent() override {
+        if (menu_) detail::animate01(this, hover01_, false, menu_->style().hover);
+        update();
+    }
+
+    std::function<void()> onHover;
+
+private:
+    int quickId() const {
+        return menu_ && index_ >= 0 && index_ < static_cast<int>(menu_->quickActions_.size())
+                   ? menu_->quickActions_[static_cast<size_t>(index_)].id
+                   : 0;
+    }
+
+    Menu* menu_ = nullptr;
+    int index_ = -1;
+    IconId icon_ = IconId::None;
+    float rotation_ = 0.f;
+    float hover01_ = 0.f;
+    bool pressed_ = false;
+};
 
 ImageRef Menu::textImage(size_t index, const std::string& label, const Color& color, int w, int h, float scale,
                          const FontSpec& font) {
@@ -101,6 +201,58 @@ const MenuStyle& Menu::style() const {
     return style_;
 }
 
+int Menu::quickRowHeight() const { return quickActions_.empty() ? 0 : dp(kQuickRowH); }
+
+Rect Menu::quickActionRect(int index) const {
+    if (index < 0 || index >= static_cast<int>(quickActions_.size())) return Rect();
+    const int btn = dp(kQuickBtn);
+    const int x = dp(kQuickPadX) + index * (btn + dp(kQuickGap));
+    return Rect(x, (quickRowHeight() - btn) / 2, btn, btn);
+}
+
+void Menu::layoutQuickActions() {
+    for (int i = 0; i < static_cast<int>(quickButtons_.size()); ++i)
+        quickButtons_[static_cast<size_t>(i)]->setGeometry(quickActionRect(i));
+}
+
+void Menu::resizeEvent(const Size& oldSize) {
+    Widget::resizeEvent(oldSize);
+    layoutQuickActions();
+}
+
+void Menu::setQuickActions(std::vector<MenuQuickAction> actions) {
+    for (QuickButton* b : quickButtons_) {
+        if (b) delete b;
+    }
+    quickButtons_.clear();
+    quickActions_ = std::move(actions);
+    for (int i = 0; i < static_cast<int>(quickActions_.size()); ++i) {
+        const MenuQuickAction& a = quickActions_[static_cast<size_t>(i)];
+        auto* b = new QuickButton(this, i, a.icon, a.iconRotationDeg, a.tooltip);
+        b->setActionEnabled(a.enabled);
+        b->onHover = [this]() {
+            // 鼠标进入快捷操作条时清掉菜单行残留的悬停/子菜单。
+            if (hovered_ >= 0 || hover01_ > 0.001f) {
+                hovered_ = -1;
+                closeSubmenu();
+                detail::animate01(this, hover01_, false, style().hover);
+                update();
+            }
+        };
+        quickButtons_.push_back(b);
+    }
+    layoutQuickActions();
+    updateGeometry();
+    update();
+}
+
+void Menu::activateQuick(int id) {
+    Window* w = window();
+    if (!w) return;
+    dismissChain();
+    triggered.emit(id);
+}
+
 int Menu::rowHeight() const {
     if (rowHeightPx_ > 0) return rowHeightPx_;
     const float s = scaleFactor();
@@ -131,16 +283,23 @@ Size Menu::sizeHint() const {
         const int extra = it.submenu.empty() ? dp(st.padX + 12) : dp(st.padX + st.arrowRoom + 10);
         w = std::max(w, m.w + extra + checkW + iconW);
     }
+    if (!quickActions_.empty()) {
+        const Size row(dp(kQuickPadX) * 2 + static_cast<int>(quickActions_.size()) * dp(kQuickBtn) +
+                           std::max(0, static_cast<int>(quickActions_.size()) - 1) * dp(kQuickGap),
+                       quickRowHeight());
+        w = std::max(w, row.w);
+    }
     w = std::max(w, dp(80));
 
     int h = dp(6);
+    if (!quickActions_.empty()) h += quickRowHeight();
     for (const MenuItem& it : items_) h += it.separator ? dp(9) : rowHeight();
     h += dp(6);
     return Size(w, h);
 }
 
 Rect Menu::rowRect(int index) const {
-    int y = scrollInset() + dp(6);
+    int y = quickRowHeight() + scrollInset() + dp(6);
     for (int i = 0; i < index && i < static_cast<int>(items_.size()); ++i) {
         y += items_[static_cast<size_t>(i)].separator ? dp(9) : rowHeight();
     }
@@ -150,7 +309,7 @@ Rect Menu::rowRect(int index) const {
 }
 
 int Menu::indexAt(const Point& localPos) const {
-    int y = scrollInset() + dp(6) - scrollY_;
+    int y = quickRowHeight() + scrollInset() + dp(6) - scrollY_;
     for (size_t i = 0; i < items_.size(); ++i) {
         const int h = items_[i].separator ? dp(9) : rowHeight();
         if (localPos.y >= y && localPos.y < y + h) return static_cast<int>(i);
@@ -173,17 +332,18 @@ Rect Menu::scrollArrowRect(bool up) const {
     if (maxScroll() <= 0) return Rect();
     const Rect r = rect();
     const int band = scrollInset();
-    return up ? Rect(0, 0, r.w, band) : Rect(0, r.h - band, r.w, band);
+    const int top = quickRowHeight();
+    return up ? Rect(0, top, r.w, band) : Rect(0, r.h - band, r.w, band);
 }
 
 void Menu::ensureRowVisible(int index) {
     if (index < 0 || index >= static_cast<int>(items_.size())) return;
     const Rect row = rowRect(index);
     const int inset = scrollInset();
-    const int top = scrollY_ + inset;
+    const int top = scrollY_ + quickRowHeight() + inset;
     const int bottom = scrollY_ + height() - inset;
     if (row.y < top + dp(4)) {
-        scrollY_ = std::max(0, row.y - inset - dp(6));
+        scrollY_ = std::max(0, row.y - quickRowHeight() - inset - dp(6));
     } else if (row.y + row.h > bottom - dp(4)) {
         scrollY_ = std::min(maxScroll(), row.y + row.h - height() + inset + dp(6));
     }
@@ -202,6 +362,10 @@ bool Menu::wheelEvent(MouseEvent& e) {
                                                                           : e.wheelDelta() / 120));
     scrollY_ = std::max(0, std::min(maxS, scrollY_ - notches * rowHeight()));
     update();
+    // 父菜单滚动后，已展开的顶层子菜单跟着对应行重新贴合。
+    if (topChild_) {
+        if (Window* root = window() ? window()->popupFamilyRoot() : nullptr) root->refreshTrackedPopups();
+    }
     e.accept();
     return true;
 }
@@ -214,17 +378,21 @@ bool Menu::itemEnabled(int index) const {
 
 // ---------------------------------------------------------------- 弹出
 
-Menu* Menu::popup(Widget* anchor, std::vector<MenuItem> items, Placement pref) {
+Menu* Menu::popup(Widget* anchor, std::vector<MenuItem> items, Placement pref,
+                  std::vector<MenuQuickAction> quick) {
     if (!anchor) return nullptr;
-    return popupAt(anchor, anchor->windowRect(), std::move(items), pref);
+    return popupAt(anchor, anchor->windowRect(), std::move(items), pref, std::move(quick));
 }
 
-Menu* Menu::popupAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem> items, Placement pref) {
+Menu* Menu::popupAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem> items, Placement pref,
+                    std::vector<MenuQuickAction> quick) {
     if (!owner || !owner->window()) return nullptr;
     Window* w = owner->window();
-    if (w->usesTopLevelPopups()) return popupTopLevelAt(owner, anchorRect, std::move(items), pref);
+    if (w->usesTopLevelPopups())
+        return popupTopLevelAt(owner, anchorRect, std::move(items), pref, std::move(quick));
 
     auto* m = new Menu(std::move(items), nullptr);
+    m->setQuickActions(std::move(quick));
     m->anchor_ = owner;
     m->prevFocus_ = w->focusWidget();
 
@@ -239,21 +407,37 @@ Menu* Menu::popupAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem>
     m->setGeometry(Rect(pr.pos.x, pr.pos.y, want.w, want.h));
 
     w->addOverlay(m, Window::OverlayPolicy::DismissOnOutsideClick);  // 浮层拿焦点
+    // 窗口内浮层模式：触发控件所在滚动区域滚动时，菜单按新锚点位置重新贴合。
+    const Rect ownerWr = owner->windowRect();
+    const Rect anchorLocal(anchorRect.x - ownerWr.x, anchorRect.y - ownerWr.y, anchorRect.w, anchorRect.h);
+    w->trackOverlayAnchor(m, owner, anchorLocal, [m, w, pref](const Rect& ar) {
+        if (!m->window()) return;
+        Size sz = m->sizeHint();
+        const int mh = std::max(m->dp(80), std::min(w->height() - m->dp(12), m->dp(320)));
+        if (sz.h > mh) sz.h = mh;
+        const PlacementResult next = placeOverlay(ar, sz, Size(w->width(), w->height()), pref);
+        m->setGeometry(Rect(next.pos.x, next.pos.y, sz.w, sz.h));
+    });
     return m;
 }
 
-Menu* Menu::popupTopLevel(Widget* anchor, std::vector<MenuItem> items, Placement pref) {
+Menu* Menu::popupTopLevel(Widget* anchor, std::vector<MenuItem> items, Placement pref,
+                          std::vector<MenuQuickAction> quick) {
     if (!anchor) return nullptr;
-    return popupTopLevelAt(anchor, anchor->windowRect(), std::move(items), pref);
+    return popupTopLevelAt(anchor, anchor->windowRect(), std::move(items), pref, std::move(quick));
 }
 
-Menu* Menu::popupTopLevelAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem> items, Placement pref) {
+Menu* Menu::popupTopLevelAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem> items, Placement pref,
+                            std::vector<MenuQuickAction> quick) {
     if (!owner || !owner->window()) return nullptr;
     Window* w = owner->window();
 
     auto* menu = new Menu(std::move(items), nullptr);
+    menu->setQuickActions(std::move(quick));
     menu->anchor_ = owner;
     menu->prevFocus_ = w->focusWidget();
+    // 与弹出面板同一判定：触发部件处于透明子树时，更深层菜单（含二级子菜单）也派生透明度。
+    if (owner->inDerivedSurfaceOpacityTree()) menu->setDerivedSurfaceOpacity(true);
 
     // 弹窗自己负责外投影与毛玻璃底；Menu 卡片画在中间，投影落在透明留白区。
     auto* host = new PopupWindow(w, nullptr, true, true, true);
@@ -304,21 +488,28 @@ void Menu::openSubmenu(int index) {
         auto* child = new Menu(it.submenu, nullptr);
         child->parentMenu_ = this;
         child->anchor_ = this;
+        if (inDerivedSurfaceOpacityTree()) child->setDerivedSurfaceOpacity(true);
         auto* childHost = new PopupWindow(rootOwner, nullptr, true, true, true);
         childHost->setParentPopup(popupHost_);
         childHost->setContent(child);
         child->popupHost_ = childHost;
 
         const Rect row = rowRect(index);
-        const Point rowTopLeft = mapToGlobal(Point(0, row.y - scrollY_));
-        const Rect rowGlobal(rowTopLeft.x, rowTopLeft.y, width(), std::max(row.h, 1));
-        childHost->placeAnchored(rowGlobal, Placement::Right, 0, 8, 0);
+        childHost->followAnchorWidget(this,
+                                      Rect(0, row.y - scrollY_, std::max(1, width()), std::max(row.h, 1)),
+                                      Placement::Right, 0, 8, 0);
 
         const Guard parentGuard = guard();
-        childHost->dismissed.connect(child->guard(), [this, parentGuard, child]() {
+        const Guard childGuard = child->guard();
+        childHost->dismissed.connect(childGuard, [this, parentGuard, child, childGuard]() {
             if (!parentGuard.alive()) return;
-            if (topChild_ == child) topChild_ = nullptr;
-            if (openSub_ >= 0) {
+            // 迟到的旧子菜单关闭回调不能把“新开的子菜单”状态清掉，否则下一次
+            // 鼠标移动会再次关掉并重建子菜单，看起来就是二级菜单一直跳动。
+            if (topChild_ == child) {
+                topChild_ = nullptr;
+                openSub_ = -1;
+                update();
+            } else if (!topChild_ && openSub_ >= 0) {
                 openSub_ = -1;
                 update();
             }
@@ -350,6 +541,17 @@ void Menu::openSubmenu(int index) {
     child->setGeometry(Rect(pr.pos.x, pr.pos.y, wantC.w, wantC.h));
 
     w->addOverlay(child, Window::OverlayPolicy::DismissOnOutsideClick);
+    // 子菜单跟随父菜单的当前行：父菜单被滚动顶走时子菜单同步移动。
+    w->trackOverlayAnchor(child, this, Rect(0, row.y - scrollY_, std::max(1, width()), std::max(row.h, 1)),
+                          [child, w](const Rect& ar) {
+                              if (!child->window()) return;
+                              Size sz = child->sizeHint();
+                              const int mh = std::max(child->dp(40), w->height() - child->dp(12));
+                              if (sz.h > mh) sz.h = mh;
+                              const PlacementResult next =
+                                  placeOverlay(ar, sz, Size(w->width(), w->height()), Placement::Right, 0, 8);
+                              child->setGeometry(Rect(next.pos.x, next.pos.y, sz.w, sz.h));
+                          });
     openSub_ = index;
     update();
 }
@@ -686,7 +888,8 @@ void Menu::paint(Canvas& c) {
     // 两者的外扩量一旦对不上，四个方向就是"左上能画、右下被裁"，
     // 圆角缺口处叠出来的正是那两块黑色小三角。深色主题下靠背景层次 + 1px 边框
     // 区分层级已经够用，把投影彻底去掉比继续对外扩量更可靠。
-    c.fillRoundRect(r, radius, st.background);
+    // 只有菜单卡片表面底色参与派生透明度；行高亮、勾选框、快捷条、图标、文字、边框保持原样。
+    c.fillRoundRect(r, radius, c.deriveSurfaceFill(st.background));
     c.strokeRoundRect(Rect::fromLTRB(r.left(), r.top(), r.right() - 1, r.bottom() - 1), radius, st.border,
                       visualStroke(c, st.borderWidth));
 
@@ -704,22 +907,30 @@ void Menu::paint(Canvas& c) {
     const int checkW = anyChecked ? dp(16) : 0;
     // 图标列：任意一行带图标就整列让位；没图标的行留空，不画占位图（空着就是占位）。
     const int iconW = hasIconColumn(items_) ? dp(kIconColumn) : 0;
+    const int qh = quickRowHeight();
+    if (qh > 0) {
+        c.fillRect(Rect(dp(kQuickPadX), qh - 1, std::max(0, r.w - dp(kQuickPadX) * 2), 1), st.separator);
+    }
     // 项多时的滚动：上下各留一条箭头带，内容裁在中间区域滚动，不再画滚动条。
+    // 快捷操作条固定在顶部，不参与滚动和裁剪。
     const int inset = scrollInset();
     c.save();
     if (inset > 0) {
-        c.clipRect(Rect(r.x + dp(1), r.y + inset, std::max(0, r.w - dp(2)),
-                        std::max(0, r.h - inset * 2)));
+        c.clipRect(Rect(r.x + dp(1), r.y + qh + inset, std::max(0, r.w - dp(2)),
+                        std::max(0, r.h - qh - inset * 2)));
     } else {
         c.clipRoundRect(Rect(r.x + dp(1), r.y + dp(1), std::max(0, r.w - dp(2)), std::max(0, r.h - dp(2))),
                         radius);
+        if (qh > 0) c.clipRect(Rect(r.x, r.y + qh, r.w, std::max(0, r.h - qh)));
     }
     if (scrollY_ > 0) c.translate(0, -scrollY_);
 
     for (size_t i = 0; i < items_.size(); ++i) {
         const MenuItem& it = items_[i];
         const Rect row = rowRect(static_cast<int>(i));
-        if (row.bottom() > scrollY_ + r.h + dp(8) || row.y + row.h < scrollY_ - dp(8)) continue;
+        const int viewTop = scrollY_ + qh + inset;
+        const int viewBottom = scrollY_ + r.h - inset;
+        if (row.bottom() <= viewTop - dp(8) || row.y >= viewBottom + dp(8)) continue;
 
         if (it.separator) {
             c.fillRect(Rect(dp(8), row.y + row.h / 2, std::max(0, r.w - dp(16)), 1), st.separator);
@@ -814,10 +1025,11 @@ void Menu::paint(Canvas& c) {
             const bool up = side == 0;
             const Rect band = scrollArrowRect(up);
             if (band.isEmpty()) continue;
-            c.fillRect(band, st.background);
+            // 不整条盖背景：菜单卡片底色/外边框已在上面画好，内容区也已在滚动视口内裁掉，
+            // 这里只需要在箭头悬停时画一块内缩的圆角底片，避免把弹出面板边框盖住。
             const bool can = up ? scrollY_ > 0 : scrollY_ < maxScroll();
             if (hoverArrow_ == side && can) {
-                c.fillRoundRect(band.adjusted(dp(3), dp(2), dp(3), dp(2)), 4, st.itemHover);
+                c.fillRoundRect(band.adjusted(dp(8), dp(4), dp(8), dp(4)), 4, st.itemHover);
             }
             const Color fg = can ? st.arrow : st.textDisabled;
             const PathRef glyph = iconGeometry(up ? IconId::ChevronUp : IconId::ChevronDown, glyphPx, 1.8f);

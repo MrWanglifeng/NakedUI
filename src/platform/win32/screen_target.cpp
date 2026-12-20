@@ -67,6 +67,20 @@ void ScreenTarget::clear(uint32_t pixel) {
     for (size_t i = 0; i < n; ++i) p[i] = pixel;
 }
 
+void ScreenTarget::clearRects(const std::vector<Rect>& rects, uint32_t pixel) {
+    if (!bits_ || width_ <= 0 || height_ <= 0) return;
+    auto* base = static_cast<uint32_t*>(bits_);
+    const Rect bounds(0, 0, width_, height_);
+    for (const Rect& raw : rects) {
+        const Rect r = raw.intersected(bounds);
+        if (r.isEmpty()) continue;
+        for (int y = r.y; y < r.bottom(); ++y) {
+            uint32_t* row = base + static_cast<size_t>(y) * static_cast<size_t>(stride_) + r.x;
+            for (int x = 0; x < r.w; ++x) row[x] = pixel;
+        }
+    }
+}
+
 Surface ScreenTarget::surface() const {
     Surface s;
     s.width = width_;

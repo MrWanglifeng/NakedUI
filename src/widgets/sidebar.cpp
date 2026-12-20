@@ -6,7 +6,9 @@
 #include "nakedui/graphics/path.h"
 #include "nakedui/theme/theme.h"
 #include "nakedui/widgets/commandgroup.h"
+#include "nakedui/core/window.h"
 #include "motion_util.h"
+#include "page_transition.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,9 +20,9 @@
 namespace nui {
 
 namespace {
-constexpr int kStripPad = 4;      // 窄条上下留白
-constexpr int kStripSidePad = 2;  // 窄条左右留白
-constexpr int kButtonGap = 2;
+constexpr int kStripPad = 6;      // 窄条上下留白：给首尾按钮的光晕留出间隙
+constexpr int kStripSidePad = 6;  // 窄条左右留白：给按钮两侧光晕留出间隙
+constexpr int kButtonGap = 4;
 constexpr int kGripMinWidth = 4;  // 抓手带最窄宽度（小于它拖不动）
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -76,7 +78,7 @@ PathRef makePath(const Rect& r, float w, float h, float rtl, float rtr, float rb
 
 Sidebar::Sidebar(Widget* parent) : Sidebar(Side::Left, parent) {}
 
-Sidebar::Sidebar(Side side, Widget* parent) : Widget(parent), side_(side) {
+Sidebar::Sidebar(Side side, Widget* parent) : Widget(parent), side_(side), pageSlide_(new detail::PageSlide) {
     setCursor(CursorShape::Arrow);
     // 窄条上的切页按钮就是一条竖向命令组：互斥、可滚动、点已选项要能"再点一次收起"
     strip_ = new CommandGroup(CommandGroup::Orientation::Vertical, this);
@@ -97,6 +99,8 @@ Sidebar::Sidebar(Side side, Widget* parent) : Widget(parent), side_(side) {
         },
         this));
 }
+
+Sidebar::~Sidebar() = default;
 
 void Sidebar::syncStrip() {
     if (!strip_) return;
@@ -153,6 +157,7 @@ int Sidebar::insertPage(int index, IconId icon, std::string title, Widget* conte
 
 Widget* Sidebar::takePage(int index) {
     if (index < 0 || index >= pageCount()) return nullptr;
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
     Widget* content = pages_[size_t(index)].content;
     pages_.erase(pages_.begin() + index);
     if (content && content->parent() == this) content->setParent(nullptr);
@@ -171,6 +176,7 @@ Widget* Sidebar::takePage(int index) {
 
 void Sidebar::removePage(int index) {
     if (index < 0 || index >= pageCount()) return;
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
     Widget* content = pages_[size_t(index)].content;
     pages_.erase(pages_.begin() + index);
     if (content && content->parent() == this) {
@@ -190,6 +196,7 @@ void Sidebar::removePage(int index) {
 }
 
 void Sidebar::clearPages() {
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
     for (Page& p : pages_) {
         if (p.content && p.content->parent() == this) {
             p.content->setParent(nullptr);
@@ -207,11 +214,71 @@ void Sidebar::clearPages() {
 void Sidebar::setCurrentIndex(int index) {
     if (index < -1 || index >= pageCount()) return;
     if (index == currentIndex_) return;
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
+    const int oldIndex = currentIndex_;
+    Widget* const oldPage = pageAt(oldIndex);
+    Widget* const newPage = pageAt(index);
     currentIndex_ = index;
     invalidatePaths();
     if (strip_) strip_->setCurrentIndex(collapsed_ ? -1 : index);
-    applyContentState();
-    updateChildGeometry();
+    const Rect area = pageAreaRect();
+    const bool canSlide = oldPage && newPage && oldPage != newPage && !collapsed_ && isVisible() &&
+                          window() && window()->isShown() && anim::allowsMotion(this) && !area.isEmpty();
+    if (canSlide) {
+        const Guard oldG = oldPage->guard();
+        const Guard newG = newPage->guard();
+        for (int i = 0; i < pageCount(); ++i) {
+            Widget* w = pageAt(i);
+            if (!w || w == oldPage || w == newPage) continue;
+            w->setVisible(false);
+            w->setGeometry(area);
+        }
+        oldPage->setVisible(true);
+        newPage->setVisible(true);
+        newPage->setGeometry(area);
+        // 纵向切页：内容区与左侧/右侧命令条是兄弟子树，横向滑动会压到命令条；
+        // 纵向滑动保持在内容列内，裁剪用整个侧栏矩形即可，命令条完全不受影响。
+        setChildrenClip(rect());
+        const int dir = index > oldIndex ? 1 : -1;
+        // 整页高度纵向推入/推出：旧页与新页首尾相接不重叠，避免透明页叠画混色。
+        const int distance = std::max(0, area.h);
+        const Motion m{180, ease::outCubic()};
+        pageSlide_->start(this, oldPage, newPage, dir, distance, m.ms, m.ease,
+                          [this, oldG, newG, dir, distance](float t) {
+                              const Rect a = pageAreaRect();
+                              const float offNew = (dir >= 0 ? 1.f : -1.f) * (1.f - t) * static_cast<float>(distance);
+                              const float offOld = (dir >= 0 ? -1.f : 1.f) * t * static_cast<float>(distance);
+                              for (int i = 0; i < pageCount(); ++i) {
+                                  Widget* w = pageAt(i);
+                                  if (!w) continue;
+                                  if (w->guard().sameSource(oldG)) {
+                                      w->setGeometry(Rect(a.x, a.y + static_cast<int>(std::lround(offOld)), a.w, a.h));
+                                      w->setVisible(t < 0.999f);
+                                  } else if (w->guard().sameSource(newG)) {
+                                      w->setGeometry(Rect(a.x, a.y + static_cast<int>(std::lround(offNew)), a.w, a.h));
+                                      w->setVisible(true);
+                                  }
+                              }
+                          },
+                          [this, oldG, newG]() {
+                              setChildrenClip(Rect());
+                              const Rect a = pageAreaRect();
+                              for (int i = 0; i < pageCount(); ++i) {
+                                  Widget* w = pageAt(i);
+                                  if (!w) continue;
+                                  const bool isOld = w->guard().sameSource(oldG);
+                                  const bool isNew = w->guard().sameSource(newG);
+                                  if (!isOld && !isNew) continue;
+                                  w->setGeometry(a);
+                                  w->setVisible(isNew && i == currentIndex_);
+                              }
+                              applyContentState();
+                              update();
+                          });
+    } else {
+        applyContentState();
+        updateChildGeometry();
+    }
     update();
     currentIndexChanged.emit(currentIndex_);
 }
@@ -251,6 +318,7 @@ void Sidebar::setPageIcon(int index, IconId icon) {
 
 void Sidebar::setCollapsed(bool on) {
     if (on == collapsed_) return;
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
     collapsed_ = on;
     if (on) draggingGrip_ = false;
     // collapsed_ 决定 headerRect()/gripRect()：标题带在收起态是空的，展开必须重建路径，
@@ -323,8 +391,10 @@ int Sidebar::stripWidthPx() const {
     f.family = theme().fontFamily;
     f.pointSize = theme().fontNormal;
     const int textH = measureTextStandalone("Ag", f, scaleFactor()).h;
-    const int base = std::max(dp(30), textH + dp(12));
-    return std::max(base, dp(iconSize_) + dp(16));
+    // 窄条自身也随左右留白同步加宽（+12dp：两侧各 +4、窄条整体额外让出按钮原有宽度），
+    // 保证按钮宽度不变、两侧各保留 6dp 光晕间隙。
+    const int base = std::max(dp(38), textH + dp(20));
+    return std::max(base, dp(iconSize_) + dp(24));
 }
 
 int Sidebar::radiusPx() const {
@@ -643,6 +713,35 @@ Rect Sidebar::gripRect() const {
     return Rect(x, f.y, w, f.h);
 }
 
+Rect Sidebar::gripHitRect() const {
+    if (!resizable_ || collapsed_) return Rect();
+    const Rect f = frameRect();
+    if (f.h <= 0) return Rect();
+    const int w = dp(gripWidth_);
+    if (w <= 0) return Rect();
+    // None 也保留命中带：按 BorderMiddle 的位置骑在外框边线上，只是不绘制。
+    const GripPlacement p = gripPlacement_ == GripPlacement::None ? GripPlacement::BorderMiddle
+                                                                  : gripPlacement_;
+    int inside = 0, outside = 0;
+    switch (p) {
+    case GripPlacement::Inside: inside = w; break;
+    case GripPlacement::BorderMiddle: inside = w / 2; outside = w - w / 2; break;
+    case GripPlacement::Outside: outside = w; break;
+    case GripPlacement::None: break;
+    }
+    int x = 0;
+    if (side_ == Side::Left) {
+        if (p == GripPlacement::Inside) x = f.right() - inside;
+        else if (p == GripPlacement::BorderMiddle) x = f.right() - inside;
+        else x = f.right();
+    } else {
+        if (p == GripPlacement::Inside) x = f.x;
+        else if (p == GripPlacement::BorderMiddle) x = f.x - outside;
+        else x = f.x - outside;
+    }
+    return Rect(x, f.y, w, f.h);
+}
+
 int Sidebar::buttonAt(const Point& p) const {
     for (int i = 0; i < pageCount(); ++i) {
         if (buttonRect(i).contains(p)) return i;
@@ -653,6 +752,7 @@ int Sidebar::buttonAt(const Point& p) const {
 // ------------------------------------------------------------------ 状态同步
 
 void Sidebar::applyContentState() {
+    if (pageSlide_ && pageSlide_->running()) return;
     // 收起动画期间让当前页继续可见并随内容区一起被裁窄，避免面板还没缩完内容就闪没；
     // 动画结束后才彻底隐藏。
     const int collapsedW = totalWidthFor(0);
@@ -673,6 +773,10 @@ void Sidebar::updateChildGeometry() {
                         std::max(0, s.w - dp(kStripSidePad) * 2), std::max(0, s.h - dp(kStripPad) * 2));
         const Rect g = strip_->geometry();
         if (g.x != area.x || g.y != area.y || g.w != area.w || g.h != area.h) strip_->setGeometry(area);
+    }
+    if (pageSlide_ && pageSlide_->running()) {
+        pageSlide_->update();
+        return;
     }
     const Rect area = pageAreaRect();
     const int collapsedW = totalWidthFor(0);
@@ -823,10 +927,38 @@ void Sidebar::paintFrameBorder(Canvas& c) {
     if (f.isEmpty()) return;
     buildShapes();
     if (!ringPath_) return;
-    c.fillPath(ringPath_, Point(0, 0), style().frameBorder);
+    const int radius = radiusPx();
+    const int bw = std::max(1, dp(1));
+    const bool gripReplacesInnerEdge = !collapsed_ && resizable_ &&
+                                       gripPlacement_ == GripPlacement::BorderMiddle &&
+                                       radius > 0 && f.h > radius * 2;
+    if (!gripReplacesInnerEdge) {
+        c.fillPath(ringPath_, Point(0, 0), style().frameBorder);
+        return;
+    }
+    // BorderMiddle：内竖直直边由抓手线接管，这里把边框环拆成上/下圆角带和
+    // 中间外侧直边三段，避免同一段边框与抓手线叠画两次。
+    const Color col = style().frameBorder;
+    auto drawClipped = [&](const Rect& clip) {
+        if (clip.isEmpty()) return;
+        c.save();
+        c.clipRect(clip);
+        c.fillPath(ringPath_, Point(0, 0), col);
+        c.restore();
+    };
+    drawClipped(Rect(f.x, f.y, f.w, radius));
+    drawClipped(Rect(f.x, f.bottom() - radius, f.w, radius));
+    const int midH = f.h - radius * 2;
+    if (midH > 0) {
+        const Rect mid = side_ == Side::Left
+                             ? Rect(f.x, f.y + radius, std::max(0, f.w - bw), midH)
+                             : Rect(f.x + bw, f.y + radius, std::max(0, f.w - bw), midH);
+        drawClipped(mid);
+    }
 }
 
 void Sidebar::paint(Canvas& c) {
+    if (pageSlide_) pageSlide_->update();
     const Theme& t = theme();
     const SidebarStyle& st = style();
     const Rect f = frameRect();
@@ -905,36 +1037,53 @@ void Sidebar::paint(Canvas& c) {
         }
     }
 
-    // ---- 5. 抓手：默认与文件对话框分割器同款（分割细线 + 描边胶囊 + 三颗点）----
+    // ---- 5. 抓手 ----
+    // BorderMiddle：与侧栏边框同色同宽的竖线 + 描边胶囊 + 三颗点，竖线止于圆角切点；
+    // Inside / Outside：退化为只画三颗点；None 不绘制（命中/拖动仍由 gripHitRect 提供）。
     {
         const Rect g = gripRect();
         if (!g.isEmpty()) {
             const float t01 = draggingGrip_ ? 1.f : (hoverGrip_ ? grip01_ : 0.f);
             const Color lineCol = detail::mix01(st.gripLine, st.gripLineHover, t01);
             const Color dotCol = detail::mix01(st.gripDot, st.gripDotHover, t01);
-            const int lw = std::max(1, visualStroke(c, 1));
-            const int cx = g.x + g.w / 2;
+            const int lw = std::max(1, dp(1));
             const int dot = std::max(2, dp(st.gripDotSize));
             const int gap = std::max(1, dp(st.gripDotGap));
-            const int capW = std::max(dot, dp(st.gripTrackWidth));
-            const int capH = std::min(g.h, dot + 2 * gap + 2 * dp(st.gripTrackPadY));
-            const int capY = g.y + (g.h - capH) / 2;
-            // 自定义 Style 允许给胶囊加底色；默认透明，与文件对话框一致只有描边。
-            const Color fillCol = draggingGrip_ ? st.gripActive
-                                                : detail::mix01(Color(st.gripTrack.r, st.gripTrack.g,
-                                                                      st.gripTrack.b, 0),
-                                                                st.gripTrack, t01);
-            if (fillCol.a > 0 && capH > 0) {
-                c.fillRoundRect(Rect(cx - capW / 2, capY, capW, capH), capW / 2, fillCol);
+            const int radius = radiusPx();
+            const int bx = side_ == Side::Left ? f.right() - lw : f.x;
+            if (gripPlacement_ == GripPlacement::BorderMiddle) {
+                const int lineTop = f.y + radius;
+                const int lineBottom = f.bottom() - radius;
+                const int capW = std::max(dot, dp(st.gripTrackWidth));
+                const int capH = std::min(g.h, dot + 2 * gap + 2 * dp(st.gripTrackPadY));
+                const int capY = g.y + (g.h - capH) / 2;
+                const int capX = static_cast<int>(std::lround(static_cast<float>(bx) +
+                                                               static_cast<float>(lw) / 2.f -
+                                                               static_cast<float>(capW) / 2.f));
+                const Color fillCol = draggingGrip_ ? st.gripActive
+                                                    : detail::mix01(Color(st.gripTrack.r, st.gripTrack.g,
+                                                                          st.gripTrack.b, 0),
+                                                                    st.gripTrack, t01);
+                if (fillCol.a > 0 && capH > 0) {
+                    c.fillRoundRect(Rect(capX, capY, capW, capH), capW / 2, fillCol);
+                }
+                // 竖线从上方圆角切点画到胶囊上沿，再从胶囊下沿画到下方圆角切点；
+                // 直接使用与边框环相同的像素带 [bx, bx+lw)，不再出现双线/错位。
+                if (lineBottom > lineTop) {
+                    const int aboveEnd = std::min(std::max(capY, lineTop), lineBottom);
+                    if (aboveEnd > lineTop) c.fillRect(Rect(bx, lineTop, lw, aboveEnd - lineTop), lineCol);
+                    const int belowStart = std::max(std::min(capY + capH, lineBottom), lineTop);
+                    if (lineBottom > belowStart) c.fillRect(Rect(bx, belowStart, lw, lineBottom - belowStart), lineCol);
+                }
+                if (capH > 0) {
+                    c.strokeRoundRect(Rect(capX, capY, capW, capH), std::min(capW, capH) / 2, lineCol, lw);
+                }
             }
-            if (capH > 0) {
-                const int above = std::max(0, capY - g.y);
-                const int below = std::max(0, g.bottom() - (capY + capH));
-                if (above > 0) c.fillRect(Rect(cx - lw / 2, g.y, lw, above), lineCol);
-                if (below > 0) c.fillRect(Rect(cx - lw / 2, capY + capH, lw, below), lineCol);
-                c.strokeRoundRect(Rect(cx - capW / 2, capY, capW, capH), std::min(capW, capH) / 2,
-                                  lineCol, lw);
-            }
+            // 三颗点：BorderMiddle 对齐边框线中心，Inside/Outside 对齐各自绘制带中心。
+            const int cx = gripPlacement_ == GripPlacement::BorderMiddle
+                               ? static_cast<int>(std::lround(static_cast<float>(bx) +
+                                                              static_cast<float>(lw) / 2.f))
+                               : g.x + g.w / 2;
             const int cy = g.y + g.h / 2;
             const int dotR = std::max(1, visualLogicalRadiusForPx(std::max(1, dot / 2), c.scaleFactor()));
             for (int k = -1; k <= 1; ++k) {
@@ -974,7 +1123,7 @@ bool Sidebar::focusGlow(FocusGlowSpec& out) const {
 bool Sidebar::mousePressEvent(MouseEvent& e) {
     if (!isEnabled() || e.button() != MouseButton::Left) return false;
 
-    const Rect g = gripRect();
+    const Rect g = gripHitRect();
     if (!g.isEmpty() && g.contains(e.pos())) {
         draggingGrip_ = true;
         dragStartX_ = e.pos().x;
@@ -1029,7 +1178,7 @@ bool Sidebar::mouseMoveEvent(MouseEvent& e) {
     }
 
     const Rect closeR = closeButtonRect();
-    const Rect g = gripRect();
+    const Rect g = gripHitRect();
     const bool onClose = !closeR.isEmpty() && closeR.contains(e.pos());
     const bool onGrip = !g.isEmpty() && g.contains(e.pos());
     if (onClose != hoverClose_ || onGrip != hoverGrip_) {

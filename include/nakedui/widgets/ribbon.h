@@ -26,12 +26,14 @@
 #include "nakedui/widgets/menu.h"
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace nui {
 
 class Dialog;
+namespace detail { class PageSlide; }
 
 class RibbonBar;
 class RibbonChipPopup;
@@ -1321,6 +1323,7 @@ private:
     float collapseAnimMs_ = -1.f;           // <0 = 没在动画
     int expandedPageHeight_ = 0;            // 最近一次展开态的页面高度
     RibbonCollapsedPreview* previewOverlay_ = nullptr;
+    std::unique_ptr<detail::PageSlide> pageSlide_;
     RibbonPage* previewPage_ = nullptr;
     int previewIndex_ = -1;
     bool previewActivated_ = false;

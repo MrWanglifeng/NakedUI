@@ -22,6 +22,8 @@ public:
     void ensure(int width, int height);
     // 把整块像素缓冲刷成指定预乘色（独立分层弹窗需要透明 0 底；普通窗口是不透明黑底）
     void clear(uint32_t pixel);
+    // 只清给定矩形（Acrylic 透明背景局部重绘前清底，避免半透明底色在旧像素上反复叠加）
+    void clearRects(const std::vector<Rect>& rects, uint32_t pixel);
     HDC memoryDc() const { return mem_; }
     void present(HDC dest, int width, int height) const;
     // 只把给出的矩形拷到窗口（脏区局部上屏）

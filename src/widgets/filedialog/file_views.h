@@ -13,6 +13,7 @@ namespace nui::files {
 class ViewHost final : public Widget {
 public:
     explicit ViewHost(Widget* parent) : Widget(parent) {}
+    Color backgroundColor() const override { return theme().windowBackground; }
     void resizeEvent(const Size& old) override {
         Widget::resizeEvent(old);
         for (auto* view : children()) view->setGeometry(rect());
@@ -182,8 +183,7 @@ public:
 class FileGrid final : public VirtualList {
 public:
     FileGrid(Widget* parent, FileImages& images) : VirtualList(parent), images_(images) {
-        setBarPlacement(ScrollView::BarPlacement::Overlay);
-        setRowHeight(dp(88));
+                setRowHeight(dp(88));
         setItemFactory([this] {
             auto* row = new Widget(nullptr);
             row->setLayout(std::make_unique<Layout>(Layout::Horizontal, Margins(1), 5));

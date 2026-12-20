@@ -108,8 +108,22 @@ const GroupBoxStyle& GroupBox::style() const {
     if (styleDirty_) {
         styleDirty_ = false;
         if (!hasStyle_) style_ = resolveGroupBox(theme(), look_);
+        if (titleFontPtOverride_ > 0) style_.fontPt = titleFontPtOverride_;
+        if (titleBoldOverride_ >= 0) style_.titleBold = titleBoldOverride_ != 0;
     }
     return style_;
+}
+
+void GroupBox::setTitleFontOverride(int pointSize, int bold) {
+    const int pt = pointSize > 0 ? pointSize : 0;
+    const int b = bold < 0 ? -1 : (bold ? 1 : 0);
+    if (pt == titleFontPtOverride_ && b == titleBoldOverride_) return;
+    titleFontPtOverride_ = pt;
+    titleBoldOverride_ = b;
+    styleDirty_ = true;
+    cachedTitleH_ = 0;
+    updateGeometry();
+    update();
 }
 
 void GroupBox::notifyStyleChanged() {

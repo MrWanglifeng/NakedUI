@@ -6,6 +6,7 @@
 #include "nakedui/core/layout.h"
 #include "nakedui/core/placement.h"
 #include "nakedui/core/tooltip.h"
+#include "nakedui/graphics/stroke.h"
 #include "platform/platform.h"
 #include "platform/platform_window.h"
 
@@ -212,7 +213,60 @@ void Window::dismissAllPopups() {
     }
 }
 
+void Window::trackOverlayAnchor(Widget* overlay, Widget* anchor, const Rect& anchorLocal,
+                                std::function<void(const Rect&)> reposition) {
+    if (!overlay || !anchor || !hasOverlay(overlay)) return;
+    untrackOverlayAnchor(overlay);
+    OverlayAnchorTracking t;
+    t.overlay = overlay;
+    t.overlayGuard = overlay->guard();
+    t.anchor = anchor;
+    t.anchorGuard = anchor->guard();
+    t.anchorLocal = anchorLocal;
+    t.reposition = std::move(reposition);
+    const Rect ar = anchor->windowRect();
+    t.lastWindowRect = Rect(ar.x + anchorLocal.x, ar.y + anchorLocal.y, anchorLocal.w, anchorLocal.h);
+    overlayAnchors_.push_back(std::move(t));
+}
+
+void Window::untrackOverlayAnchor(Widget* overlay) {
+    if (!overlay) return;
+    overlayAnchors_.erase(std::remove_if(overlayAnchors_.begin(), overlayAnchors_.end(),
+                                         [overlay](const OverlayAnchorTracking& t) {
+                                             return t.overlay == overlay;
+                                         }),
+                          overlayAnchors_.end());
+}
+
 void Window::refreshTrackedPopups() {
+    // 1) 窗口内浮层：按锚点控件当前的窗口矩形重新定位。
+    if (!overlayAnchors_.empty()) {
+        std::vector<Widget*> toClose;
+        for (size_t i = 0; i < overlayAnchors_.size();) {
+            OverlayAnchorTracking& t = overlayAnchors_[i];
+            if (!t.overlayGuard.alive() || !hasOverlay(t.overlay)) {
+                overlayAnchors_.erase(overlayAnchors_.begin() + static_cast<long>(i));
+                continue;
+            }
+            if (!t.anchorGuard.alive()) {
+                toClose.push_back(t.overlay);
+                overlayAnchors_.erase(overlayAnchors_.begin() + static_cast<long>(i));
+                continue;
+            }
+            const Rect ar = t.anchor->windowRect();
+            const Rect cur(ar.x + t.anchorLocal.x, ar.y + t.anchorLocal.y, t.anchorLocal.w, t.anchorLocal.h);
+            if (cur != t.lastWindowRect) {
+                t.lastWindowRect = cur;
+                if (t.reposition) t.reposition(cur);
+            }
+            ++i;
+        }
+        for (Widget* ov : toClose) {
+            if (ov && hasOverlay(ov)) closeOverlay(ov);
+        }
+    }
+
+    // 2) 独立顶层弹窗：每个宿主自己跟踪锚点控件并重新贴合。
     if (popupWindows_.empty()) return;
     std::vector<Window*> copy = popupWindows_;
     for (Window* p : copy) {
@@ -220,11 +274,6 @@ void Window::refreshTrackedPopups() {
         if (std::find(popupWindows_.begin(), popupWindows_.end(), p) == popupWindows_.end()) continue;
         p->refreshPopupAnchor();
     }
-}
-
-// 焦点光晕收集器定义在文件后部的匿名命名空间里；弹窗绘制需要先声明。
-namespace {
-void paintFocusGlows(Canvas& canvas, Widget* root, const Point& origin, const Rect& visibleClip, bool glowEnabled);
 }
 
 Rect Window::popupCardRect() const {
@@ -292,6 +341,25 @@ void Window::paintPopupSurface(Canvas& canvas, const Size& clientSize) {
             else canvas.clipRect(card);
         };
         bool drew = false;
+        // 内容声明派生透明度的弹层（例如透明手风琴窄轨弹窗）：沿用主窗 Acrylic 着色强度
+        // 压低背景压暗层，避免弹层面板比主窗明显更黑、像一块不透明黑卡。
+        float derivedK = 1.f;
+        bool derivedBackdrop = false;
+        if (popupContent_ && (popupContent_->derivedSurfaceOpacity() ||
+                              popupContent_->inDerivedSurfaceOpacityTree())) {
+            for (Window* o = popupOwner_; o;) {
+                if (o->acrylicBackdropActive()) {
+                    derivedK = std::clamp(o->acrylicBackdropOpacity(), 0.f, 1.f);
+                    derivedBackdrop = true;
+                    break;
+                }
+                Window* next = o->popupOwner();
+                if (!next || next == o) break;
+                o = next;
+            }
+        }
+        const int derivedTintAlpha =
+            std::clamp(static_cast<int>(0.32f * derivedK * 255.f + 0.5f), 0, 255);
         if (impl_) {
             if (ImageRef img = impl_->backdropImage()) {
                 const Rect scr = impl_->backdropScreenRect();
@@ -301,7 +369,9 @@ void Window::paintPopupSurface(Canvas& canvas, const Size& clientSize) {
                     clipCard();
                     const Rect dst(scr.x - org.x, scr.y - org.y, scr.w, scr.h);
                     canvas.drawImage(img, Rect(0, 0, img->width, img->height), dst, 1.f, ImageQuality::Bilinear);
-                    const int tint = std::clamp(static_cast<int>((0.60f + 0.18f) * 255.f + 0.5f), 0, 255);
+                    const int tint = derivedBackdrop
+                                         ? derivedTintAlpha
+                                         : std::clamp(static_cast<int>((0.60f + 0.18f) * 255.f + 0.5f), 0, 255);
                     canvas.fillRect(card, Color(10, 12, 16, tint));
                     canvas.restore();
                     drew = true;
@@ -311,7 +381,7 @@ void Window::paintPopupSurface(Canvas& canvas, const Size& clientSize) {
         if (!drew) {
             canvas.save();
             clipCard();
-            canvas.fillRect(card, Color(10, 12, 16, 0xD0));
+            canvas.fillRect(card, Color(10, 12, 16, derivedBackdrop ? derivedTintAlpha : 0xD0));
             canvas.restore();
         }
     }
@@ -322,7 +392,7 @@ void Window::paintPopupSurface(Canvas& canvas, const Size& clientSize) {
         else canvas.clipRect(card);
         canvas.translate(card.x, card.y);
         popupContent_->paintTree(canvas);
-        paintFocusGlows(canvas, popupContent_, Point(0, 0), popupContent_->rect(), theme().glowEnabled);
+        popupContent_->paintOwnGlow(canvas);
         canvas.restore();
     }
     canvas.restore();
@@ -488,7 +558,23 @@ void Window::setTitleBarDoubleClickEnabled(bool on) {
 }
 
 void Window::setAcrylicBackdrop(bool on, float opacity) {
+    if (!std::isfinite(opacity)) return;
+    acrylicBackdrop_ = on;
+    acrylicOpacity_ = std::clamp(opacity, 0.25f, 1.f);
     if (impl_) impl_->setAcrylicBackdrop(on, opacity);
+    invalidateAll();
+    if (shown_ && impl_) impl_->invalidate();
+}
+
+bool Window::acrylicBackdropActive() const {
+    return acrylicBackdrop_ && impl_ && impl_->nativeAcrylicActive();
+}
+
+Color Window::acrylicTint(const Color& base, float factor) const {
+    if (!acrylicBackdropActive()) return base;
+    const float k = std::clamp(acrylicOpacity_ * std::clamp(factor, 0.f, 1.5f), 0.f, 1.f);
+    const int a = std::clamp(static_cast<int>(static_cast<float>(base.a) * k + 0.5f), 0, 255);
+    return Color(base.r, base.g, base.b, static_cast<uint8_t>(a));
 }
 
 void Window::setBackdropBlur(bool on, float radiusDp, float tintOpacity) {
@@ -504,6 +590,11 @@ void Window::setBackdropBlur(bool on, float radiusDp, float tintOpacity) {
 }
 
 bool Window::isMaximized() const { return impl_ && impl_->isMaximized(); }
+
+int Window::cornerRadius() const {
+    if (popupMode_ || !impl_) return 0;
+    return impl_->windowCornerRadius();
+}
 
 void Window::minimize() {
     if (impl_) impl_->minimize();
@@ -699,6 +790,7 @@ void Window::removeOverlay(Widget* overlay) {
     if (!overlay) return;
     for (size_t i = 0; i < overlayWidgets_.size(); ++i) {
         if (overlayWidgets_[i] != overlay) continue;
+        untrackOverlayAnchor(overlay);
         const bool modal = overlayPolicies_[i] == OverlayPolicy::Modal;
         const bool wasTopModal = modal && static_cast<int>(i) == topModalIndex();
         overlayWidgets_.erase(overlayWidgets_.begin() + static_cast<long>(i));
@@ -750,6 +842,7 @@ void Window::closeOverlay(Widget* overlay) {
     }
 
     OverlayPolicy pol = OverlayPolicy::DismissOnOutsideClick;
+    untrackOverlayAnchor(overlay);
     for (size_t i = 0; i < overlayWidgets_.size(); ++i) {
         if (overlayWidgets_[i] != overlay) continue;
         pol = overlayPolicies_[i];
@@ -957,85 +1050,6 @@ void Window::flushPendingOverlayDeletes() {
     }
 }
 
-namespace {
-
-struct FocusGlowTarget {
-    Widget* widget = nullptr;
-    Rect rect;
-    Rect clip;
-    int radius = 0;
-    Color color;
-    float strength = 1.f;
-};
-
-// 收集可见树里声明了焦点光晕的控件。坐标统一换算到传入 origin 所在的画布坐标系，
-// 并沿途取祖先 childrenClip 的交集（滚动视口外的控件不发光，视口内按视口裁剪）。
-void collectFocusGlows(Widget* w, const Point& origin, const Rect& visibleClip, std::vector<FocusGlowTarget>& out) {
-    if (!w || !w->isVisible() || visibleClip.isEmpty()) return;
-    Widget::FocusGlowSpec spec;
-    if (w->focusGlow(spec) && spec.strength > 0.001f && !spec.rect.isEmpty()) {
-        const Rect r(origin.x + spec.rect.x, origin.y + spec.rect.y, spec.rect.w, spec.rect.h);
-        if (!r.intersected(visibleClip).isEmpty()) {
-            out.push_back(FocusGlowTarget{w, r, visibleClip, spec.radius, spec.color, spec.strength});
-        }
-    }
-    const Point off = w->childOffset();
-    Rect childClip = visibleClip;
-    if (!w->childrenClip().isEmpty()) {
-        childClip = childClip.intersected(w->childrenClip().translated(origin.x, origin.y));
-        if (childClip.isEmpty()) return;
-    }
-    for (Widget* child : w->children()) {
-        if (!child || !child->isVisible()) continue;
-        const Rect& g = child->geometry();
-        const Point co(origin.x + g.x + off.x, origin.y + g.y + off.y);
-        const Rect cr(co.x, co.y, g.w, g.h);
-        if (cr.intersected(childClip).isEmpty()) continue;
-        collectFocusGlows(child, co, childClip, out);
-    }
-}
-
-// 最外层焦点光晕：参照 PipeUI GlowEffect 的思路，把输入框轮廓的高斯柔光画在窗口/浮层
-// 的最上层，再用圆角轮廓裁掉控件内部并重绘本体 —— 既不会被父控件裁剪、兄弟遮挡，
-// 也不会把输入框内部染色。光晕随控件的 focus01_ 一起淡入淡出，并靠 shadowExtent 保证脏区覆盖。
-void paintFocusGlows(Canvas& canvas, Widget* root, const Point& origin, const Rect& visibleClip, bool glowEnabled) {
-    if (!canvas.caps().shadow || !glowEnabled) return;
-    std::vector<FocusGlowTarget> targets;
-    collectFocusGlows(root, origin, visibleClip, targets);
-    for (const FocusGlowTarget& t : targets) {
-        if (!t.widget || t.rect.isEmpty() || t.strength <= 0.001f) continue;
-        const int baseA = std::clamp(static_cast<int>(t.color.a), 0, 255);
-        const int a = std::clamp(static_cast<int>(std::lround(static_cast<float>(baseA) * t.strength * 0.90f)), 0, 255);
-        if (a <= 0) continue;
-
-        // FocusGlowSpec::radius 与 Canvas 圆角同为逻辑 dp：Canvas 内部会统一换算一次，
-        // 这里不能再 dp 一次（否则高 DPI 下光晕圆角被放大两次，与 hover 底色不贴合）。
-        const int radius = std::max(0, t.radius);
-        canvas.save();
-        canvas.clipRect(t.clip);
-        Canvas::ShadowSpec glow;
-        glow.dx = 0.f;
-        glow.dy = 0.f;
-        glow.blur = static_cast<float>(canvas.dp(3));   // sigma≈3dp，外沿自然衰减到约 8~10dp
-        glow.spread = 0.f;
-        glow.color = t.color.withAlpha(a);
-        canvas.drawShadow(t.rect, radius, glow);
-        canvas.restore();
-
-        // 柔光会同时铺满轮廓内部：把整棵目标树在轮廓内按原样重绘一遍盖回去，只留下轮廓外的光晕。
-        // 重绘根而不是只重绘控件自己：Ghost 按钮、无底色的工具条/命令组按钮内部是透明的，
-        // 只重绘自己盖不住光晕，必须把父级背景、选中药丸和兄弟层一起恢复。
-        canvas.save();
-        canvas.clipRect(t.clip);
-        canvas.clipRoundRect(t.rect, radius);
-        // 只还原光晕内部，避免每个发光控件都重绘整个文件列表和预览图。
-        root->paintTreeCulled(canvas, t.rect.intersected(t.clip));
-        canvas.restore();
-    }
-}
-
-} // namespace
-
 void Window::paintOverlays(Canvas& canvas) {
     // 正在播关闭动画的浮层画在最底层（它们已经从浮层链摘除，新弹出的面板应该压在其上）。
     std::vector<Widget*> paintOrder;
@@ -1124,10 +1138,7 @@ void Window::paintOverlays(Canvas& canvas) {
         if (overlayRadius > 0) canvas.clipRoundRect(o->rect(), overlayRadius);
         else canvas.clipRect(o->rect());
         o->paintTree(canvas);
-        // 浮层里的输入框（筛选搜索、对话框命名框等）同样在最上层补光晕，
-        // 坐标系已经平移/缩放到浮层本地，直接以浮层左上角为原点收集即可。
-        const bool glowOn = theme().glowEnabled;
-        paintFocusGlows(canvas, o, Point(0, 0), o->rect(), glowOn);
+        o->paintOwnGlow(canvas);
         canvas.restore();
         canvas.restore();
     }
@@ -1172,18 +1183,26 @@ void Window::finishAnimations() {
 
 void Window::framePaint(Canvas& canvas, const Size& clientSize) {
     if (popupMode_) {
+        // 弹窗内的浮层（例如菜单快捷按钮的原生 tooltip）也必须画出来；
+        // 以前这里提前 return，导致独立顶层弹窗里的 tooltip 永远不会显示。
+        canvas.save();
+        canvas.clipRect(Rect(0, 0, clientSize.w, clientSize.h));
         paintPopupSurface(canvas, clientSize);
+        paintOverlays(canvas);
+        canvas.restore();
         return;
     }
     const Rect full(0, 0, clientSize.w, clientSize.h);
     const Color edge = theme().windowFrame;
+    const bool acrylic = acrylicBackdropActive();
 
-    // 背景
+    // 背景：原生 Acrylic 只铺一层低 alpha 着色，让 DWM 材质从透明像素透出；
+    // 其余窗口仍用不透明主题底色。
     canvas.save();
     canvas.clipRect(full);
-    canvas.fillRect(full, theme().windowBackground);
+    canvas.fillRect(full, acrylic ? acrylicTint(theme().windowBackground, 0.32f) : theme().windowBackground);
     bool drewBackdrop = false;
-    if (backdropBlur_ && impl_) {
+    if (!acrylic && backdropBlur_ && impl_) {
         if (ImageRef img = impl_->backdropImage()) {
             // 按屏幕坐标对齐缓存。窗口刚移出缓存范围时先显示主题底色。
             const Rect scr = impl_->backdropScreenRect();
@@ -1204,7 +1223,6 @@ void Window::framePaint(Canvas& canvas, const Size& clientSize) {
     // 主树 + 浮层
     canvas.save();
     paintTree(canvas);
-    paintFocusGlows(canvas, this, Point(0, 0), full, theme().glowEnabled);
     paintOverlays(canvas);
     canvas.restore();
 

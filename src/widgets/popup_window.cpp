@@ -202,6 +202,9 @@ PopupWindow* makeTopLevelPanelHost(Window* owner, Widget* content, Widget* ancho
     if (!owner || !content || !anchor) return nullptr;
     auto* host = new PopupWindow(owner->popupFamilyRoot(), nullptr, activate, true, backdropBlur);
     host->setContent(content);
+    // 弹出面板的派生透明度判定：触发部件自身或祖先处于透明子树时，弹层内容一并派生；
+    // 普通不透明区域弹出的菜单/下拉仍按原样绘制，不受影响。
+    if (anchor && anchor->inDerivedSurfaceOpacityTree()) content->setDerivedSurfaceOpacity(true);
     return host;
 }
 } // namespace

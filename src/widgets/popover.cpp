@@ -63,7 +63,8 @@ void Popover::paint(Canvas& c) {
     const MenuStyle& st = style();
     const Rect r = rect();
     const int radius = std::max(0, st.radius);
-    c.fillRoundRect(r, radius, st.background);
+    // 只有浮层卡片表面底色参与派生透明度；边框保持原样。
+    c.fillRoundRect(r, radius, c.deriveSurfaceFill(st.background));
     c.strokeRoundRect(Rect::fromLTRB(r.left(), r.top(), r.right() - 1, r.bottom() - 1), radius, st.border,
                       visualStroke(c, st.borderWidth));
 }
@@ -174,6 +175,10 @@ Popover* Popover::popupAt(Widget* owner, const Rect& anchorRect, Widget* content
         p->owner_ = owner;
         p->prevFocus_ = w->focusWidget();
         p->ownerWindow_ = w;
+        // 内容显式声明“派生表面透明度”时，Popover 自己的卡片底色也按同一口径派生，
+        // 并且必须在 host->show() 上屏前设好，避免首帧闪成不透明卡片。
+        p->setDerivedSurfaceOpacity(content->inDerivedSurfaceOpacityTree() ||
+                                    owner->inDerivedSurfaceOpacityTree());
         // 跟随触发控件：所在滚动区域滚动时 Popover 一起移动。
         const Rect ownerWr = owner->windowRect();
         const Rect anchorLocal(anchorRect.x - ownerWr.x, anchorRect.y - ownerWr.y, anchorRect.w, anchorRect.h);
@@ -193,6 +198,8 @@ Popover* Popover::popupAt(Widget* owner, const Rect& anchorRect, Widget* content
     p->owner_ = owner;
     p->prevFocus_ = w->focusWidget();
     p->ownerWindow_ = w;
+    p->setDerivedSurfaceOpacity(content->inDerivedSurfaceOpacityTree() ||
+                                owner->inDerivedSurfaceOpacityTree());
 
     Size want = p->sizeHint();
     // 再大也不许超出客户区（留给边缘至少 8dp）：超了就压小，内容自己按尺寸排
@@ -205,6 +212,19 @@ Popover* Popover::popupAt(Widget* owner, const Rect& anchorRect, Widget* content
     p->setGeometry(Rect(pr.pos.x, pr.pos.y, want.w, want.h));
 
     w->addOverlay(p, Window::OverlayPolicy::DismissOnOutsideClick);
+    // 窗口内浮层模式：锚点所在滚动区域滚动时，面板按新锚点位置重新贴合、保持在窗口内。
+    const Rect ownerWr = owner->windowRect();
+    const Rect anchorLocal(anchorRect.x - ownerWr.x, anchorRect.y - ownerWr.y, anchorRect.w, anchorRect.h);
+    w->trackOverlayAnchor(p, owner, anchorLocal, [p, w, pref](const Rect& ar) {
+        if (!p->window()) return;
+        Size sz = p->sizeHint();
+        const int maxW = std::max(p->dp(40), w->width() - p->dp(16));
+        const int maxH = std::max(p->dp(40), w->height() - p->dp(16));
+        sz.w = std::min(sz.w, maxW);
+        sz.h = std::min(sz.h, maxH);
+        const PlacementResult next = placeOverlay(ar, sz, Size(w->width(), w->height()), pref);
+        p->setGeometry(Rect(next.pos.x, next.pos.y, sz.w, sz.h));
+    });
     p->focusFirstInside();
     return p;
 }

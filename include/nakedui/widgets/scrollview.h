@@ -43,8 +43,9 @@ public:
     //   AlwaysOff   永不出现，只能滚轮/键盘滚
     using BarPolicy = nui::BarPolicy;
     // ---- 摆放（决定"谁给谁让位"）----
-    //   Reserved（默认）常驻预留：条子占一条边、视口扣掉它，永远压在内容外、绝不重叠
-    //   Overlay        浮层：不占视口、压在内容上；平时收窄并隐藏，光标进边缘带才淡入加宽
+    //   Overlay（默认）浮层：不占视口、压在内容上；常驻半透明细条，
+    //                  光标进边缘带或拖动时播放加宽/变窄动画
+    //   Reserved       预留：条子占一条边、视口扣掉它；兼容旧行为，库内默认不再使用
     enum class BarPlacement : std::uint8_t { Reserved, Overlay };
 
     void setVerticalScrollBarPolicy(BarPolicy p);
@@ -87,6 +88,7 @@ public:
     bool barZoneContains(const Point& localPos) const;
 
     Point childOffset() const override { return Point(-scrollX_, contentTopInset() - scrollY_); }
+    Color backgroundColor() const override { return style().background; }
     bool acceptsFocus() const override { return true; }
 
     // 命中测试：视口外的点一律不给内容（滚动条和视口外都落空）
@@ -166,7 +168,7 @@ private:
     int step_ = 60;
     BarPolicy policyV_ = BarPolicy::AsNeeded;
     BarPolicy policyH_ = BarPolicy::AsNeeded;
-    BarPlacement placement_ = BarPlacement::Reserved;
+    BarPlacement placement_ = BarPlacement::Overlay;
     int barIdleLogical_ = 4;
     int barShownLogical_ = 9;
     int barHitLogical_ = 20;      // 捕捉带（只影响命中，不影响绘制与视口）

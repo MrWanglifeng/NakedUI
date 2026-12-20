@@ -73,6 +73,13 @@ enum class IconId {
     Text,        // 插入文本：大写 T + 基线
     Leader,      // 引线标注：折线 + 文字短线
     DrawingStyle,// 绘图样式：笔 + 三种线型
+
+    // ---- 文件浏览器顶部快捷操作：参照 Windows 资源管理器的线条图标 ----
+    WinCut,      // 剪切：竖放的剪刀（双刃交叉 + 底部指环）
+    WinCopy,     // 复制：两张错开的圆角纸页
+    WinPaste,    // 粘贴：剪贴板 + 顶部夹子
+    WinRename,   // 重命名：文本框里的 T + 文本光标
+    WinDelete,   // 删除：带盖垃圾桶
 };
 
 // 内置图标的 path 数据（24×24 viewBox，描边风格）。nullptr 表示没有这个图标。

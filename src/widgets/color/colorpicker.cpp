@@ -220,7 +220,8 @@ void ColorButton::paint(Canvas& c) {
     Color bg = en ? detail::mix01(t.controlBg, t.controlHover, hover01_) : t.surfaceAlt;
     if (en && press01_ > 0.001f) bg = detail::mix01(bg, t.controlPressed, press01_);
     const SurfaceGeometry g = makeSurfaceGeometry(r, 6, 1, t.border.a > 0, c.scaleFactor());
-    c.fillRoundRect(g.fill, g.fillRadius, bg);
+    // 只有按钮底板表面填充参与派生透明度；边框、色块、棋盘格、Hex 文本与箭头保持原样。
+    c.fillRoundRect(g.fill, g.fillRadius, c.deriveSurfaceFill(bg));
     // 边框恢复绘制：外沿与光晕同矩形/同圆角，底色内收 1px，边框比底色每边大 1px。
     paintSurfaceBorder(c, g, t.border);
 

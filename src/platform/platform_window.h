@@ -74,12 +74,17 @@ public:
     virtual void toggleMaximize() = 0;
     virtual bool isMaximized() const = 0;
     virtual void minimize() = 0;
+    // 原生窗口外轮廓的实际圆角（逻辑 dp）。Win11 普通状态是 8dp，最大化后为 0；
+    // 自绘的整窗容器（如手风琴窗体）据此对齐自己的圆角与描边。
+    virtual int windowCornerRadius() const { return 0; }
     // 固定窗口 / 禁止最大化 / 禁用标题栏双击（默认空实现，Win32 后端实现）
     virtual void setResizable(bool on) { (void)on; }
     virtual void setMaximizable(bool on) { (void)on; }
     virtual void setTitleBarDoubleClickEnabled(bool on) { (void)on; }
     // 毛玻璃背景 + 整体半透明
     virtual void setAcrylicBackdrop(bool on, float opacity) { (void)on; (void)opacity; }
+    // 平台是否已启用原生 Acrylic 透明合成（Win11 DWM + DComp）。
+    virtual bool nativeAcrylicActive() const { return false; }
     // 高斯模糊背景：抓取窗口背后的桌面，降采样+三次盒式模糊后作为窗口底图
     virtual void setBackdropBlur(bool on, float radiusDp, float tintOpacity) {
         (void)on;

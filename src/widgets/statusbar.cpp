@@ -2,6 +2,8 @@
 
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/graphics/font.h"
+#include "nakedui/core/window.h"
+#include "nakedui/widgets/button.h"
 #include "nakedui/widgets/toolbar.h"
 #include "nakedui/theme/style.h"
 
@@ -18,6 +20,8 @@ void StatusBar::addWidget(Widget* w, int) {
     // 重新挂回来的部件必须是可见的：宿主"摘下来再按新顺序挂一遍"是最常用的重排手法，
     // 这边只摘不删，可见性归宿主，不该被上一次摘除留下的 false 把部件永久藏起来。
     w->setVisible(true);
+    // 状态栏槽位里的按钮统一使用幽灵样式：状态栏是辅助信息带，不应出现实心色块抢视线。
+    if (auto* button = dynamic_cast<Button*>(w)) button->setVariant(ButtonVariant::Ghost);
     left_.push_back(w);
     relayoutSlots();
 }
@@ -26,6 +30,7 @@ void StatusBar::addPermanentWidget(Widget* w, int) {
     if (!w) return;
     if (w->parent() != this) w->setParent(this);
     w->setVisible(true);
+    if (auto* button = dynamic_cast<Button*>(w)) button->setVariant(ButtonVariant::Ghost);
     right_.push_back(w);
     relayoutSlots();
 }
@@ -267,7 +272,14 @@ void StatusBar::paint(Canvas& c) {
     if (style().shape) {
         style().shape.call(c, r, st);
     } else {
-        c.fillRect(r, style().background);
+        Color bg = style().background;
+        if (const Window* w = window(); w && w->acrylicBackdropActive()) {
+            bg = w->acrylicTint(bg, 0.60f);
+        } else {
+            // 落在透明子树内的状态栏只派生表面底色；边框、缩放柄与文字保持原样。
+            bg = c.deriveSurfaceFill(bg);
+        }
+        c.fillRect(r, bg);
         if (style().border.a > 0 && style().borderWidth > 0) {
             const int bw = std::max(1, dp(style().borderWidth));
             c.fillRect(Rect(r.x, r.y, r.w, bw), style().border);

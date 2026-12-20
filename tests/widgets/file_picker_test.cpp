@@ -2,7 +2,7 @@
 // --system also accepts and cancels the four Windows dialogs on this thread.
 // --snapshots writes the test fixtures rendered by NakedUI into the current directory.
 #include "nakedui/nakedui.h"
-#include "../../examples/gallery/showcase.h"
+#include "file_picker_showcase.h"
 #include "nakedui/graphics/display_list.h"
 #include "nakedui/graphics/surface.h"
 #include "raster/display_list_canvas.h"

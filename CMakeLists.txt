@@ -171,6 +171,8 @@ set(NUI_SOURCES_WIDGETS
     src/widgets/docking/dockmanager.cpp
     src/widgets/docking/docktypes.cpp
     src/widgets/docking/dockwidget.cpp
+    src/widgets/accordionwindow.cpp
+    src/widgets/accordionform.cpp
     src/widgets/expander.cpp
     src/widgets/filterpanel.cpp
     src/widgets/filedialog.cpp
@@ -232,6 +234,7 @@ set(NUI_HAS_PLATFORM_CODECS OFF)
 
 if(NAKEDUI_PLATFORM STREQUAL "windows")
     list(APPEND NUI_SOURCES_PLATFORM
+        src/platform/win32/dcomp_presenter.cpp
         src/platform/win32/screen_target.cpp
         src/platform/win32/win32_backend.cpp
         src/platform/win32/win32_drop_target.cpp
@@ -280,7 +283,7 @@ target_include_directories(nakedui
 # 平台系统库与宏：只在这里按平台分支，别散到各个 target 里
 if(NAKEDUI_PLATFORM STREQUAL "windows")
     target_compile_definitions(nakedui PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-    target_link_libraries(nakedui PUBLIC user32 gdi32 imm32 shell32)
+    target_link_libraries(nakedui PUBLIC user32 gdi32 imm32 shell32 d3d11 dxgi dcomp)
     target_link_libraries(nakedui PRIVATE uiautomationcore oleaut32 ole32 windowscodecs uuid mpr)
 endif()
 
@@ -317,27 +320,10 @@ else()
 endif()
 
 # ---------------------------------------------------------------- 示例
-add_executable(gallery ${NUI_GUI_TARGET} examples/gallery/main.cpp examples/gallery/showcase.cpp)
-target_link_libraries(gallery PRIVATE nakedui)
-target_link_options(gallery PRIVATE -static)
-
-# 工作台示例（统一 demo）：标题栏 + 功能区 + 侧栏 + 停靠区 + 状态条。
-# 原先的 dock_demo / treeview_demo 已合并到这里，单件的演示不再单独出 target。
-add_executable(treeview_demo ${NUI_GUI_TARGET} examples/treeview_demo/main.cpp)
-target_link_libraries(treeview_demo PRIVATE nakedui)
-if(NAKEDUI_COMPILER STREQUAL "msvc" OR NAKEDUI_COMPILER STREQUAL "clangcl")
-    target_compile_options(treeview_demo PRIVATE /utf-8)
-else()
-    target_link_options(treeview_demo PRIVATE -static)
-endif()
-
-# 命令组示例：专盯 CommandGroup 的三档自动适配 + 组内真 CommandButton 控件
-add_executable(commandgroup_demo ${NUI_GUI_TARGET} examples/commandgroup_demo/main.cpp)
-target_link_libraries(commandgroup_demo PRIVATE nakedui)
-if(NAKEDUI_COMPILER STREQUAL "msvc" OR NAKEDUI_COMPILER STREQUAL "clangcl")
-    target_compile_options(commandgroup_demo PRIVATE /utf-8)
-else()
-    target_link_options(commandgroup_demo PRIVATE -static)
+# 示例工程统一收在 examples/NakedUIDemo，与库同工程构建；关闭本开关可只编库、测试与基准。
+option(NAKEDUI_BUILD_EXAMPLES "构建 examples 下的 NakedUIDemo 示例程序" ON)
+if(NAKEDUI_BUILD_EXAMPLES)
+    add_subdirectory(examples/NakedUIDemo)
 endif()
 
 # ---------------------------------------------------------------- 内核基准
@@ -474,9 +460,10 @@ nui_unit_test(colorpicker_test      tests/widgets/colorpicker_test.cpp)
 nui_unit_test(groupbox_test         tests/widgets/groupbox_test.cpp)
 nui_unit_test(combobox_test         tests/widgets/combobox_test.cpp)
 nui_unit_test(expander_test         tests/widgets/expander_test.cpp)
+nui_unit_test(accordion_window_test tests/widgets/accordion_window_test.cpp)
 nui_unit_test(file_dialog_test      tests/widgets/file_dialog_test.cpp)
 nui_unit_test(file_picker_test      tests/widgets/file_picker_test.cpp)
-target_sources(file_picker_test PRIVATE examples/gallery/showcase.cpp)
+target_sources(file_picker_test PRIVATE tests/widgets/file_picker_showcase.cpp)
 nui_unit_test(commandgroup_test     tests/widgets/commandgroup_test.cpp)
 nui_unit_test(surface_geometry_test tests/widgets/surface_geometry_test.cpp)
 nui_unit_test(toast_test            tests/widgets/toast_test.cpp)

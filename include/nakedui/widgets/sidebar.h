@@ -21,22 +21,27 @@
 #include "nakedui/core/widget.h"
 #include "nakedui/theme/style.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace nui {
 
 class CommandGroup;
+namespace detail { class PageSlide; }
 
 class Sidebar : public Widget {
 public:
     enum class Side { Left, Right };
     // 抓手绘制位置：Inside = 面板内部贴边；BorderMiddle = 骑在面板边框上（默认，
-    // 与文件对话框分割器同款细线 + 三颗点胶囊）；Outside = 画在边框外侧；None = 不绘制也不可拖。
+    // 与文件对话框分割器同款细线 + 三颗点胶囊）；Outside = 画在边框外侧；
+    // None = 不绘制，但边框位置仍保留拖拽命中区。
+    // Inside / Outside 退化为只画三颗点；所有模式都保持可拖动。
     enum class GripPlacement { Inside, BorderMiddle, Outside, None };
 
     explicit Sidebar(Widget* parent = nullptr);
     explicit Sidebar(Side side, Widget* parent = nullptr);
+    ~Sidebar() override;
 
     // ---- 页面 ----
     int addPage(IconId icon, std::string title, Widget* content);
@@ -172,6 +177,7 @@ private:
     Rect buttonRect(int index) const;
     Rect closeButtonRect() const;
     Rect gripRect() const;
+    Rect gripHitRect() const;
     int gripInsideExtent() const;
     int gripOutsideExtent() const;
     int buttonAt(const Point& p) const;
@@ -219,6 +225,7 @@ private:
     int headerHeightOverride_ = 0;
 
     CommandGroup* strip_ = nullptr;
+    std::unique_ptr<detail::PageSlide> pageSlide_;
 
     // 动画
     int animFrom_ = 0;

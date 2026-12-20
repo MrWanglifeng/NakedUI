@@ -135,8 +135,7 @@ std::size_t findText(std::string_view hay, std::string_view needle, bool matchCa
 TableView::TableView(Widget* parent) : ScrollView(parent) {
     // 焦点不用自己抢：ScrollView::acceptsFocus 已经是 true，Window 点击时会派发
     // 表格默认：浮层滚动条（不占视口/列宽，静止半透明，鼠标进入边缘带加宽加深）。
-    setBarPlacement(ScrollView::BarPlacement::Overlay);
-    setScrollBarPolicy(ScrollView::BarPolicy::AsNeeded);
+        setScrollBarPolicy(ScrollView::BarPolicy::AsNeeded);
     syncMetrics();
 }
 
@@ -1624,6 +1623,14 @@ void TableView::openFilterPanel(int col) {
     const PlacementResult pr = placeOverlay(anchor, want, Size(w->width(), w->height()), Placement::Below, dp(2));
     p->setGeometry(Rect(pr.pos.x, pr.pos.y, want.w, want.h));
     w->addOverlay(p, Window::OverlayPolicy::DismissOnOutsideClick);
+    // 窗口内浮层模式：表格滚动/列宽变化时筛选面板跟着表头格走。
+    const Rect anchorLocal(x, 0, w0, headerHeight());
+    w->trackOverlayAnchor(p, this, anchorLocal, [this, w, w0, maxH](const Rect& ar) {
+        if (!filterPanel_ || window() != w) return;
+        const Size sz = filterPanel_->wantedSize(w0, maxH);
+        const PlacementResult next = placeOverlay(ar, sz, Size(w->width(), w->height()), Placement::Below, dp(2));
+        filterPanel_->setGeometry(Rect(next.pos.x, next.pos.y, sz.w, sz.h));
+    });
     update();
 }
 

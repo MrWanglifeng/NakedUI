@@ -134,16 +134,25 @@ int main() {
     }
 
 #ifdef _WIN32
-    const auto handle = static_cast<HWND>(window.nativeHandle());
-    const auto alpha = [handle] {
+    auto handle = static_cast<HWND>(window.nativeHandle());
+    const auto alpha = [&window] {
         BYTE result = 0;
-        if (!GetLayeredWindowAttributes(handle, nullptr, &result, nullptr)) return -1;
+        HWND current = static_cast<HWND>(window.nativeHandle());
+        if (!current || !GetLayeredWindowAttributes(current, nullptr, &result, nullptr)) return -1;
         return static_cast<int>(result);
     };
     window.setOpacity(0.8f);
     window.setAcrylicBackdrop(true, 0.75f);
-    check(alpha() == 153, "window opacity composes with acrylic opacity");
+    handle = static_cast<HWND>(window.nativeHandle());
+    if (window.acrylicBackdropActive()) {
+        // Win11 原生 Acrylic：非分层窗口 + DComp 透明合成，不再用整窗 alpha 盖文字。
+        check((GetWindowLongPtrW(handle, GWL_EXSTYLE) & static_cast<LONG_PTR>(WS_EX_LAYERED)) == 0,
+              "native acrylic window is not layered");
+    } else {
+        check(alpha() == 153, "fallback window opacity composes with acrylic opacity");
+    }
     window.setAcrylicBackdrop(false);
+    handle = static_cast<HWND>(window.nativeHandle());
     check(alpha() == 204, "disabling acrylic restores the requested window opacity");
     window.setOpacity(1.f);
 

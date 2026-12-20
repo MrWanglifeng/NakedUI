@@ -56,6 +56,7 @@ void DisplayListCanvas::save() {
     st.stroke = stroke_;
     st.blend = blend_;
     st.fillRule = fillRule_;
+    st.surfaceFillOpacity = surfaceFillOpacity_;
     stack_.push_back(st);
 }
 
@@ -70,7 +71,12 @@ void DisplayListCanvas::restore() {
     stroke_ = stack_.back().stroke;
     blend_ = stack_.back().blend;
     fillRule_ = stack_.back().fillRule;
+    surfaceFillOpacity_ = stack_.back().surfaceFillOpacity;
     stack_.pop_back();
+}
+
+void DisplayListCanvas::setSurfaceFillOpacity(float alpha) {
+    surfaceFillOpacity_ = std::clamp(alpha, 0.f, 1.f);
 }
 
 void DisplayListCanvas::translate(int dx, int dy) {
@@ -163,11 +169,12 @@ void DisplayListCanvas::fillRoundRect(const Rect& r, const Corners& corners, con
         fillRoundRect(r, static_cast<int>(std::lround(corners.tl)), c);
         return;
     }
+    const Color sc = c;
     const Corners dc = cornersToDevice(corners);
     if (m_.hasRotation()) {
         PathData rr;
         fillRoundRectPath(r, dc, rr);
-        emitPath(rr, c, false, Point(0, 0));
+        emitPath(rr, sc, false, Point(0, 0));
         return;
     }
     const Rect d = toDevice(r);
@@ -176,7 +183,7 @@ void DisplayListCanvas::fillRoundRect(const Rect& r, const Corners& corners, con
     cmd.rect = d;
     cmd.radius = dc.tl;
     cmd.corners = dc;
-    cmd.color = c;
+    cmd.color = sc;
 }
 
 void DisplayListCanvas::fillRoundRect(const Rect& r, const Corners& corners, const Brush& b) {
@@ -690,24 +697,26 @@ void DisplayListCanvas::fillEllipse(const Rect& r, const Brush& b) {
 }
 
 void DisplayListCanvas::fillRect(const Rect& r, const Color& c) {
+    const Color sc = c;
     if (m_.hasRotation()) {
         PathData quad;
         fillRectPath(r, quad);
-        emitPath(quad, c, false, Point(0, 0));
+        emitPath(quad, sc, false, Point(0, 0));
         return;
     }
     const Rect d = toDevice(r).intersected(clip_);
     if (d.isEmpty()) return;
     DrawCmd& cmd = push(CmdType::FillRect);
     cmd.rect = d;
-    cmd.color = c;
+    cmd.color = sc;
 }
 
 void DisplayListCanvas::fillRoundRect(const Rect& r, int radius, const Color& c) {
+    const Color sc = c;
     if (m_.hasRotation()) {
         PathData rr;
         fillRoundRectPath(r, static_cast<float>(dp(radius)), rr);
-        emitPath(rr, c, false, Point(0, 0));
+        emitPath(rr, sc, false, Point(0, 0));
         return;
     }
     const Rect d = toDevice(r);
@@ -716,7 +725,7 @@ void DisplayListCanvas::fillRoundRect(const Rect& r, int radius, const Color& c)
     cmd.rect = d;
     cmd.radius = static_cast<float>(dp(radius)) * m_.scaleAvg();
     cmd.corners = Corners(cmd.radius);
-    cmd.color = c;
+    cmd.color = sc;
 }
 
 void DisplayListCanvas::strokeRect(const Rect& r, const Color& c, int width) {
@@ -828,17 +837,19 @@ void DisplayListCanvas::drawBackdropBlur(const Rect& rect, float blur, const Cor
     cmd.imageAlpha = alpha;
 }
 
-void DisplayListCanvas::fillEllipse(const Rect& r, const Color& c) {    if (m_.hasRotation()) {
+void DisplayListCanvas::fillEllipse(const Rect& r, const Color& c) {
+    const Color sc = c;
+    if (m_.hasRotation()) {
         PathData el;
         fillEllipsePath(r, el);
-        emitPath(el, c, false, Point(0, 0));
+        emitPath(el, sc, false, Point(0, 0));
         return;
     }
     const Rect d = toDevice(r);
     if (!visible(d)) return;
     DrawCmd& cmd = push(CmdType::FillEllipse);
     cmd.rect = d;
-    cmd.color = c;
+    cmd.color = sc;
 }
 
 void DisplayListCanvas::strokeEllipse(const Rect& r, const Color& c, int width) {
@@ -1226,8 +1237,9 @@ void DisplayListCanvas::fillRect(const RectF& r, const Color& c) {
         fillRect(roundedRect(r), c);
         return;
     }
+    const Color sc = c;
     if (m_.hasRotation()) {
-        emitContoursTransformed(makeRectContour(r), c);
+        emitContoursTransformed(makeRectContour(r), sc);
         return;
     }
     const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
@@ -1236,7 +1248,7 @@ void DisplayListCanvas::fillRect(const RectF& r, const Color& c) {
     cmd.rect = coveringRect(d);
     cmd.rf = d;
     cmd.subpixel = true;
-    cmd.color = c;
+    cmd.color = sc;
 }
 
 void DisplayListCanvas::fillRect(const RectF& r, const Brush& b) {
@@ -1269,9 +1281,10 @@ void DisplayListCanvas::fillRoundRect(const RectF& r, float radius, const Color&
         fillRoundRect(roundedRect(r), static_cast<int>(std::lround(radius)), c);
         return;
     }
+    const Color sc = c;
     const Corners oc(rad);
     if (m_.hasRotation()) {
-        emitContoursTransformed(makeRoundRectContour(r, oc), c);
+        emitContoursTransformed(makeRoundRectContour(r, oc), sc);
         return;
     }
     const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
@@ -1282,7 +1295,7 @@ void DisplayListCanvas::fillRoundRect(const RectF& r, float radius, const Color&
     cmd.subpixel = true;
     cmd.radius = rad;
     cmd.corners = oc;
-    cmd.color = c;
+    cmd.color = sc;
 }
 
 void DisplayListCanvas::fillRoundRect(const RectF& r, float radius, const Brush& b) {
@@ -1317,6 +1330,7 @@ void DisplayListCanvas::fillRoundRect(const RectF& r, const Corners& corners, co
         fillRoundRect(r, corners.tl, c);
         return;
     }
+    const Color sc = c;
     const float k = scale_ * m_.scaleAvg();
     const Corners dc(corners.tl * k, corners.tr * k, corners.br * k, corners.bl * k);
     if (isIntegralRect(r)) {
@@ -1324,7 +1338,7 @@ void DisplayListCanvas::fillRoundRect(const RectF& r, const Corners& corners, co
         return;
     }
     if (m_.hasRotation()) {
-        emitContoursTransformed(makeRoundRectContour(r, dc), c);
+        emitContoursTransformed(makeRoundRectContour(r, dc), sc);
         return;
     }
     const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
@@ -1335,7 +1349,7 @@ void DisplayListCanvas::fillRoundRect(const RectF& r, const Corners& corners, co
     cmd.subpixel = true;
     cmd.radius = dc.tl;
     cmd.corners = dc;
-    cmd.color = c;
+    cmd.color = sc;
 }
 
 void DisplayListCanvas::fillRoundRect(const RectF& r, const Corners& corners, const Brush& b) {
@@ -1447,8 +1461,9 @@ void DisplayListCanvas::fillEllipse(const RectF& r, const Color& c) {
         fillEllipse(roundedRect(r), c);
         return;
     }
+    const Color sc = c;
     if (m_.hasRotation()) {
-        emitContoursTransformed(makeEllipseContour(r), c);
+        emitContoursTransformed(makeEllipseContour(r), sc);
         return;
     }
     const RectF d = m_.mapRectF(r).intersected(RectF(clip_));
@@ -1457,7 +1472,7 @@ void DisplayListCanvas::fillEllipse(const RectF& r, const Color& c) {
     cmd.rect = coveringRect(d);
     cmd.rf = d;
     cmd.subpixel = true;
-    cmd.color = c;
+    cmd.color = sc;
 }
 
 void DisplayListCanvas::fillEllipse(const RectF& r, const Brush& b) {

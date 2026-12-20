@@ -61,6 +61,9 @@ public:
     // 只影响"画到哪、点到哪、脏区在哪"，不改子控件的 geometry，
     // 所以滚动一帧只是改一个整数，不触发任何重排。
     virtual Point childOffset() const { return Point(0, 0); }
+    // 面板实际铺底颜色：分割器据此让两侧把手背景分别贴合相邻面板。
+    // 默认透明 = 调用方（如 Splitter）沿用自身把手样式。
+    virtual Color backgroundColor() const { return Color(); }
 
     // ---- 几何 ----
     const Rect& geometry() const { return geo_; }
@@ -160,6 +163,15 @@ public:
     void setOpacity(float a);
     float opacity() const { return opacity_; }
 
+    // 派生表面透明度：本控件及其子树的“表面底色”按所在 Acrylic 窗口的着色强度（0..1）
+    // 自动派生 alpha，文字、描边、图标保持不透明；非 Acrylic 窗口或 k=1 时不生效。
+    // 用于透明窗体/透明侧栏内部，避免里面控件仍是实心色块。
+    void setDerivedSurfaceOpacity(bool on);
+    bool derivedSurfaceOpacity() const { return derivedSurfaceOpacity_; }
+    // 自身或任一祖先声明了派生表面透明度：弹出面板据此判断“父部件是否透明”，
+    // 命中才派生，否则按普通不透明弹层绘制。
+    bool inDerivedSurfaceOpacityTree() const;
+
     // 外部装饰：在「本控件 + 全部子控件」都画完之后追加一次，坐标系是本控件局部坐标。
     // 任何控件都能挂，不需要继承 —— 选中框、错误红框、序号徽标都走这里。
     // 注意到装饰层拿不到 hover 状态：它是"静态叠加"，要响应悬停请用控件自己的 Style。
@@ -209,6 +221,11 @@ public:
     // 窗口给弹出浮层自动画外投影时登记的外扩量（设备像素）。与控件自己声明的
     // shadowExtent 取较大者，用于脏区/裁剪，保证阴影动画和收起时不残留。
     int paintedShadowExtent() const { return shadowExtent() > overlayShadowPad_ ? shadowExtent() : overlayShadowPad_; }
+    // 控件实际需要向自身矩形外绘制/重绘/裁剪让出的像素：浮层阴影 + 一体式 hover/pressed 光晕。
+    int paintOverflowExtent() const;
+    int paintGlowPadding() const;
+    // 供 Window 为浮层/弹窗根控件补画自身光晕（普通子控件由父级绘制树统一调用）。
+    void paintOwnGlow(Canvas& canvas);
     void setOverlayShadowPad(int px) { overlayShadowPad_ = px > 0 ? px : 0; }
     int overlayShadowPad() const { return overlayShadowPad_; }
     // 作为浮层时：底板是否走"高斯模糊背景"（窗口把已模糊的整屏底图裁到本浮层下，
@@ -364,6 +381,7 @@ protected:
     bool focusVisible_ = true;   // 程序性聚焦默认算"用户看得见"，鼠标路径会关掉
     bool layered_ = false;
     float opacity_ = 1.f;
+    bool derivedSurfaceOpacity_ = false;
     int clipRadius_ = 0;
     Rect childrenClip_;   // 空 = 不裁子控件
     std::unique_ptr<Theme> themeOverride_;

@@ -50,6 +50,8 @@ public:
     // 填充规则（G7）：只影响之后录制的"用户几何填充"与路径裁剪，随 save/restore 回滚
     void setFillRule(FillRule r) override { fillRule_ = r; }
     FillRule fillRule() const override { return fillRule_; }
+    void setSurfaceFillOpacity(float alpha) override;
+    float surfaceFillOpacity() const override { return surfaceFillOpacity_; }
     void beginMask(const Rect& dst, const Brush& gradient) override;
     void beginMask(const ImageRef& alpha, const Rect& src, const Rect& dst) override;
     void endMask() override;
@@ -172,6 +174,7 @@ private:
         StrokeStyle stroke;
         BlendMode blend = BlendMode::SourceOver;
         FillRule fillRule = FillRule::NonZero;
+        float surfaceFillOpacity = 1.f;
     };
 
     // 正在录制的图层帧：cur_ 指向它的子列表
@@ -204,6 +207,7 @@ private:
     StrokeStyle stroke_;
     BlendMode blend_ = BlendMode::SourceOver;
     FillRule fillRule_ = FillRule::NonZero;
+    float surfaceFillOpacity_ = 1.f;
     std::vector<State> stack_;
 };
 

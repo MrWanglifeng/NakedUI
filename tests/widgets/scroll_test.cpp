@@ -112,9 +112,12 @@ int main() {
         c->setMinimumSize(Size(100, 800));   // 只能竖着滚
         s->setContent(c);
 
-        // 默认：AsNeeded + 常驻预留。有可滚范围才占边，占的宽度 = 9dp + 3dp
+        // 默认：AsNeeded + 浮层（不占视口）；切到预留模式才扣条宽（9dp + 3dp）
         check(s->verticalBarShown(), "内容高于视口 → 竖条需要", "on");
         check(!s->horizontalBarShown(), "宽度没超 → 横条不要", "off");
+        expectInt("默认浮层模式不占视口", s->viewport().w, 300);
+
+        s->setScrollBarOverlay(false);
         expectInt("预留模式扣掉条宽", s->viewport().w, 300 - s->dp(9) - s->dp(3));
 
         s->setVerticalScrollBarPolicy(ScrollView::BarPolicy::AlwaysOff);

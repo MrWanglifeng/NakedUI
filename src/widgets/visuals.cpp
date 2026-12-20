@@ -76,7 +76,8 @@ void paintButtonVisual(Canvas& c, const Rect& r, const Theme& t, const ButtonSty
         if (st.enabled && s.hasBrush && s.brush.isGradient()) {
             c.fillRoundRect(g.fill, g.fillRadius, s.brush);
         } else if (bg.a > 0) {
-            c.fillRoundRect(g.fill, g.fillRadius, bg);
+            // 只有按钮底板表面填充参与派生透明度；边框、文字、图标保持原样。
+            c.fillRoundRect(g.fill, g.fillRadius, c.deriveSurfaceFill(bg));
         }
         // 边框恢复绘制：外沿就是 outer（与光晕同矩形/同圆角），底色四边各收 1px，
         // 因此边框始终比 hover 底色每边大 1px，不再出现"边框比底色小一圈"。
@@ -133,6 +134,7 @@ void paintLabelVisual(Canvas& c, const Rect& r, const Theme& t, const LabelStyle
 void paintSliderVisual(Canvas& c, const Rect& r, const Theme& t, const SliderStyle& s,
                        const VisualState& st, float value01, bool useAccent, const Color& accent) {
     (void)t;
+    // 滑块是交互反馈极强的指示控件：轨道、已填段、旋钮都不参与派生透明度，保持全不透明。
     const Color fill = useAccent ? accent : s.filled;
 
     const int centerY = r.y + r.h / 2;
@@ -195,7 +197,8 @@ void paintComboVisual(Canvas& c, const Rect& r, const Theme& t, const ComboStyle
     } else {
         const SurfaceGeometry g =
             makeSurfaceGeometry(r, s.radius, s.borderWidth, s.borderWidth > 0 && border.a > 0, c.scaleFactor());
-        if (bg.a > 0) c.fillRoundRect(g.fill, g.fillRadius, bg);
+        // 只有输入框底板表面填充参与派生透明度；边框、文字、箭头保持原样。
+        if (bg.a > 0) c.fillRoundRect(g.fill, g.fillRadius, c.deriveSurfaceFill(bg));
         paintSurfaceBorder(c, g, border);
         if (st.focused && st.enabled) {
             c.strokeRoundRect(g.outer, g.radius, s.focusRing, visualStroke(c, t.focusRingWidth));
@@ -248,7 +251,8 @@ void paintPanelVisual(Canvas& c, const Rect& r, const Theme& t, const PanelStyle
         return;
     }
     const int radius = std::max(0, s.radius);
-    if (s.bg.a > 0) c.fillRoundRect(r, radius, s.bg);
+    // 面板底板表面填充参与派生透明度；边框保持原样。
+    if (s.bg.a > 0) c.fillRoundRect(r, radius, c.deriveSurfaceFill(s.bg));
     if (s.border.a > 0 && s.borderWidth > 0) {
         const SurfaceGeometry g = makeSurfaceGeometry(r, radius, s.borderWidth, true, c.scaleFactor());
         paintSurfaceBorder(c, g, s.border);
@@ -284,13 +288,14 @@ void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBo
     if (s.shape) {
         s.shape.call(c, r, st);
     } else {
-        if (bg.a > 0) c.fillRoundRect(r, radius, bg);
+        // 卡片底板与标题带属于表面填充，参与派生透明度；高亮反馈、强调条、分隔线、边框、标题保持原样。
+        if (bg.a > 0) c.fillRoundRect(r, radius, c.deriveSurfaceFill(bg));
         // 标题带只在 Card 有；圆角处必须跟卡片轮廓裁，否则带子会从圆角探出两个直角。
         if (card && bandHeight > 0 && s.bandBackground.a > 0) {
             c.save();
             c.clipRoundRect(r, radius);
             c.fillRect(Rect(r.x, r.y, r.w, bandHeight),
-                       st.enabled ? s.bandBackground : t.surfaceAlt);
+                       c.deriveSurfaceFill(st.enabled ? s.bandBackground : t.surfaceAlt));
             c.restore();
         }
         // 行反馈：hover / 按下时把标题带（或收起态整张卡）提亮一档，同样跟着轮廓裁。
@@ -379,6 +384,7 @@ void paintCheckVisual(Canvas& c, const Rect& box, const Theme& t, const CheckSty
                       const std::string& label, const Rect& labelRect, int fontPtOverride) {
     const bool en = st.enabled;
 
+    // 勾选框 / 单选框是强交互反馈控件：底色、边框、勾号、文字整体不参与派生透明度。
     // 底色 / 边框：勾选后整块变成强调色，未勾选时 hover 提亮
     Color bg = st.hover01 > 0.001f ? mixColor(s.boxBg, s.boxBgHover, st.hover01) : s.boxBg;
     Color border = st.hover01 > 0.001f ? mixColor(s.boxBorder, s.boxBorderHover, st.hover01) : s.boxBorder;
@@ -456,6 +462,7 @@ void paintProgressVisual(Canvas& c, const Rect& trackRect, const Theme& t, const
     const bool en = st.enabled;
     if (trackRect.isEmpty()) return;
 
+    // 进度条是交互/状态反馈强烈的指示控件，轨道与进度段不参与派生透明度。
     // 进度条胶囊圆角同样传逻辑 dp，由 Canvas 统一换算一次 DPI。
     const int radius = std::max(0, s.radius);
     const int rr = radius;
@@ -530,6 +537,7 @@ void paintSwitchVisual(Canvas& c, const Rect& trackRect, const Theme& t, const S
     const bool en = st.enabled;
     if (trackRect.isEmpty()) return;
 
+    // 开关是强交互反馈控件：轨道、滑块、焦点环、文字整体不参与派生透明度。
     const float on = std::min(1.f, std::max(0.f, knob01));
     const int rr = std::max(1, s.trackHeight / 2);
 

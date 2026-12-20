@@ -1087,7 +1087,8 @@ void PlainTextEdit::paint(Canvas& c) {
     const Rect r = rect();
     const int radius = std::max(0, s.radius);
 
-    c.fillRoundRect(r, radius, s.bg);
+    // 只有编辑区表面底色参与派生透明度；边框、行号栏文字、选区、光标保持原样。
+    c.fillRoundRect(r, radius, c.deriveSurfaceFill(s.bg));
     const float emphasis = isEnabled() ? std::max(focus01_, hover01_ * .36f) : 0.f;
     c.strokeRoundRect(Rect::fromLTRB(0, 0, r.w - 1, r.h - 1), radius, detail::mix01(s.border, s.borderFocus, emphasis),
                       visualStroke(c, s.borderWidth));

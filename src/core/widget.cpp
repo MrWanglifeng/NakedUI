@@ -4,12 +4,59 @@
 #include "nakedui/core/application.h"
 #include "nakedui/core/layout.h"
 #include "nakedui/core/window.h"
+#include "nakedui/graphics/stroke.h"
+#include "nakedui/theme/theme.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 
 namespace nui {
+namespace {
+
+// hover/pressed 光晕与底色一体绘制：在控件（含内部行/页签这类子区域光晕）画完之后，
+// 按同一 rect/圆角挖掉轮廓内部，只在轮廓外侧铺柔光。
+// 光晕只落在底色轮廓之外，轮廓内一个像素都不叠，因此不会二次染色，
+// 也不会因为以前向外让 1px 而在圆角边留下明显空隙。
+void paintWidgetGlow(Canvas& c, Widget* w) {
+    if (!w || !w->isVisible() || !w->isEnabled()) return;
+    const Theme& theme = w->theme();
+    if (!theme.glowEnabled || !c.caps().shadow) return;
+    Widget::FocusGlowSpec spec;
+    if (!w->focusGlow(spec) || spec.strength <= 0.001f || spec.rect.isEmpty()) return;
+    const int baseA = std::clamp(static_cast<int>(spec.color.a), 0, 255);
+    const int a = std::clamp(static_cast<int>(std::lround(static_cast<float>(baseA) * spec.strength * 0.90f)), 0, 255);
+    if (a <= 0) return;
+
+    const int radius = std::max(0, spec.radius);
+    const int pad = w->dp(12);
+    const Rect outer = w->rect().adjusted(-pad, -pad, -pad, -pad);
+    PathData outside;
+    outside.beginContour();
+    outside.addPoint(static_cast<float>(outer.x), static_cast<float>(outer.y));
+    outside.addPoint(static_cast<float>(outer.right()), static_cast<float>(outer.y));
+    outside.addPoint(static_cast<float>(outer.right()), static_cast<float>(outer.bottom()));
+    outside.addPoint(static_cast<float>(outer.x), static_cast<float>(outer.bottom()));
+    // 精确挖掉 hover 底色轮廓本身：光晕只留在外侧，不往半透明底色里染色。
+    // Path 坐标和 Canvas 矩形一样已经是设备像素，圆角按画布 DPI 换算到设备像素，
+    // 才能和 fillRoundRect / drawShadow 的圆角完全重合（否则高 DPI 下洞比底色小一圈）。
+    fillRoundRectPath(spec.rect, static_cast<float>(c.dp(radius)), outside);
+    outside.computeBounds(1);
+
+    c.save();
+    c.setFillRule(FillRule::EvenOdd);
+    c.clipPath(PathRef(new PathData(outside)), Point(0, 0));
+    Canvas::ShadowSpec glow;
+    glow.dx = 0.f;
+    glow.dy = 0.f;
+    glow.blur = static_cast<float>(c.dp(3));  // ShadowSpec::blur 是设备像素：3dp * 当前 DPI
+    glow.spread = 0.f;
+    glow.color = spec.color.withAlpha(a);
+    c.drawShadow(spec.rect, radius, glow);
+    c.restore();
+}
+
+} // namespace
 
 Widget::Widget() = default;
 
@@ -145,7 +192,7 @@ void Widget::setGeometry(const Rect& r) {
     if (Window* win = window()) {
         // 阴影画在控件矩形外面，脏区照样要含它（和 update() 里同一套口径）
         Rect vac = oldWindowRect;
-        const int e = paintedShadowExtent();
+        const int e = paintOverflowExtent();
         if (e > 0) vac = vac.adjusted(-e, -e, -e, -e);
         win->requestRepaint(vac);
     }
@@ -284,13 +331,25 @@ void Widget::adjustSize() {
 
 // -------------------------------------------------------------------- 绘制
 
+int Widget::paintGlowPadding() const {
+    return theme().glowEnabled ? dp(12) : 0;
+}
+
+void Widget::paintOwnGlow(Canvas& c) {
+    paintWidgetGlow(c, this);
+}
+
+int Widget::paintOverflowExtent() const {
+    return std::max(paintedShadowExtent(), paintGlowPadding());
+}
+
 void Widget::update() {
     if (Window* w = window()) {
         // 脏区要含浮层阴影的外扩部分：阴影画在控件矩形**外面**，
         // 只标自身矩形的话那一圈永远轮不到重画（菜单的阴影就是因此整圈不出现，
         // 只有偶尔整窗重绘时才在角落露出一点，看着像"黑三角"）。
         Rect wr = windowRect();
-        const int e = paintedShadowExtent();
+        const int e = paintOverflowExtent();
         // adjusted(l,t,r,b) 的右/下是“从右/下边往里收”，要外扩就四个方向都给负值。
         if (e > 0) wr = wr.adjusted(-e, -e, -e, -e);
         w->requestRepaint(wr);
@@ -376,6 +435,20 @@ void Widget::setLayered(bool on) {
     layered_ = on;
     if (on && layerId_ == 0) layerId_ = nextLayerId();
     update();
+}
+
+void Widget::setDerivedSurfaceOpacity(bool on) {
+    if (derivedSurfaceOpacity_ == on) return;
+    derivedSurfaceOpacity_ = on;
+    update();
+    for (Widget* child : children_) child->update();
+}
+
+bool Widget::inDerivedSurfaceOpacityTree() const {
+    for (const Widget* w = this; w; w = w->parent_) {
+        if (w->derivedSurfaceOpacity_) return true;
+    }
+    return false;
 }
 
 void Widget::setOpacity(float a) {
@@ -605,24 +678,55 @@ void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
     if (wrapClip) c.clipRoundRect(rect(), clipRadius_);
     if (wrapOpacity) c.beginOpacity(opacity_);
 
+    // 派生表面透明度：在整棵子树绘制期间把画布的表面填充 alpha 切到窗口 Acrylic 着色强度；
+    // 离开作用域（含图层提前 return）必须恢复，不能漏给兄弟控件。
+    const float prevSurfaceOpacity = c.surfaceFillOpacity();
+    if (derivedSurfaceOpacity_) {
+        // 自身在 Acrylic 窗口内用窗口着色强度；独立顶层弹窗（Popover/菜单）自身没有
+        // Acrylic，但内容从主窗迁出时仍应沿用所属主窗的 Acrylic 强度，避免弹层里控件变回实心。
+        const Window* host = window();
+        float k = 1.f;
+        for (int depth = 0; host && depth < 8; ++depth) {
+            if (host->acrylicBackdropActive()) {
+                k = std::clamp(host->acrylicBackdropOpacity(), 0.f, 1.f);
+                break;
+            }
+            Window* owner = host->isPopup() ? host->popupOwner() : nullptr;
+            if (!owner || owner == host) break;
+            host = owner;
+        }
+        c.setSurfaceFillOpacity(k);
+    }
+    struct SurfaceOpacityGuard {
+        Canvas& canvas;
+        float prev;
+        ~SurfaceOpacityGuard() { canvas.setSurfaceFillOpacity(prev); }
+    } surfaceGuard{c, prevSurfaceOpacity};
+
     // 图层缓存：只有"整块都可见"才值得缓存——被裁掉一半时缓存的内容永远不完整，
     // 每次滚动都得重建，反而更慢。半露的控件老老实实走普通路径。
     // 另外：带组透明的控件不进图层——离屏结果本身就带 alpha，缓存后每帧再乘一次会双重衰减。
     if (layered_ && !wrapOpacity && !isAnimating() && (cull.isEmpty() || cull.contains(rect()))) {
         if (layerId_ == 0) layerId_ = nextLayerId();
-        if (c.beginLayer(layerId_, rect())) {
+        const int layerPad = paintOverflowExtent();
+        const Rect layerRect = layerPad > 0 ? rect().adjusted(-layerPad, -layerPad, -layerPad, -layerPad) : rect();
+        if (c.beginLayer(layerId_, layerRect)) {
             paint(c);
             const Point off = childOffset();
             const bool clipKids = !childrenClip_.isEmpty();
             for (Widget* child : children_) {
                 if (!child->visible_) continue;
-                if (clipKids && child->geo_.translated(off).intersected(childrenClip_).isEmpty()) continue;
+                const int extend = child->paintOverflowExtent();
+                const Rect childGeo = child->geo_.translated(off);
+                const Rect childPaintGeo = extend > 0
+                    ? childGeo.adjusted(-extend, -extend, -extend, -extend) : childGeo;
+                if (clipKids && childPaintGeo.intersected(childrenClip_).isEmpty()) continue;
                 c.save();
                 if (clipKids) c.clipRect(childrenClip_);
                 c.translate(child->geo_.x + off.x, child->geo_.y + off.y);
-                const int extend = child->paintedShadowExtent();
                 c.clipRect(extend > 0 ? child->rect().adjusted(-extend, -extend, -extend, -extend) : child->rect());
                 child->paintTreeCulled(c, Rect());  // 层内不裁：整层本来就全在视口里
+                paintWidgetGlow(c, child);
                 c.restore();
             }
             // 装饰层在子控件之上，且必须画进图层里（否则图层重建时装饰会消失）
@@ -648,7 +752,7 @@ void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
         if (clipKids && child->geo_.translated(off).intersected(childrenClip_).isEmpty()) continue;
         // 视口外：连指令都不录，这是滚动视图最省的一刀。
         // 子控件若声明了外扩绘制（阴影/焦点光晕），判断也要按外扩后的矩形来。
-        const int childExtent = child->paintedShadowExtent();
+        const int childExtent = child->paintOverflowExtent();
         const Rect childPaintGeo = childExtent > 0
                                        ? child->geo_.translated(off).adjusted(-childExtent, -childExtent,
                                                                               -childExtent, -childExtent)
@@ -663,11 +767,12 @@ void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
         c.save();
         if (clipKids) c.clipRect(childrenClip_);
         c.translate(child->geo_.x + off.x, child->geo_.y + off.y);
-        // 声明了外扩绘制量（shadowExtent，例如输入框的焦点光晕）的子控件：
+        // 声明了外扩绘制量（shadowExtent / hover 光晕）的子控件：
         // 裁剪框跟着外扩，否则光晕/投影会被切在控件矩形边上。
-        const int extend = child->paintedShadowExtent();
+        const int extend = child->paintOverflowExtent();
         c.clipRect(extend > 0 ? child->rect().adjusted(-extend, -extend, -extend, -extend) : child->rect());
         child->paintTreeCulled(c, childCull);
+        paintWidgetGlow(c, child);
         c.restore();
     }
 

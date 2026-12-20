@@ -5,10 +5,12 @@
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace nui {
+namespace detail { class PageSlide; }
 
 // 标签页：一条自绘的标签条 + 一块页面区。
 //
@@ -23,6 +25,7 @@ namespace nui {
 class TabWidget : public Widget {
 public:
     explicit TabWidget(Widget* parent = nullptr);
+    ~TabWidget() override;
 
     // ---- 页 ----
     // page 可为空（只要一条标签条）；非空时接管所有权。
@@ -113,6 +116,7 @@ private:
     void invalidateTabs() const;
 
     void syncPages();            // 页面几何 + 可见性（切页/增删页/改尺寸都走这里）
+    void startPageSlide(Widget* oldPage, Widget* newPage, int direction, int ms, Easing ease);
     int nextEnabled(int from, int dir, bool wrap) const;
 
     // 滑块 / hover 动画的几何与状态
@@ -125,6 +129,7 @@ private:
     std::vector<Tab> tabs_;
     int current_ = -1;
     bool closableAll_ = false;
+    std::unique_ptr<detail::PageSlide> pageSlide_;
 
     mutable std::vector<int> widths_;
     mutable std::vector<int> starts_;

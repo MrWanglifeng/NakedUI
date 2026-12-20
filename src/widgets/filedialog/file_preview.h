@@ -32,6 +32,7 @@ class Preview final : public Widget {
 public:
     explicit Preview(Widget* parent) : Widget(parent) {}
     void showSelection(const std::vector<std::string>& paths);
+    Color backgroundColor() const override { return theme().surfaceAlt; }
     void paint(Canvas& canvas) override;
 
 private:

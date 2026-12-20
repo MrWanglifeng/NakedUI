@@ -5,12 +5,22 @@
 
 #include "nakedui/graphics/icon.h"
 #include "nakedui/core/window.h"
+#include "nakedui/widgets/image.h"
+#include "nakedui/widgets/label.h"
 #include "motion_util.h"
 
 #include <algorithm>
 #include <utility>
 
 namespace nui {
+
+namespace {
+// 标题栏插槽里的纯信息展示控件（文本标签、静态图片）：不接收点击，也不应该把
+// HTCAPTION 区挖掉，否则按住它们拖不动窗口。按钮、下拉框等交互控件仍按 HTCLIENT 处理。
+bool isTitleInfoWidget(const Widget* w) {
+    return dynamic_cast<const Label*>(w) != nullptr || dynamic_cast<const Image*>(w) != nullptr;
+}
+}  // namespace
 
 TitleBar::TitleBar(const std::string& title, Widget* parent) : Widget(parent), title_(title) {
     // 高度锁死、宽度交给布局拉伸（竖排布局的交叉轴会铺满）
@@ -341,11 +351,14 @@ void TitleBar::syncCaptionRects() {
 
     interactiveScratch_.clear();
     for (Widget* w : leading_) {
-        if (w && w->isVisible() && w->width() > 0) interactiveScratch_.push_back(at(w->geometry()));
+        if (w && w->isVisible() && w->width() > 0 && !isTitleInfoWidget(w))
+            interactiveScratch_.push_back(at(w->geometry()));
     }
     for (Widget* w : trailing_) {
-        if (w && w->isVisible() && w->width() > 0) interactiveScratch_.push_back(at(w->geometry()));
+        if (w && w->isVisible() && w->width() > 0 && !isTitleInfoWidget(w))
+            interactiveScratch_.push_back(at(w->geometry()));
     }
+    // 图标控件也属于展示信息，从交互区挖掉后按住它同样能拖动标题栏。
     win->setCaptionInteractiveRects(interactiveScratch_);
 }
 
@@ -375,7 +388,8 @@ bool TitleBar::mousePressEvent(MouseEvent& e) {
     // 控件边缘的空白里），事件会冒泡到这里；此时开始拖动 = 用户点一下控件、窗口跟着跑。
     const auto inSlot = [&](const std::vector<Widget*>& ws) {
         for (Widget* w : ws) {
-            if (w && w->isVisible() && w->geometry().contains(e.pos())) return true;
+            if (w && w->isVisible() && !isTitleInfoWidget(w) && w->geometry().contains(e.pos()))
+                return true;
         }
         return false;
     };
@@ -607,7 +621,11 @@ void TitleBar::paint(Canvas& c) {
     // 平台层的 WM_NCHITTEST 必须立刻看到新坐标，否则点按钮会点到隔壁。
     syncCaptionRects();
 
-    c.fillRect(r, s.background);
+    c.fillRect(r, [this, &s](const Canvas& canvas) {
+        if (const Window* w = window(); w && w->acrylicBackdropActive()) return w->acrylicTint(s.background, 0.52f);
+        // 落在透明子树内的标题栏（例如弹层/嵌入式窗体）只派生表面底色，边框与按钮保持原样。
+        return canvas.deriveSurfaceFill(s.background);
+    }(c));
     // 底部 1px 分隔线，和内容区分开
     c.fillRect(Rect(0, r.h - c.dp(1), r.w, c.dp(1)), s.border);
 

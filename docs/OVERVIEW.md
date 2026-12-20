@@ -4,16 +4,16 @@
 > 本文是唯一的总览文档，回答三件事：**已具备什么能力 / 还欠什么 / 已完成的部件有哪些已知缺陷**。
 > 下一步做什么、每个部件的功能规格，见 `docs/HANDOFF.md`。
 >
-> 基线：2026-12-13，`master` 分支（提交 `7115804`）。
+> 基线：2026-12-13，`master` 分支（提交 `7115804`）；2026-12-20 增补手风琴窗体、原生 Acrylic 与 NakedUIDemo。
 
 ## 一、规模与形态
 
 | 项 | 数值 |
 |---|---|
-| 自有代码 | 约 5.21 万行 / 181 个文件（`src` + `include`） |
+| 自有代码 | 约 5.21 万行 / 181 个文件（`src` + `include`，早期基线） |
 | 字体子模块 `nkfont` | 约 1.53 万行 / 69 个文件（自研 TTF/TTC 解析，唯一真源） |
-| 控件 | 43 个控件 / 44 个公共头（含 Dock 六件；`docktypes.h` 只放类型） |
-| 测试 | 52 套单测 + 渲染基线 `bench` + 两个示例（`gallery`、`treeview_demo`） |
+| 控件 | 52 个控件公共头（含 Dock 六件；`docktypes.h` 只放类型） |
+| 测试 | 单测源码 107 个文件（按 core / raster / text / widgets 分目录）+ 渲染基线 `bench` + 三个示例（`examples/NakedUIDemo`） |
 | 依赖 | **零第三方**：JSON、SVG、PNG 解码、字体解析、排序算法全部自研 |
 | 产物 | 全静态 exe，`exe + assets\` 拷走即跑，无运行时 DLL |
 
@@ -46,7 +46,7 @@
 | 文字 | 轮廓取字形 + 字形图集 + 排版 + 16× 垂直超采样；下划线/删除线、旋转、竖排、双向文本、子像素定位 |
 | 控件树 | 父子所有权、坐标链、命中测试、事件冒泡与隐式捕获、焦点链、`visible/enabled` 继承 |
 | 布局 | 盒式布局（横/纵、伸缩、间距、边距）+ `GridLayout`（`Fixed`/`Stretch`/`Content` 轨道、跨行列） |
-| 样式 | token 表、两套主题（`darkModern` / `darkIndustrial`）、三级覆盖、样式函数与控件解耦、14 条 tween 缓动 |
+| 样式 | token 表、12 套内置主题（2 基础 + 5 亮 + 5 暗现代）、三级覆盖、样式函数与控件解耦、14 条 tween 缓动 |
 | 浮层 | 菜单级联、Tooltip、Toast、Esc/点外关闭、贴边翻转定位 |
 | 滚动 | `ScrollView`（视口裁剪 + 子控件剔除）、`ScrollArea`、`VirtualList`（池化 + 变高前缀和）；滚动条三态策略 × 两档位置、静止 4dp / 显形 9dp、宽判定带 |
 | 窗口 | 无边框窗口、自绘标题栏（五段布局 + 插槽）、窗口按钮、缩放边、跨 DPI、1px 描边 |
@@ -56,7 +56,7 @@
 | 文件与配置 | `file.h`（整文件读写/原子写/列目录/已知目录/时间戳）、`settings.h`（JSON 落地，`/` 分段 key）、`file_watcher.h`（轮询式改动监视） |
 | 拖放 | `DropEvent` + `Widget::dropEvent` + `Window::dropFiles`，平台侧 `WM_DROPFILES`（从资源管理器拖文件进窗口） |
 
-### 3.2 控件（46 个）
+### 3.2 控件（公共头 52 个）
 
 `Panel` `Label` `Button`（含 `ButtonVariant`）`CheckBox` / `RadioButton` `ComboBox` `Slider` `LineEdit`（IME/选区/撤销/复制粘贴）`PlainTextEdit`（多行/行号/软换行/撤销/IME）`SpinBox` `Switch` `ProgressBar` `Splitter` `Toolbar` `Menu` `Popover` `GroupBox` / `CardGroupBox` `Expander` / `AccordionMenu` `ContentPanel` `SegmentedControl` `BreadcrumbBar` `StatusBar` `ScrollArea` `ScrollView` `VirtualList` `TableView` `TabWidget` `TitleBar` `Image` `Toast` `Dialog` `FilterPanel` `TreeView` `RibbonBar` / `RibbonPage` / `RibbonForm`，取色四件 `ColorButton` / `ColorEditor` / `ColorPickerPanel` / `ColorPickerPopup`，以及 Dock 六件 `DockTypes` `DockWidget` `DockArea` `DockContainer` `DockManager` `DockAutoHide`。
 
@@ -74,7 +74,9 @@
 - **SegmentedControl**：分段不建子控件，纯"矩形命中 + 自绘"。段宽按边界均分（余数落最后一段），滑块就是当前段矩形；点击按下记段、同段松开才切换，拖出取消；`Left/Right/Home/End` 键盘切换、鼠标点出的焦点不画环；`setCurrentIndex` 只在真的变了才发 `currentChanged`，`-1` 表示不选。`insertItem` 在选中段之前插入时选中自动后移。
 - **BreadcrumbBar**：`setPath` 归一化 `\`→`/` 并按段累计拼接（Windows `C:/Users`、POSIX `/usr/local` 都保留前导分隔符），根条目默认"此电脑"可关。宽度不够时从左边折进「…」菜单，至少保留末段；点段发 `pathActivated(累计路径)`（根条目发空串），双击任意处或点空白发 `editRequested`。单段文字实测宽度决定排布，末段用 `textCurrent` 高亮。
 - **StatusBar**：不用 Layout，左右两组槽位按各自 `sizeHint` 手动摆位（右侧从右往左），垂直居中、间隔统一。`showMessage` 显示期间左侧常驻槽隐藏、`clearMessage` 恢复；`addWidget` / `addPermanentWidget` / `removeWidget`（只摘不删）。`sizeHint` 宽 = 消息区 160dp + 右侧槽宽，高 26dp，顶部 1dp 分隔线。
-- **取色系**：`ColorPickerPanel`（饱和度/明度板 + 色相条 + 透明度条 + 16 格预设）、`ColorEditor`（RGB / HSV / Hex / Alpha 四种输入互相同步）、`ColorPickerPopup`（Panel + Editor 装进 Popover）、`ColorButton`（色块 + Hex + 下拉箭头）。HSV↔RGB 全网格往返最大通道误差 0；拖动时只脏色板/色相条/透明度条；出口永远是一个 `Color`（直通 alpha，不做预乘）；色相在灰阶/纯黑上保留上一次的值，不会拖回明度时跳回红。
+- **手风琴窗体（2026-12 新增）**：`AccordionWindow`（左侧整高 `AccordionMenu` + 右侧内容列两栏容器）与 `AccordionForm`（库内默认窗体，无整宽顶部标题栏；展开时标题在手风琴头部、收成窄轨后回到右侧 `TitleBar`）。支持窗口圆角同步裁剪与手风琴圆角联动、折叠/展开动画、窄轨点击弹出段内容、段标题加粗与段内正文字号差 2pt 并可设置字号、可收起标题/命令按钮/键盘窄轨导航。
+- **原生 Acrylic 与派生表面透明度（2026-12 新增）**：`Window::setAcrylicBackdrop(true, opacity)` 在 Win11 走 DWM 材质 + DirectComposition 透明合成，旧系统回退背景抓取模糊；透明窗体子树内的控件按窗口强度派生表面透明度，只作用于表面底色填充，边框、文字、图标与强交互指示控件（`RadioButton` / `CheckBox` / `Switch` / `Slider` / `ProgressBar` / `SegmentedControl`）保持不透明；`Popover` / `Menu` / `ComboBox` 下拉等顶层弹层自动判断父部件透明状态并沿嵌套层级继承。
+- **取色系**：`ColorPickerPanel`（饱和度/明度板 + 色相条 + 透明度条 + 16 格预设）、`ColorEditor`（RGB / HSV / Hex / Alpha 四种输入互相同步）、`ColorPickerPopup`（Panel + Editor 装进 Popover）、`ColorButton`（色块 + Hex + 下拉箭头）。HSV↔RGB 全网格往返最大通道误差 0；拖动时只脏色板/色相条/透明度条；出口永远是一个 `Color`（直通 alpha，不做预乘）；色相在灰阶/纯黑上保留上一次的值，不会拖回明度时跳回红。取色板边框绘制在板外紧贴边缘。
 - **Dialog**：卡片式布局，`OverlayPolicy::Modal`，`setCardWidth` / `setCardMaxHeight` / `setBodyMinHeight` / `setBodyScrollable` / `buttonAt` / `setButtonEnabled` / `cardSize`。
 - **Dock**：分割树、四步落点（容器四边条 + 区域十字 + 页签插入光标）、页签拖拽浮出与拖回、整组浮出（拖标题带 / 拖页签组）、浮窗停回原位（记父分割器路径 + 索引 + 比例）、跟手窗透明度（拖动 0.88 / 收进自动隐藏边 0.66）、拖拽中抑制 tooltip、Esc 取消、Flyout 四边自动隐藏、页签溢出改滚动键、JSON v2 快照、命名视角（perspective）、真中央块、Toast 抬到模态之上、F6 区域轮换与 Ctrl+Tab 面板轮换、跨窗口（主窗 ↔ 浮窗）拖拽。
 - **字体**：双路径可切换——GDI `GetGlyphOutlineW` 与自研 `TtfFontEngine`（`nkfont`：GPOS、CFF、可变字体、彩色字形、子集化、回退链），默认走自研路径。

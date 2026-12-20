@@ -508,7 +508,8 @@ void SpinBox::paint(Canvas& c) {
         vs.focused = focused;
         s.shape.call(c, r, vs);
     } else {
-        c.fillRoundRect(g.fill, g.fillRadius, on ? s.bg : s.bgDisabled);
+        // 只有输入框表面底色参与派生透明度；边框、分隔线、箭头按钮与箭头保持原样。
+        c.fillRoundRect(g.fill, g.fillRadius, c.deriveSurfaceFill(on ? s.bg : s.bgDisabled));
     }
 
     const Rect col = buttonColumnRect();

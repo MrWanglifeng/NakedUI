@@ -33,21 +33,31 @@ struct MenuItem {
     IconId icon = IconId::None;
 };
 
+struct MenuQuickAction {
+    int id = 0;
+    IconId icon = IconId::None;
+    std::string tooltip;
+    bool enabled = true;
+    float iconRotationDeg = 0.f;
+};
+
 class Menu : public Widget {
 public:
     explicit Menu(std::vector<MenuItem> items, Widget* parent = nullptr);
 
     // 在 anchor 旁边弹出；返回新菜单指针（所有权归窗口，关闭时自动释放）
-    static Menu* popup(Widget* anchor, std::vector<MenuItem> items, Placement pref = Placement::Auto);
+    static Menu* popup(Widget* anchor, std::vector<MenuItem> items, Placement pref = Placement::Auto,
+                       std::vector<MenuQuickAction> quick = {});
     // 锚点是一块区域而不是整个控件：工具条的一格、表格的一列、列表的一行。
     // owner 只用于取窗口与"关掉后把焦点还回去"，anchorRect 是**窗口客户区坐标**。
     static Menu* popupAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem> items,
-                         Placement pref = Placement::Auto);
+                         Placement pref = Placement::Auto, std::vector<MenuQuickAction> quick = {});
     // 独立顶层弹窗版：保留原 popup/popupAt（窗口内浮层），本组 API 用 PopupWindow 承载，
     // 可越出主窗口边界显示，多屏/贴边按工作区翻转。返回的 Menu 所有权归其 PopupWindow。
-    static Menu* popupTopLevel(Widget* anchor, std::vector<MenuItem> items, Placement pref = Placement::Auto);
+    static Menu* popupTopLevel(Widget* anchor, std::vector<MenuItem> items, Placement pref = Placement::Auto,
+                               std::vector<MenuQuickAction> quick = {});
     static Menu* popupTopLevelAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem> items,
-                                 Placement pref = Placement::Auto);
+                                 Placement pref = Placement::Auto, std::vector<MenuQuickAction> quick = {});
     bool isTopLevel() const { return popupHost_ != nullptr; }
     PopupWindow* popupHost() const { return popupHost_; }
 
@@ -81,8 +91,14 @@ public:
     void setStyle(const MenuStyle& s);
     const MenuStyle& style() const;
     void notifyStyleChanged() override;
+    // 菜单顶部横向纯图标操作条（可空）。文字通过 tooltip 显示。
+    void setQuickActions(std::vector<MenuQuickAction> actions);
+    const std::vector<MenuQuickAction>& quickActions() const { return quickActions_; }
+    Rect quickActionRect(int index) const;
+    int quickRowHeight() const;
 
     void paint(Canvas& c) override;
+    void resizeEvent(const Size& oldSize) override;
     // 菜单有外投影：告诉窗口把浮层裁剪框放大，否则阴影被整圈切掉、角上留黑三角
     int shadowExtent() const override;
     bool focusGlow(FocusGlowSpec& out) const override;
@@ -135,6 +151,12 @@ private:
     };
     std::vector<TextCacheEntry> textCache_;
 
+    void layoutQuickActions();
+    void activateQuick(int id);
+
+    class QuickButton;
+    std::vector<MenuQuickAction> quickActions_;
+    std::vector<QuickButton*> quickButtons_;
     std::vector<MenuItem> items_;
     int selected_ = -1;
     int hovered_ = -1;

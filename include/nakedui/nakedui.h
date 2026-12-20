@@ -74,6 +74,8 @@
 #include "concurrency/task_queue.h"
 
 // ---- widgets：控件（单层，与 src/widgets 一致）----
+#include "widgets/accordionwindow.h"
+#include "widgets/accordionform.h"
 #include "widgets/breadcrumb.h"
 #include "widgets/button.h"
 #include "widgets/checkbox.h"

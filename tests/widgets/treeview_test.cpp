@@ -421,6 +421,8 @@ void testColumnsAndMenus() {
 
     tree->setColumnWidth(1, 0);
     tree->setColumnWidth(0, 0);
+    // 默认滚动条为浮层不占宽；这里显式切回预留模式，验证“竖条占宽后仍可横滚到最后一列”。
+    tree->setScrollBarOverlay(false);
     tree->setGeometry(Rect(10, 10, tree->dp(200), tree->dp(90)));
     tree->setColumnWidth(0, 100);
     tree->setColumnWidth(1, 100);

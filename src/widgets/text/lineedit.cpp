@@ -769,11 +769,13 @@ void LineEdit::paint(Canvas& c) {
     const int radius = std::max(0, radiusOverride_ >= 0 ? radiusOverride_ : s.radius);
     const bool focused = hasFocus();
 
-    c.fillRoundRect(r, radius, s.bg);
+    // 只有输入框表面底色参与派生透明度；边框、文字、选区、光标保持原样。
+    c.fillRoundRect(r, radius, c.deriveSurfaceFill(s.bg));
     const float emphasis = isEnabled() ? std::max(focus01_, hover01_ * .36f) : 0.f;
     const Color borderCol = detail::mix01(s.border, s.borderFocus, emphasis);
-    c.strokeRoundRect(Rect::fromLTRB(r.left(), r.top(), r.right() - 1, r.bottom() - 1), radius,
-                      borderCol, visualStroke(c, s.borderWidth));
+    // Canvas 的整数 strokeRoundRect 是内描边：直接传 r 才能让四边都贴着实心底色外沿，
+    // 左/上与右/下保持对称，边框外不会再露出 1px 白色底。
+    c.strokeRoundRect(r, radius, borderCol, visualStroke(c, s.borderWidth));
 
     c.setFont(editFontSpec());
 

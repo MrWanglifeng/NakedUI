@@ -9,6 +9,7 @@
 #include "nakedui/core/window.h"
 #include "dockpaint.h"
 #include "../motion_util.h"
+#include "../page_transition.h"
 
 #include <algorithm>
 #include <cmath>
@@ -225,7 +226,9 @@ int DockTitleBar::tabCloseAt(const Point& p) const {
 //            铺到边界就停，剩下的靠滚动键翻。
 // 占位拖动时（dragTab_ 有效）先把被拖的那枚摘出来，按落点位置插一个等宽空槽，
 // 其余页签跟着回流 —— 条上看到的始终是"松手之后的样子"。
-DockTitleBar::TabLayout DockTitleBar::layoutTabs() const {
+DockTitleBar::TabLayout DockTitleBar::layoutTabs() const { return layoutTabsForScroll(scroll_); }
+
+DockTitleBar::TabLayout DockTitleBar::layoutTabsForScroll(int scrollIndex) const {
     TabLayout out;
     if (!area_) return out;
     const int n = area_->count();
@@ -271,7 +274,7 @@ DockTitleBar::TabLayout DockTitleBar::layoutTabs() const {
     }
 
     const int count = static_cast<int>(slots.size());
-    int first = out.overflow ? std::clamp(scroll_, 0, std::max(0, count - 1)) : 0;
+    int first = out.overflow ? std::clamp(scrollIndex, 0, std::max(0, count - 1)) : 0;
     // 滚过头（面板关掉了）时兜回来
     while (first > 0 && widthOf(slots[static_cast<size_t>(first)]) > limit - x) --first;
     out.first = first;
@@ -311,15 +314,68 @@ bool DockTitleBar::canScrollRight() const {
     return lay.last < static_cast<int>(lay.order.size()) - 1;
 }
 
+void DockTitleBar::resetScrollAnimation() {
+    scrollFromRects_.clear();
+    scroll01_ = 1.f;
+    scrollShiftPx_ = 0;
+}
+
+void DockTitleBar::startScrollTo(int next) {
+    if (!area_) return;
+    const int n = area_->count();
+    if (n <= 0) return;
+    next = std::clamp(next, 0, n - 1);
+    if (next == scroll_) return;
+
+    const Motion m = detail::dockStyleOf(*this).tab;
+    if (m.ms <= 0 || !anim::allowsMotion(this)) {
+        scroll_ = next;
+        resetScrollAnimation();
+        update();
+        return;
+    }
+
+    // 快照当前画面（如果上一次翻页动画还没结束，先把它当前的位移算进去，避免连点跳回）。
+    TabLayout oldLay = layoutTabsForScroll(scroll_);
+    if (scroll01_ < 0.999f) {
+        const int curShift = static_cast<int>(std::lround(static_cast<float>(scrollShiftPx_) * (1.f - scroll01_)));
+        for (Rect& r : oldLay.rects) {
+            if (!r.isEmpty()) r.x += curShift;
+        }
+    }
+
+    TabLayout pureOld = layoutTabsForScroll(scroll_);
+    TabLayout pureNew = layoutTabsForScroll(next);
+    const auto widthOfSlot = [&](const TabLayout& lay, int slot) -> int {
+        if (slot >= 0 && slot < static_cast<int>(lay.rects.size()) && !lay.rects[static_cast<size_t>(slot)].isEmpty())
+            return lay.rects[static_cast<size_t>(slot)].w;
+        return dp(kScrollArrowWidth);
+    };
+    int shift = 0;
+    if (next > scroll_) {
+        const int slot = pureOld.first < static_cast<int>(pureOld.order.size())
+            ? pureOld.order[static_cast<size_t>(pureOld.first)] : -1;
+        shift = widthOfSlot(pureOld, slot);
+    } else {
+        const int slot = pureNew.first < static_cast<int>(pureNew.order.size())
+            ? pureNew.order[static_cast<size_t>(pureNew.first)] : -1;
+        shift = -widthOfSlot(pureNew, slot);
+    }
+
+    scrollFromRects_ = oldLay.rects;
+    scrollShiftPx_ = shift;
+    scroll_ = next;
+    scroll01_ = 0.f;
+    detail::animateTo01(this, scroll01_, 1.f, m);
+    update();
+}
+
 void DockTitleBar::scrollBy(int delta) {
     if (!area_ || delta == 0) return;
     const int n = area_->count();
     if (n <= 0) return;
     const int next = std::clamp(scroll_ + delta, 0, n - 1);
-    if (next != scroll_) {
-        scroll_ = next;
-        update();
-    }
+    if (next != scroll_) startScrollTo(next);
 }
 
 void DockTitleBar::ensureTabVisible(int index) {
@@ -327,18 +383,21 @@ void DockTitleBar::ensureTabVisible(int index) {
     const int n = area_->count();
     if (n <= 0) {
         scroll_ = 0;
+        resetScrollAnimation();
         return;
     }
     index = std::clamp(index, 0, n - 1);
     if (index < scroll_) {
         scroll_ = index;
+        resetScrollAnimation();
         update();
         return;
     }
     for (int guard = 0; guard < n; ++guard) {
-        const TabLayout lay = layoutTabs();
+        const TabLayout lay = layoutTabsForScroll(scroll_);
         if (!lay.rects[static_cast<size_t>(index)].isEmpty() || scroll_ >= n - 1) break;
         ++scroll_;
+        resetScrollAnimation();
     }
     update();
 }
@@ -550,6 +609,9 @@ void DockTitleBar::paint(Canvas& c) {
     // 页签
     if (area_) {
         const TabLayout lay = layoutTabs();
+        const float scrollP = std::clamp(scroll01_, 0.f, 1.f);
+        const int scrollShift = static_cast<int>(std::lround(static_cast<float>(scrollShiftPx_) * (1.f - scrollP)));
+        const bool scrolling = scrollP < 0.999f;
         const auto shownRect = [&](int idx, const Rect& cur) -> Rect {
             if (reflow01_ >= 0.999f || idx < 0 || idx >= static_cast<int>(reflowFrom_.size()))
                 return cur;
@@ -557,15 +619,21 @@ void DockTitleBar::paint(Canvas& c) {
             if (from.isEmpty() || cur.isEmpty()) return cur;
             return lerpRect(from, cur, reflow01_);
         };
-        for (int k = 0; k < static_cast<int>(lay.order.size()); ++k) {
-            const int slot = lay.order[static_cast<size_t>(k)];
-            const bool isSlot = slot < 0;
-            const int i = isSlot ? dragTab_ : slot;
-            if (i < 0) continue;
-            const Rect cur = isSlot ? lay.rects[static_cast<size_t>(dragTab_)]
-                                    : lay.rects[static_cast<size_t>(slot)];
-            const Rect r = shownRect(i, cur);
-            if (r.isEmpty()) continue;
+        const Rect strip = tabStripRect();
+        const Rect contentClip = lay.overflow
+            ? Rect(strip.x + dp(kScrollArrowWidth), strip.y,
+                   std::max(0, strip.w - dp(kScrollArrowWidth) * 2), strip.h)
+            : strip;
+        // 翻页滑动期间以及溢出状态下都把页签内容裁在左右翻页键之间：
+        // 新进入的页签从右侧/左侧滑入，旧页签滑出边缘时不压到翻页键上。
+        const bool clipTabs = lay.overflow && (scrolling || scrollShift != 0);
+        if (clipTabs) {
+            c.save();
+            c.clipRect(contentClip);
+        }
+
+        const auto drawTabItem = [&](int i, const Rect& r, bool isSlot, bool drawLeftDivider) {
+            if (r.isEmpty()) return;
             const bool active = !isSlot && (i == area_->currentIndex());
             const bool hover = !isSlot && (i == hoverTab_);
             if (isSlot) {
@@ -605,7 +673,7 @@ void DockTitleBar::paint(Canvas& c) {
                 c.fillRoundRect(g.fill, g.fillRadius,
                                 detail::mix01(Color(th.r, th.g, th.b, 0), th, tabHover01_));
             }
-            if (!barOnly && !isSlot && k > lay.first)
+            if (drawLeftDivider && !barOnly && !isSlot)
                 c.fillRect(Rect(r.x, r.y + dp(8), 1, r.h - dp(16)), ds.titleDivider);
 
             DockWidget* d = area_->dockAt(i);
@@ -637,7 +705,36 @@ void DockTitleBar::paint(Canvas& c) {
                     detail::paintDockButtonIcon(c, IconId::Close, cr, cc);
                 }
             }
+        };
+
+        // 先画滑出中的旧页签（背景到前景）：它们在新排布里已经没有目标位置，
+        // 按起始快照从 0 位移出反向边缘，避免翻页瞬间直接消失。
+        if (scrolling && scrollFromRects_.size() == lay.rects.size()) {
+            for (int k = 0; k < static_cast<int>(lay.order.size()); ++k) {
+                const int slot = lay.order[static_cast<size_t>(k)];
+                if (slot < 0 || slot >= static_cast<int>(lay.rects.size())) continue;
+                if (!lay.rects[static_cast<size_t>(slot)].isEmpty()) continue;
+                Rect from = scrollFromRects_[static_cast<size_t>(slot)];
+                if (from.isEmpty()) continue;
+                from.x -= scrollShift;
+                drawTabItem(slot, from, false, false);
+            }
         }
+
+        for (int k = 0; k < static_cast<int>(lay.order.size()); ++k) {
+            const int slot = lay.order[static_cast<size_t>(k)];
+            const bool isSlot = slot < 0;
+            const int i = isSlot ? dragTab_ : slot;
+            if (i < 0) continue;
+            const Rect cur = isSlot ? lay.rects[static_cast<size_t>(dragTab_)]
+                                    : lay.rects[static_cast<size_t>(slot)];
+            Rect r = shownRect(i, cur);
+            if (r.isEmpty()) continue;
+            if (scrollShift != 0) r.x += scrollShift;
+            drawTabItem(i, r, isSlot, !barOnly && !isSlot && k > lay.first);
+        }
+
+        if (clipTabs) c.restore();
 
         // 溢出时的滚动键：左「‹」右「›」，滚到头那侧变暗
         if (lay.overflow) {
@@ -1029,7 +1126,7 @@ bool DockTitleBar::keyPressEvent(KeyEvent& e) {
 // ================================================================ DockArea
 
 DockArea::DockArea(DockManager* manager, DockContainer* container, Widget* parent)
-    : Widget(parent), manager_(manager), container_(container) {
+    : Widget(parent), manager_(manager), container_(container), pageSlide_(new detail::PageSlide) {
     titleBar_ = new DockTitleBar(this);
     addChild(titleBar_);
     setCursor(CursorShape::Arrow);
@@ -1076,6 +1173,7 @@ void DockArea::addDockWidget(DockWidget* dock, int index) {
 void DockArea::removeDockWidget(DockWidget* dock, bool destroy) {
     const int index = indexOf(dock);
     if (index < 0) return;
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
     docks_.erase(docks_.begin() + index);
     dock->setArea(nullptr);
     if (dock->parent() == this) dock->setParent(nullptr);
@@ -1098,6 +1196,7 @@ void DockArea::removeDockWidget(DockWidget* dock, bool destroy) {
 }
 
 void DockArea::takeDockWidgets() {
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
     for (DockWidget* d : docks_) {
         if (!d) continue;
         d->setArea(nullptr);
@@ -1131,19 +1230,85 @@ void DockArea::setCurrentIndex(int index) {
     const int old = current_;
     const Rect oldTabRect =
         (old >= 0 && old != index && titleBar_) ? titleBar_->tabRect(old) : Rect();
+    DockWidget* const oldPage = old >= 0 ? dockAt(old) : nullptr;
+    DockWidget* const newPage = dockAt(index);
+    if (pageSlide_ && pageSlide_->running()) pageSlide_->finish();
+    const DockStyle& ds = detail::dockStyleOf(*this);
+    const bool canSlide = old != index && oldPage && newPage && isVisible() && window() &&
+                          window()->isShown() && anim::allowsMotion(this) && ds.tab.ms > 0;
     current_ = index;
-    for (int i = 0; i < count(); ++i) {
-        DockWidget* d = docks_[static_cast<size_t>(i)];
-        if (!d) continue;
-        const bool on = (i == index);
-        d->setVisible(on);
-        if (on) d->setGeometry(contentRect());
+    if (canSlide) {
+        const Guard oldG = oldPage->guard();
+        const Guard newG = newPage->guard();
+        for (int i = 0; i < count(); ++i) {
+            DockWidget* d = docks_[static_cast<size_t>(i)];
+            if (!d || d == oldPage || d == newPage) continue;
+            d->setVisible(false);
+            d->setGeometry(contentRect());
+        }
+        const Rect content = contentRect();
+        // 横向裁到内容区左右边界，纵向保留整块区域，页签条在动画中不能被裁掉。
+        setChildrenClip(Rect(content.x, 0, content.w, height()));
+        oldPage->setVisible(true);
+        newPage->setVisible(true);
+        newPage->setGeometry(content);
+        const int direction = index > old ? 1 : -1;
+        // 整页推入/推出（与 TabWidget 同口径）：两页不重叠，避免透明页叠画混色。
+        const int distance = std::max(1, content.w);
+        pageSlide_->start(this, oldPage, newPage, direction, distance, ds.tab.ms, ds.tab.ease,
+                          [this, oldG, newG, direction, distance](float t) {
+                              slidePageRect(t, direction, distance, oldG, newG, false);
+                          },
+                          [this, oldG, newG, direction, distance]() {
+                              slidePageRect(1.f, direction, distance, oldG, newG, true);
+                          });
+    } else {
+        for (int i = 0; i < count(); ++i) {
+            DockWidget* d = docks_[static_cast<size_t>(i)];
+            if (!d) continue;
+            const bool on = (i == index);
+            d->setVisible(on);
+            if (on) d->setGeometry(contentRect());
+        }
     }
     titleBar_->resizeEvent(Size(titleBar_->width(), titleBar_->height()));
     if (!oldTabRect.isEmpty()) titleBar_->beginTabSwitch(oldTabRect);
     titleBar_->update();
     update();
     currentChanged.emit();
+}
+
+void DockArea::slidePageRect(float t, int direction, int distance, const Guard& oldG, const Guard& newG,
+                             bool done) {
+    const Rect area = contentRect();
+    if (done) {
+        setChildrenClip(Rect());
+        for (int i = 0; i < count(); ++i) {
+            DockWidget* d = docks_[static_cast<size_t>(i)];
+            if (!d) continue;
+            const bool isOld = d->guard().sameSource(oldG);
+            const bool isNew = d->guard().sameSource(newG);
+            if (!isOld && !isNew) continue;
+            d->setGeometry(area);
+            if (isOld) d->setVisible(i == current_);
+            if (isNew) d->setVisible(i == current_);
+        }
+        update();
+        return;
+    }
+    const float offNew = (direction >= 0 ? 1.f : -1.f) * (1.f - t) * static_cast<float>(distance);
+    const float offOld = (direction >= 0 ? -1.f : 1.f) * t * static_cast<float>(distance);
+    for (int i = 0; i < count(); ++i) {
+        DockWidget* d = docks_[static_cast<size_t>(i)];
+        if (!d) continue;
+        if (d->guard().sameSource(oldG)) {
+            d->setGeometry(Rect(area.x + static_cast<int>(std::lround(offOld)), area.y, area.w, area.h));
+            d->setVisible(t < 0.999f);
+        } else if (d->guard().sameSource(newG)) {
+            d->setGeometry(Rect(area.x + static_cast<int>(std::lround(offNew)), area.y, area.w, area.h));
+            d->setVisible(true);
+        }
+    }
 }
 
 Rect DockArea::contentRect() const {
@@ -1239,6 +1404,7 @@ Size DockArea::minimumSizeHint() const {
 }
 
 void DockArea::paint(Canvas& c) {
+    if (pageSlide_) pageSlide_->update();
     const DockStyle& ds = detail::dockStyleOf(*this);
     if (ds.frameShape && !windowContent_) {
         VisualState vs;
@@ -1292,6 +1458,10 @@ void DockArea::layoutTitleBar() {
 }
 
 void DockArea::layoutDocks() {
+    if (pageSlide_ && pageSlide_->running()) {
+        pageSlide_->update();
+        return;
+    }
     const Rect content = contentRect();
     for (DockWidget* d : docks_) {
         if (d && d->isVisible()) d->setGeometry(content);

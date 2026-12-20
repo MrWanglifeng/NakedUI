@@ -113,7 +113,8 @@ void ContentPanel::paint(Canvas& c) {
         return;
     }
 
-    c.fillRoundRect(r, radius, style_.background);
+    // 只有面板表面底色参与派生透明度；边框保持原样。
+    c.fillRoundRect(r, radius, c.deriveSurfaceFill(style_.background));
     if (style_.border.a > 0 && style_.borderWidth > 0) {
         const int bw = std::max(1, dp(style_.borderWidth));
         c.strokeRoundRect(Rect(r.x, r.y, std::max(0, r.w - bw), std::max(0, r.h - bw)), radius,

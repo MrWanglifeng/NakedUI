@@ -11,6 +11,7 @@
 #include "nakedui/widgets/docktypes.h"
 #include "nakedui/core/widget.h"
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -20,6 +21,7 @@ namespace nui {
 class DockWidget;
 class DockContainer;
 class DockManager;
+namespace detail { class PageSlide; }
 
 // 标题带右侧的按钮。顺序与语义完全照 PipeUI 的 DockAreaTitleBar：
 //   停靠区：页签条 → 图钉(自动隐藏) → 浮动 → 关闭
@@ -62,6 +64,7 @@ public:
     bool scrollNeeded() const;
     Rect scrollRect(bool rightSide) const;
     void scrollBy(int delta);
+    bool scrollAnimating() const { return scroll01_ < 0.999f; }
     void ensureTabVisible(int index);
     void setCustomButtons(std::vector<Widget*> buttons);
     void resizeEvent(const Size& oldSize) override;
@@ -92,6 +95,9 @@ private:
         int last = -1;               // order[] 里的可视终点
     };
     TabLayout layoutTabs() const;
+    TabLayout layoutTabsForScroll(int scrollIndex) const;
+    void startScrollTo(int next);
+    void resetScrollAnimation();
     std::vector<int> naturalTabWidths() const;
     bool canScrollRight() const;
     bool workspaceTabStyle() const;
@@ -106,6 +112,9 @@ private:
     DockTitleButton hoverButton_ = DockTitleButton::None;
     int scroll_ = 0;        // 第一个可见页签
     int hoverArrow_ = 0;    // -1 左箭头 / +1 右箭头 / 0 无
+    std::vector<Rect> scrollFromRects_;  // 翻页动画起点（旧可视页签几何，按 docks 下标）
+    float scroll01_ = 1.f;  // 0 -> 1：翻页时页签条从旧排布滑到新排布
+    int scrollShiftPx_ = 0; // 翻页动画起始位移（pixels）：向右翻页为正，向左翻页为负
     bool dragging_ = false;
     bool dragToManager_ = false;   // 已经交给管理器接管（跟手浮窗 / 落点预览）
     bool dragArea_ = false;
@@ -192,6 +201,9 @@ private:
     bool windowContent_ = false;
     bool titleBarAutoHide_ = false;
     std::optional<bool> closeButton_;
+    std::unique_ptr<detail::PageSlide> pageSlide_;
+    void slidePageRect(float t, int direction, int distance, const Guard& oldG, const Guard& newG,
+                       bool done);
 };
 
 }  // namespace nui

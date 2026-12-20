@@ -7,10 +7,14 @@
 #include "nakedui/core/visual.h"
 #include "nakedui/core/window.h"
 #include "nakedui/widgets/button.h"
+#include "nakedui/widgets/label.h"
+#include "nakedui/widgets/popover.h"
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <utility>
+#include <vector>
 
 namespace nui {
 
@@ -36,12 +40,14 @@ void Expander::setExpanded(bool on) {
         transitionTime_ = 0.f;
         setAnimated(true);
         if (on) applyContentVisibility();
+        updateAnimationClip();
         update();
         expandedChanged.emit(expanded_);
         return;
     }
     setAnimated(false);
     reveal_ = on ? 1.f : 0.f;
+    setChildrenClip(Rect());
     applyContentVisibility();
     if (!on) {
         // 收起：高度要立刻降下来，父布局按新的 sizeHint 重排。
@@ -74,8 +80,13 @@ bool Expander::animate(double dtMs) {
         setAnimated(false);
         applyContentVisibility();
     }
-    if (auto* accordion = dynamic_cast<AccordionMenu*>(parent())) accordion->reflow();
-    else setGeometry(Rect(x(), y(), width(), sizeHint().h));
+    if (auto* accordion = dynamic_cast<AccordionMenu*>(parent())) {
+        accordion->reflow();
+        accordion->updateGeometry();
+    } else {
+        setGeometry(Rect(x(), y(), width(), sizeHint().h));
+    }
+    updateAnimationClip();
     updateGeometry();
     update();
     return raw < 1.f;
@@ -130,6 +141,20 @@ void Expander::setHeaderIconSize(int dpSize) {
     headerIconSize_ = v;
     updateGeometry();
     update();
+}
+
+void Expander::setTitleFontPointSize(int pointSize) {
+    const int v = std::max(0, pointSize);
+    if (v == titleFontPt_) return;
+    titleFontPt_ = v;
+    GroupBox::setTitleFontOverride(titleFontPt_, titleBold_);
+}
+
+void Expander::setTitleBold(bool on) {
+    const int v = on ? 1 : 0;
+    if (v == titleBold_) return;
+    titleBold_ = v;
+    GroupBox::setTitleFontOverride(titleFontPt_, titleBold_);
 }
 
 void Expander::setHeaderHighlightRadius(int dpRadius) {
@@ -388,12 +413,28 @@ void Expander::focusInEvent() { update(); }
 
 void Expander::focusOutEvent() { update(); }
 
+void Expander::addContentWidget(Widget* widget, int stretch) {
+    GroupBox::addContentWidget(widget, stretch);
+    if (widget) widget->setVisible(expanded_);
+}
+
 void Expander::applyContentVisibility() {
     Layout* l = layout();
     if (!l) return;
     for (int i = 0; i < l->itemCount(); ++i) {
         if (Widget* w = l->itemWidget(i)) w->setVisible(expanded_);
     }
+}
+
+void Expander::updateAnimationClip() {
+    if (!isAnimated() || reveal_ >= 0.999f || reveal_ <= 0.001f) {
+        setChildrenClip(Rect());
+        return;
+    }
+    // 展开/收起过程中内容区跟随当前卡片高度裁剪，避免收起时子控件从卡片下沿溢出、
+    // 或者展开时整块内容突然出现。标题带不被裁掉，只有下面的内容随折叠动画显露/收起。
+    const int top = std::min(height(), headerHeightPx());
+    setChildrenClip(Rect(0, top, width(), std::max(0, height() - top)));
 }
 
 void Expander::paint(Canvas& c) {
@@ -473,7 +514,27 @@ IconId railExpandGlyph() {
 
 // ------------------------------------------------------------------ AccordionMenu
 
+namespace {
+// 窄轨弹出面板：只负责承载「段标题 + 临时迁入的内容控件」，卡片底/描边/毛玻璃都由 Popover 画。
+class RailPopupPanel final : public Widget {
+public:
+    RailPopupPanel(std::string title, int titlePointSize, Widget* parent = nullptr) : Widget(parent) {
+        setLayout(std::unique_ptr<Layout>(
+            new Layout(Layout::Vertical, Margins(dp(14), dp(12), dp(14), dp(14)), dp(8))));
+        auto* label = new Label(std::move(title), this);
+        label->setBold(true);
+        label->setFontSize(titlePointSize);
+        layout()->addWidget(label);
+        // 窄轨弹出面板与透明手风琴侧栏同源：面板底色及迁入的内容控件都按所属主窗
+        // 的 Acrylic 强度派生透明度，不能在弹层里退回实心卡片/实心控件。
+        setDerivedSurfaceOpacity(true);
+    }
+};
+}  // namespace
+
 AccordionMenu::AccordionMenu(Widget* parent) : Widget(parent) { setCursor(CursorShape::Arrow); }
+
+AccordionMenu::~AccordionMenu() { closeRailPopup(); }
 
 void AccordionMenu::setTitle(std::string title) {
     if (title_ == title) return;
@@ -496,6 +557,7 @@ Button* AccordionMenu::addSectionAction(int index, std::string text, std::functi
     if (!expander) return nullptr;
     auto* button = new Button(text, expander);
     button->setVariant(ButtonVariant::Ghost);
+    button->setFontSize(itemFontSize());
     button->setVisible(expander->isExpanded());
     if (action) button->clicked.connect(std::move(action));
     expander->addContentWidget(button);
@@ -555,6 +617,7 @@ int AccordionMenu::addSection(std::string title) {
 }
 
 void AccordionMenu::clearSections() {
+    closeRailPopup();
     auto sections = std::exchange(sections_, {});
     for (Expander* expander : sections) delete expander;
     expandedSection_ = -1;
@@ -596,6 +659,48 @@ void AccordionMenu::setSectionIconSize(int dpSize) {
     for (Expander* ex : sections_) ex->setHeaderIconSize(v);
     reflow();
     updateGeometry();
+}
+
+int AccordionMenu::sectionFontSize() const {
+    return sectionFontSize_ > 0 ? sectionFontSize_ : theme().fontNormal + 2;
+}
+
+int AccordionMenu::itemFontSize() const { return std::max(1, sectionFontSize() - 2); }
+
+void AccordionMenu::setSectionFontSize(int pointSize) {
+    const int v = std::max(0, pointSize);
+    if (v == sectionFontSize_) return;
+    sectionFontSize_ = v;
+    applySectionFonts();
+    reflow();
+    updateGeometry();
+    update();
+}
+
+void AccordionMenu::applySectionFonts() {
+    const int headerPt = sectionFontSize();
+    const int itemPt = itemFontSize();
+    for (Expander* ex : sections_) {
+        if (!ex) continue;
+        ex->setTitleFontPointSize(headerPt);
+        ex->setTitleBold(true);
+        if (Layout* l = ex->layout()) {
+            for (int i = 0; i < l->itemCount(); ++i) {
+                if (auto* button = dynamic_cast<Button*>(l->itemWidget(i))) {
+                    button->setFontSize(itemPt);
+                    button->updateGeometry();
+                }
+            }
+        }
+    }
+}
+
+void AccordionMenu::notifyStyleChanged() {
+    Widget::notifyStyleChanged();
+    applySectionFonts();
+    reflow();
+    updateGeometry();
+    update();
 }
 
 void AccordionMenu::setSectionLook(GroupBoxLook look) {
@@ -686,15 +791,15 @@ struct DensityMetrics {
 };
 
 DensityMetrics metricsOf(int densityValue) {
-    // 直接照抄 PipeUI AccordionMenu 的 metricsFor 那张表：标题行高 30/36/42、
-    // 子项行高 26/30/34、图标 15/17/19、段间距 2/3/4、子项缩进 12/14/16。
+    // 直接照抄 PipeUI AccordionMenu 的 metricsFor 那张表，并按本轮需求整体放大段图标：
+    // 标题行高 30/36/42、子项行高 26/30/34、图标 20/22/24、段间距 2/3/4、子项缩进 12/14/16。
     // 我们的段标题高度是明确给定的（不走"标题行 + 留白"自动算），这样才能和 PipeUI 逐像素对齐；
     // 内容留白取 PipeUI 的 pagePad（6/8/10）。
     switch (static_cast<AccordionMenu::Density>(densityValue)) {
-        case AccordionMenu::Density::Compact:     return {30, 6, 12, 2, 15};
-        case AccordionMenu::Density::Comfortable: return {42, 10, 16, 4, 19};
+        case AccordionMenu::Density::Compact:     return {30, 6, 12, 2, 20};
+        case AccordionMenu::Density::Comfortable: return {42, 10, 16, 4, 24};
         case AccordionMenu::Density::Normal:
-        default:                                  return {36, 8, 14, 3, 17};
+        default:                                  return {36, 8, 14, 3, 22};
     }
 }
 }  // namespace
@@ -721,6 +826,7 @@ void AccordionMenu::applySectionStyle() {
         // 只有平铺行需要"子项比标题往右退一格"的层级缩进；卡片/框里内容本来就自成一块
         ex->setContentIndent(flat ? m.indent : 0);
     }
+    applySectionFonts();
 }
 
 void AccordionMenu::setDensity(Density d) {
@@ -752,7 +858,8 @@ void AccordionMenu::setSectionSeparatorsVisible(bool on) {
 
 int AccordionMenu::railWidth() const {
     const int icon = sectionIconSize_ > 0 ? dp(sectionIconSize_) : dp(14);
-    return std::max(dp(26), icon + dp(12));
+    // 图标放大后窄轨同步加宽：保证图标四周有足够留白和可点击面积。
+    return std::max(dp(44), icon + dp(18));
 }
 
 Rect AccordionMenu::railRowRect(int index) const {
@@ -765,6 +872,15 @@ Rect AccordionMenu::railRowRect(int index) const {
         y += h + gap;
     }
     return Rect();
+}
+
+Rect AccordionMenu::railButtonRect(int index) const {
+    const Rect row = railRowRect(index);
+    if (row.isEmpty()) return Rect();
+    // 与折叠键同尺寸（28×28）的圆角方形按钮，在窄轨行槽内居中；
+    // 行高 36 时上下各留 4dp、44dp 宽窄轨时左右各留 8dp，给 hover 光晕留出间隙。
+    const int side = std::min(dp(28), std::min(row.w, row.h));
+    return Rect(row.x + (row.w - side) / 2, row.y + (row.h - side) / 2, side, side);
 }
 
 int AccordionMenu::railRowAt(const Point& p) const {
@@ -782,6 +898,7 @@ void AccordionMenu::applyRailState() {
 }
 
 void AccordionMenu::setCollapsed(bool on) {
+    closeRailPopup();
     if (on == collapsed_) return;
     collapsed_ = on;
     toggleHover_ = false;
@@ -885,18 +1002,19 @@ void AccordionMenu::paint(Canvas& c) {
         for (int i = 0; i < static_cast<int>(sections_.size()); ++i) {
             const Rect row = railRowRect(i);
             if (row.isEmpty()) continue;
+            const Rect btn = railButtonRect(i);
             const Expander* ex = sections_[static_cast<size_t>(i)];
             const bool enabled = ex->isEnabled();
             if (enabled && i == railHover_ && i == railPressedIndex_ && railPressed_) {
-                c.fillRoundRect(row, radius, t.controlPressed);
+                c.fillRoundRect(btn, radius, t.controlPressed);
             } else if (enabled && i == railHover_) {
-                c.fillRoundRect(row, radius, t.controlHover);
+                c.fillRoundRect(btn, radius, t.controlHover);
             }
             if (enabled && hasFocus() && focusVisible() && i == railCurrent_) {
-                c.strokeRoundRect(row.adjusted(1, 1, -1, -1), radius, t.focusRing, 1.f);
+                c.strokeRoundRect(btn.adjusted(1, 1, -1, -1), radius, t.focusRing, 1.f);
             }
             const int g = sectionIconSize_ > 0 ? dp(sectionIconSize_) : dp(14);
-            const Point center(row.x + row.w / 2, row.y + row.h / 2);
+            const Point center(btn.x + btn.w / 2, btn.y + btn.h / 2);
             const Color fg = enabled ? (i == railHover_ ? t.textPrimary : t.textSecondary)
                                      : t.textDisabled;
             if (const IconId ic = ex->headerIcon(); ic != IconId::None) {
@@ -939,7 +1057,7 @@ bool AccordionMenu::focusGlow(FocusGlowSpec& out) const {
         if (idx >= 0 && idx < static_cast<int>(sections_.size())) {
             const auto* ex = sections_[static_cast<size_t>(idx)];
             if (ex && ex->isEnabled()) {
-                target = railRowRect(idx);
+                target = railButtonRect(idx);
                 strength = std::max(railHover01_ * 0.45f, railPressed_ ? 0.85f : 0.f);
             }
         }
@@ -1009,19 +1127,108 @@ int AccordionMenu::nextRailSection(int index, int direction) const {
 }
 
 bool AccordionMenu::activateRailSection(int index, bool keyboard) {
+    (void)keyboard;
     auto* selected = section(index);
     if (!selected || !selected->isEnabled()) return false;
+    railCurrent_ = index;
+    // 折叠态点击段图标：用弹出面板展示该段内容，不再自动展开整列手风琴。
+    return showRailPopup(index);
+}
+
+bool AccordionMenu::showRailPopup(int index) {
+    if (!collapsed_ || !isVisible() || !window()) return false;
+    Expander* expander = section(index);
+    if (!expander) return false;
     const Guard life = guard();
-    const Guard item = selected->guard();
-    setCollapsed(false);
-    if (!life.alive() || !item.alive()) return true;
-    if (autoCollapse_) setExpandedSection(index);
-    else selected->setExpanded(true);
-    if (item.alive()) {
-        selected->setFocusVisible(keyboard);
-        selected->setFocus();
+    closeRailPopup();
+    if (!life.alive()) return false;
+
+    Layout* sourceLayout = expander->layout();
+    if (!sourceLayout) return false;
+
+    std::vector<RailPopupItem> items;
+    int contentW = 0;
+    int contentH = 0;
+    for (int i = 0; i < sourceLayout->itemCount(); ++i) {
+        Widget* child = sourceLayout->itemWidget(i);
+        if (!child) continue;
+        const Size preferred = child->preferredSize();
+        contentW = std::max(contentW, preferred.w);
+        contentH += preferred.h;
+        RailPopupItem item;
+        item.widget = child;
+        item.guard = child->guard();
+        item.stretch = sourceLayout->itemStretch(i);
+        items.push_back(std::move(item));
     }
+
+    auto* panel = new RailPopupPanel(sectionTitle(index), sectionFontSize());
+    const Size titleOnly = panel->layout()->sizeHint();
+    const int gap = panel->dp(8);
+    const int marginsH = panel->dp(14) * 2;
+    const int count = static_cast<int>(items.size());
+    const int panelW = std::max(panel->dp(240), std::max(titleOnly.w, contentW + marginsH));
+    const int panelH = titleOnly.h + contentH + (count > 0 ? count * gap : 0);
+    panel->setFixedSize(Size(panelW, panelH));
+
+    const Rect winRect = windowRect();
+    const Rect row = railRowRect(index);
+    const Rect anchor(winRect.x + row.x, winRect.y + row.y, row.w, row.h);
+    Popover* pop = Popover::popupAt(this, anchor, panel, Placement::Right);
+    if (!pop) return false;
+
+    railPopup_.active = true;
+    railPopup_.popover = pop;
+    railPopup_.popoverGuard = pop->guard();
+    railPopup_.panel = panel;
+    railPopup_.panelGuard = panel->guard();
+    railPopup_.sectionIndex = index;
+    railPopup_.items = items;
+    pop->dismissed.connect(guard(), [this, pop]() {
+        if (railPopup_.active && railPopup_.popover == pop) restoreRailPopup();
+    });
+
+    // 弹出面板已成功上屏后再迁入内容控件，避免建面板失败时误删原控件。
+    sourceLayout->clear();
+    for (auto& item : items) {
+        if (!item.guard.alive() || !item.widget) continue;
+        panel->layout()->addWidget(item.widget, item.stretch);
+        item.widget->setVisible(true);
+    }
+    panel->relayout();
+    expander->updateGeometry();
+    update();
     return true;
+}
+
+void AccordionMenu::restoreRailPopup() {
+    if (!railPopup_.active) return;
+    RailPopupState state = std::move(railPopup_);
+    railPopup_ = RailPopupState{};
+
+    if (state.panel && state.panelGuard.alive()) {
+        if (Layout* panelLayout = state.panel->layout()) panelLayout->clear();
+    }
+    Expander* expander = section(state.sectionIndex);
+    Layout* targetLayout = expander ? expander->layout() : nullptr;
+    if (targetLayout) {
+        for (auto& item : state.items) {
+            if (!item.guard.alive() || !item.widget) continue;
+            targetLayout->addWidget(item.widget, item.stretch);
+            item.widget->setVisible(expander->isExpanded());
+        }
+        expander->relayout();
+        expander->updateGeometry();
+    }
+    update();
+}
+
+void AccordionMenu::closeRailPopup() {
+    if (!railPopup_.active) return;
+    Popover* pop = railPopup_.popover;
+    const Guard popGuard = railPopup_.popoverGuard;
+    restoreRailPopup();
+    if (pop && popGuard.alive()) pop->dismiss();
 }
 
 void AccordionMenu::focusInEvent() {

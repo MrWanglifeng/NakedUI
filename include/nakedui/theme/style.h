@@ -922,7 +922,7 @@ struct StatusBarStyle {
     Color textDisabled;
     int height = 26;
     int padX = 10;
-    int gap = 10;
+    int gap = 4;       // 状态栏槽位间距：按钮统一紧凑排布，4dp
     int fontPt = 9;
     int borderWidth = 1;
     // 图标簇（H 版 StatusBarButton）：方块边长 / 图标边长 / 四边留白，全 dp。
