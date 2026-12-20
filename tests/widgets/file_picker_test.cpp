@@ -224,6 +224,10 @@ int main(int argc, char** argv) {
             check(files.empty(), "async cancellation has no paths");
         });
         auto* host = d->nativeDialogWindow() ? d->nativeDialogWindow() : &owner;
+        // 本节通过宿主 framePointer 注入验证文件对话框内部菜单/下拉的焦点与关闭逻辑，
+        // 需要窗口浮层链参与事件分发；默认顶层形态另行由 popup_window_test 覆盖。
+        owner.setPopupPanelMode(Window::PopupPanelMode::Overlay);
+        if (host) host->setPopupPanelMode(Window::PopupPanelMode::Overlay);
         if (host != &owner)
             check(host->isResizable() && host->isMaximizable(), "file dialog can resize and maximize");
         pump(180);

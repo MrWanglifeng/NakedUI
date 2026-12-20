@@ -182,6 +182,16 @@ void testLayout() {
     s.setPageHeaderHeight(40);
     checkInt("标题带高度可覆盖", s.pageHeaderHeight(), 40);
     check(page->y() == 40, "覆盖高度后内容跟着下移");
+
+    // 抓手绘制位置 API：默认边框中间，切成不绘制后不再为抓手掌宽
+    check(s.gripPlacement() == Sidebar::GripPlacement::BorderMiddle, "默认抓手在边框中间");
+    s.setGripPlacement(Sidebar::GripPlacement::Inside);
+    check(page->width() == 300 - strip - grip, "抓手在内部时内容仍让开整条抓手带");
+    s.setGripPlacement(Sidebar::GripPlacement::Outside);
+    check(page->width() == 300 - strip - grip, "抓手在外部时内容同样让开整条抓手带");
+    s.setGripPlacement(Sidebar::GripPlacement::None);
+    check(page->width() == 300 - strip, "不绘制抓手时内容吃满整宽");
+    s.setGripPlacement(Sidebar::GripPlacement::BorderMiddle);
 }
 
 // ---------------------------------------------------------------- 4. 收起 / 展开
@@ -200,9 +210,12 @@ void testCollapse() {
     s.collapsedChanged.connect([&](bool on) { collapsedSignal = (on == true); });
     s.setCollapsed(true);
     check(collapsedSignal, "收起发 collapsedChanged(true)");
-    check(!page->isVisible(), "收起后页面隐藏");
+    check(page->isVisible(), "收起动画期间页面仍随面板被裁窄");
+    s.animate(20.0);
+    check(s.sizeHint().w == s.width(), "收起动画期间 sizeHint 跟当前帧宽度一致");
     s.animate(1000.0);  // 离屏没有帧循环，手动把动画跑到底
-    checkInt("收起后宽度只剩窄条+抓手", s.width(), s.minimumSizeHint().w);
+    check(!page->isVisible(), "收起动画结束后页面隐藏");
+    checkInt("收起后宽度只剩窄条", s.width(), s.minimumSizeHint().w);
 
     s.setCollapsed(false);
     s.animate(1000.0);
@@ -318,12 +331,26 @@ void testHostLinkage() {
     check(neighbour.width() == n0 - 120, "邻居同步让位");
     check(s.width() + neighbour.width() == 800, "两者宽度之和守恒");
 
-    // 收起：侧栏期望宽度塌到只剩窄条，邻居把空间收回
+    // 收起：侧栏期望宽度塌到只剩窄条，邻居把空间收回；布局里也要有逐帧过渡
+    const int expandedW = s.width();
     s.setCollapsed(true);
+    s.animate(20.0);
+    host.relayout();
+    const int midW = s.width();
+    check(midW > 0 && midW < expandedW, "收起在布局里按中间宽度过渡");
     s.animate(1000.0);
     host.relayout();
-    check(s.width() < w0, "收起后侧栏变窄");
+    const int collapsedW = s.width();
+    check(collapsedW < midW, "收起后侧栏变窄");
     check(neighbour.width() > n0 - 120, "收起后邻居收回空间");
+
+    s.setCollapsed(false);
+    s.animate(20.0);
+    host.relayout();
+    check(s.width() > collapsedW && s.width() < expandedW, "展开在布局里同样逐帧过渡");
+    s.animate(1000.0);
+    host.relayout();
+    checkInt("展开动画结束回到原宽", s.width(), expandedW);
 }
 
 }  // namespace

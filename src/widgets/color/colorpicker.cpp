@@ -139,7 +139,8 @@ int ColorButton::hexTextWidthPx() const {
     if (!showHex_) return 0;
     FontSpec f;
     f.family = theme().fontMono;
-    f.pointSize = theme().fontSmall;
+    // 文本统一跟随界面字号设置（与按钮/输入框同一档），不要再用 fontSmall 单独缩一号。
+    f.pointSize = theme().fontNormal;
     // 不透明时只显示六位：满屏 "#2FC18CFF" 里的 FF 是噪音
     const bool withAlpha = showAlpha_ && color_.a < 255;
     return measureTextStandalone(formatHexColor(color_, withAlpha), f, scaleFactor()).w;
@@ -226,11 +227,14 @@ void ColorButton::paint(Canvas& c) {
     // 色块：半透明时先铺棋盘格，再盖色（棋盘格的语义就是"这里是透明的"）。
     // 色块与箭头连同中间的 Hex 文本作为一个整体在按钮内居中，左右到边框留白相同。
     const Rect sw = swatchRect();
-    const int swR = dp(4);
+    // Canvas 圆角传逻辑 dp，避免高 DPI 下被换算两次。
+    const int swR = 4;
     if (color_.a < 255) {
+        // 棋盘格裁剪内缩 1px，避免棋盘格与色块两次抗锯齿叠加在圆角外沿渗出一圈浅边。
+        const Rect inner(sw.x + 1, sw.y + 1, std::max(0, sw.w - 2), std::max(0, sw.h - 2));
         c.save();
-        c.clipRoundRect(sw, swR);
-        detail::paintChecker(c, sw, dp(5));
+        c.clipRoundRect(inner, std::max(0, swR - 1));
+        detail::paintChecker(c, inner, dp(5));
         c.restore();
     }
     // 色块纯色填充，不描边
@@ -242,7 +246,7 @@ void ColorButton::paint(Canvas& c) {
     if (showHex_) {
         FontSpec f;
         f.family = t.fontMono;
-        f.pointSize = t.fontSmall;
+        f.pointSize = t.fontNormal;
         c.setFont(f);
         const int gap = dp(kBtnGap);
         const int tx = sw.right() + gap;

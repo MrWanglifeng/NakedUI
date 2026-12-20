@@ -6,6 +6,7 @@
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/anim/anim.h"
 #include "nakedui/core/color_util.h"
+#include "nakedui/core/visual.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/theme/theme.h"
 
@@ -58,7 +59,8 @@ void CommandGroup::ensureStyle() const {
     // 显式设过的几项继续压过解析结果（旧接口的语义：set 过就以调用方为准）
     if (spacingOverride_ >= 0) style_.spacing = dp(spacingOverride_);
     if (radiusOverride_ >= 0) {
-        style_.radius = std::max(1, dp(radiusOverride_));
+        // 覆盖值本身就是逻辑 dp，且与 itemStyle_.radius 保持同一口径，不能再 dp 一次。
+        style_.radius = std::max(1, radiusOverride_);
         itemStyle_.radius = radiusOverride_;
     }
     if (iconOverride_ >= 0) {
@@ -144,9 +146,18 @@ const CommandButtonMetrics& CommandGroup::metricsOf(CommandButtonSize sz) const 
 
 // ------------------------------------------------------------------ 内容
 
+void CommandGroup::syncButtonTextVisibility() {
+    // 横排默认显示文字；竖排通用列表也显示文字（图标在左、文字在右），
+    // 只有侧栏窄轨这种图标专用宿主才隐藏文字。
+    const bool showText = orientation_ == Orientation::Horizontal || host_ != Host::Sidebar;
+    for (const Item& it : items_) {
+        if (it.button) it.button->setShowText(showText);
+    }
+}
+
 CommandButton* CommandGroup::addButton(std::string text, IconId icon) {
     auto* b = new CommandButton(std::move(text), icon, this);
-    b->setShowText(orientation_ == Orientation::Horizontal);
+    b->setShowText(orientation_ == Orientation::Horizontal || host_ != Host::Sidebar);
     b->setSize(resolvedSize_);
     // 组内按钮不占 Tab 停留点：整组算一个（见头文件"键盘"一节）
     b->setFocusable(false);
@@ -363,6 +374,7 @@ void CommandGroup::setHost(Host h) {
         if (orientation_ != Orientation::Horizontal) setOrientation(Orientation::Horizontal);
     } else if (h == Host::Sidebar) {
         if (orientation_ != Orientation::Vertical) setOrientation(Orientation::Vertical);
+        else syncButtonTextVisibility();
     }
     relayout();
     updateGeometry();
@@ -441,11 +453,11 @@ void CommandGroup::setScrollable(bool on) {
 void CommandGroup::setOrientation(Orientation o) {
     if (orientation_ == o) return;
     orientation_ = o;
-    for (const Item& it : items_) {
-        if (!it.button) continue;
-        it.button->setShowText(o == Orientation::Horizontal);
-    }
+    syncButtonTextVisibility();
     scrollOffset_ = 0;
+    scrollTarget_ = 0;
+    scrollAnimMs_ = -1.f;
+    setAnimated(false);
     relayout();
     updateGeometry();
     update();
@@ -803,18 +815,25 @@ void CommandGroup::resizeEvent(const Size& oldSize) {
 Size CommandGroup::sizeHint() const {
     const bool horiz = orientation_ == Orientation::Horizontal;
     if (!horiz) {
-        // 竖轨（侧栏）：宽由宿主给，高按当前档累加。
-        // 竖轨按定义就是窄的，hint 取 Small（Auto 时；功能区里的竖排才取最大档）。
+        // 竖排（侧栏窄轨 / 下拉命令列表）：宽取内容最大宽，高按当前档累加。
+        // 侧栏窄轨按定义就是窄的，hint 取 Small；通用竖向列表要按每个按钮的
+        // 实际宽度给出，否则放进布局后文字会被裁掉。
         const int gap = dp(spacing_);
         const CommandButtonSize sz = autoSize_ ? (host_ == Host::Ribbon ? CommandButtonSize::Large
                                                                         : CommandButtonSize::Small)
                                                : itemSize_;
         int h = 0;
+        int w = std::max(dp(minExtent_), metricsOf(sz).minWidth);
+        if (host_ != Host::Sidebar) {
+            for (int i = 0; i < itemCount(); ++i) {
+                const Item& it = items_[static_cast<size_t>(i)];
+                if (it.button) w = std::max(w, it.button->sizeForMetrics(metricsOf(sz)).w);
+            }
+        }
         for (int i = 0; i < itemCount(); ++i) {
             h += itemExtentPx(i, sz);
             if (i + 1 < itemCount()) h += gap;
         }
-        const int w = std::max(dp(minExtent_), metricsOf(sz).minWidth);
         return Size(std::max(1, w), std::max(1, h));
     }
     // 横排：Auto 的 hint 用**最大档**（Large）。
@@ -911,8 +930,14 @@ void CommandGroup::paint(Canvas& c) {
             pill = buttonRect(current_);
         }
         if (!pill.isEmpty()) {
-            const int pr = std::max(1, dp(itemStyle().radius));
-            c.fillRoundRect(pill, pr, itemStyle().bgChecked);
+            // 激活底片与 CommandButton 的 hover / 光晕共用同一份 SurfaceGeometry：
+            // 同一矩形、同一逻辑圆角（画布内部只做一次 DPI 换算），高 DPI 下不会再出现
+            // 激活态圆角比 hover/光晕大一档、或内缩不一致的问题。
+            const CommandButtonStyle& bs = itemStyle();
+            const bool showBorder = bs.borderWidth > 0 && bs.border.a > 0;
+            const SurfaceGeometry g = makeSurfaceGeometry(pill, bs.radius, bs.borderWidth, showBorder,
+                                                          c.scaleFactor());
+            c.fillRoundRect(g.fill, g.fillRadius, bs.bgChecked);
         }
     }
 
@@ -933,7 +958,7 @@ void CommandGroup::paint(Canvas& c) {
     if (hasOverflow()) {
         const int a = arrowExtentPx();
         const int g = std::max(dp(8), metricsOf(resolvedSize_).iconPx / 2);
-        const int ar = dp(std::max(0, s.arrowRadius));
+        const int ar = std::max(0, s.arrowRadius);  // Canvas 圆角是逻辑 dp，由画布统一换算
         for (int dir = -1; dir <= 1; dir += 2) {
             const bool canScroll = dir < 0 ? scrollOffset_ > 0 : scrollOffset_ < maxScrollPx();
             // 悬停/按下底片：以前什么都不画，箭头孤零零浮着，看不出这一块能点
@@ -974,7 +999,7 @@ void CommandGroup::paint(Canvas& c) {
                 if (!b.isEmpty()) {
                     const int ring = std::max(1, dp(2));
                     c.strokeRoundRect(Rect(b.x, b.y, std::max(0, b.w - ring), std::max(0, b.h - ring)),
-                                      std::max(1, dp(itemStyle().radius)), itemStyle().focusRing, ring);
+                                      std::max(1, itemStyle().radius), itemStyle().focusRing, ring);
                 }
                 break;
             }

@@ -46,15 +46,35 @@ inline int visualStroke(const Canvas& c, int v) {
     return n < 1 ? 1 : n;
 }
 
+// 物理像素 px 对应的逻辑圆角值：取换算后最接近 px 的逻辑整数（误差相同时取小，
+// 避免内层圆角反超外轮廓）。只用于几何本来按物理像素算出来的部件（如胶囊半径、圆形滑块），
+// 常规圆角直接传样式里的逻辑 dp 值即可 —— Canvas 自己会换算一次。
+inline int visualLogicalRadiusForPx(int paintPx, float scale, int minLogical = 0) {
+    if (paintPx <= 0) return std::max(0, minLogical);
+    const float sc = std::max(0.01f, scale);
+    const int lo = std::max(static_cast<int>(std::floor(static_cast<float>(paintPx) / sc)), minLogical);
+    const int hi = lo + 1;
+    const auto rendered = [sc](int logical) {
+        const float f = static_cast<float>(logical) * sc;
+        return static_cast<int>(f < 0 ? f - 0.5f : f + 0.5f);
+    };
+    const int errLo = std::abs(rendered(lo) - paintPx);
+    const int errHi = std::abs(rendered(hi) - paintPx);
+    return errHi < errLo ? hi : lo;
+}
+
 // ---------------------------------------------------------------------------
 // 统一的表面几何：hover 底色、边框、顶层光晕共用同一套尺寸/圆角算法。
 //
 //   - outer      边框外轮廓，同时也是顶层光晕的目标矩形；
 //   - fill       底色；有边框时四边各内收 borderPx，边框正好比底色每边大 1px；
 //   - radius     逻辑 dp 圆角（直接传给 Canvas::fillRoundRect / strokeRoundRect）；
-//   - fillRadius 底色圆角 = radius - borderWidth，与边框同心；
-//   - glowRadius 传给 FocusGlowSpec::radius：抵消 Window::paintFocusGlows 的现有换算，
-//                让顶层光晕在任意 DPI 下都与 outer / radius 重合。
+//   - fillRadius 底色圆角（逻辑 dp），由外轮廓物理圆角减去边框物理宽度后反算，
+//                保证任意 DPI 下与边框同心；
+//   - glowRadius 传给 FocusGlowSpec::radius 的逻辑圆角。FocusGlowSpec::radius 与
+//                Canvas 圆角同为逻辑 dp，Window 只换算一次，因此它与 radius 恒等。
+// 所有交互表面（hover / 按下 / 激活 / 选中 / 焦点环 / 顶层光晕）都必须经由本函数取几何，
+// 不允许各控件自行 dp(radius) 后再交给 Canvas（那会被换算两次）。
 // ---------------------------------------------------------------------------
 struct SurfaceGeometry {
     Rect outer;
@@ -68,17 +88,8 @@ struct SurfaceGeometry {
 };
 
 inline int surfaceGlowRadius(int radius, float scale) {
-    if (radius <= 0) return 0;
-    const float sc = std::max(0.01f, scale);
-    auto dp = [sc](int v) {
-        const float f = static_cast<float>(v) * sc;
-        return static_cast<int>(f < 0 ? f - 0.5f : f + 0.5f);
-    };
-    const int target = dp(radius);
-    int out = std::max(1, static_cast<int>(std::lround(static_cast<double>(radius) / static_cast<double>(sc))));
-    while (dp(dp(out)) < target) ++out;
-    while (out > 1 && dp(dp(out - 1)) >= target) --out;
-    return out;
+    (void)scale;
+    return std::max(0, radius);
 }
 
 inline SurfaceGeometry makeSurfaceGeometry(const Rect& bounds, int radius, int borderWidth, bool showBorder,
@@ -92,7 +103,8 @@ inline SurfaceGeometry makeSurfaceGeometry(const Rect& bounds, int radius, int b
     if (bpx > 0 && bounds.w > bpx * 2 && bounds.h > bpx * 2) {
         g.borderWidth = bw;
         g.fill = Rect(bounds.x + bpx, bounds.y + bpx, bounds.w - bpx * 2, bounds.h - bpx * 2);
-        g.fillRadius = std::max(0, g.radius - bw);
+        const int outerPx = static_cast<int>(static_cast<float>(g.radius) * sc + 0.5f);
+        g.fillRadius = visualLogicalRadiusForPx(std::max(0, outerPx - bpx), sc);
     } else {
         g.borderWidth = 0;
         g.fill = bounds;
@@ -100,6 +112,11 @@ inline SurfaceGeometry makeSurfaceGeometry(const Rect& bounds, int radius, int b
     }
     g.glowRadius = surfaceGlowRadius(g.radius, sc);
     return g;
+}
+
+inline void paintSurfaceFill(Canvas& c, const SurfaceGeometry& g, const Color& color) {
+    if (color.a <= 0 || g.fill.isEmpty()) return;
+    c.fillRoundRect(g.fill, g.fillRadius, color);
 }
 
 inline void paintSurfaceBorder(Canvas& c, const SurfaceGeometry& g, const Color& color) {

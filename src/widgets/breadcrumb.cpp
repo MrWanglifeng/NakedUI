@@ -358,8 +358,9 @@ void BreadcrumbBar::paint(Canvas& c) {
     if (hasFocus() && focusVisible()) {
         const int ring = std::max(1, dp(1));
         const Rect r = rect();
+        // 圆角传逻辑 dp，Canvas 内部统一换算一次 DPI
         c.strokeRoundRect(Rect(r.x, r.y, std::max(0, r.w - ring), std::max(0, r.h - ring)),
-                          dp(style().radius), style().focusRing, ring);
+                          style().radius, style().focusRing, ring);
     }
 }
 

@@ -118,7 +118,7 @@ bool Switch::focusGlow(FocusGlowSpec& out) const {
     const int xOff = static_cast<int>((tr.w - inset * 2 - d) * on + 0.5f);
     const Rect knob(tr.x + inset + xOff, tr.y + inset, d, d);
     out.rect = knob;
-    out.radius = std::max(1, static_cast<int>(std::lround(static_cast<float>(d) * 0.5f / std::max(0.01f, scaleFactor()))));
+    out.radius = std::max(1, visualLogicalRadiusForPx(std::max(1, d / 2), scaleFactor()));
     out.color = glow;
     out.strength = std::min(strength, 0.95f);
     return true;

@@ -343,7 +343,14 @@ void Toolbar::invalidate() const {
 // ------------------------------------------------------------------ 度量
 
 int Toolbar::currentHeight() const {
-    const int v = itemHeight_ > 0 ? itemHeight_ : style().height;
+    const ToolbarStyle& s = style();
+    int v = itemHeight_ > 0 ? itemHeight_ : s.height;
+    // 图标在上、文字在下时，单行内容比普通按钮高出"图标 + 间距 + 文字"两行；
+    // 之前 textUnderExtra 只有字段没人用，按钮命中区 / hover 底片只有 28dp，比图标+文字还矮，
+    // 悬停底只盖住中间一条。显式 setItemHeight() 时以调用方给的整高为准。
+    if (itemHeight_ <= 0 && buttonStyle_ == ButtonStyle::TextUnderIcon) {
+        v += std::max(0, s.textUnderExtra);
+    }
     return std::max(1, dp(v));
 }
 
@@ -608,6 +615,11 @@ void Toolbar::ensureLayout() const {
         remSpacer = static_cast<int>(freeSpace % spacers);
     }
 
+    // 单行工具条：按钮在 cross 方向铺满"工具栏高度 - 上下各 3dp 内边距"。
+    // 自然高度时正好等于 currentHeight()（sizeHint 就是 currentHeight + 6dp）；
+    // 被外层布局拉高时按钮也随之增高，hover / 按下底片与命中区一起铺满，而不是固定高度的中间一条。
+    const int singlePad = dp(3);
+    const int singleCross = std::max(1, cross - singlePad * 2);
     int cursor = outer;
     int si = 0;
     for (int i = 0; i < keep; ++i) {
@@ -623,15 +635,15 @@ void Toolbar::ensureLayout() const {
         }
         if (horiz) {
             const int ch = (it.kind == Kind::Widget && it.widget)
-                               ? std::min(cross, std::max(std::max(1, it.widget->sizeHint().h),
-                                                          it.widget->minimumSize().h))
-                               : crossItem;
+                               ? std::min(singleCross, std::max(std::max(1, it.widget->sizeHint().h),
+                                                                it.widget->minimumSize().h))
+                               : singleCross;
             rects_[static_cast<size_t>(i)] = Rect(cursor, (cross - ch) / 2, l, ch);
         } else {
             const int cw = (it.kind == Kind::Widget && it.widget)
-                               ? std::min(cross, std::max(std::max(1, it.widget->sizeHint().w),
-                                                          it.widget->minimumSize().w))
-                               : crossItem;
+                               ? std::min(singleCross, std::max(std::max(1, it.widget->sizeHint().w),
+                                                                it.widget->minimumSize().w))
+                               : singleCross;
             rects_[static_cast<size_t>(i)] = Rect((cross - cw) / 2, cursor, cw, l);
         }
         cursor += l + gap;
@@ -782,7 +794,9 @@ bool Toolbar::focusGlow(FocusGlowSpec& out) const {
         r = rects_[static_cast<size_t>(target)];
     }
     if (r.isEmpty()) return false;
-    const SurfaceGeometry g = makeSurfaceGeometry(r, s.radius, 0, false, scaleFactor());
+    // 溢出条是直角铺满到工具栏边缘的整高条，光晕也按直角矩形匹配。
+    const int glowRadius = target == -2 ? 0 : s.radius;
+    const SurfaceGeometry g = makeSurfaceGeometry(r, glowRadius, 0, false, scaleFactor());
     out.rect = g.outer;
     out.radius = g.glowRadius;
     out.color = glow;
@@ -801,7 +815,8 @@ void Toolbar::paint(Canvas& c) {
     st.focused = hasFocus();
 
     // 1) 底板：圆角面板既裁背景也裁内部内容，避免悬停底片/溢出按钮从圆角外露出直角
-    const int panelR = dp(std::max(0, s.panelRadius >= 0 ? s.panelRadius : s.radius));
+    // Canvas 圆角参数是逻辑 dp：面板与按钮圆角都在这里保持逻辑值，统一交给画布换算一次。
+    const int panelR = std::max(0, s.panelRadius >= 0 ? s.panelRadius : s.radius);
     const bool clipPanel = !s.shape && panelR > 0;
     if (clipPanel) {
         c.save();
@@ -818,6 +833,8 @@ void Toolbar::paint(Canvas& c) {
         c.strokeRoundRect(r.adjusted(0, 0, bw, bw), panelR, s.border, bw);
     }
 
+    // Canvas 的 fillRoundRect / strokeRoundRect 圆角参数是逻辑 dp（画布内部再乘 DPI），
+// 这里必须传 style 的逻辑圆角；与 focusGlow 的 makeSurfaceGeometry(..., s.radius, ...) 同口径。
     const int radius = std::max(0, s.radius);
     const int iconPx = currentIconSize();
     const int iconGap = dp(std::max(0, s.iconGap));
@@ -858,12 +875,13 @@ void Toolbar::paint(Canvas& c) {
         const bool en = isEnabled() && it.enabled;
         const bool press = en && pressed_ == i;
         const bool hov = en && (hovered_ == i || press);
+        const SurfaceGeometry sgr = makeSurfaceGeometry(ir, radius, 0, false, c.scaleFactor());
 
         Color bg(0, 0, 0, 0);
         const float h01 = (en && hov) ? hover01_ : 0.f;
         if (it.checked) bg = mixColor(s.bgChecked, s.bgHover, hov ? 0.5f * h01 : 0.f);
         else if (hov) bg = detail::mix01(Color(s.bgHover.r, s.bgHover.g, s.bgHover.b, 0), s.bgHover, h01);
-        if (bg.a > 0) c.fillRoundRect(ir, radius, bg);
+        if (bg.a > 0) paintSurfaceFill(c, sgr, bg);
 
         if (press) {
             Rect hit = ir;
@@ -882,7 +900,7 @@ void Toolbar::paint(Canvas& c) {
             if (!hit.isEmpty()) {
                 c.save();
                 c.clipRect(hit);
-                c.fillRoundRect(ir, radius, s.bgPressed);
+                paintSurfaceFill(c, sgr, s.bgPressed);
                 c.restore();
             }
         }
@@ -996,8 +1014,9 @@ void Toolbar::paint(Canvas& c) {
         Color bg(0, 0, 0, 0);
         if (press) bg = s.bgPressed;
         else if (hov) bg = detail::mix01(Color(s.bgHover.r, s.bgHover.g, s.bgHover.b, 0), s.bgHover, hover01_);
-        const SurfaceGeometry g = makeSurfaceGeometry(overflowRect_, s.radius, 0, false, c.scaleFactor());
-        if (bg.a > 0) c.fillRoundRect(g.fill, g.fillRadius, bg);
+        // 溢出按钮是贴着工具栏右/下边缘的整高条：hover/按下底必须直角铺满到边缘，
+// 不能用圆角块，否则右侧上下角会露出面板底色。外圆角由面板裁剪处理。
+        if (bg.a > 0) c.fillRect(overflowRect_, bg);
 
         const bool horiz = orientation_ == Orientation::Horizontal;
 

@@ -140,7 +140,9 @@ void Expander::setHeaderHighlightRadius(int dpRadius) {
 }
 
 int Expander::headerHighlightRadiusDp() const {
-    return headerRadius_ >= 0 ? dp(headerRadius_) : -1;
+    // 约定为逻辑像素：paintGroupBoxVisual / focusGlow 都会各自按画布 DPI 再换算一次。
+    // 以前这里先 dp() 了一次，高 DPI 下 paint 又转一次，圆角被放大，光晕与 hover 底色对不上。
+    return headerRadius_ >= 0 ? headerRadius_ : -1;
 }
 
 int Expander::iconGlyphPx() const {
@@ -275,7 +277,9 @@ bool Expander::focusGlow(FocusGlowSpec& out) const {
     int radius = 0;
     if (look() == GroupBoxLook::Flat) {
         const float sc = std::max(0.01f, scaleFactor());
-        const int lineW = std::max(1, static_cast<int>(std::lround(sc)));
+        // 与 paintGroupBoxVisual / visualStroke 同口径：线宽向下取整保底 1px，
+        // 上下让距、左右内缩和圆角都与实际 hover 底片一一对应。
+        const int lineW = std::max(1, static_cast<int>(sc));
         const int vGap = std::max(1, dp(4));
         const int spacing = dp(headerHighlightSpacingAfterDp_);
         const int inset = headerHighlightInsetPx();
@@ -283,9 +287,18 @@ bool Expander::focusGlow(FocusGlowSpec& out) const {
         const int bottom = r.y + h + spacing - vGap;
         target = Rect(r.x + inset, top, std::max(0, r.w - inset * 2), std::max(0, bottom - top));
         radius = headerRadius_ >= 0 ? headerRadius_ : style().radius;
+    } else if (look() == GroupBoxLook::Card) {
+        // Card 的行反馈是卡片标题带内缩后的一块圆角底（见 paintGroupBoxVisual），
+        // 光晕必须跟这块底同矩形、同圆角，而不是整张卡片的轮廓。
+        const int cardR = dp(std::max(0, style().radius));
+        const int hr = headerRadius_ >= 0 ? dp(headerRadius_) : cardR;
+        const int inset = std::max(0, cardR - hr);
+        target = Rect(r.x + inset, r.y + inset,
+                      std::max(0, r.w - inset * 2), std::max(0, h - inset));
+        radius = headerRadius_ >= 0 ? headerRadius_ : style().radius;
     } else {
-        target = Rect(r.x, r.y, r.w, std::max(0, h));
-        radius = std::clamp(style().radius, 0, 12);
+        // Frame 段没有行反馈底色，也就不应该有光晕。
+        return false;
     }
     if (target.isEmpty()) return false;
     out.rect = target;
@@ -845,8 +858,7 @@ void AccordionMenu::paintHeader(Canvas& c) {
     }
 
     if (en && toggleHover_ && !tr.isEmpty()) {
-        const int radius = dp(6);
-        c.fillRoundRect(tr, radius, togglePressed_ ? t.controlPressed : t.controlHover);
+        c.fillRoundRect(tr, 6, togglePressed_ ? t.controlPressed : t.controlHover);
     }
     const int g = dp(18);
     const IconId glyphId = collapsed_ ? railExpandGlyph() : railCollapseGlyph();
@@ -868,7 +880,8 @@ void AccordionMenu::paint(Canvas& c) {
     paintHeader(c);
     if (collapsed_) {
         // 窄轨：一行一个图标钮，hover / 按下用淡底，和 CommandGroup 的按钮同调。
-        const int radius = dp(6);
+        // 圆角传逻辑 dp（6），与 focusGlow 的 out.radius = 6 保持同口径。
+        const int radius = 6;
         for (int i = 0; i < static_cast<int>(sections_.size()); ++i) {
             const Rect row = railRowRect(i);
             if (row.isEmpty()) continue;

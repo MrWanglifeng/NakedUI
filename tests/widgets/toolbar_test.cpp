@@ -389,7 +389,8 @@ void testStyle() {
     st.btnPadX = 4;
     tb.setStyle(st);
     check(tb.hasExplicitStyle(), "setStyle 生效", "true");
-    expectRect("覆盖后的项矩形", tb.itemRect(0), Rect(6, 6, 28, 22));
+    // 项在 cross 方向随工具条实际高度铺满（上下各留 3dp）：这里 34 - 6 = 28
+    expectRect("覆盖后的项矩形", tb.itemRect(0), Rect(6, 3, 28, 28));
 
     tb.clearStyle();
     check(!tb.hasExplicitStyle(), "clearStyle 回到主题", "false");
@@ -398,6 +399,17 @@ void testStyle() {
     // 换主题通知不崩，且能重解析
     tb.notifyStyleChanged();
     expectInt("notifyStyleChanged 后仍可查询", tb.itemRect(0).h, 28);
+
+    // TextUnderIcon（图标在上、文字在下）：默认项高要把 textUnderExtra 算进去，
+    // 否则 hover/按下底片只有 28dp，比图标+文字还矮
+    {
+        TestToolbar tu;
+        tu.setButtonStyle(Toolbar::ButtonStyle::TextUnderIcon);
+        tu.addButton(1, "操作", IconId::Grid);
+        const int expectH = tu.style().height + tu.style().textUnderExtra;
+        tu.setGeometry(Rect(0, 0, 300, expectH + 6));
+        expectInt("TextUnderIcon 项高含 textUnderExtra", tu.itemRect(0).h, expectH);
+    }
 }
 
 // ---- 10. 自动换行（与溢出共存）----

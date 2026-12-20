@@ -31,6 +31,41 @@ public:
     explicit Window(const std::string& title = std::string());
     ~Window() override;
 
+    // ---- 独立顶层弹出窗口（框架内部，宿主请用 PopupWindow）----
+    // 与窗口内浮层链并存：这里把窗口变成 WS_POPUP + owner 的逐像素透明分层弹窗，
+    // 可越过 owner 客户区边界显示；不参与主窗口树布局。
+    void configureAsPopup(Window* owner, bool activate, bool shadow, bool backdropBlur, int radiusDp);
+    // 独立弹窗在落到目标显示器前对齐该屏 DPI（内容按新 scale 重新求尺寸、阴影层同步重建）。
+    void setPopupScaleFactor(float scale);
+    bool isPopup() const { return popupMode_; }
+    Window* popupOwner() const { return popupOwner_; }
+    Window* popupParentWindow() const { return popupParent_; }
+    void setPopupParentWindow(Window* parent) { popupParent_ = parent; }
+    Window* popupFamilyRoot() const;
+    const std::vector<Window*>& popupWindows() const { return popupWindows_; }
+    void dismissAllPopups();
+    // 顶层弹窗弹出后是否拦截 owner 主窗的下一次按下（用于“点外部关闭并吞掉首击”）。
+    // Toast / Notification 这类纯提示层、以及已进入关闭动画的弹窗应设为 false，
+    // 否则会在不可见/退场期间持续吞掉主窗点击，表现为按钮“过一会儿才能点”。
+    void setPopupBlocksOwnerInput(bool on) { popupBlocksOwnerInput_ = on; }
+    bool popupBlocksOwnerInput() const { return popupBlocksOwnerInput_; }
+    // 滚动等使锚点控件位置变化后，通知所有顶层弹窗按新锚点重新贴合。
+    void refreshTrackedPopups();
+    void setPopupContent(Widget* content);
+    // 卡片矩形永远铺满弹窗自身，阴影由独立的分层伴生窗承担，不再占用内容/窗口矩形。
+    void setPopupPadding(int px) { popupPadding_ = px; }
+    void setPopupRadiusDp(int radiusDp);
+    void setPopupShadowEnabled(bool on);
+    void setPopupBackdropEnabled(bool on) { popupBackdrop_ = on; }
+    int popupShadowPadding() const;
+    // 顶层弹窗的打开缩放动画（0.90 → 1，围绕触发边展开）与阴影伴生层同步。
+    void startPopupReveal();
+    // 独立弹窗关闭缩放动画（1 → 0.90），结束后回调 onFinished 做真正的隐藏/销毁。
+    void startPopupHide(std::function<void()> onFinished);
+    void setPopupRevealOrigin(const Point& p) { popupRevealOrigin_ = p; }
+    float popupReveal() const { return popupReveal_; }
+    Point popupRevealOrigin() const { return popupRevealOrigin_; }
+
     void setTitle(const std::string& title);
 
     // 窗口图标：转发到平台层（Win32 走 WM_SETICON，影响任务栏/标题栏/Alt+Tab）。
@@ -151,6 +186,18 @@ public:
     const ItemViewStyle& itemViewStyle() const;  // 未设过 → 按主题算一份并缓存
     void notifyStyleChanged() override;        // 主题一换就把上面的缓存作废
 
+    // ---- 弹出面板承载形态 ----
+    // Overlay：沿用窗口内浮层链（默认，坐标限定在 owner 客户区内）。
+    // TopLevel：弹出面板改用独立顶层 PopupWindow，可越过 owner 窗口边界显示。
+    // 通过 Window 的开关统一切换，各面板自己按此选择承载方式。
+    enum class PopupPanelMode {
+        Overlay,
+        TopLevel,
+    };
+    void setPopupPanelMode(PopupPanelMode mode) { popupPanelMode_ = mode; }
+    PopupPanelMode popupPanelMode() const { return popupPanelMode_; }
+    bool usesTopLevelPopups() const { return popupPanelMode_ == PopupPanelMode::TopLevel; }
+
     // ---- 浮层链 ----
     // 浮层是窗口级子控件：坐标是客户区坐标，绘制在主控件树之上，命中测试优先。
     // 它们不进 children_，所以不参与布局、也不会被父控件裁剪。
@@ -256,6 +303,9 @@ public:
 
     // ---- 后端回调（框架内部） ----
     void framePaint(Canvas& canvas, const Size& clientSize);
+    // 独立顶层弹窗的外投影独立成一张透明图层（伴生分层窗），这里只画投影本身。
+    // clientSize = 卡片尺寸 + 四周投影留白，卡片位于 (pad, pad)。
+    void framePaintPopupShadow(Canvas& canvas, const Size& clientSize) const;
     void frameResize(const Size& clientSize);
     void framePointer(PointerAction action, const Point& pos, MouseButton button, int buttons, int wheelDelta,
                       int modifiers);
@@ -287,6 +337,8 @@ public:
 
 protected:
     virtual bool closeRequested() { return true; }
+    // 顶层弹窗跟随的锚点发生变化时由 owner 调用；只有 PopupWindow 实现了具体重定位。
+    virtual void refreshPopupAnchor() {}
     void setFrameBorderVisible(bool visible);
     void setFrameBorder(detail::WindowFrameBorder border);
 
@@ -320,6 +372,11 @@ private:
     void flushPendingOverlayDeletes();
     void notifyPress(const Point& pos);
     void paintOverlays(Canvas& canvas);
+    void paintPopupSurface(Canvas& canvas, const Size& clientSize);
+    Rect popupCardRect() const;
+    void registerPopupWindow(Window* popup);
+    void unregisterPopupWindow(Window* popup);
+    friend class PopupWindow;
 
     // 悬停变化后重新安排气泡：取消旧的、起新的延迟计时
     void scheduleToolTip();
@@ -355,6 +412,23 @@ private:
 
     std::vector<Widget*> overlayWidgets_;
     std::vector<OverlayPolicy> overlayPolicies_;
+    // 已从浮层链摘除、正在播关闭缩放动画的浮层；动画结束后再释放。
+    std::vector<Widget*> closingOverlays_;
+    std::vector<Window*> popupWindows_;
+    PopupPanelMode popupPanelMode_ = PopupPanelMode::TopLevel;
+    bool popupMode_ = false;
+    bool popupActivate_ = true;
+    bool popupBlocksOwnerInput_ = true;
+    bool popupShadow_ = true;
+    bool popupBackdrop_ = true;
+    int popupPadding_ = 0;
+    int popupRadiusDp_ = 8;
+    float popupReveal_ = 1.f;
+    Point popupRevealOrigin_;
+    Window* popupOwner_ = nullptr;
+    Window* popupParent_ = nullptr;
+    Widget* popupContent_ = nullptr;
+    void syncPopupShadowLayer();
     std::vector<Widget*> pendingDelete_;
     int eventDispatchDepth_ = 0;
 

@@ -24,6 +24,7 @@ namespace nui {
 
 class LineEdit;
 class FilterPanel;
+class PopupWindow;
 
 class TableView : public ScrollView {
 public:
@@ -341,6 +342,7 @@ private:
     TableModel* model_ = nullptr;
     LineEdit* editor_ = nullptr;   // 只在编辑态存在
     FilterPanel* filterPanel_ = nullptr;   // 只在面板打开时存在（窗口浮层，不占子控件位）
+    PopupWindow* filterPanelHost_ = nullptr;  // 顶层弹窗形态下的宿主窗口
     int editRow_ = -1;
     int editCol_ = -1;
     bool editable_ = false;

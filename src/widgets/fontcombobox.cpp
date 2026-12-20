@@ -55,10 +55,11 @@ public:
     void paint(Canvas& canvas) override {
         const Color h = theme().controlHover;
         if (current) {
-            canvas.fillRoundRect(rect(), dp(4), h);
+            // 与 focusGlow 的 out.radius = 4 同口径：Canvas 圆角传逻辑 dp。
+            canvas.fillRoundRect(rect(), 4, h);
         } else if (hover01_ > 0.001f) {
             const Color to = h.withAlpha(static_cast<int>(static_cast<float>(h.a) * 0.65f));
-            canvas.fillRoundRect(rect(), dp(4), detail::mix01(Color(h.r, h.g, h.b, 0), to, hover01_));
+            canvas.fillRoundRect(rect(), 4, detail::mix01(Color(h.r, h.g, h.b, 0), to, hover01_));
         }
         FontSpec font;
         font.family = family;

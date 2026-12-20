@@ -15,6 +15,8 @@
 
 namespace nui {
 
+class PopupWindow;
+
 class Popover : public Widget {
 public:
     // content 的所有权交给 Popover（会成为它的子控件，随它一起销毁）
@@ -43,7 +45,7 @@ public:
     bool keyPressEvent(KeyEvent& e) override;
     bool acceptsFocus() const override { return true; }
     bool usesBackdropBlur() const override { return true; }
-    int overlayCornerRadius() const override { return dp(style().radius); }
+    int overlayCornerRadius() const override { return std::max(0, style().radius); }
     void overlayClosing() override;
     void resizeEvent(const Size& oldSize) override;
 
@@ -59,6 +61,8 @@ private:
     Widget* content_ = nullptr;
     Widget* owner_ = nullptr;      // 打开它的控件（关闭时把焦点还回去）
     Widget* prevFocus_ = nullptr;  // 打开前的焦点
+    Window* ownerWindow_ = nullptr;
+    PopupWindow* popupHost_ = nullptr;
     int padding_ = 10;
 
     mutable MenuStyle style_;

@@ -4,7 +4,9 @@
 #pragma once
 
 #include "nakedui/core/placement.h"
+#include "nakedui/graphics/canvas.h"
 #include "nakedui/graphics/icon.h"
+#include "nakedui/graphics/image.h"
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
 
@@ -12,6 +14,8 @@
 #include <vector>
 
 namespace nui {
+
+class PopupWindow;
 
 struct MenuItem {
     std::string label;
@@ -39,6 +43,13 @@ public:
     // owner 只用于取窗口与"关掉后把焦点还回去"，anchorRect 是**窗口客户区坐标**。
     static Menu* popupAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem> items,
                          Placement pref = Placement::Auto);
+    // 独立顶层弹窗版：保留原 popup/popupAt（窗口内浮层），本组 API 用 PopupWindow 承载，
+    // 可越出主窗口边界显示，多屏/贴边按工作区翻转。返回的 Menu 所有权归其 PopupWindow。
+    static Menu* popupTopLevel(Widget* anchor, std::vector<MenuItem> items, Placement pref = Placement::Auto);
+    static Menu* popupTopLevelAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem> items,
+                                 Placement pref = Placement::Auto);
+    bool isTopLevel() const { return popupHost_ != nullptr; }
+    PopupWindow* popupHost() const { return popupHost_; }
 
     const std::vector<MenuItem>& items() const { return items_; }
     int selectedIndex() const { return selected_; }
@@ -47,7 +58,7 @@ public:
     Size minimumSizeHint() const override { return sizeHint(); }
     bool acceptsFocus() const override { return true; }
     bool usesBackdropBlur() const override { return true; }
-    int overlayCornerRadius() const override { return dp(style().radius); }
+    int overlayCornerRadius() const override { return std::max(0, style().radius); }
 
     // 显式样式覆盖（菜单是浮层，换主题时要靠 Application::setTheme 单独通知）
     // 每一行都摆一个勾选框（未勾选也画空框）—— 自定义快速访问栏这类"清单"用它，
@@ -109,6 +120,20 @@ private:
     Menu* childMenu() const;  // 当前开着的子菜单（在窗口浮层里找）
     Menu* parentMenu() const { return parentMenu_; }
     void reachable(int dir);
+    // 菜单项文本按最终尺寸预光栅成位图：弹出/收起缩放动画里整图缩放，不再逐帧重排文字导致抖动。
+    ImageRef textImage(size_t index, const std::string& label, const Color& color, int w, int h, float scale,
+                       const FontSpec& font);
+
+    struct TextCacheEntry {
+        std::string label;
+        int w = 0;
+        int h = 0;
+        float scale = 0.f;
+        Color color{};
+        FontSpec font;
+        ImageRef image;
+    };
+    std::vector<TextCacheEntry> textCache_;
 
     std::vector<MenuItem> items_;
     int selected_ = -1;
@@ -124,6 +149,8 @@ private:
     int hoverArrow_ = -1;          // 0 上箭头 / 1 下箭头 / -1 无
     int dragOffsetY_ = 0;
     Menu* parentMenu_ = nullptr;
+    PopupWindow* popupHost_ = nullptr;  // 非空 = 由独立顶层窗承载
+    Menu* topChild_ = nullptr;          // 顶层模式下的级联子菜单
     Widget* anchor_ = nullptr;   // 打开它的控件（关掉时把焦点还回去）
     Widget* prevFocus_ = nullptr;  // 打开前的焦点
     mutable int rowHeightPx_ = 0;  // 缓存：只跟缩放比有关（sizeHint 是 const）

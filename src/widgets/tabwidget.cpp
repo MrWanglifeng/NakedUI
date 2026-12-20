@@ -477,7 +477,8 @@ void TabWidget::paint(Canvas& c) {
         const Rect ind = selectedIndicatorRect();
         if (!ind.isEmpty()) {
             const int ih = std::max(1, dp(s.indicatorHeight));
-            c.fillRoundRect(ind, std::max(1, ih / 2), s.indicator);
+            const int indR = std::max(1, visualLogicalRadiusForPx(std::max(1, ih / 2), c.scaleFactor()));
+            c.fillRoundRect(ind, indR, s.indicator);
         }
     }
     // hover 下划线：宽度按 hoverProgress_ 从中心展开 / 向中心收缩（PipeUI 同款 OutCubic）
@@ -489,7 +490,8 @@ void TabWidget::paint(Canvas& c) {
             const float p = std::clamp(hoverProgress_, 0.f, 1.f);
             const int w = std::max(1, static_cast<int>(static_cast<float>(full.w) * p + 0.5f));
             const Rect hr(full.x + (full.w - w) / 2, full.y, std::min(full.w, w), full.h);
-            c.fillRoundRect(hr, std::max(1, full.h / 2), s.hoverUnderline);
+            const int hrR = std::max(1, visualLogicalRadiusForPx(std::max(1, full.h / 2), c.scaleFactor()));
+            c.fillRoundRect(hr, hrR, s.hoverUnderline);
         }
     }
 
@@ -500,7 +502,6 @@ void TabWidget::paint(Canvas& c) {
         const Tab& tab = tabs_[static_cast<size_t>(i)];
         const bool sel = (i == current_);
         const bool tabEn = en && tab.enabled;
-        const bool hov = tabEn && hovered_ == i;
 
         // 选中文字颜色随滑块进度渐变：新选中由普通色→选中色，旧选中反向退回
         float selW = sel ? 1.f : 0.f;
@@ -542,7 +543,8 @@ void TabWidget::paint(Canvas& c) {
         if (!cr.isEmpty()) {
             if (closeHover_ && hovered_ == i) {
                 const Color& cb = s.closeBgHover;
-                c.fillRoundRect(cr, dp(3), detail::mix01(Color(cb.r, cb.g, cb.b, 0), cb, close01_));
+                // 关闭按钮 hover 圆底与 focusGlow 的 radius = 3 保持同一逻辑 dp，不能先 dp 再交给画布换算
+                c.fillRoundRect(cr, 3, detail::mix01(Color(cb.r, cb.g, cb.b, 0), cb, close01_));
             }
             const int cp = dp(std::max(1, s.closePx));
             if (const PathRef x = iconGeometry(IconId::Close, cp, std::max(1.5f, cp * 0.09f))) {
@@ -668,10 +670,12 @@ bool TabWidget::focusGlow(FocusGlowSpec& out) const {
         if (pressedTab_ >= 0) {
             const Rect tr = tabRect(pressedTab_);
             if (tr.isEmpty()) return false;
-            const int inset = dp(s.hoverInset);
-            target = Rect(tr.x + inset, tr.y + inset,
-                          std::max(0, tr.w - inset * 2), std::max(1, tr.h - inset * 2));
-            radius = std::max(0, s.radius);
+            // 标签本身不再铺点击底色，只保留下方色条：按下态光晕也取与 hover 相同的色条几何。
+            const Rect full = indicatorRectFor(tr);
+            if (full.w <= 0) return false;
+            target = full;
+            radius = std::max(1, visualLogicalRadiusForPx(
+                                     std::max(1, std::max(1, dp(s.indicatorHeight)) / 2), scaleFactor()));
             strength = 0.85f;
         } else {
             if (tabIdx < 0) return false;
@@ -684,7 +688,8 @@ bool TabWidget::focusGlow(FocusGlowSpec& out) const {
             const float p = std::clamp(hoverProgress_, 0.f, 1.f);
             const int w = std::max(1, static_cast<int>(static_cast<float>(full.w) * p + 0.5f));
             target = Rect(full.x + (full.w - w) / 2, full.y, std::min(full.w, w), full.h);
-            radius = std::max(1, dp(s.indicatorHeight) / 2);
+            radius = std::max(1, visualLogicalRadiusForPx(
+                                     std::max(1, std::max(1, dp(s.indicatorHeight)) / 2), scaleFactor()));
             strength = hoverProgress_ * 0.45f;
         }
     }

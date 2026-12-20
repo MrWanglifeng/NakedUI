@@ -69,6 +69,7 @@ private:
     void ensureStyle() const;
     int fontPt() const;
     int trackPadPx() const;
+    int segmentGapPx() const;
     int radiusPx() const;
     int thumbRadiusPx() const;
     Rect trackRect() const;

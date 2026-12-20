@@ -342,6 +342,7 @@ void testColumnsAndMenus() {
     std::printf("\n[8] 列宽 / 表头 / 排序 / 菜单 / 截断提示\n");
     Window window;
     window.resize(520, 320);
+    window.setPopupPanelMode(Window::PopupPanelMode::Overlay);
     auto* tree = new TreeView(&window);
     tree->setGeometry(Rect(10, 10, 370, 160));
     tree->defaultModel()->setColumnCount(2);

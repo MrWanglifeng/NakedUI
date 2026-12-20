@@ -57,11 +57,14 @@ void ScreenTarget::ensure(int width, int height) {
     stride_ = width;
 
     // 32bpp DIB 无 alpha 语义，先刷成不透明黑，避免首帧花屏
-    if (bits_) {
-        auto* p = static_cast<uint32_t*>(bits_);
-        const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height);
-        for (size_t i = 0; i < n; ++i) p[i] = 0xFF000000u;
-    }
+    clear(0xFF000000u);
+}
+
+void ScreenTarget::clear(uint32_t pixel) {
+    if (!bits_ || width_ <= 0 || height_ <= 0) return;
+    auto* p = static_cast<uint32_t*>(bits_);
+    const size_t n = static_cast<size_t>(width_) * static_cast<size_t>(height_);
+    for (size_t i = 0; i < n; ++i) p[i] = pixel;
 }
 
 Surface ScreenTarget::surface() const {

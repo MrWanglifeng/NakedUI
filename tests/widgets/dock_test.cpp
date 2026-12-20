@@ -9,6 +9,7 @@
 //   8) Toast（不挡鼠标）
 // 期望输出末行 fails=0。
 #include "nakedui/theme/theme.h"
+#include "nakedui/widgets/button.h"
 #include "nakedui/widgets/dialog.h"
 #include "nakedui/widgets/dockarea.h"
 #include "nakedui/widgets/dockautohide.h"
@@ -471,6 +472,8 @@ void testToast() {
     std::printf("\n[8] Toast\n");
     Window win;
     win.resize(900, 600);
+    // 本节验证 Toast 窗口内浮层宿主策略；默认顶层宿主在 toast_test 真机分支验证。
+    win.setPopupPanelMode(Window::PopupPanelMode::Overlay);
 
     const size_t before = win.overlays().size();
     Toast::success(&win, "已保存");
@@ -479,6 +482,21 @@ void testToast() {
     const Widget* host = win.overlays().empty() ? nullptr : win.overlays().back();
     check(host && win.overlayPolicy(host) == Window::OverlayPolicy::InputTransparent, "Toast 不吃鼠标", "");
     check(win.focusWidget() == nullptr, "Toast 不抢焦点", "");
+
+    // 回归：Toast 可见时点下面的按钮仍然生效（InputTransparent 浮层不再吞掉主界面按下）
+    {
+        auto* b = new Button("点我", &win);
+        b->setGeometry(Rect(24, 24, 120, 40));
+        int clicks = 0;
+        b->clicked.connect([&clicks] { ++clicks; });
+        win.framePointer(PointerAction::Press, Point(50, 44), MouseButton::Left, LeftButton, 0, NoModifier);
+        win.framePointer(PointerAction::Release, Point(50, 44), MouseButton::Left, 0, 0, NoModifier);
+        expectInt("Toast 显示期间按钮可点击", clicks, 1);
+    }
+
+    // 多条堆叠：同一宿主、不限制条数（与 PipeUI 对齐）
+    for (int i = 0; i < 6; ++i) Toast::success(&win, "堆叠提示 " + std::to_string(i));
+    expectInt("多条 Toast 共用宿主", static_cast<int>(win.overlays().size() - before), 1);
     Toast::clear(&win);
     check(true, "clear 不崩", "");
 

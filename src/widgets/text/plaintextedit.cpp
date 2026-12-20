@@ -1085,7 +1085,7 @@ bool PlainTextEdit::focusGlow(FocusGlowSpec& out) const {
 void PlainTextEdit::paint(Canvas& c) {
     const LineEditStyle& s = style();
     const Rect r = rect();
-    const int radius = dp(std::max(0, s.radius));
+    const int radius = std::max(0, s.radius);
 
     c.fillRoundRect(r, radius, s.bg);
     const float emphasis = isEnabled() ? std::max(focus01_, hover01_ * .36f) : 0.f;
@@ -1253,7 +1253,9 @@ void PlainTextEdit::layoutBars() {
 void PlainTextEdit::paintBars(Canvas& c) {
     auto drawBar = [&c](const Bar& b, bool active, const Theme& t) {
         if (!b.visible || b.thumb.isEmpty()) return;
-        const int radius = std::max(1, std::min(b.thumb.w, b.thumb.h) / 2);
+        // 细滚动条是胶囊：物理半径 = 短边一半，再经统一函数换回逻辑圆角给画布。
+        const int radiusPx = std::max(1, std::min(b.thumb.w, b.thumb.h) / 2);
+        const int radius = std::max(1, visualLogicalRadiusForPx(radiusPx, c.scaleFactor()));
         c.fillRoundRect(b.track, radius, t.track.withAlpha(120));
         c.fillRoundRect(b.thumb, radius, t.textSecondary.withAlpha(active ? 210 : 150));
     };

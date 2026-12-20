@@ -527,7 +527,8 @@ void Dialog::paint(Canvas& c) {
     const Rect card = cardRect();
     if (card.isEmpty()) return;
 
-    const int radius = std::max(1, dp(st.dialogRadius));
+    // Canvas 圆角参数是逻辑 dp；投影 drawShadow / fillRoundRect 共用同一逻辑圆角。
+    const int radius = std::max(1, st.dialogRadius);
     // PipeUI 对话框两级底：正文 backgroundColorMain1、标题栏 backgroundColorMain2 偏移一档。
     // 只改了 cardBg 的自定义皮（dialogBg 透明）仍然退回 cardBg，不破坏旧的换皮用法。
     const Color bodyBg = st.dialogBg.a > 0 ? st.dialogBg : st.cardBg;
@@ -550,7 +551,7 @@ void Dialog::paint(Canvas& c) {
             const Rect shadow = card.adjusted(-dp(st.shadowPad), -dp(st.shadowPad),
                                               dp(st.shadowPad), dp(st.shadowPad));
             c.fillRoundRect(Rect(shadow.x + dp(st.shadowDx), shadow.y + dp(st.shadowDy),
-                                 shadow.w, shadow.h), radius + dp(st.shadowPad), st.shadow);
+                                 shadow.w, shadow.h), radius + std::max(0, st.shadowPad), st.shadow);
         }
         c.fillRoundRect(card, radius, bodyBg);
         c.strokeRoundRect(card, radius, st.cardBorder, visualStroke(c, st.borderWidth));

@@ -20,6 +20,9 @@ public:
     ScreenTarget& operator=(const ScreenTarget&) = delete;
 
     void ensure(int width, int height);
+    // 把整块像素缓冲刷成指定预乘色（独立分层弹窗需要透明 0 底；普通窗口是不透明黑底）
+    void clear(uint32_t pixel);
+    HDC memoryDc() const { return mem_; }
     void present(HDC dest, int width, int height) const;
     // 只把给出的矩形拷到窗口（脏区局部上屏）
     void present(HDC dest, const std::vector<Rect>& rects) const;

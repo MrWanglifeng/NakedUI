@@ -167,7 +167,7 @@ void Application::unregisterWindow(Window* w) {
 
 bool Application::hasVisibleWindow() const {
     for (Window* w : windowRegistry()) {
-        if (w && w->isShown()) return true;
+        if (w && w->isShown() && !w->isPopup()) return true;
     }
     return false;
 }

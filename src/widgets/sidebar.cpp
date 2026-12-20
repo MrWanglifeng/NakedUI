@@ -257,13 +257,9 @@ void Sidebar::setCollapsed(bool on) {
     // 否则"点窄条展开"只改宽度、路径缓存还命中的是空标题带（历史 bug）
     invalidatePaths();
     const int to = totalWidthFor(on ? 0 : expandedWidth_);
-    if (parent() == nullptr && width() > 0) {
-        applyWidthNow(to);
-    } else if (width() > 0) {
-        animateWidthTo(to);
-    } else {
-        applyWidthNow(to);
-    }
+    // 有真实几何就走宽度动画（宿主是 Layout 也一样：sizeHint 动画期间报当前宽度）。
+    if (width() > 0) animateWidthTo(to);
+    else applyWidthNow(to);
     applyContentState();
     if (strip_) strip_->setCurrentIndex(collapsed_ ? -1 : currentIndex_);
     updateChildGeometry();
@@ -358,6 +354,8 @@ void Sidebar::setSide(Side side) {
 void Sidebar::setResizable(bool on) {
     if (on == resizable_) return;
     resizable_ = on;
+    invalidatePaths();
+    updateGeometry();
     updateChildGeometry();
     update();
 }
@@ -435,8 +433,22 @@ void Sidebar::setGripWidth(int dpWidth) {
     const int v = std::max(kGripMinWidth, dpWidth);
     if (v == gripWidth_) return;
     gripWidth_ = v;
-    updateChildGeometry();
+    invalidatePaths();
     updateGeometry();
+    updateChildGeometry();
+    update();
+}
+
+void Sidebar::setGripPlacement(GripPlacement placement) {
+    if (placement == gripPlacement_) return;
+    gripPlacement_ = placement;
+    if (placement == GripPlacement::None) {
+        draggingGrip_ = false;
+        hoverGrip_ = false;
+    }
+    invalidatePaths();
+    updateGeometry();
+    updateChildGeometry();
     update();
 }
 
@@ -476,9 +488,12 @@ bool Sidebar::restoreState(const std::string& state) {
 // ------------------------------------------------------------------ 尺寸
 
 Size Sidebar::sizeHint() const {
-    const int w = collapsed_ ? totalWidthFor(0) : totalWidthFor(expandedWidth_);
-    const int h = std::max(height(), dp(320));
-    return Size(w, h);
+    // 动画期间按当前帧宽度对外报，布局宿主每帧拿到的都是平滑变化的宽度；
+    // 直接报目标宽度会让 HBox 一帧就把侧栏拉到底，收起/展开动画就看不见了。
+    const int w = animating_ ? width()
+                            : (collapsed_ ? totalWidthFor(0) : totalWidthFor(expandedWidth_));
+    const int h = std::max(height(), dp(240));
+    return Size(std::max(1, w), h);
 }
 
 Size Sidebar::minimumSizeHint() const { return Size(totalWidthFor(0), dp(120)); }
@@ -491,25 +506,46 @@ void Sidebar::setExpandedTotalWidth(int totalDp) {
     // 总宽（dp）→ 内容宽（设备像素，setExpandedWidth 的坐标系）：
     // 减掉外框留白、窄条、展开态的抓手带。
     // 宿主想"和 Dock 一样宽 / 对齐 H 版 268dp"时直接给总宽，不必自己反推 chrome。
-    const int chrome = totalWidthFor(0) + (resizable_ ? dp(gripWidth_) : 0);
+    const int chrome = totalWidthFor(expandedWidth_) - expandedWidth_;
     setExpandedWidth(std::max(0, dp(totalDp) - chrome));
+}
+
+int Sidebar::gripInsideExtent() const {
+    if (!resizable_ || gripPlacement_ == GripPlacement::None) return 0;
+    const int w = dp(gripWidth_);
+    switch (gripPlacement_) {
+    case GripPlacement::Inside: return w;
+    case GripPlacement::BorderMiddle: return w / 2;
+    case GripPlacement::Outside: return 0;
+    case GripPlacement::None: break;
+    }
+    return 0;
+}
+
+int Sidebar::gripOutsideExtent() const {
+    if (!resizable_ || gripPlacement_ == GripPlacement::None) return 0;
+    const int w = dp(gripWidth_);
+    switch (gripPlacement_) {
+    case GripPlacement::Inside: return 0;
+    case GripPlacement::BorderMiddle: return w - w / 2;
+    case GripPlacement::Outside: return w;
+    case GripPlacement::None: break;
+    }
+    return 0;
 }
 
 int Sidebar::totalWidthFor(int contentWidth) const {
     const int m = dp(frameL_) + dp(frameR_);
     const int strip = stripWidthPx();
     // 收起态不占抓手带：那时整条侧栏就只剩窄条本身，右边那一格留给"缝"。
-    // 以前收起也照算抓手的宽，多出来的那一条既没有绘制内容、又撑着外框，
-    // 看上去就是"侧栏收不干净，边上还留着一块带圆弧的区域"。
-    const int grip = (resizable_ && !collapsed_) ? dp(gripWidth_) : 0;
     if (contentWidth <= 0) return m + strip;
-    return m + strip + contentWidth + grip;
+    // 展开态：抓手总带宽固定，只是按绘制位置拆分到框内 / 框外两份，
+    // 因此 Inside / BorderMiddle / Outside 三种模式的总宽口径一致。
+    return m + strip + gripInsideExtent() + contentWidth + gripOutsideExtent();
 }
 
 int Sidebar::currentContentWidth() const {
-    const int total =
-        width() - dp(frameL_) - dp(frameR_) - stripWidthPx() - (resizable_ ? dp(gripWidth_) : 0);
-    return std::max(0, total);
+    return std::max(0, contentRect().w);
 }
 
 // ------------------------------------------------------------------ 几何
@@ -520,7 +556,11 @@ Rect Sidebar::frameRect() const {
     const int t = dp(frameT_);
     const int rr = dp(frameR_);
     const int b = dp(frameB_);
-    return Rect(r.x + l, r.y + t, std::max(0, r.w - l - rr), std::max(0, r.h - t - b));
+    // BorderMiddle / Outside 的框外半条抓手需要占住控件边缘，不占的话会画到控件外。
+    const int ext = collapsed_ ? 0 : gripOutsideExtent();
+    const int x = r.x + l + (side_ == Side::Right ? ext : 0);
+    const int w = std::max(0, r.w - l - rr - ext);
+    return Rect(x, r.y + t, w, std::max(0, r.h - t - b));
 }
 
 Rect Sidebar::stripRect() const {
@@ -530,15 +570,14 @@ Rect Sidebar::stripRect() const {
 }
 
 Rect Sidebar::contentRect() const {
-    // 内容区 = 外框 - 窄条 - 抓手带。抓手带永远贴控件最外侧那条边
-    // （宿主给了外边距就落在那道缝里，没给就压在框沿上），所以这里必须让开它，
-    // 否则 currentContentWidth() 与真实可用宽会差一个抓手宽。
+    // 内容区 = 外框 - 窄条 - 落在框内的那部分抓手。框外那部分抓手由 frameRect 让位，
+    // 所以三种绘制位置下内容都不会被抓手盖住。
     const Rect f = frameRect();
     const int strip = std::min(stripWidthPx(), f.w);
-    const int grip = resizable_ ? std::min(dp(gripWidth_), std::max(0, f.w - strip)) : 0;
-    const int cw = std::max(0, f.w - strip - grip);
+    const int inside = collapsed_ ? 0 : std::min(gripInsideExtent(), std::max(0, f.w - strip));
+    const int cw = std::max(0, f.w - strip - inside);
     return side_ == Side::Left ? Rect(f.x + strip, f.y, cw, f.h)
-                               : Rect(f.x + grip, f.y, cw, f.h);
+                               : Rect(f.x + inside, f.y, cw, f.h);
 }
 
 Rect Sidebar::headerRect() const {
@@ -584,16 +623,23 @@ Rect Sidebar::closeButtonRect() const {
 }
 
 Rect Sidebar::gripRect() const {
-    // 抓手占控件最外侧那条边（贴工作区的一侧）：宿主把这一侧的外边距与 gripWidth 给成
-    // 同一个数时，它正好填满那道缝；外边距给 0 时它就压在框沿上，也不会消失。
-    // 收起态只剩一条窄条，没有"宽度"可调：此时抓手既不画也不收命中（H 版同款），
-    // 否则收起后那道缝里会一直挂着三颗点，看着像还没收完。
-    if (!resizable_ || collapsed_) return Rect();
+    // 承载带总宽固定为 gripWidth_，按 GripPlacement 相对外框边线摆放：
+    // BorderMiddle 骑在边框上，Inside 整个落在框内，Outside 整个落在框外。
+    if (!resizable_ || collapsed_ || gripPlacement_ == GripPlacement::None) return Rect();
     const Rect f = frameRect();
     if (f.h <= 0) return Rect();
-    const int w = std::min(dp(gripWidth_), std::max(0, width()));
+    const int w = dp(gripWidth_);
     if (w <= 0) return Rect();
-    const int x = side_ == Side::Left ? width() - w : 0;
+    int x = 0;
+    if (side_ == Side::Left) {
+        if (gripPlacement_ == GripPlacement::Inside) x = f.right() - w;
+        else if (gripPlacement_ == GripPlacement::BorderMiddle) x = f.right() - gripInsideExtent();
+        else x = f.right();
+    } else {
+        if (gripPlacement_ == GripPlacement::Inside) x = f.x;
+        else if (gripPlacement_ == GripPlacement::BorderMiddle) x = f.x - gripOutsideExtent();
+        else x = f.x - w;
+    }
     return Rect(x, f.y, w, f.h);
 }
 
@@ -607,10 +653,14 @@ int Sidebar::buttonAt(const Point& p) const {
 // ------------------------------------------------------------------ 状态同步
 
 void Sidebar::applyContentState() {
+    // 收起动画期间让当前页继续可见并随内容区一起被裁窄，避免面板还没缩完内容就闪没；
+    // 动画结束后才彻底隐藏。
+    const int collapsedW = totalWidthFor(0);
+    const bool collapseAnimating = collapsed_ && animating_ && width() > collapsedW + 1;
     for (int i = 0; i < pageCount(); ++i) {
         Widget* w = pages_[size_t(i)].content;
         if (!w) continue;
-        const bool visible = !collapsed_ && i == currentIndex_;
+        const bool visible = i == currentIndex_ && (!collapsed_ || collapseAnimating);
         if (w->isVisible() != visible) w->setVisible(visible);
     }
 }
@@ -625,10 +675,12 @@ void Sidebar::updateChildGeometry() {
         if (g.x != area.x || g.y != area.y || g.w != area.w || g.h != area.h) strip_->setGeometry(area);
     }
     const Rect area = pageAreaRect();
+    const int collapsedW = totalWidthFor(0);
+    const bool showContent = !collapsed_ || (animating_ && width() > collapsedW + 1);
     for (int i = 0; i < pageCount(); ++i) {
         Widget* w = pages_[size_t(i)].content;
         if (!w) continue;
-        if (i == currentIndex_ && !collapsed_ && !area.isEmpty()) {
+        if (i == currentIndex_ && showContent && !area.isEmpty()) {
             const Rect g = w->geometry();
             if (g.x != area.x || g.y != area.y || g.w != area.w || g.h != area.h) w->setGeometry(area);
         }
@@ -853,30 +905,40 @@ void Sidebar::paint(Canvas& c) {
         }
     }
 
-    // ---- 5. 外侧抓手：常驻可见，悬停/拖动时露出一条胶囊底 ----
+    // ---- 5. 抓手：默认与文件对话框分割器同款（分割细线 + 描边胶囊 + 三颗点）----
     {
         const Rect g = gripRect();
         if (!g.isEmpty()) {
-            const bool hot = hoverGrip_ || draggingGrip_;
-            if (hot) {
-                const int tw = dp(st.gripTrackWidth);
-                const int th = std::max(0, g.h - dp(st.gripTrackPadY) * 2);
-                if (th > 0) {
-                    const float t01 = draggingGrip_ ? 1.f : grip01_;
-                    const Color gc = draggingGrip_ ? st.gripActive
-                                                   : st.gripTrack;
-                    c.fillRoundRect(Rect(g.x + (g.w - tw) / 2, g.y + dp(st.gripTrackPadY), tw, th),
-                                    std::max(1, dp(st.gripRadius)),
-                                    draggingGrip_ ? st.gripActive
-                                                  : detail::mix01(Color(gc.r, gc.g, gc.b, 0), gc, t01));
-                }
-            }
-            const int dot = std::max(2, dp(st.gripDotSize));
+            const float t01 = draggingGrip_ ? 1.f : (hoverGrip_ ? grip01_ : 0.f);
+            const Color lineCol = detail::mix01(st.gripLine, st.gripLineHover, t01);
+            const Color dotCol = detail::mix01(st.gripDot, st.gripDotHover, t01);
+            const int lw = std::max(1, visualStroke(c, 1));
             const int cx = g.x + g.w / 2;
+            const int dot = std::max(2, dp(st.gripDotSize));
+            const int gap = std::max(1, dp(st.gripDotGap));
+            const int capW = std::max(dot, dp(st.gripTrackWidth));
+            const int capH = std::min(g.h, dot + 2 * gap + 2 * dp(st.gripTrackPadY));
+            const int capY = g.y + (g.h - capH) / 2;
+            // 自定义 Style 允许给胶囊加底色；默认透明，与文件对话框一致只有描边。
+            const Color fillCol = draggingGrip_ ? st.gripActive
+                                                : detail::mix01(Color(st.gripTrack.r, st.gripTrack.g,
+                                                                      st.gripTrack.b, 0),
+                                                                st.gripTrack, t01);
+            if (fillCol.a > 0 && capH > 0) {
+                c.fillRoundRect(Rect(cx - capW / 2, capY, capW, capH), capW / 2, fillCol);
+            }
+            if (capH > 0) {
+                const int above = std::max(0, capY - g.y);
+                const int below = std::max(0, g.bottom() - (capY + capH));
+                if (above > 0) c.fillRect(Rect(cx - lw / 2, g.y, lw, above), lineCol);
+                if (below > 0) c.fillRect(Rect(cx - lw / 2, capY + capH, lw, below), lineCol);
+                c.strokeRoundRect(Rect(cx - capW / 2, capY, capW, capH), std::min(capW, capH) / 2,
+                                  lineCol, lw);
+            }
             const int cy = g.y + g.h / 2;
+            const int dotR = std::max(1, visualLogicalRadiusForPx(std::max(1, dot / 2), c.scaleFactor()));
             for (int k = -1; k <= 1; ++k) {
-                c.fillRoundRect(Rect(cx - dot / 2, cy + k * dp(st.gripDotGap) - dot / 2, dot, dot), dot,
-                                st.gripDot);
+                c.fillRoundRect(Rect(cx - dot / 2, cy + k * gap - dot / 2, dot, dot), dotR, dotCol);
             }
         }
     }

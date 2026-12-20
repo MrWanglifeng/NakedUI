@@ -238,6 +238,7 @@ void testPopover() {
     std::printf("\n[5] Popover 定位与关闭\n");
     Window win;
     win.resize(800, 600);
+    win.setPopupPanelMode(Window::PopupPanelMode::Overlay);
     auto* host = new Widget(&win);
     host->setGeometry(Rect(0, 0, 800, 600));
 
@@ -285,6 +286,7 @@ void testColorButton() {
     std::printf("\n[6] ColorButton / ColorPickerPopup\n");
     Window win;
     win.resize(900, 700);
+    win.setPopupPanelMode(Window::PopupPanelMode::Overlay);
     auto* host = new Widget(&win);
     host->setGeometry(Rect(0, 0, 900, 700));
 

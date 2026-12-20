@@ -174,7 +174,14 @@ void ScrollView::setScrollOffset(int x, int y) {
     update();
     // 光标没动，但内容挪了：hover / 气泡必须按新位置重算。
     // 强制版：被重绑的行换了数据，同一个控件也要重新 enter 一次，否则高亮会粘住。
-    if (Window* w = window()) w->refreshHover(true);
+    if (Window* w = window()) {
+        w->refreshHover(true);
+        // 顶层弹出面板独立于主窗，滚动只改画布平移、不移动弹窗窗口：
+        // 让所有跟随锚点控件的弹窗按新的锚点屏幕位置重新贴合。
+        Window* root = w->isPopup() ? w->popupFamilyRoot() : w;
+        if (root) root->refreshTrackedPopups();
+        if (w != root) w->refreshTrackedPopups();
+    }
     scrolled.emit(scrollX_, scrollY_);
 }
 

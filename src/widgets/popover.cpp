@@ -2,6 +2,7 @@
 
 #include "nakedui/core/visual.h"
 #include "nakedui/core/window.h"
+#include "nakedui/widgets/popup_window.h"
 
 #include <algorithm>
 
@@ -61,7 +62,7 @@ void Popover::resizeEvent(const Size& oldSize) {
 void Popover::paint(Canvas& c) {
     const MenuStyle& st = style();
     const Rect r = rect();
-    const int radius = dp(st.radius);
+    const int radius = std::max(0, st.radius);
     c.fillRoundRect(r, radius, st.background);
     c.strokeRoundRect(Rect::fromLTRB(r.left(), r.top(), r.right() - 1, r.bottom() - 1), radius, st.border,
                       visualStroke(c, st.borderWidth));
@@ -135,6 +136,10 @@ bool Popover::keyPressEvent(KeyEvent& e) {
 }
 
 void Popover::dismiss() {
+    if (popupHost_ && popupHost_->guard().alive()) {
+        popupHost_->dismiss();
+        return;
+    }
     if (Window* w = window()) {
         if (w->hasOverlay(this)) {
             w->closeOverlay(this);
@@ -147,7 +152,7 @@ void Popover::dismiss() {
 
 void Popover::overlayClosing() {
     dismissed.emit();
-    Window* w = window();
+    Window* w = ownerWindow_ ? ownerWindow_ : window();
     if (!w) return;
     if (owner_ && owner_->window() == w) {
         owner_->setFocus();
@@ -164,10 +169,33 @@ Popover* Popover::popup(Widget* anchor, Widget* content, Placement pref) {
 Popover* Popover::popupAt(Widget* owner, const Rect& anchorRect, Widget* content, Placement pref) {
     if (!owner || !owner->window() || !content) return nullptr;
     Window* w = owner->window();
+    if (w->usesTopLevelPopups()) {
+        auto* p = new Popover(content, nullptr);
+        p->owner_ = owner;
+        p->prevFocus_ = w->focusWidget();
+        p->ownerWindow_ = w;
+        const Point org = w->screenOrigin();
+        const Rect anchorGlobal(org.x + anchorRect.x, org.y + anchorRect.y, anchorRect.w, anchorRect.h);
+        PopupWindow* host = createTopLevelPanel(w, p, anchorGlobal, pref, 4, 8, 0, true, true);
+        if (!host) {
+            delete p;
+            return nullptr;
+        }
+        // 跟随触发控件：所在滚动区域滚动时 Popover 一起移动。
+        const Rect ownerWr = owner->windowRect();
+        const Rect anchorLocal(anchorRect.x - ownerWr.x, anchorRect.y - ownerWr.y, anchorRect.w, anchorRect.h);
+        host->followAnchorWidget(owner, anchorLocal, pref, 4, 8, 0);
+        p->popupHost_ = host;
+        host->dismissed.connect(p->guard(), [p]() { p->overlayClosing(); });
+        host->show();
+        p->focusFirstInside();
+        return p;
+    }
 
     auto* p = new Popover(content, nullptr);
     p->owner_ = owner;
     p->prevFocus_ = w->focusWidget();
+    p->ownerWindow_ = w;
 
     Size want = p->sizeHint();
     // 再大也不许超出客户区（留给边缘至少 8dp）：超了就压小，内容自己按尺寸排

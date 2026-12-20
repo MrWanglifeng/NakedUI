@@ -587,8 +587,7 @@ void DockTitleBar::paint(Canvas& c) {
                             const Color& th = ds.tabHover;
                             bc = detail::mix01(Color(th.r, th.g, th.b, 0), th, tabHover01_);
                         }
-                        c.fillRoundRect(Rect(barR.x + inset, barR.y + barR.h - ih - dp(2), bw, ih),
-                                        std::max(1, ih / 2), bc);
+                        c.fillRoundRect(Rect(barR.x + inset, barR.y + barR.h - ih - dp(2), bw, ih), 1, bc);
                     }
                 }
             } else if (active) {
@@ -632,7 +631,7 @@ void DockTitleBar::paint(Canvas& c) {
                 const Rect cr = tabCloseRect(i);
                 if (!cr.isEmpty()) {
                     const bool closeHover = isEnabled() && hoverTabClose_ == i;
-                    if (closeHover) c.fillRoundRect(cr, dp(4), ds.buttonCloseHover);
+                    if (closeHover) c.fillRoundRect(cr, 4, ds.buttonCloseHover);
                     const Color cc = closeHover ? ds.buttonGlyphOnClose
                                                 : (active ? ds.tabTextActive : ds.tabText);
                     detail::paintDockButtonIcon(c, IconId::Close, cr, cc);
@@ -731,7 +730,7 @@ bool DockTitleBar::focusGlow(FocusGlowSpec& out) const {
                 const int ih = std::max(1, dp(2));
                 const int inset = dp(8);
                 const Rect barBase(tr.x + inset, tr.y + tr.h - ih - dp(2), std::max(1, tr.w - inset * 2), ih);
-                const SurfaceGeometry g = makeSurfaceGeometry(barBase, std::max(1, ih / 2), 0, false, scaleFactor());
+                const SurfaceGeometry g = makeSurfaceGeometry(barBase, 1, 0, false, scaleFactor());
                 target = g.outer;
                 radius = g.glowRadius;
             } else {

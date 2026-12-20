@@ -765,7 +765,8 @@ const LineEditStyle& LineEdit::style() const {
 void LineEdit::paint(Canvas& c) {
     const LineEditStyle& s = style();
     const Rect r = rect();
-    const int radius = c.dp(radiusOverride_ >= 0 ? radiusOverride_ : s.radius);
+    // Canvas 圆角参数是逻辑 dp，与 focusGlow 的 out.radius 共用同一逻辑值。
+    const int radius = std::max(0, radiusOverride_ >= 0 ? radiusOverride_ : s.radius);
     const bool focused = hasFocus();
 
     c.fillRoundRect(r, radius, s.bg);

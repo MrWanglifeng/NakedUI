@@ -245,12 +245,20 @@ void ColorEditor::paint(Canvas& c) {
     const int ctrlH = dp(kCtrlH);
 
     // ---- 头部：颜色预览 40×32 圆角 6 + "拾取"按钮 ----
+    // 不透明色直接一次 fillRoundRect 画完：圆角由同一次抗锯齿覆盖处理，边缘不会混入别的颜色。
+    // 半透明色才铺棋盘格，并且把棋盘的裁剪内缩 1px —— 若棋盘格与色块用同一个圆角裁剪各画一遍，
+    // 抗锯齿边缘会两次叠加（checker * c + bg * (1-c)，再盖色），深色边缘会渗出一圈浅色噪边。
     const Rect preview(0, 0, dp(kPreviewW), ctrlH);
-    c.save();
-    c.clipRoundRect(preview, dp(kPreviewR));
-    detail::paintChecker(c, preview, dp(4));
-    c.fillRect(preview, color_);
-    c.restore();
+    const int previewR = std::max(0, kPreviewR);
+    if (color_.a < 255) {
+        const Rect inner(preview.x + 1, preview.y + 1, std::max(0, preview.w - 2),
+                         std::max(0, preview.h - 2));
+        c.save();
+        c.clipRoundRect(inner, std::max(0, previewR - 1));
+        detail::paintChecker(c, inner, dp(4));
+        c.restore();
+    }
+    c.fillRoundRect(preview, previewR, color_);
 
     const Rect pick = pickRect();
     const bool en = isEnabled();
@@ -261,7 +269,9 @@ void ColorEditor::paint(Canvas& c) {
     paintSurfaceBorder(c, g, t.border);
     FontSpec f;
     f.family = t.fontFamily;
-    f.pointSize = t.fontSmall;
+    // “拾取”按钮与行内输入框、标签统一使用界面正文大小，避免同一面板里出现两档字号。
+    f.pointSize = t.fontNormal;
+    f.bold = false;
     c.setFont(f);
     c.drawText(pick, "拾取", en ? t.textPrimary : t.textDisabled, AlignHCenter | AlignVCenter | TextEllipsis);
 

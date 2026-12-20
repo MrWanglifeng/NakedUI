@@ -123,7 +123,7 @@ public:
     }
     void paint(Canvas& c) override {
         const auto& t = theme();
-        const int radius = dp(t.radiusSmall + 2);
+        const int radius = std::max(0, t.radiusSmall + 2);
         c.fillRoundRect(rect(), radius, t.controlBg);
         c.strokeRoundRect(rect().adjusted(0, 0, 1, 1), radius,
                           detail::mix01(t.border, t.accent, .36f * hover_), std::max(1, dp(t.borderWidth)));

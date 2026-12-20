@@ -31,6 +31,9 @@ class CommandGroup;
 class Sidebar : public Widget {
 public:
     enum class Side { Left, Right };
+    // 抓手绘制位置：Inside = 面板内部贴边；BorderMiddle = 骑在面板边框上（默认，
+    // 与文件对话框分割器同款细线 + 三颗点胶囊）；Outside = 画在边框外侧；None = 不绘制也不可拖。
+    enum class GripPlacement { Inside, BorderMiddle, Outside, None };
 
     explicit Sidebar(Widget* parent = nullptr);
     explicit Sidebar(Side side, Widget* parent = nullptr);
@@ -91,13 +94,13 @@ public:
     void setSide(Side side);
 
     // 内侧（贴工作区那一侧）那条抓手：拖动改内容区宽度。
-    // 抓手画在**外框之外**（外框与邻居之间那道缝里），常驻可见，宽度自己一份，
-    // 不再从内容区里抠 —— 这样宿主把 Sidebar 与工作区用同宽间隙分开时，
-    // 抓手正好就是那道缝本身。
+    // 绘制位置由 GripPlacement 控制；默认 BorderMiddle，骑着边框线与文件对话框的分割器同款。
     bool isResizable() const { return resizable_; }
     void setResizable(bool on);
     int gripWidth() const { return gripWidth_; }
     void setGripWidth(int dpWidth);
+    GripPlacement gripPlacement() const { return gripPlacement_; }
+    void setGripPlacement(GripPlacement placement);
 
     // ---- 外观 ----
     bool isPageHeaderVisible() const { return headerVisible_; }
@@ -169,6 +172,8 @@ private:
     Rect buttonRect(int index) const;
     Rect closeButtonRect() const;
     Rect gripRect() const;
+    int gripInsideExtent() const;
+    int gripOutsideExtent() const;
     int buttonAt(const Point& p) const;
     int stripWidthPx() const;
     int radiusPx() const;   // cornerRadius_ 解析成设备像素（负值取主题 radius）
@@ -200,6 +205,7 @@ private:
     int iconSize_ = 18;
     Side side_ = Side::Left;
     bool resizable_ = true;
+    GripPlacement gripPlacement_ = GripPlacement::BorderMiddle;
     bool headerVisible_ = true;
     bool closeVisible_ = true;
     bool borderVisible_ = true;
@@ -208,7 +214,7 @@ private:
     int frameT_ = 0;
     int frameR_ = 0;
     int frameB_ = 0;
-    int gripWidth_ = 6;         // 抓手带宽（逻辑像素）：画在外框外侧
+    int gripWidth_ = 9;         // 抓手带宽（逻辑像素）：BorderMiddle 时一半在框内一半在框外
 
     int headerHeightOverride_ = 0;
 

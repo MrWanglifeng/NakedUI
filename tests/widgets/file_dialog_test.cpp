@@ -69,6 +69,8 @@ int main() {
 
     Window window("File dialog integration");
     window.resize(850, 680);
+    // 本用例检查窗口浮层链里的字体下拉；默认顶层形态由 popup_window_test 覆盖。
+    window.setPopupPanelMode(Window::PopupPanelMode::Overlay);
     auto* anchor = new Button("Open", &window);
     anchor->setFocus();
     FileDialogOptions options;

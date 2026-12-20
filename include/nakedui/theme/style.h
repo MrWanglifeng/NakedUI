@@ -861,6 +861,7 @@ struct SegmentedStyle {
     Color focusRing;
     int height = 28;      // 整条高度（dp）
     int padding = 2;      // 轨道内边距：滑块与轨道边缘的留白
+    int gap = 6;          // 相邻段/按钮之间的间距（dp）
     int radius = 7;       // 轨道圆角
     int thumbRadius = 5;  // 滑块圆角
     int padX = 10;        // 段内左右留白
@@ -876,7 +877,7 @@ struct SegmentedStyle {
                thumbBorder == o.thumbBorder && bgHover == o.bgHover && bgPressed == o.bgPressed &&
                text == o.text && textHover == o.textHover && textSelected == o.textSelected &&
                textDisabled == o.textDisabled &&
-               focusRing == o.focusRing && height == o.height && padding == o.padding &&
+               focusRing == o.focusRing && height == o.height && padding == o.padding && gap == o.gap &&
                radius == o.radius && thumbRadius == o.thumbRadius && padX == o.padX &&
                fontPt == o.fontPt && borderWidth == o.borderWidth && hover == o.hover && thumbMotion == o.thumbMotion &&
                decor == o.decor;
@@ -953,18 +954,21 @@ struct SidebarStyle {
     Color closeHoverBg;
     Color closeGlyph;
     Color closeGlyphHover;
-    Color gripDot;            // 抓手三颗点
-    Color gripTrack;          // 抓手底条（悬停时的胶囊）
-    Color gripActive;         // 拖动中的抓手底条
+    Color gripDot;            // 抓手三颗点（静止）
+    Color gripDotHover;       // 抓手三颗点（悬停/拖动）
+    Color gripTrack;          // 抓手胶囊填充（默认透明，与文件对话框分割器一致只描边）
+    Color gripActive;         // 拖动中的抓手胶囊填充
+    Color gripLine;           // 分割细线 + 胶囊描边（静止）
+    Color gripLineHover;      // 分割细线 + 胶囊描边（悬停/拖动）
     Color frameBorder;
     int dividerWidth = 1;     // 逻辑像素
     int closeRadius = 4;
     int headerPadX = 10;      // 标题左右内边距
     int closeGap = 6;         // 标题与关闭键之间的距离
-    int gripDotSize = 2;
-    int gripDotGap = 6;
-    int gripTrackWidth = 3;   // 抓手底条宽度（逻辑像素）
-    int gripTrackPadY = 10;   // 底条比可视区上下各缩多少
+    int gripDotSize = 3;
+    int gripDotGap = 5;
+    int gripTrackWidth = 7;   // 胶囊宽度（逻辑像素）
+    int gripTrackPadY = 6;    // 胶囊上下外扩（逻辑像素）
     int gripRadius = 3;
     // 收起 / 展开（时长与曲线都进主题口径）
     Motion collapse{240, ease::outCubic()};
@@ -977,7 +981,8 @@ struct SidebarStyle {
                headerBg == o.headerBg && titleText == o.titleText &&
                titleTextDisabled == o.titleTextDisabled && closeHoverBg == o.closeHoverBg &&
                closeGlyph == o.closeGlyph && closeGlyphHover == o.closeGlyphHover &&
-               gripDot == o.gripDot && gripTrack == o.gripTrack && gripActive == o.gripActive &&
+               gripDot == o.gripDot && gripDotHover == o.gripDotHover && gripTrack == o.gripTrack &&
+               gripActive == o.gripActive && gripLine == o.gripLine && gripLineHover == o.gripLineHover &&
                frameBorder == o.frameBorder &&
                dividerWidth == o.dividerWidth && closeRadius == o.closeRadius &&
                headerPadX == o.headerPadX && closeGap == o.closeGap &&

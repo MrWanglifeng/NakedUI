@@ -366,7 +366,7 @@ void FilterPanel::paint(Canvas& c) {
     const Theme& t = theme();
     const FilterPanelStyle& fs = style();
     const Rect r = rect();
-    const int radius = dp(fs.radius >= 0 ? fs.radius : t.radius);
+    const int radius = std::max(0, fs.radius >= 0 ? fs.radius : t.radius);
     const Rect body(0, 0, r.w, r.h);
     if (fs.shape) {
         VisualState vs;
@@ -434,7 +434,9 @@ void FilterPanel::paint(Canvas& c) {
             // 悬停那一行浮出「仅筛选此项」
             if (hov) {
                 const bool onBtn = hoverOnly_;
-                c.fillRoundRect(only, dp(3), onBtn ? fs.accent : withAlpha(fs.accent, 34));
+                const SurfaceGeometry g =
+                    makeSurfaceGeometry(only, 3, 0, false, c.scaleFactor());
+                paintSurfaceFill(c, g, onBtn ? fs.accent : withAlpha(fs.accent, 34));
                 c.setFont(FontSpec{t.fontFamily, t.fontSmall, false, false});
                 c.drawText(only, std::string(kOnlyText), onBtn ? fs.accentText : fs.accent,
                            AlignHCenter | AlignVCenter);
@@ -446,8 +448,10 @@ void FilterPanel::paint(Canvas& c) {
         const Rect bar = scrollBarRect();
         const Rect thumb = scrollBarThumbRect();
         if (!thumb.isEmpty()) {
-            c.fillRoundRect(bar, dp(kBarW) / 2, fs.barTrack);
-            c.fillRoundRect(thumb, dp(kBarW) / 2,
+            const int barR = std::max(1, visualLogicalRadiusForPx(
+                                           std::max(1, std::min(thumb.w, thumb.h) / 2), c.scaleFactor()));
+            c.fillRoundRect(bar, barR, fs.barTrack);
+            c.fillRoundRect(thumb, barR,
                             draggingBar_ ? fs.barThumbActive : fs.barThumb);
         }
     }
@@ -511,25 +515,26 @@ bool FilterPanel::focusGlow(FocusGlowSpec& out) const {
     Rect target;
     int radius = 3;
     float strength = 0.f;
-    if (pressedFooter_ >= 0) {
-        target = footerButtonRect(pressedFooter_);
-        strength = 0.85f;
-    } else if (hoverFooter_ >= 0) {
-        target = footerButtonRect(hoverFooter_);
-        strength = 0.45f;
-    } else if (pressedTool_ >= 0) {
-        target = toolsButtonRect(pressedTool_);
-        strength = 0.85f;
-    } else if (hoverTool_ >= 0) {
-        target = toolsButtonRect(hoverTool_);
-        strength = 0.45f;
+    if (pressedFooter_ >= 0 || hoverFooter_ >= 0) {
+        const int bi = pressedFooter_ >= 0 ? pressedFooter_ : hoverFooter_;
+        target = footerButtonRect(bi);
+        radius = std::max(0, resolveButton(theme(), bi == 0 ? ButtonVariant::Primary
+                                                             : ButtonVariant::Secondary).radius);
+        strength = pressedFooter_ >= 0 ? 0.85f : 0.45f;
+    } else if (pressedTool_ >= 0 || hoverTool_ >= 0) {
+        const int bi = pressedTool_ >= 0 ? pressedTool_ : hoverTool_;
+        target = toolsButtonRect(bi);
+        radius = std::max(0, resolveButton(theme(), ButtonVariant::Secondary).radius);
+        strength = pressedTool_ >= 0 ? 0.85f : 0.45f;
     } else if (hoverRow_ >= 0 && hoverRow_ < static_cast<int>(shown_.size())) {
         const Rect row = rowRect(hoverRow_);
         if (hoverOnly_ || pressedOnly_) {
             target = onlyButtonRect(row, std::string(kOnlyText));
+            radius = 3;
             strength = pressedOnly_ ? 0.85f : 0.45f;
         } else if (hover01_ > 0.001f) {
-            target = row.adjusted(dp(2), 0, -dp(2), 0);
+            // 与 paint 的 makeSurfaceGeometry(row.adjusted(dp(2), 0, dp(2), 0), ...) 完全同矩形。
+            target = row.adjusted(dp(2), 0, dp(2), 0);
             radius = std::max(1, fs.rowHoverRadius);
             strength = hover01_ * 0.45f;
         }

@@ -55,6 +55,13 @@ Window::Window(const std::string& title) : title_(title) {
 }
 
 Window::~Window() {
+    // 独立弹窗归 owner 统一管理；owner 析构时逐个销毁之前先摘掉列表，防止析构里反写悬空。
+    if (!popupWindows_.empty()) {
+        std::vector<Window*> copy;
+        copy.swap(popupWindows_);
+        // 后进先删：级联子菜单一定晚于父菜单注册，先删子再删父不会留下悬空的 parentPopup。
+        for (auto it = copy.rbegin(); it != copy.rend(); ++it) delete *it;
+    }
     if (modalChild_) {
         Window* child = std::exchange(modalChild_, nullptr);
         child->modalOwner_ = nullptr;
@@ -68,6 +75,12 @@ Window::~Window() {
     }
     tooltip_ = nullptr;
     toolTipAnchor_ = nullptr;
+    for (Widget* o : closingOverlays_) {
+        if (!o) continue;
+        releaseTransient(o);
+        delete o;
+    }
+    closingOverlays_.clear();
     for (Widget* o : overlayWidgets_) {
         releaseTransient(o);
         delete o;
@@ -75,6 +88,244 @@ Window::~Window() {
     overlayWidgets_.clear();
     overlayPolicies_.clear();
     impl_.reset();
+}
+
+// ---------------------------------------------------------------- 独立顶层弹窗
+
+void Window::registerPopupWindow(Window* popup) {
+    if (!popup) return;
+    if (std::find(popupWindows_.begin(), popupWindows_.end(), popup) == popupWindows_.end())
+        popupWindows_.push_back(popup);
+}
+
+void Window::unregisterPopupWindow(Window* popup) {
+    popupWindows_.erase(std::remove(popupWindows_.begin(), popupWindows_.end(), popup), popupWindows_.end());
+}
+
+Window* Window::popupFamilyRoot() const {
+    if (!popupMode_) return const_cast<Window*>(this);
+    const Window* p = popupOwner_;
+    while (p && p->popupMode_ && p->popupOwner_) p = p->popupOwner_;
+    return const_cast<Window*>(p ? p : this);
+}
+
+int Window::popupShadowPadding() const {
+    if (!popupShadow_) return 0;
+    const int blur = std::max(1, dp(kPopupShadowBlur));
+    const int dy = dp(kPopupShadowDy);
+    const int keyBlur = std::max(1, dp(kPopupKeyBlur));
+    const int keyDy = dp(kPopupKeyDy);
+    return std::max(popupShadowExtentFor(blur, dy), popupShadowExtentFor(keyBlur, keyDy)) + dp(2);
+}
+
+void Window::configureAsPopup(Window* owner, bool activate, bool shadow, bool backdropBlur, int radiusDp) {
+    if (owner && owner->isPopup()) owner = owner->popupFamilyRoot();
+    popupMode_ = true;
+    popupOwner_ = owner;
+    popupActivate_ = activate;
+    popupShadow_ = shadow;
+    popupBackdrop_ = backdropBlur;
+    popupRadiusDp_ = std::max(0, radiusDp);
+    frameless_ = true;
+    resizable_ = false;
+    maximizable_ = false;
+    titleBarDoubleClick_ = false;
+    // 弹窗永远铺满整个窗口矩形：没有系统非客户区。
+    frameBorder_ = detail::WindowFrameBorder::None;
+    if (impl_) {
+        impl_->configurePopup(owner && owner->impl_ ? owner->impl_.get() : nullptr, activate);
+        if (backdropBlur) impl_->setBackdropBlur(true, 28.f, 0.60f);
+    }
+    // 弹窗刚创建时 HWND 还停在默认位置（通常是主屏），必须先把缩放口径对齐 owner
+    // 所在显示器，否则 owner 在另一块不同 DPI 的屏上时内容/定位会按错误的 scale 计算。
+    if (owner && owner->scaleFactor() > 0.f) frameDpiChanged(owner->scaleFactor(), Rect());
+    if (owner) owner->registerPopupWindow(this);
+    syncPopupShadowLayer();
+}
+
+void Window::setPopupScaleFactor(float scale) {
+    if (!popupMode_ || scale <= 0.f) return;
+    if (std::fabs(scale - static_cast<float>(scale_)) < 1e-3f) return;
+    if (impl_) impl_->setScaleFactor(scale);
+    frameDpiChanged(scale, Rect());
+}
+
+void Window::setPopupRadiusDp(int radiusDp) {
+    popupRadiusDp_ = radiusDp;
+    syncPopupShadowLayer();
+}
+
+void Window::setPopupShadowEnabled(bool on) {
+    popupShadow_ = on;
+    syncPopupShadowLayer();
+}
+
+void Window::syncPopupShadowLayer() {
+    if (!impl_ || !popupMode_) return;
+    impl_->configurePopupShadow(popupShadow_, popupShadowPadding(), popupRadiusDp_);
+}
+
+void Window::startPopupReveal() {
+    if (!popupMode_) return;
+    popupReveal_ = 1.f;
+    if (!anim::allowsMotion(this)) return;
+    const int ms = theme().motionEnterMs > 0 ? theme().motionEnterMs : 180;
+    anim::stopTransition(this, &popupReveal_);
+    popupReveal_ = 0.f;
+    anim::tween(&popupReveal_, 0.f, 1.f, ms, ease::outCubic())->attach(this)->start();
+}
+
+void Window::startPopupHide(std::function<void()> onFinished) {
+    if (!popupMode_) {
+        if (onFinished) onFinished();
+        return;
+    }
+    const int ms = theme().motionExitMs > 0 ? theme().motionExitMs : 140;
+    if (!anim::allowsMotion(this) || !isShown() || popupReveal_ <= 0.001f || ms <= 0) {
+        popupReveal_ = 0.f;
+        if (onFinished) onFinished();
+        return;
+    }
+    const float from = std::clamp(popupReveal_, 0.f, 1.f);
+    anim::stopTransition(this, &popupReveal_);
+    anim::tween(&popupReveal_, from, 0.f, ms, theme().motionExit)
+        ->attach(this)
+        ->onFinished(std::move(onFinished))
+        ->start();
+}
+
+void Window::setPopupContent(Widget* content) {
+    if (popupContent_ == content) return;
+    popupContent_ = content;
+    if (content) content->setParent(this);
+}
+
+void Window::dismissAllPopups() {
+    if (popupWindows_.empty()) return;
+    std::vector<Window*> copy = popupWindows_;
+    // 从最上层（后添加的子菜单）往下关，父菜单关闭时子菜单已经收掉。
+    for (auto it = copy.rbegin(); it != copy.rend(); ++it) {
+        Window* p = *it;
+        if (!p) continue;
+        if (std::find(popupWindows_.begin(), popupWindows_.end(), p) == popupWindows_.end()) continue;
+        p->frameClose();   // 弹窗的 closeRequested 会转成 PopupWindow::dismiss()
+    }
+}
+
+void Window::refreshTrackedPopups() {
+    if (popupWindows_.empty()) return;
+    std::vector<Window*> copy = popupWindows_;
+    for (Window* p : copy) {
+        if (!p) continue;
+        if (std::find(popupWindows_.begin(), popupWindows_.end(), p) == popupWindows_.end()) continue;
+        p->refreshPopupAnchor();
+    }
+}
+
+// 焦点光晕收集器定义在文件后部的匿名命名空间里；弹窗绘制需要先声明。
+namespace {
+void paintFocusGlows(Canvas& canvas, Widget* root, const Point& origin, const Rect& visibleClip, bool glowEnabled);
+}
+
+Rect Window::popupCardRect() const {
+    // 卡片铺满整个弹窗：内容尺寸 == 弹窗窗口尺寸，外投影由独立伴生层承担。
+    return Rect(0, 0, width(), height());
+}
+
+void Window::framePaintPopupShadow(Canvas& canvas, const Size& clientSize) const {
+    if (!popupMode_ || !popupShadow_ || !canvas.caps().shadow) return;
+    const int pad = popupShadowPadding();
+    if (pad <= 0) return;
+    const Rect card(pad, pad, std::max(0, clientSize.w - pad * 2), std::max(0, clientSize.h - pad * 2));
+    if (card.isEmpty()) return;
+    const int radius = std::max(0, popupRadiusDp_);
+    const float reveal = std::clamp(popupReveal_, 0.f, 1.f);
+    if (reveal < 0.999f) {
+        // 与卡片层同一原点/系数缩放，阴影跟着面板一起由小变大。
+        const float s = 0.90f + 0.10f * reveal;
+        const float ox = static_cast<float>(pad + popupRevealOrigin_.x);
+        const float oy = static_cast<float>(pad + popupRevealOrigin_.y);
+        canvas.save();
+        canvas.translate(ox, oy);
+        canvas.scale(s, s);
+        canvas.translate(-ox, -oy);
+    }
+    Canvas::ShadowSpec ambient;
+    ambient.dx = 0.f;
+    ambient.dy = static_cast<float>(dp(kPopupShadowDy));
+    ambient.blur = static_cast<float>(dp(kPopupShadowBlur));
+    ambient.spread = static_cast<float>(dp(kPopupShadowSpread));
+    ambient.color = Color(0, 0, 0, 46);
+    canvas.drawShadow(card, radius, ambient);
+    Canvas::ShadowSpec key;
+    key.dx = 0.f;
+    key.dy = static_cast<float>(dp(kPopupKeyDy));
+    key.blur = static_cast<float>(dp(kPopupKeyBlur));
+    key.spread = 0.f;
+    key.color = Color(0, 0, 0, 52);
+    canvas.drawShadow(card, radius, key);
+    if (reveal < 0.999f) canvas.restore();
+}
+
+void Window::paintPopupSurface(Canvas& canvas, const Size& clientSize) {
+    const Rect full(0, 0, clientSize.w, clientSize.h);
+    const Rect card = popupCardRect();
+    const int radius = std::max(0, popupRadiusDp_);
+    canvas.save();
+    canvas.clipRect(full);
+
+    // 打开动画：与窗口内浮层同口径（0.90 → 1，围绕触发边展开），
+    // 卡片/毛玻璃/内容一起缩放，伴生投影层用同一变换同步。
+    const float reveal = std::clamp(popupReveal_, 0.f, 1.f);
+    if (reveal < 0.999f) {
+        const float s = 0.90f + 0.10f * reveal;
+        canvas.translate(popupRevealOrigin_.x, popupRevealOrigin_.y);
+        canvas.scale(s, s);
+        canvas.translate(-popupRevealOrigin_.x, -popupRevealOrigin_.y);
+    }
+    // 外投影不在这张画布上画：它由独立的伴生层绘制在卡片后面，
+    // 这样弹窗自身尺寸与内容/卡片严格一致，不再带一圈透明留白。
+
+    if (popupBackdrop_) {
+        const auto clipCard = [&]() {
+            if (radius > 0) canvas.clipRoundRect(card, radius);
+            else canvas.clipRect(card);
+        };
+        bool drew = false;
+        if (impl_) {
+            if (ImageRef img = impl_->backdropImage()) {
+                const Rect scr = impl_->backdropScreenRect();
+                const Point org = impl_->screenPosition();
+                if (scr.w > 0 && scr.h > 0) {
+                    canvas.save();
+                    clipCard();
+                    const Rect dst(scr.x - org.x, scr.y - org.y, scr.w, scr.h);
+                    canvas.drawImage(img, Rect(0, 0, img->width, img->height), dst, 1.f, ImageQuality::Bilinear);
+                    const int tint = std::clamp(static_cast<int>((0.60f + 0.18f) * 255.f + 0.5f), 0, 255);
+                    canvas.fillRect(card, Color(10, 12, 16, tint));
+                    canvas.restore();
+                    drew = true;
+                }
+            }
+        }
+        if (!drew) {
+            canvas.save();
+            clipCard();
+            canvas.fillRect(card, Color(10, 12, 16, 0xD0));
+            canvas.restore();
+        }
+    }
+
+    if (popupContent_) {
+        canvas.save();
+        if (radius > 0) canvas.clipRoundRect(card, radius);
+        else canvas.clipRect(card);
+        canvas.translate(card.x, card.y);
+        popupContent_->paintTree(canvas);
+        paintFocusGlows(canvas, popupContent_, Point(0, 0), popupContent_->rect(), theme().glowEnabled);
+        canvas.restore();
+    }
+    canvas.restore();
 }
 
 void Window::attachModalOwner(Window& owner) {
@@ -120,6 +371,7 @@ void Window::show() {
     if (headsUpAlpha_ >= 0.f) impl_->setHeadsUp(headsUpAlpha_);
     if (noActivate_) impl_->setNoActivate(true);
     update();
+    if (popupMode_ && popupContent_) popupContent_->setFocus();
 }
 
 void Window::raiseToFront() {
@@ -136,8 +388,10 @@ void Window::hide() {
     if (!impl_) return;
     hideToolTip();
     clearHover();
+    // 先标记为不可见：主窗隐藏时收起弹窗，弹窗关闭逻辑不要反过来把正在隐藏的 owner 再抬起来。
     shown_ = false;
     visible_ = false;
+    if (!popupMode_) dismissAllPopups();
     impl_->hide();
 }
 
@@ -482,6 +736,7 @@ void Window::raiseOverlay(Widget* overlay) {
 
 void Window::closeOverlay(Widget* overlay) {
     if (!overlay || !hasOverlay(overlay)) return;
+    if (std::find(closingOverlays_.begin(), closingOverlays_.end(), overlay) != closingOverlays_.end()) return;
     // 给浮层一个收尾机会：把焦点还回去、级联关掉它自己开的子浮层
     overlay->overlayClosing();
     if (!hasOverlay(overlay)) return;  // 收尾过程里可能已经把自己关了
@@ -494,9 +749,10 @@ void Window::closeOverlay(Widget* overlay) {
         if (se > 0) vacatedDirty = vacatedDirty.adjusted(-se, -se, -se, -se);
     }
 
+    OverlayPolicy pol = OverlayPolicy::DismissOnOutsideClick;
     for (size_t i = 0; i < overlayWidgets_.size(); ++i) {
         if (overlayWidgets_[i] != overlay) continue;
-        const OverlayPolicy pol = overlayPolicies_[i];
+        pol = overlayPolicies_[i];
         const bool wasTopModal = pol == OverlayPolicy::Modal && static_cast<int>(i) == topModalIndex();
         overlayWidgets_.erase(overlayWidgets_.begin() + static_cast<long>(i));
         overlayPolicies_.erase(overlayPolicies_.begin() + static_cast<long>(i));
@@ -510,8 +766,34 @@ void Window::closeOverlay(Widget* overlay) {
     if (isSelfOrDescendant(toolTipAnchor_, overlay)) toolTipAnchor_ = nullptr;
 
     overlay->overlayClosed();
-    // 事件分发中途不能直接 delete：控件自己的处理函数可能还在栈上
-    if (eventDispatchDepth_) {
+    // 关闭动画：面板从 1 缩到 0.90（与打开动画同口径，反向播放）。
+    // 浮层已从交互链摘除，但控件留到动画结束再释放，期间由 paintOverlays 按 closingOverlays_ 继续画。
+    const bool animateClose = pol != OverlayPolicy::Modal && pol != OverlayPolicy::InputTransparent &&
+                              overlay->overlayAnimatesOpen() && anim::allowsMotion(overlay) &&
+                              overlay->overlayReveal() > 0.001f && theme().motionExitMs > 0;
+    if (animateClose) {
+        const float from = std::clamp(overlay->overlayReveal(), 0.f, 1.f);
+        const int ms = std::max(1, theme().motionExitMs);
+        closingOverlays_.push_back(overlay);
+        const Guard life = guard();
+        anim::stopTransition(overlay, &overlay->overlayRevealRef());
+        anim::tween(&overlay->overlayRevealRef(), from, 0.f, ms, theme().motionExit)
+            ->attach(overlay)
+            ->onFinished([this, overlay, life]() {
+                if (!life.alive()) return;
+                auto it = std::find(closingOverlays_.begin(), closingOverlays_.end(), overlay);
+                if (it == closingOverlays_.end()) return;
+                closingOverlays_.erase(it);
+                Rect d = overlay->geometry();
+                const int se = overlay->paintedShadowExtent();
+                if (se > 0) d = d.adjusted(-se, -se, -se, -se);
+                releaseTransient(overlay);
+                delete overlay;
+                requestRepaint(d);
+            })
+            ->start();
+    } else if (eventDispatchDepth_) {
+        // 事件分发中途不能直接 delete：控件自己的处理函数可能还在栈上
         pendingDelete_.push_back(overlay);
     } else {
         releaseTransient(overlay);
@@ -591,10 +873,13 @@ Widget* Window::overlayAt(const Point& windowPos) const {
         if (modal >= 0 && static_cast<int>(i) < modal) break;
         Widget* o = overlayWidgets_[i];
         if (!o || !o->isVisible()) continue;
-        if (overlayPolicies_[i] == OverlayPolicy::InputTransparent) continue;
         const Rect& g = o->geometry();
         if (!g.contains(windowPos)) continue;
-        Widget* hit = o->childAt(Point(windowPos.x - g.x, windowPos.y - g.y));
+        const Point local(windowPos.x - g.x, windowPos.y - g.y);
+        // InputTransparent 默认整层穿透（Tooltip / Toast 空白区）；控件可以按局部区域
+        // 声明可命中（Toast 卡片 / 关闭按钮），让点击落在卡片上而不是穿透到下面。
+        if (overlayPolicies_[i] == OverlayPolicy::InputTransparent && !o->overlayPointerHit(local)) continue;
+        Widget* hit = o->childAt(local);
         return hit ? hit : o;
     }
     return nullptr;
@@ -723,8 +1008,9 @@ void paintFocusGlows(Canvas& canvas, Widget* root, const Point& origin, const Re
         const int a = std::clamp(static_cast<int>(std::lround(static_cast<float>(baseA) * t.strength * 0.90f)), 0, 255);
         if (a <= 0) continue;
 
-        // 目标本体自己绘制时传入的圆角是逻辑值换算后的物理值；这里保持同一口径。
-        const int radius = canvas.dp(t.radius);
+        // FocusGlowSpec::radius 与 Canvas 圆角同为逻辑 dp：Canvas 内部会统一换算一次，
+        // 这里不能再 dp 一次（否则高 DPI 下光晕圆角被放大两次，与 hover 底色不贴合）。
+        const int radius = std::max(0, t.radius);
         canvas.save();
         canvas.clipRect(t.clip);
         Canvas::ShadowSpec glow;
@@ -751,13 +1037,21 @@ void paintFocusGlows(Canvas& canvas, Widget* root, const Point& origin, const Re
 } // namespace
 
 void Window::paintOverlays(Canvas& canvas) {
-    for (Widget* o : overlayWidgets_) {
+    // 正在播关闭动画的浮层画在最底层（它们已经从浮层链摘除，新弹出的面板应该压在其上）。
+    std::vector<Widget*> paintOrder;
+    paintOrder.reserve(closingOverlays_.size() + overlayWidgets_.size());
+    for (Widget* o : closingOverlays_)
+        if (o && o->isVisible()) paintOrder.push_back(o);
+    for (Widget* o : overlayWidgets_)
+        if (o && o->isVisible()) paintOrder.push_back(o);
+    for (Widget* o : paintOrder) {
         if (!o || !o->isVisible()) continue;
         const Rect r = o->geometry();
+        // overlayCornerRadius 与 Canvas 圆角同为逻辑 dp，统一交给 Canvas 换算一次。
         int overlayRadius = std::max(0, o->overlayCornerRadius());
         // 兜底：声称走模糊底的浮层如果没给圆角，按默认面板圆角（8dp）裁，
         // 不能退回直角整块铺底——否则圆角面板外会露出四个方形黑角。
-        if (overlayRadius <= 0 && o->usesBackdropBlur()) overlayRadius = o->dp(8);
+        if (overlayRadius <= 0 && o->usesBackdropBlur()) overlayRadius = 8;
         const float reveal = std::clamp(o->overlayReveal(), 0.f, 1.f);
         canvas.save();
         if (reveal < 0.999f) {
@@ -770,7 +1064,7 @@ void Window::paintOverlays(Canvas& canvas) {
         // 弹出面板默认投影：在浮层底板下面先铺两层柔和外阴影（随打开缩放一起动），
         // 不依赖各控件自己声明/绘制，所有通过 addOverlay 弹出的面板自动生效。
         if (o->overlayShadowPad() > 0 && canvas.caps().shadow) {
-            const int sr = overlayRadius > 0 ? overlayRadius : dp(6);
+            const int sr = overlayRadius > 0 ? overlayRadius : 6;
             Canvas::ShadowSpec ambient;
             ambient.dx = 0.f;
             ambient.dy = static_cast<float>(dp(kPopupShadowDy));
@@ -877,6 +1171,10 @@ void Window::finishAnimations() {
 // ------------------------------------------------------------- 后端回调
 
 void Window::framePaint(Canvas& canvas, const Size& clientSize) {
+    if (popupMode_) {
+        paintPopupSurface(canvas, clientSize);
+        return;
+    }
     const Rect full(0, 0, clientSize.w, clientSize.h);
     const Color edge = theme().windowFrame;
 
@@ -943,6 +1241,12 @@ void Window::framePaint(Canvas& canvas, const Size& clientSize) {
 void Window::frameResize(const Size& clientSize) {
     if (clientSize.w <= 0 || clientSize.h <= 0) return;
     Widget::setGeometry(Rect(0, 0, clientSize.w, clientSize.h));
+    if (popupMode_) {
+        if (popupContent_) {
+            popupContent_->setGeometry(Rect(0, 0, clientSize.w, clientSize.h));
+        }
+        return;
+    }
     for (size_t i = 0; i < overlayWidgets_.size(); ++i) {
         if (overlayPolicies_[i] == OverlayPolicy::Modal) overlayWidgets_[i]->setGeometry(rect());
     }
@@ -1125,6 +1429,31 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
                           int modifiers) {
     if (modalChild_) return;
     lastPointer_ = pos;
+    // 独立顶层弹窗打开时，落在 owner 主窗上的第一次按下用于关闭弹窗并吞掉，
+    // 不触发下面的按钮（与窗口内 DismissOnOutsideClick 浮层行为一致）。
+    // 只统计“当前可见且仍拦截输入”的弹窗：Toast/Notification 不拦截，
+    // 已进入关闭动画的弹窗立即放行，避免退场期间连续吞点击造成按钮要等一会儿才响应。
+    if (!popupMode_ && action == PointerAction::Press) {
+        bool blockingPopup = false;
+        for (Window* p : popupWindows_) {
+            if (p && p->popupBlocksOwnerInput()) {
+                blockingPopup = true;
+                break;
+            }
+        }
+        if (blockingPopup) {
+            // 这一下用于关闭弹窗，不进入主树派发；顺手清掉可能残留的抓取，
+            // 免得下一次点击被转给旧控件。
+            mouseGrab_ = nullptr;
+            dismissAllPopups();
+            return;
+        }
+    }
+    // 弹窗外圈透明阴影/留白被抓到时，同样按点外部处理。
+    if (popupMode_ && action == PointerAction::Press && !popupCardRect().contains(pos)) {
+        frameClose();
+        return;
+    }
     MouseAction ma = MouseMove;
     switch (action) {
     case PointerAction::Press:
@@ -1223,14 +1552,27 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
             flushPendingOverlayDeletes();
             return;
         }
-        if (ma == MousePress && !overlayWidgets_.empty()) {
-            // 关闭主窗口的菜单时只转移焦点，避免同时触发底下的按钮。
-            ++eventDispatchDepth_;
-            dismissAllOverlays();
-            if (overlayWidgets_.empty()) focusAfterPress(childAt(pos), focus_, nullptr);
-            --eventDispatchDepth_;
-            flushPendingOverlayDeletes();
-            return;
+        if (ma == MousePress) {
+            // 只有真正挡输入的浮层才吞掉外部按下（菜单点外部关闭且不再触发底下控件）；
+            // 纯 InputTransparent 浮层（Tooltip / Toast 空白区）不该让主界面点不动。
+            bool hasBlocking = false;
+            for (size_t i = overlayWidgets_.size(); i-- > 0;) {
+                if (modal >= 0 && static_cast<int>(i) < modal) break;
+                Widget* o = overlayWidgets_[i];
+                if (o && o->isVisible() && overlayPolicies_[i] != OverlayPolicy::InputTransparent) {
+                    hasBlocking = true;
+                    break;
+                }
+            }
+            if (hasBlocking) {
+                // 关闭主窗口的菜单时只转移焦点，避免同时触发底下的按钮。
+                ++eventDispatchDepth_;
+                dismissAllOverlays();
+                if (overlayWidgets_.empty()) focusAfterPress(childAt(pos), focus_, nullptr);
+                --eventDispatchDepth_;
+                flushPendingOverlayDeletes();
+                return;
+            }
         }
     }
 
@@ -1469,6 +1811,7 @@ void Window::frameDpiChanged(float scale, const Rect& suggested) {
     const float oldScale = scale_;
     scale_ = scale;
     layoutDirty_ = true;
+    if (popupMode_) syncPopupShadowLayer();
 
     // 先通知、再失效：自绘位图的控件要趁自己的缓存还完整的时候把它丢掉，
     // 否则它会在 invalidateAll 之后的下一帧里拿旧 DPR 的位图重新贴上去。

@@ -189,6 +189,7 @@ public:
     // 顶层焦点光晕（PipeUI GlowEffect 语义）：输入类控件返回自身轮廓与光晕颜色/强度，
     // Window 在最外层绘制通道统一画在控件之外的柔光，再把控件本体重绘盖住内部。
     // rect 为控件本地坐标，radius 为逻辑圆角（与控件自己绘制时收到的值一致）。
+    // radius 与 Canvas 圆角同为逻辑 dp；Window 绘制顶层光晕时统一交给 Canvas 换算一次。
     struct FocusGlowSpec {
         Rect rect;
         int radius = 0;
@@ -213,8 +214,8 @@ public:
     // 作为浮层时：底板是否走"高斯模糊背景"（窗口把已模糊的整屏底图裁到本浮层下，
     // 再叠一层深色蒙版；浮层自己的背景应使用半透明 popupSurface 让模糊透出来）。
     virtual bool usesBackdropBlur() const { return false; }
-    // 作为浮层时的圆角半径（设备像素，0 = 直角）。窗口对浮层的模糊底图、蒙版和
-    // 整棵内容树都按这个圆角做掩膜裁剪，否则圆角面板的四个角外会漏出方形底图/蒙版。
+    // 作为浮层时的圆角半径（逻辑 dp，0 = 直角；Canvas 内部统一换算一次）。窗口对浮层的模糊底图、
+    // 蒙版和整棵内容树都按这个圆角做掩膜裁剪，否则圆角面板的四个角外会漏出方形底图/蒙版。
     virtual int overlayCornerRadius() const { return 0; }
     // 浮层打开动画：由 Window::addOverlay 统一启动，进度 0..1（1 = 静止）。
     // 缩放原点 overlayOrigin 是窗口客户区坐标（通常就是触发弹层的鼠标点击点）。
@@ -224,6 +225,13 @@ public:
     float& overlayRevealRef() { return overlayReveal_; }
     const Point& overlayOrigin() const { return overlayOrigin_; }
     void setOverlayOrigin(const Point& p) { overlayOrigin_ = p; }
+    // 作为 InputTransparent 浮层时，允许个别区域（如 Toast 卡片 / 关闭按钮）参与命中测试：
+    // local 是相对本浮层左上角的坐标，返回 true 则该处照常派发给本浮层（并拦住下面的控件），
+    // 其余位置仍然整层穿透。默认 false = 纯展示、整层不吃鼠标。
+    virtual bool overlayPointerHit(const Point& local) const {
+        (void)local;
+        return false;
+    }
     // 作为浮层时：是否要压在模态遮罩之上。默认 false（和模态同层，按加入顺序画）。
     // 只有"纯提示、不参与交互"的浮层会打开它 —— 现在只有 Toast 宿主。
     // 意义：对话框开着时弹的提示仍然看得见，而输入照样全落在对话框上。

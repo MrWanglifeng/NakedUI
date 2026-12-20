@@ -218,7 +218,7 @@ void Preview::showSelection(const std::vector<std::string>& paths) {
 
 void Preview::paint(Canvas& canvas) {
     const auto& t = theme();
-    canvas.fillRoundRect(rect(), dp(t.radius), t.surfaceAlt);
+    canvas.fillRoundRect(rect(), t.radius, t.surfaceAlt);
     FontSpec font;
     font.family = t.fontFamily;
     font.pointSize = t.fontNormal;

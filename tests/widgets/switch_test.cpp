@@ -179,6 +179,8 @@ void testGeometry() {
 void testStyle() {
     std::printf("\n[6] 样式\n");
     TestSwitch s("x");
+    // trackRect 会按控件尺寸夹取，未布局时 rect 为空；先给一个可用几何再断言主题轨道宽。
+    s.setGeometry(Rect(0, 0, 200, 40));
     expectInt("主题轨道宽", s.trackRect().w, 36);
     check(!s.hasExplicitStyle(), "默认跟随主题", "false");
 

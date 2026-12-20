@@ -196,6 +196,7 @@ private:
     };
 
     void ensureStyle() const;
+    void syncButtonTextVisibility();
     void applyItemStyles();
     void relayout();
     void syncChecked();

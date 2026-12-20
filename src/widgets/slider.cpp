@@ -107,7 +107,7 @@ bool Slider::focusGlow(FocusGlowSpec& out) const {
     const int cx = valueToX(value_);
     const int cy = height() / 2;
     out.rect = Rect(cx - drawKr, cy - drawKr, drawKr * 2, drawKr * 2);
-    out.radius = std::max(1, static_cast<int>(std::lround(static_cast<float>(drawKr) / std::max(0.01f, scaleFactor()))));
+    out.radius = std::max(1, visualLogicalRadiusForPx(drawKr, scaleFactor()));
     out.color = glow;
     out.strength = std::min(strength, 0.95f);
     return true;

@@ -1,12 +1,17 @@
 #include "nakedui/widgets/menu.h"
+#include "nakedui/widgets/popup_window.h"
 #include "nakedui/core/color_util.h"
 #include "nakedui/core/visual.h"
 
 #include "nakedui/graphics/icon.h"
+#include "nakedui/graphics/surface.h"
 #include "nakedui/core/window.h"
 #include "motion_util.h"
+#include "raster/display_list_canvas.h"
+#include "raster/renderer.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace nui {
 
@@ -23,7 +28,44 @@ bool hasIconColumn(const std::vector<MenuItem>& items) {
         if (!it.separator && it.icon != IconId::None) return true;
     return false;
 }
+
+Renderer& menuTextRenderer() {
+    static Renderer renderer;
+    return renderer;
+}
 } // namespace
+
+ImageRef Menu::textImage(size_t index, const std::string& label, const Color& color, int w, int h, float scale,
+                         const FontSpec& font) {
+    if (index >= textCache_.size()) textCache_.resize(items_.size());
+    TextCacheEntry& e = textCache_[index];
+    const bool same = e.image && e.label == label && e.w == w && e.h == h &&
+                      std::fabs(e.scale - scale) < 1e-3f && e.color.r == color.r && e.color.g == color.g &&
+                      e.color.b == color.b && e.color.a == color.a && e.font == font;
+    if (same) return e.image;
+    e.label = label;
+    e.w = w;
+    e.h = h;
+    e.scale = scale;
+    e.color = color;
+    e.font = font;
+    e.image.reset();
+    if (w <= 0 || h <= 0 || label.empty()) return nullptr;
+
+    auto img = std::make_shared<ImageData>();
+    img->width = w;
+    img->height = h;
+    img->pixels.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0u);
+    Surface surface = Surface::fromBuffer(img->pixels.data(), w, h, w, PixelFormat::BGRA8);
+    DisplayList list;
+    DisplayListCanvas canvas(list, surface.clip, scale);
+    canvas.setFont(font);
+    canvas.drawText(Rect(0, 0, w, h), label, Color(color.r, color.g, color.b, 255),
+                    AlignLeft | AlignVCenter);
+    menuTextRenderer().render(surface, list);
+    e.image = img;
+    return e.image;
+}
 
 Menu::Menu(std::vector<MenuItem> items, Widget* parent) : Widget(parent), items_(std::move(items)) {
     for (size_t i = 0; i < items_.size(); ++i) {
@@ -180,6 +222,7 @@ Menu* Menu::popup(Widget* anchor, std::vector<MenuItem> items, Placement pref) {
 Menu* Menu::popupAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem> items, Placement pref) {
     if (!owner || !owner->window()) return nullptr;
     Window* w = owner->window();
+    if (w->usesTopLevelPopups()) return popupTopLevelAt(owner, anchorRect, std::move(items), pref);
 
     auto* m = new Menu(std::move(items), nullptr);
     m->anchor_ = owner;
@@ -199,7 +242,44 @@ Menu* Menu::popupAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem>
     return m;
 }
 
+Menu* Menu::popupTopLevel(Widget* anchor, std::vector<MenuItem> items, Placement pref) {
+    if (!anchor) return nullptr;
+    return popupTopLevelAt(anchor, anchor->windowRect(), std::move(items), pref);
+}
+
+Menu* Menu::popupTopLevelAt(Widget* owner, const Rect& anchorRect, std::vector<MenuItem> items, Placement pref) {
+    if (!owner || !owner->window()) return nullptr;
+    Window* w = owner->window();
+
+    auto* menu = new Menu(std::move(items), nullptr);
+    menu->anchor_ = owner;
+    menu->prevFocus_ = w->focusWidget();
+
+    // 弹窗自己负责外投影与毛玻璃底；Menu 卡片画在中间，投影落在透明留白区。
+    auto* host = new PopupWindow(w, nullptr, true, true, true);
+    host->setContent(menu);
+    menu->popupHost_ = host;
+
+    const Rect ownerWr = owner->windowRect();
+    const Rect anchorLocal(anchorRect.x - ownerWr.x, anchorRect.y - ownerWr.y, anchorRect.w, anchorRect.h);
+    // 菜单跟随触发控件：锚点所在滚动区域滚动时，菜单按新屏幕位置重新贴合。
+    host->followAnchorWidget(owner, anchorLocal, pref, 4, 8, 320);
+
+    Widget* prev = menu->prevFocus_;
+    const Guard anchorGuard = owner->guard();
+    const Guard prevGuard = prev ? prev->guard() : Guard();
+    host->dismissed.connect(menu->guard(), [menu, owner, prev, anchorGuard, prevGuard]() {
+        if (anchorGuard.alive()) owner->setFocus();
+        else if (prevGuard.alive() && prev) prev->setFocus();
+        menu->closed.emit();
+    });
+
+    host->show();
+    return menu;
+}
+
 Menu* Menu::childMenu() const {
+    if (topChild_) return topChild_;
     Window* w = window();
     if (!w) return nullptr;
     for (Widget* ov : w->overlays()) {
@@ -217,6 +297,38 @@ void Menu::openSubmenu(int index) {
     if (openSub_ == index && childMenu()) return;
 
     closeSubmenu();
+
+    if (popupHost_) {
+        Window* rootOwner = popupHost_->ownerWindow();
+        if (!rootOwner) return;
+        auto* child = new Menu(it.submenu, nullptr);
+        child->parentMenu_ = this;
+        child->anchor_ = this;
+        auto* childHost = new PopupWindow(rootOwner, nullptr, true, true, true);
+        childHost->setParentPopup(popupHost_);
+        childHost->setContent(child);
+        child->popupHost_ = childHost;
+
+        const Rect row = rowRect(index);
+        const Point rowTopLeft = mapToGlobal(Point(0, row.y - scrollY_));
+        const Rect rowGlobal(rowTopLeft.x, rowTopLeft.y, width(), std::max(row.h, 1));
+        childHost->placeAnchored(rowGlobal, Placement::Right, 0, 8, 0);
+
+        const Guard parentGuard = guard();
+        childHost->dismissed.connect(child->guard(), [this, parentGuard, child]() {
+            if (!parentGuard.alive()) return;
+            if (topChild_ == child) topChild_ = nullptr;
+            if (openSub_ >= 0) {
+                openSub_ = -1;
+                update();
+            }
+        });
+        childHost->show();
+        topChild_ = child;
+        openSub_ = index;
+        update();
+        return;
+    }
 
     Window* w = window();
     if (!w) return;
@@ -243,6 +355,16 @@ void Menu::openSubmenu(int index) {
 }
 
 void Menu::closeSubmenu() {
+    if (popupHost_) {
+        if (topChild_) {
+            Menu* child = topChild_;
+            topChild_ = nullptr;
+            if (PopupWindow* h = child->popupHost_) h->dismiss();
+        }
+        openSub_ = -1;
+        update();
+        return;
+    }
     Menu* child = childMenu();
     if (child && window()) window()->closeOverlay(child);
     openSub_ = -1;
@@ -250,6 +372,12 @@ void Menu::closeSubmenu() {
 }
 
 void Menu::dismissChain() {
+    if (popupHost_) {
+        Menu* root = this;
+        while (root->parentMenu_) root = root->parentMenu_;
+        if (root->popupHost_) root->popupHost_->dismiss();
+        return;
+    }
     Window* w = window();
     if (!w) return;
     // 从根往下收集整条链，然后从最上层往根部逐层关（每层都能收尾）
@@ -474,6 +602,14 @@ bool Menu::keyPressEvent(KeyEvent& e) {
         // 回父级：关掉自己，焦点给父菜单
         Menu* par = parentMenu_;
         Window* w = window();
+        if (par && popupHost_) {
+            popupHost_->dismiss();
+            par->setFocus();
+            par->closeSubmenu();
+            par->update();
+            e.accept();
+            return true;
+        }
         if (par && w) {
             w->closeOverlay(this);
             par->setFocus();
@@ -542,7 +678,8 @@ void Menu::paint(Canvas& c) {
     const Theme& t = theme();
     const MenuStyle& st = style();
     const Rect r = rect();
-    const int radius = dp(st.radius);
+    // Canvas 圆角是逻辑 dp，统一交给画布换算一次；不能再 dp 后重复放大。
+    const int radius = std::max(0, st.radius);
 
     // 弹出面板不画"越界外投影"。
     // 外投影画在控件矩形外面，而脏区 / tile 渲染只覆盖控件矩形及其有限外扩，
@@ -601,7 +738,7 @@ void Menu::paint(Canvas& c) {
                                  : (isHover ? detail::mix01(st.itemHover, st.itemHover, hover01_) : st.itemHover);
             const Rect rowBg = Rect(dp(4), row.y + 1, std::max(0, r.w - dp(8)), row.h - 2);
             const SurfaceGeometry g = makeSurfaceGeometry(rowBg, 5, 0, false, c.scaleFactor());
-            c.fillRoundRect(g.fill, g.fillRadius, bg);
+            paintSurfaceFill(c, g, bg);
         }
 
         // 勾选框直接调外观层：paintCheckVisual 就是 CheckBox/RadioButton/表格单元格
@@ -637,8 +774,14 @@ void Menu::paint(Canvas& c) {
             }
         }
 
-        c.drawText(Rect(textX, row.y, std::max(0, r.w - textX - dp(st.arrowRoom)), row.h), it.label,
-                   en ? st.text : st.textDisabled, AlignLeft | AlignVCenter);
+        const int textW = std::max(0, r.w - textX - dp(st.arrowRoom));
+        const Color textCol = en ? st.text : st.textDisabled;
+        const ImageRef img = textImage(i, it.label, textCol, textW, row.h, c.scaleFactor(), f);
+        if (img && textW > 0 && row.h > 0) {
+            const float alpha = static_cast<float>(textCol.a) / 255.f;
+            c.drawImage(img, Rect(0, 0, img->width, img->height), Rect(textX, row.y, textW, row.h), alpha,
+                        ImageQuality::Bilinear);
+        }
 
         if (!it.submenu.empty()) {
             // 子菜单箭头跟 ComboBox 的下拉箭头用同一套内置图标几何（只是旋转成向右）。
@@ -674,7 +817,7 @@ void Menu::paint(Canvas& c) {
             c.fillRect(band, st.background);
             const bool can = up ? scrollY_ > 0 : scrollY_ < maxScroll();
             if (hoverArrow_ == side && can) {
-                c.fillRoundRect(band.adjusted(dp(3), dp(2), dp(3), dp(2)), dp(4), st.itemHover);
+                c.fillRoundRect(band.adjusted(dp(3), dp(2), dp(3), dp(2)), 4, st.itemHover);
             }
             const Color fg = can ? st.arrow : st.textDisabled;
             const PathRef glyph = iconGeometry(up ? IconId::ChevronUp : IconId::ChevronDown, glyphPx, 1.8f);

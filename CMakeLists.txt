@@ -187,6 +187,7 @@ set(NUI_SOURCES_WIDGETS
     src/widgets/menu.cpp
     src/widgets/panel.cpp
     src/widgets/popover.cpp
+    src/widgets/popup_window.cpp
     src/widgets/progressbar.cpp
     src/widgets/ribbon/ribbon.cpp
     src/widgets/ribbon/ribbonform.cpp
@@ -209,6 +210,7 @@ set(NUI_SOURCES_WIDGETS
     src/widgets/titlebar.cpp
     src/widgets/titlebarbutton.cpp
     src/widgets/toast.cpp
+    src/widgets/notification.cpp
     src/widgets/toolbar.cpp
     src/widgets/tree/treeview.cpp
     src/widgets/tree/treeview_cells.cpp
@@ -476,6 +478,10 @@ nui_unit_test(file_dialog_test      tests/widgets/file_dialog_test.cpp)
 nui_unit_test(file_picker_test      tests/widgets/file_picker_test.cpp)
 target_sources(file_picker_test PRIVATE examples/gallery/showcase.cpp)
 nui_unit_test(commandgroup_test     tests/widgets/commandgroup_test.cpp)
+nui_unit_test(surface_geometry_test tests/widgets/surface_geometry_test.cpp)
+nui_unit_test(toast_test            tests/widgets/toast_test.cpp)
+nui_unit_test(notification_test     tests/widgets/notification_test.cpp)
+nui_unit_test(popup_window_test     tests/widgets/popup_window_test.cpp)
 
 # 同一套模板的导航类控件（导览条 / 分页控制 / 面包屑 / 侧栏）
 # statusbar_test 已按用户决定删除：唯一一条断言（sizeGrip 右槽按 dp(14) 算）与现行

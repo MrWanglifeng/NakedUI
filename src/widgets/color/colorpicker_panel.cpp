@@ -195,7 +195,8 @@ void ColorPickerPanel::paint(Canvas& c) {
     const Rect sv = svRect();
     const Rect hue = hueRect();
     const Rect al = alphaRect();
-    const int svR = dp(kSvRadius);
+    // Canvas 圆角参数统一用逻辑 dp：SV 板 / 轨道 / 预设色格都不能先 dp 再交给画布。
+    const int svR = std::max(0, kSvRadius);
 
     // ---- SV 板：白→纯色（横）、透明→黑（竖），圆角 8 ----
     const Color pure = hueAt(hueBucket(hsv_.h));
@@ -220,7 +221,7 @@ void ColorPickerPanel::paint(Canvas& c) {
     c.strokeEllipse(Rect(cursor.x - 1, cursor.y - 1, cursor.w + 2, cursor.h + 2), Color::rgba(0, 0, 0, 120), 1);
 
     // ---- Hue 滑轨：槽厚 16、圆角 5，红→黄→绿→青→蓝→品红→红 ----
-    const int grR = dp(kGrooveR);
+    const int grR = std::max(0, kGrooveR);
     const int hr = dp(kHandleR);
     c.save();
     c.clipRoundRect(hue, grR);
@@ -272,10 +273,11 @@ void ColorPickerPanel::paint(Canvas& c) {
         const Rect r = presetRect(i);
         const Color pc = presets_[static_cast<size_t>(i)];
         if (pc.a < 255) detail::paintChecker(c, r, dp(6));
-        c.fillRoundRect(r, dp(3), pc);
         const bool selected = pc == color_;
-        c.strokeRoundRect(r, dp(3), selected ? Color::rgb(255, 255, 255) : t.border,
-                          visualStroke(c, selected ? 2 : 1));
+        const SurfaceGeometry pg =
+            makeSurfaceGeometry(r, 3, selected ? 2 : 1, true, c.scaleFactor());
+        c.fillRoundRect(pg.fill, pg.fillRadius, pc);
+        paintSurfaceBorder(c, pg, selected ? Color::rgb(255, 255, 255) : t.border);
     }
 }
 
@@ -345,8 +347,6 @@ bool ColorPickerPanel::focusGlow(FocusGlowSpec& out) const {
     if (strength <= 0.001f) return false;
     const Color glow = theme().focusRing;
     if (glow.a <= 0) return false;
-    const float sc = std::max(0.01f, scaleFactor());
-
     Rect target;
     int radius = 0;
     if (part == 1) {
@@ -374,7 +374,8 @@ bool ColorPickerPanel::focusGlow(FocusGlowSpec& out) const {
     }
     if (target.isEmpty()) return false;
     out.rect = target;
-    out.radius = std::max(1, static_cast<int>(std::lround(static_cast<float>(radius) / sc)));
+    // target 是像素矩形，radius 已经是逻辑 dp（与 paint / Window 的共同口径一致）。
+    out.radius = std::max(1, radius);
     out.color = glow;
     out.strength = std::min(strength, 0.95f);
     return true;

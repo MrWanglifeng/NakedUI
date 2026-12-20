@@ -42,6 +42,7 @@ namespace detail {
 // （不同 machine 的 SDK 不一定带 shcore.lib），所以运行时解析；解析不到就退化成
 // 调用方给的 fallback（一般是"窗口当前的缩放"）。声明在前，实现见文件后段。
 float dpiScaleForMonitor(HMONITOR mon, float fallback);
+bool isOwnWindow(HWND h);
 
 namespace {
 
@@ -239,6 +240,12 @@ public:
     }
     Window* owner() const { return owner_; }   // 跨窗口拖放：HWND → Window*
     double scaleFactor() const override { return scale_; }
+    void setScaleFactor(float scale) override {
+        if (scale > 0.f && std::fabs(scale - static_cast<float>(scale_)) > 1e-3f) {
+            scale_ = scale;
+            shadowNeedsPaint_ = true;
+        }
+    }
     Point screenPosition() const override;
     Rect frameGeometry() const override;
     bool isMinimized() const override { return hwnd_ && IsIconic(hwnd_) != FALSE; }
@@ -287,6 +294,9 @@ public:
     void setNoActivate(bool on) override;
     void setModalOwner(WindowImpl* owner) override;
     void setInputEnabled(bool on) override;
+    void configurePopup(WindowImpl* owner, bool activate) override;
+    void configurePopupShadow(bool enabled, int paddingPx, int radiusDp) override;
+    void dismissFromShadow();
     // 整体不透明度（0..1）：拖拽时把跟手真窗压暗，好让底下的落点箭头透上来。
     // 走 WS_EX_LAYERED + LWA_ALPHA，逐像素 alpha 用不着 —— 这里只是把整扇窗压淡。
     void setOpacity(float alpha) override;
@@ -295,6 +305,12 @@ public:
 
 private:
     void paintWith(HDC dc, bool externalPrint = false);
+    void presentLayered();
+    // 外投影伴生分层窗：只画卡片外圈阴影，不参与命中/内容布局。
+    void ensureShadowWindow();
+    void destroyShadowWindow();
+    void positionShadowWindow();
+    void updateShadowLayer();
     Color frameThemeColor() const;
     // 焦点在"要输入法的控件"上就打开 IME，离开了就把上下文摘掉（否则打字会被输入法吞走）
     void syncIme();
@@ -339,6 +355,18 @@ private:
     // 但左右下三边的可缩放边框、阴影、阴影过渡、Snap、动画全部原样保留。
     static constexpr DWORD kInitialStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 
+    bool popupWindow_ = false;
+    bool popupActivate_ = true;
+    // 独立顶层弹窗的外投影层：卡片窗尺寸 = 内容尺寸，投影画在这扇位于卡片下方
+    // 的伴生分层窗里；它不可激活、不进入内容布局，点击阴影会收起弹窗。
+    HWND shadowHwnd_ = nullptr;
+    win32::ScreenTarget shadowTarget_;
+    DisplayList shadowList_;
+    bool popupShadowEnabled_ = false;
+    int popupShadowPad_ = 0;
+    int popupShadowRadiusDp_ = 0;
+    bool shadowNeedsPaint_ = true;
+    float shadowLastReveal_ = -1.f;
     bool frameless_ = true;
     bool resizable_ = true;
     bool maximizable_ = true;
@@ -377,6 +405,41 @@ private:
     HICON bigIcon_ = nullptr;
     HICON smallIcon_ = nullptr;
 };
+
+constexpr const wchar_t* kPopupShadowClass = L"NakedUI.PopupShadow";
+
+LRESULT CALLBACK popupShadowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* impl = reinterpret_cast<Win32WindowImpl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+        if (impl) impl->dismissFromShadow();
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void ensurePopupShadowClass() {
+    static bool registered = false;
+    if (registered) return;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = 0;
+    wc.lpfnWndProc = popupShadowProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kPopupShadowClass;
+    RegisterClassExW(&wc);
+    registered = true;
+}
 
 void ensureWindowClass() {
     static bool registered = false;
@@ -423,6 +486,7 @@ Win32WindowImpl::Win32WindowImpl(Window* owner) : owner_(owner) {
 
 Win32WindowImpl::~Win32WindowImpl() {
     automation_.reset();
+    destroyShadowWindow();
     if (hwnd_) {
         // 顺序：先吊销拖放目标，再销毁窗口。反过来的话 RegisterDragDrop 持有的
         // 那个引用会挂在已销毁的窗口上，进程退出时容易崩在 COM 的清理里。
@@ -531,6 +595,25 @@ void Win32WindowImpl::setIcon(const ImageRef& icon) {
 
 void Win32WindowImpl::show() {
     if (!hwnd_) return;
+    if (popupWindow_) {
+        // 分层弹窗先在隐藏状态抓背景并完整画一帧（透明底 + 模糊底图 + 内容），
+        // 再用 UpdateLayeredWindow 上屏；这样首帧就是完整毛玻璃面板，不会闪白/闪黑。
+        if (backdropBlur_) captureBackdrop();
+        positionShadowWindow();
+        paintWith(nullptr, false);
+        if (shadowHwnd_) ShowWindow(shadowHwnd_, SW_SHOWNOACTIVATE);
+        ShowWindow(hwnd_, popupActivate_ ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
+        // 阴影层永远紧贴在卡片窗正下方，不能盖住卡片内容。
+        if (shadowHwnd_) {
+            SetWindowPos(shadowHwnd_, hwnd_, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (popupActivate_) {
+            SetForegroundWindow(hwnd_);
+            SetFocus(hwnd_);
+        }
+        return;
+    }
     // 上屏前先把样式与 DWM 外观"重申"一遍：窗口第一次显示时系统会用自己的默认值
     // 初始化非客户区与窗口外观（圆角 ROUND、可见边框 1px、caption 位），
     // 构造期设过的东西会被盖掉。幂等调用，重复执行没有副作用。
@@ -544,6 +627,7 @@ void Win32WindowImpl::show() {
 }
 
 void Win32WindowImpl::hide() {
+    if (shadowHwnd_) ShowWindow(shadowHwnd_, SW_HIDE);
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
 }
 
@@ -563,6 +647,7 @@ void Win32WindowImpl::setClientSize(const Size& size) {
 void Win32WindowImpl::setFrame(const Rect& frame) {
     if (!hwnd_) return;
     SetWindowPos(hwnd_, nullptr, frame.x, frame.y, frame.w, frame.h, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (popupWindow_ && shadowHwnd_) positionShadowWindow();
 }
 
 void Win32WindowImpl::setHeadsUp(float alpha) {
@@ -593,6 +678,182 @@ void Win32WindowImpl::setModalOwner(WindowImpl* owner) {
         const LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE);
         SetWindowLongPtrW(hwnd_, GWL_STYLE, style & ~static_cast<LONG_PTR>(WS_MINIMIZEBOX | WS_MAXIMIZEBOX));
     }
+}
+
+void Win32WindowImpl::configurePopup(WindowImpl* owner, bool activate) {
+    if (!hwnd_) return;
+    popupWindow_ = true;
+    popupActivate_ = activate;
+    // 弹窗先在默认位置建窗，初始 DPI 通常来自主屏；这里直接对齐 owner 所在屏的缩放，
+    // 避免主副屏 DPI 不同时按主屏 scale 计算内容与定位。
+    if (owner) {
+        const double ownerScale = owner->scaleFactor();
+        if (ownerScale > 0.0) scale_ = ownerScale;
+    }
+    // 独立顶层弹窗：没有系统标题栏/缩放边框，不出现在任务栏/Alt+Tab；
+    // owner HWND 保证它始终压在所属主窗口之上，并随 owner 一起最小化/销毁。
+    LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+    style &= ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX |
+                                    WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_DLGFRAME);
+    style |= WS_POPUP | WS_CLIPCHILDREN;
+    SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
+
+    LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+    ex &= ~static_cast<LONG_PTR>(WS_EX_APPWINDOW);
+    if (activate) ex &= ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE);
+    else ex |= WS_EX_NOACTIVATE;
+    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+    SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT,
+                      reinterpret_cast<LONG_PTR>(owner ? owner->nativeHandle() : nullptr));
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    // 去掉 Win11 给顶层窗补画的系统外边框/圆角：弹窗的圆角、描边、投影全由自绘层负责。
+    applyDwmChrome();
+}
+
+void Win32WindowImpl::configurePopupShadow(bool enabled, int paddingPx, int radiusDp) {
+    if (!popupWindow_ || !hwnd_) return;
+    const int pad = std::max(0, paddingPx);
+    const int radius = std::max(0, radiusDp);
+    const bool on = enabled && pad > 0;
+    const bool changed = on != popupShadowEnabled_ || pad != popupShadowPad_ || radius != popupShadowRadiusDp_;
+    popupShadowEnabled_ = on;
+    popupShadowPad_ = pad;
+    popupShadowRadiusDp_ = radius;
+    if (changed) shadowNeedsPaint_ = true;
+    if (on) {
+        if (!shadowHwnd_) ensureShadowWindow();
+        if (shadowHwnd_) positionShadowWindow();
+    } else {
+        destroyShadowWindow();
+    }
+}
+
+void Win32WindowImpl::ensureShadowWindow() {
+    if (!hwnd_ || popupShadowPad_ <= 0) return;
+    if (shadowHwnd_ && IsWindow(shadowHwnd_)) return;
+    ensurePopupShadowClass();
+    const HWND ownerHwnd = reinterpret_cast<HWND>(GetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT));
+    shadowHwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kPopupShadowClass, L"",
+                                  WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, 1, 1, ownerHwnd, nullptr,
+                                  GetModuleHandleW(nullptr), nullptr);
+    if (shadowHwnd_) {
+        SetWindowLongPtrW(shadowHwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    }
+    shadowNeedsPaint_ = true;
+}
+
+void Win32WindowImpl::destroyShadowWindow() {
+    if (shadowHwnd_ && IsWindow(shadowHwnd_)) {
+        SetWindowLongPtrW(shadowHwnd_, GWLP_USERDATA, 0);
+        DestroyWindow(shadowHwnd_);
+    }
+    shadowHwnd_ = nullptr;
+    shadowNeedsPaint_ = true;
+}
+
+void Win32WindowImpl::positionShadowWindow() {
+    if (!shadowHwnd_ || !hwnd_ || popupShadowPad_ <= 0) return;
+    const Rect frame = frameGeometry();
+    if (frame.w <= 0 || frame.h <= 0) return;
+    const int pad = popupShadowPad_;
+    // 始终插在卡片窗正下方；两者同属 owner 主窗，不会盖住卡片。
+    SetWindowPos(shadowHwnd_, hwnd_, frame.x - pad, frame.y - pad, frame.w + pad * 2, frame.h + pad * 2,
+                 SWP_NOACTIVATE);
+}
+
+void Win32WindowImpl::dismissFromShadow() {
+    if (!owner_ || !owner_->isPopup()) return;
+    owner_->frameClose();
+}
+
+// 把投影图层中"卡片圆角轮廓内部"清成透明：投影只留在卡片外圈，
+// 圆角缺口处不会透出一块实心暗色。factor 为清除强度（1=全清）。
+static void clearRoundedCardArea(void* bits, int width, int height, int x0, int y0, int cw, int ch,
+                                 float radiusPx, float revealScale = 1.f, float originX = 0.f,
+                                 float originY = 0.f) {
+    if (!bits || width <= 0 || height <= 0 || cw <= 0 || ch <= 0) return;
+    auto* pixels = static_cast<uint32_t*>(bits);
+    const float hw = static_cast<float>(cw) * 0.5f;
+    const float hh = static_cast<float>(ch) * 0.5f;
+    const float r = std::clamp(radiusPx, 0.f, std::min(hw, hh));
+    const float cx = static_cast<float>(x0) + hw;
+    const float cy = static_cast<float>(y0) + hh;
+    const float inv = revealScale > 1e-4f ? 1.f / revealScale : 1.f;
+    const int xBegin = std::max(0, x0 - 1);
+    const int yBegin = std::max(0, y0 - 1);
+    const int xEnd = std::min(width, x0 + cw + 1);
+    const int yEnd = std::min(height, y0 + ch + 1);
+    for (int y = yBegin; y < yEnd; ++y) {
+        const float sy = static_cast<float>(y) + 0.5f;
+        const float py = originY + (sy - originY) * inv;
+        for (int x = xBegin; x < xEnd; ++x) {
+            const float sx = static_cast<float>(x) + 0.5f;
+            const float px = originX + (sx - originX) * inv;
+            const float qx = std::fabs(px - cx) - (hw - r);
+            const float qy = std::fabs(py - cy) - (hh - r);
+            const float ox = std::max(qx, 0.f);
+            const float oy = std::max(qy, 0.f);
+            const float dist = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.f) - r;
+            // dist < 0 在卡片内部：完全清掉；边缘留 0.5px 抗锯齿过渡。
+            const float inside = std::clamp(0.5f - dist * revealScale, 0.f, 1.f);
+            if (inside <= 0.f) continue;
+            const float keep = 1.f - inside;
+            uint32_t& p = pixels[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)];
+            const uint32_t a = (p >> 24) & 0xffu;
+            const uint32_t rr = (p >> 16) & 0xffu;
+            const uint32_t gg = (p >> 8) & 0xffu;
+            const uint32_t bb = p & 0xffu;
+            const auto scale = [keep](uint32_t c) { return static_cast<uint32_t>(c * keep + 0.5f); };
+            p = (scale(a) << 24) | (scale(rr) << 16) | (scale(gg) << 8) | scale(bb);
+        }
+    }
+}
+
+void Win32WindowImpl::updateShadowLayer() {
+    if (!shadowHwnd_ || !popupShadowEnabled_ || !popupShadowPad_ || !owner_) return;
+    const Rect frame = frameGeometry();
+    const int pad = popupShadowPad_;
+    const int sw = frame.w + pad * 2;
+    const int sh = frame.h + pad * 2;
+    if (sw <= 0 || sh <= 0) return;
+    const bool sizeChanged = shadowTarget_.width() != sw || shadowTarget_.height() != sh;
+    if (sizeChanged) {
+        shadowTarget_.ensure(sw, sh);
+        shadowNeedsPaint_ = true;
+    }
+    const float reveal = std::clamp(owner_->popupReveal(), 0.f, 1.f);
+    const bool revealChanged = std::fabs(reveal - shadowLastReveal_) > 1e-4f;
+    if (!shadowTarget_.valid() || (!shadowNeedsPaint_ && !sizeChanged && !revealChanged)) return;
+
+    shadowTarget_.clear(0);
+    shadowList_.clear();
+    DisplayListCanvas shadowCanvas(shadowList_, Rect(0, 0, sw, sh), static_cast<float>(scale_));
+    owner_->framePaintPopupShadow(shadowCanvas, Size(sw, sh));
+    Surface shadowSurface = shadowTarget_.surface();
+    renderer_.render(shadowSurface, shadowList_);
+    const float revealScale = 0.90f + 0.10f * reveal;
+    const Point origin = owner_->popupRevealOrigin();
+    clearRoundedCardArea(shadowTarget_.bits(), sw, sh, pad, pad, frame.w, frame.h,
+                         static_cast<float>(popupShadowRadiusDp_) * static_cast<float>(scale_), revealScale,
+                         static_cast<float>(pad + origin.x), static_cast<float>(pad + origin.y));
+
+    HDC mem = shadowTarget_.memoryDc();
+    HDC screen = GetDC(nullptr);
+    if (mem && screen) {
+        POINT pos{frame.x - pad, frame.y - pad};
+        SIZE size{sw, sh};
+        POINT src{0, 0};
+        BLENDFUNCTION blend{};
+        blend.BlendOp = AC_SRC_OVER;
+        blend.SourceConstantAlpha = 255;
+        blend.AlphaFormat = AC_SRC_ALPHA;
+        UpdateLayeredWindow(shadowHwnd_, screen, &pos, &size, mem, &src, 0, &blend, ULW_ALPHA);
+    }
+    if (screen) ReleaseDC(nullptr, screen);
+    shadowNeedsPaint_ = false;
+    shadowLastReveal_ = reveal;
 }
 
 void Win32WindowImpl::setInputEnabled(bool on) {
@@ -700,17 +961,27 @@ void Win32WindowImpl::applyDwmChrome() {
     // 标题栏和 body 同属一个客户区，一起被裁，不会再出现"标题栏直角、下方面板圆角"的错位。
     const DWORD kCornerPreference = 33;   // DWMWA_WINDOW_CORNER_PREFERENCE
     const int roundCorner = 2;            // DWMWCP_ROUND
-    setAttr(hwnd_, kCornerPreference, &roundCorner, sizeof(roundCorner));
+    const int noRoundCorner = 1;          // DWMWCP_DONOTROUND
+    if (popupWindow_) {
+        // 独立弹窗自带透明圆角/阴影层，不让 DWM 再按窗口矩形补一圈系统圆角与外框。
+        setAttr(hwnd_, kCornerPreference, &noRoundCorner, sizeof(noRoundCorner));
+        const DWORD kNcRenderingPolicy = 2;  // DWMWA_NCRENDERING_POLICY
+        const int ncDisabled = 1;            // DWMNCRP_DISABLED
+        setAttr(hwnd_, kNcRenderingPolicy, &ncDisabled, sizeof(ncDisabled));
+    } else {
+        setAttr(hwnd_, kCornerPreference, &roundCorner, sizeof(roundCorner));
+    }
 
     const DWORD kBorderColor = 34;        // DWMWA_BORDER_COLOR
     DWORD borderColor = 0xFFFFFFFE;       // DWMWA_COLOR_NONE
-    if (frameBorder_ != WindowFrameBorder::None && owner_) {
+    if (!popupWindow_ && frameBorder_ != WindowFrameBorder::None && owner_) {
         lastFrameColor_ = frameThemeColor();
         borderColor = RGB(lastFrameColor_.r, lastFrameColor_.g, lastFrameColor_.b);
     }
     const HRESULT borderResult = setAttr(hwnd_, kBorderColor, &borderColor, sizeof(borderColor));
     // Client 边框也交给系统最外圈绘制：只有系统属性不可用（老系统）时才回退到窗口自绘。
     nativeBorderApplied_ = frameBorder_ != WindowFrameBorder::None && SUCCEEDED(borderResult);
+    if (popupWindow_) return;  // 弹窗不需要系统 Acrylic/材质，毛玻璃由逐像素底图自己画
 
     if (acrylic_ || nativeBackdropApplied_) {
         // Windows 11 Acrylic：DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW (3)
@@ -765,10 +1036,8 @@ void Win32WindowImpl::ensureClientMatchesWindow() {
 // 这三步组合的好处：Aero Snap、贴边、双击最大化、高 DPI 缩放全都不用自己实现。
 void Win32WindowImpl::setFrameless(bool on) {
     if (!hwnd_) return;
-    // 幂等：状态没变也要把样式重新写一遍。GWL_STYLE 有可能被系统或 DWM 过渡改回去，
-    // 只在"状态变化"那一次写就再也修不回来 —— 症状是客户区四周多出一圈边框、内容整体
-    // 向内偏移几个像素、顶部任意位置都能拖动窗口（DefWindowProc 把 caption 位当成了真的）。
     frameless_ = on;
+    if (popupWindow_) return;  // 弹窗固定 WS_POPUP，不能被普通窗口样式覆盖
 
     const LONG_PTR oldStyle = GetWindowLongPtrW(hwnd_, GWL_STYLE);
     LONG_PTR style = oldStyle;
@@ -821,7 +1090,7 @@ void Win32WindowImpl::minimize() {
 }
 
 void Win32WindowImpl::applyWindowCapabilities() {
-    if (!hwnd_) return;
+    if (!hwnd_ || popupWindow_) return;
     LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE);
     if (resizable_) style |= WS_THICKFRAME;
     else style &= ~WS_THICKFRAME;
@@ -887,7 +1156,8 @@ void Win32WindowImpl::setBackdropBlur(bool on, float radiusDp, float tintOpacity
 }
 
 void Win32WindowImpl::captureBackdrop() {
-    if (!hwnd_ || !backdropBlur_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return;
+    if (!hwnd_ || !backdropBlur_ || IsIconic(hwnd_)) return;
+    if (!popupWindow_ && !IsWindowVisible(hwnd_)) return;
     const Rect desktop(GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
                        GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
     RECT client{};
@@ -941,10 +1211,14 @@ void Win32WindowImpl::captureBackdrop() {
     DWORD savedAffinity = 0;
     const bool canRestore = GetWindowDisplayAffinity(hwnd_, &savedAffinity) != FALSE;
     const bool layered = (GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
-    const bool excluded = (canRestore || !layered) && setAffinity &&
-        (savedAffinity == 0x00000011u || setAffinity(hwnd_, 0x00000011u /* WDA_EXCLUDEFROMCAPTURE */));
+    const bool hidden = !IsWindowVisible(hwnd_);
+    // 隐藏的弹窗还没上屏，本身不会出现在 BitBlt 结果里，不需要（也不能）临时排除捕获。
+    const bool excluded = hidden ? true
+                                 : (canRestore || !layered) && setAffinity &&
+                                       (savedAffinity == 0x00000011u ||
+                                        setAffinity(hwnd_, 0x00000011u /* WDA_EXCLUDEFROMCAPTURE */));
     const BOOL copied = excluded && BitBlt(mem, 0, 0, vw, vh, screen, vx, vy, SRCCOPY);
-    if (excluded && savedAffinity != 0x00000011u) setAffinity(hwnd_, savedAffinity);
+    if (!hidden && excluded && savedAffinity != 0x00000011u) setAffinity(hwnd_, savedAffinity);
 
     SelectObject(mem, oldBmp);
     DeleteDC(mem);
@@ -1057,6 +1331,7 @@ void Win32WindowImpl::captureBackdrop() {
     img->pixels = std::move(small);
     backdropImage_ = std::move(img);
     backdropScreenRect_ = capture;
+    lastBackdropOrigin_ = origin;
     if (owner_) {
         owner_->invalidateAll();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1157,12 +1432,22 @@ void Win32WindowImpl::paintWith(HDC dc, bool externalPrint) {
     LARGE_INTEGER before{};
     if (trace) QueryPerformanceCounter(&before);
     owner_->framePaint(canvas, Size(w, h));
-    renderer_.render(surface, list_, regions);
-
-    if (full) {
-        target_.present(dc, w, h);
+    if (popupWindow_) {
+        // 分层弹窗每帧整块重画并透明清底：圆角/阴影/面板缩小后不能残留上一帧像素。
+        // 弹窗尺寸小（普通 200~500 px），整帧光栅 + UpdateLayeredWindow 成本可控。
+        target_.clear(0);
+        renderer_.render(surface, list_);
+        presentLayered();
+        // 外投影面积与位置只由卡片框决定：放在卡片之后画/上屏，
+        // UpdateLayeredWindow 只提交伴生阴影窗，不影响卡片窗尺寸。
+        updateShadowLayer();
     } else {
-        target_.present(dc, regions);
+        renderer_.render(surface, list_, regions);
+        if (full) {
+            target_.present(dc, w, h);
+        } else {
+            target_.present(dc, regions);
+        }
     }
     if (trace) {
         LARGE_INTEGER after{};
@@ -1178,6 +1463,26 @@ void Win32WindowImpl::paintWith(HDC dc, bool externalPrint) {
     }
     owner_->endFrame();
     syncIme();
+}
+
+void Win32WindowImpl::presentLayered() {
+    if (!hwnd_ || !popupWindow_ || !target_.valid()) return;
+    HDC mem = target_.memoryDc();
+    HDC screen = GetDC(nullptr);
+    if (!mem || !screen) {
+        if (screen) ReleaseDC(nullptr, screen);
+        return;
+    }
+    POINT pos{0, 0};
+    ClientToScreen(hwnd_, &pos);
+    SIZE size{target_.width(), target_.height()};
+    POINT src{0, 0};
+    BLENDFUNCTION blend{};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+    UpdateLayeredWindow(hwnd_, screen, &pos, &size, mem, &src, 0, &blend, ULW_ALPHA);
+    ReleaseDC(nullptr, screen);
 }
 
 // 换屏检测。只比 HMONITOR 句柄：拖动窗口时 WM_WINDOWPOSCHANGED 每帧都来，
@@ -1299,6 +1604,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     // 其余一律交给 DefWindowProc —— 左右下的可缩放边框现在由系统自己维护，
     // 我们再手算一遍只会和真实的非客户区打架。
     case WM_NCHITTEST: {
+        if (self->popupWindow_) return HTCLIENT;
         if (!self->frameless_) break;
 
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -1388,6 +1694,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     // 组面板）的"点外部就收起"在这里失效 —— 点标题栏时菜单会一直挂着。
     // 所以这两类非客户区按下要在这里补一刀：先收浮层，再照旧交给系统拖动/缩放。
     case WM_NCLBUTTONDOWN: {
+        if (self->owner_) self->owner_->dismissAllPopups();
         if (self->owner_) self->owner_->dismissAllOverlays();
         // 最大化按钮现在报 HTMAXBUTTON（为了 Snap 浮窗），按下就走到了非客户区。
         // 动作仍归自己：交给 DefWindowProc 会由内核再最大化一次，和自绘标题栏
@@ -1400,6 +1707,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         break;   // 其余非客户区：拖动、缩放、双击最大化交给系统
     }
     case WM_NCLBUTTONDBLCLK: {
+        if (self->owner_) self->owner_->dismissAllPopups();
         if (self->owner_) self->owner_->dismissAllOverlays();
         // 固定窗口 / 禁止最大化 / 明确禁用标题栏双击：吞掉双击，避免 DefWindowProc 最大化或还原。
         if (!self->resizable_ || !self->maximizable_ || !self->titleBarDoubleClick_) return 0;
@@ -1407,6 +1715,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     }
     case WM_NCRBUTTONDOWN:
     case WM_NCMBUTTONDOWN: {
+        if (self->owner_) self->owner_->dismissAllPopups();
         if (self->owner_) self->owner_->dismissAllOverlays();
         break;   // 交给 DefWindowProc：拖动、缩放全在那边
     }
@@ -1469,6 +1778,24 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         return DefWindowProcW(hwnd, WM_NCACTIVATE, wp, -1);
 
     case WM_ACTIVATE: {
+        if (self->popupWindow_) {
+            if (LOWORD(wp) == WA_INACTIVE) {
+                // 焦点切到弹窗家族之外（其他应用窗口等）时收起整组弹窗；
+                // 父弹窗切给子菜单 / 切回 owner 主窗不算外部失活。
+                const HWND nextHwnd = reinterpret_cast<HWND>(lp);
+                Window* nextWin = nullptr;
+                if (nextHwnd && isOwnWindow(nextHwnd)) {
+                    auto* nextImpl = reinterpret_cast<Win32WindowImpl*>(
+                        GetWindowLongPtrW(nextHwnd, GWLP_USERDATA));
+                    if (nextImpl) nextWin = nextImpl->owner();
+                }
+                Window* family = self->owner_ ? self->owner_->popupFamilyRoot() : nullptr;
+                if (self->owner_ && family && (!nextWin || nextWin->popupFamilyRoot() != family)) {
+                    self->owner_->dismissAllPopups();
+                }
+            }
+            break;
+        }
         // 从别的窗口切回来时 DWM 会把窗口重新套上默认外观（那圈浅色边框就是这么来的）。
         // 每次激活都重新声明一次，代价是一次属性写入，比"偶发白边"划算得多。
         if (self->frameless_ && LOWORD(wp) != WA_INACTIVE) {
@@ -1488,7 +1815,8 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     case WM_SIZE: {
         const int w = LOWORD(lp);
         const int h = HIWORD(lp);
-        if (self->backdropBlur_) {
+        if (!self->popupWindow_ && self->owner_) self->owner_->dismissAllPopups();
+        if (self->backdropBlur_ && !self->popupWindow_) {
             if (wp == SIZE_MINIMIZED) KillTimer(hwnd, kBackdropTimerId);
             else if (IsWindowVisible(hwnd)) SetTimer(hwnd, kBackdropTimerId, 300, nullptr);
         }
@@ -1749,6 +2077,11 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         // WINDOWPOSCHANGED 又报一次换屏（同一件事通知两遍，宿主会重建两遍位图）
         self->notifyMonitorChanged(false);
         self->owner_->frameDpiChanged(static_cast<float>(self->scale_), suggested);
+        if (self->popupWindow_) {
+            // 弹窗跟着系统建议矩形缩放后，内容几何与阴影伴生窗也要按新 DPI 同步。
+            self->shadowNeedsPaint_ = true;
+            self->positionShadowWindow();
+        }
         return 0;
     }
 
@@ -1760,6 +2093,11 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
     // 拖动/跨屏移动：只做一次 HMONITOR 比较，别的什么都不干
     case WM_WINDOWPOSCHANGED: {
+        const auto* winPos = reinterpret_cast<const WINDOWPOS*>(lp);
+        if (!self->popupWindow_ && self->owner_ && winPos &&
+            (winPos->flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)) {
+            self->owner_->dismissAllPopups();
+        }
         self->notifyMonitorChanged(false);
         self->refreshBackdropIfOutside();
         // 底图按屏幕坐标对齐：窗口移动时用同一份缓存重新采样。
@@ -1782,7 +2120,8 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     // 首次上屏：把"当前在哪块屏"记下来（lastMonitor_ 是空的，这一下必然上报一次），
     // 之后才谈得上"换了屏"
     case WM_SHOWWINDOW: {
-        if (self->backdropBlur_) {
+        if (!self->popupWindow_ && !wp && self->owner_) self->owner_->dismissAllPopups();
+        if (self->backdropBlur_ && !self->popupWindow_) {
             if (wp && !IsIconic(hwnd)) SetTimer(hwnd, kBackdropTimerId, 300, nullptr);
             else KillTimer(hwnd, kBackdropTimerId);
         }
@@ -1814,7 +2153,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
     case WM_DESTROY: {
         self->automation_.reset();
-        PostQuitMessage(0);
+        if (!self->popupWindow_) PostQuitMessage(0);
         return 0;
     }
 
@@ -2055,6 +2394,23 @@ Rect platformScreenRect(int index) {
     if (index < 0 || index >= static_cast<int>(list.size())) return Rect();
     const RECT& r = list[static_cast<size_t>(index)].second;
     return Rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+}
+
+Rect platformScreenWorkRect(int index) {
+    const auto list = allMonitors();
+    if (index < 0 || index >= static_cast<int>(list.size())) return Rect();
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(list[static_cast<size_t>(index)].first, &mi)) return Rect();
+    const RECT& r = mi.rcWork;
+    return Rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+}
+
+Rect platformScreenWorkRectAtPoint(int x, int y) {
+    const int index = platformScreenIndexAtPoint(x, y);
+    Rect work = platformScreenWorkRect(index);
+    if (work.isEmpty()) work = platformScreenRect(index);
+    return work;
 }
 
 float platformScreenScale(int index) {

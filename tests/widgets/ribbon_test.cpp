@@ -976,6 +976,7 @@ void testQuickSourceAndLauncher() {
     std::printf("\n[16] 清单同源 / 点行即收 / 关叉常驻 / 启动器双击\n");
     Window win;
     win.setGeometry(Rect(0, 0, 900, 700));
+    win.setPopupPanelMode(Window::PopupPanelMode::Overlay);
     auto* bar = new TestBar(&win);
     bar->setGeometry(Rect(0, 0, 900, 160));
     bar->setVisible(true);

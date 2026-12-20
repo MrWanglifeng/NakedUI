@@ -27,6 +27,7 @@
 #include "nakedui/widgets/button.h"
 #include "nakedui/widgets/lineedit.h"
 #include "nakedui/widgets/menu.h"
+#include "nakedui/widgets/popup_window.h"
 #include "nakedui/widgets/treeview.h"
 #include "nakedui/widgets/commandgroup.h"
 #include "nakedui/widgets/chiprow.h"
@@ -459,6 +460,22 @@ public:
         if (!owner || !owner->window()) return nullptr;
         Window* w = owner->window();
         auto* p = new RibbonChipPopup(std::move(title), std::move(entries), columns);
+        if (w->usesTopLevelPopups()) {
+            const Point org = w->screenOrigin();
+            const Rect ag(org.x + anchorRect.x, org.y + anchorRect.y, anchorRect.w, anchorRect.h);
+            PopupWindow* host = createTopLevelPanel(w, p, ag, Placement::Below, 0, 4, 0, true, true);
+            if (!host) {
+                delete p;
+                return nullptr;
+            }
+            const Rect ow = owner->windowRect();
+            host->followAnchorWidget(owner,
+                                     Rect(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h),
+                                     Placement::Below, 0, 4, 0);
+            p->popupHost_ = host;
+            host->show();
+            return p;
+        }
         const Size want = p->sizeHint();
         const PlacementResult pr =
             placeOverlay(anchorRect, want, Size(w->width(), w->height()), Placement::Below, 0, dpMargin(p));
@@ -494,7 +511,7 @@ public:
         recompute();
         const RibbonStyle& s = style();
         const Rect all(0, 0, width(), height());
-        const int radius = dp(std::max(0, s.radius));
+        const int radius = std::max(0, s.radius);
         // 弹层底板钩子：留空走库内默认两笔（popupBg → popupBorder），像素不变
         if (s.popupShape) {
             VisualState vs;
@@ -513,7 +530,7 @@ public:
         sf.pointSize = s.titlePt;
         const int iconPx = dp(std::max(1, s.popupIcon));
         const int iconGap = dp(std::max(0, s.iconGap));
-        const int chipRadius = dp(std::max(2, s.radius - 1));
+        const int chipRadius = std::max(2, s.radius - 1);
 
         for (size_t i = 0; i < cells_.size(); ++i) {
             const Cell& cell = cells_[i];
@@ -587,7 +604,7 @@ public:
 
     bool keyPressEvent(KeyEvent& e) override {
         if (e.key() != Key_Escape) return false;
-        if (Window* w = window()) w->closeOverlay(this);
+        dismissSelf();
         e.accept();
         return true;
     }
@@ -682,10 +699,19 @@ private:
         if (!entries_[static_cast<size_t>(entry)].enabled) return;
         const int id = entries_[static_cast<size_t>(entry)].id;
         // 先关再发：回调里可能又要开一个新浮层（比如点到画廊里的另一组）
-        if (Window* w = window()) w->closeOverlay(this);
+        dismissSelf();
         chosen.emit(id);
     }
 
+    void dismissSelf() {
+        if (popupHost_) {
+            if (popupHost_->guard().alive()) popupHost_->dismiss();
+            return;
+        }
+        if (Window* w = window()) w->closeOverlay(this);
+    }
+
+    PopupWindow* popupHost_ = nullptr;
     std::string title_;
     std::vector<Entry> entries_;
     int columns_ = 4;
@@ -737,6 +763,24 @@ public:
         if (!owner || !owner->window()) return nullptr;
         Window* w = owner->window();
         auto* p = new RibbonGroupPanel(std::move(title), std::move(entries), wantWidth);
+        if (w->usesTopLevelPopups()) {
+            const Point org = w->screenOrigin();
+            const Rect ag(org.x + anchorRect.x, org.y + anchorRect.y, anchorRect.w, anchorRect.h);
+            PopupWindow* host = createTopLevelPanel(w, p, ag, Placement::Below, 0, 8, 0, true, true);
+            if (!host) {
+                delete p;
+                return nullptr;
+            }
+            const Rect ow = owner->windowRect();
+            host->followAnchorWidget(owner,
+                                     Rect(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h),
+                                     Placement::Below, 0, 8, 0);
+            p->popupHost_ = host;
+            p->ensureFieldEditors();
+            p->layoutFieldEditors();
+            host->show();
+            return p;
+        }
         const Size want = p->sizeHint();
         const PlacementResult pr = placeOverlay(anchorRect, want, Size(w->width(), w->height()),
                                                 Placement::Below, 0, p->dp(8));
@@ -774,7 +818,7 @@ public:
         recompute();
         const RibbonStyle& s = style();
         const Rect all(0, 0, width(), height());
-        const int radius = dp(std::max(0, s.radius));
+        const int radius = std::max(0, s.radius);
         // 弹层底板钩子：留空走库内默认两笔（popupBg → popupBorder），像素不变
         if (s.popupShape) {
             VisualState vs;
@@ -812,7 +856,7 @@ public:
             else if (hot) bg = s.btnBgHover;
             if (bg.a > 0) {
                 const Rect br = r.adjusted(dp(1), dp(1), dp(1), dp(1));
-                c.fillRoundRect(br.w > 0 && br.h > 0 ? br : r, std::max(dp(2), s.radius - 1), bg);
+                c.fillRoundRect(br.w > 0 && br.h > 0 ? br : r, std::max(2, s.radius - 1), bg);
             }
             const Color fg = e.enabled ? (e.checked ? s.tabIndicator : s.text) : s.textDisabled;
             const Color ic = e.enabled ? (e.checked ? s.tabIndicator : s.icon) : s.textDisabled;
@@ -820,7 +864,7 @@ public:
             // 真控件的替身：装不下真 LineEdit 的（不是 LineEdit 的控件类型）才走占位框
             if (e.field) {
                 const LineEditStyle ls = resolveLineEdit(theme());
-                const int rr = dp(std::max(2, ls.radius));
+                const int rr = std::max(2, ls.radius);
                 const Rect box = r.adjusted(dp(2), dp(2), dp(2), dp(2));
                 if (box.w <= 0 || box.h <= 0) continue;
                 if (ls.bg.a > 0) c.fillRoundRect(box, rr, ls.bg);
@@ -943,7 +987,7 @@ public:
 
     bool keyPressEvent(KeyEvent& e) override {
         if (e.key() != Key_Escape) return false;
-        if (Window* w = window()) w->closeOverlay(this);
+        dismissSelf();
         e.accept();
         return true;
     }
@@ -975,14 +1019,23 @@ private:
                 edit->setFocus();
                 return;
             }
-            if (Window* w = window()) w->closeOverlay(this);
+            dismissSelf();
             fieldActivated.emit(e.widget);
             return;
         }
-        if (Window* w = window()) w->closeOverlay(this);
+        dismissSelf();
         chosen.emit(e.index);
     }
 
+    void dismissSelf() {
+        if (popupHost_) {
+            if (popupHost_->guard().alive()) popupHost_->dismiss();
+            return;
+        }
+        if (Window* w = window()) w->closeOverlay(this);
+    }
+
+    PopupWindow* popupHost_ = nullptr;
     LineEdit* fieldEditAt(int cell) const {
         for (size_t k = 0; k < fieldCells_.size(); ++k)
             if (fieldCells_[k] == cell) return fieldEdits_[k];
@@ -3609,7 +3662,7 @@ void RibbonPage::paintKeyTipOverlay(Canvas& c) {
     const Color bg = theme().accent;
     const Color fg = theme().textOnAccent;
     const int badgeH = std::max(dp(14), measureTextStandalone("A", kf, scaleFactor()).h + dp(4));
-    const int badgeR = dp(3);
+    const int badgeR = 3;
     const int pageW = width();
     const int pageH = height();
     if (pageW <= 0 || pageH <= 0) return;
@@ -3652,6 +3705,44 @@ void RibbonPage::paintKeyTipOverlay(Canvas& c) {
         const Rect gr = g->geometry();
         for (const CommandGroup::KeyTipBadge& b : badges) stamp(gr.x + b.rect.x, gr.y + b.rect.y, b.rect.w, b.text);
     }
+}
+
+// Ribbon 按钮圆角的统一口径：先在设备像素下按 PipeUI 公式算出实际圆角，
+// 再换算回画布能精确还原的逻辑值（Canvas 的 fill/strokeRoundRect 圆角以逻辑 dp 传入，
+// 画布内部乘一次 DPI）。paint 的 hover/checked 底片、焦点环和 focusGlow 共用本函数，
+// 避免有的路径先 dp() 一次又被画布乘一次，导致激活态/焦点环比 hover/光晕更圆或错位。
+int dpToPxRounded(int logical, float sc) {
+    const float v = static_cast<float>(logical) * sc;
+    return static_cast<int>(v < 0 ? v - 0.5f : v + 0.5f);
+}
+
+int logicalRadiusForPx(int paintPx, float sc) {
+    sc = std::max(0.01f, sc);
+    int radius = std::max(1, static_cast<int>(std::lround(static_cast<double>(paintPx) / sc)));
+    while (dpToPxRounded(radius, sc) < paintPx) ++radius;
+    while (radius > 1 && dpToPxRounded(radius - 1, sc) >= paintPx) --radius;
+    return radius;
+}
+
+int ribbonCornerRadiusLogical(const RibbonStyle& s, bool large, bool medium, int heightPx,
+                              int fallbackHeightPx, float sc) {
+    sc = std::max(0.01f, sc);
+    const float base = static_cast<float>(dpToPxRounded(std::max(0, s.contentRadius), sc));
+    const float factor = large ? 1.0f : (medium ? 0.72f : 0.50f);
+    const float hf = large ? 0.25f : (medium ? 0.16f : 0.14f);
+    const int fallback = fallbackHeightPx > 0 ? fallbackHeightPx : dpToPxRounded(1, sc);
+    const float capH = static_cast<float>(heightPx > 0 ? heightPx : fallback);
+    const int paintPx = std::max(dpToPxRounded(2, sc),
+                                 static_cast<int>(std::min(base * factor, capH * hf)));
+    return logicalRadiusForPx(paintPx, sc);
+}
+
+// 快速访问栏小按钮：物理像素口径取 max(2dp, 短边 14%)，再换算回逻辑值给
+// Canvas fill/strokeRoundRect 与 focusGlow 共用，保证 checked / hover / 光晕同圆角。
+int ribbonQatRadiusLogical(const Rect& r, float sc) {
+    sc = std::max(0.01f, sc);
+    const int paintPx = std::max(dpToPxRounded(2, sc), std::min(r.w, r.h) * 14 / 100);
+    return logicalRadiusForPx(paintPx, sc);
 }
 
 bool RibbonPage::focusGlow(FocusGlowSpec& out) const {
@@ -3707,38 +3798,27 @@ bool RibbonPage::focusGlow(FocusGlowSpec& out) const {
         const Rect ir = rects_[static_cast<size_t>(target)];
         const auto& targetItem = items_[static_cast<size_t>(target)];
         // 有项外框时外轮廓是 ir（边框比内缩 1px 的底色每边大 1px），否则光晕跟底色同矩形。
+        // 悬停/按下时只保留纯色底片，不描项外框：外框矩形比底色大 1dp，
+        // 且圆角各自取整，高 DPI 下容易在圆角处露出一圈不均的"边框"。
+        const bool hovItem = hovered_ == target || pressed_ == target || (press01_ > 0.001f && lastPressed_ == target);
         const bool drawBorder = targetItem.borderOn && targetItem.borderWidth > 0 &&
-                                (targetItem.borderColor.a > 0 || s.divider.a > 0);
+                                (targetItem.borderColor.a > 0 || s.divider.a > 0) && !hovItem;
         r = drawBorder ? ir : ir.adjusted(dp(1), dp(1), dp(1), dp(1));
         radiusHeightPx = ir.h;
         k = targetItem.kind;
+        if (targetItem.borderRadius >= 0) radiusOverride = std::max(0, targetItem.borderRadius);
     }
     if (pressedArrow_ != 0) strength = std::max(strength, 0.85f);
     if (r.isEmpty()) return false;
     if (strength <= 0.001f) return false;
 
-    // 按钮圆角与 paint 里的 cornerRadiusFor 完全同口径：先在物理像素下算出和底板
-// 一模一样的圆角，再换算成 Window 能还原出的逻辑值，避免高 DPI 下取整差 1px
-// 导致光晕在四个圆角处与底板错开。
     const bool large = isLarge(k);
     const bool medium = isMedium(k);
-    const float factor = large ? 1.0f : (medium ? 0.72f : 0.50f);
-    const float hf = large ? 0.25f : (medium ? 0.16f : 0.14f);
     const float sc = std::max(0.01f, scaleFactor());
     int radius = radiusOverride;
     if (radius < 0) {
         const int heightPx = radiusHeightPx > 0 ? radiusHeightPx : r.h;
-        const float basePx = static_cast<float>(dp(std::max(0, s.contentRadius)));
-        const int paintPx = std::max(dp(2), static_cast<int>(std::min(
-                                               basePx * factor,
-                                               static_cast<float>(heightPx) * hf)));
-        auto toPx = [sc](int logical) {
-            const float v = static_cast<float>(logical) * sc;
-            return static_cast<int>(v < 0 ? v - 0.5f : v + 0.5f);
-        };
-        radius = std::max(1, static_cast<int>(std::lround(static_cast<double>(paintPx) / sc)));
-        while (toPx(radius) < paintPx) ++radius;
-        while (radius > 1 && toPx(radius - 1) >= paintPx) --radius;
+        radius = ribbonCornerRadiusLogical(s, large, medium, heightPx, 0, sc);
     }
     out.rect = r;
     out.radius = radius;
@@ -3757,7 +3837,9 @@ void RibbonPage::paint(Canvas& c) {
     // 看着就像"边框没画完"；现在直接改成"整块填一个从主题派生的底色"（pageSurface），
     // 用明度差把功能区跟下面的内容区分开，四边都不描线。
     const int sideMargin = appearanceSidePx_ >= 0 ? appearanceSidePx_ : dp(std::max(0, s.contentSideMargin));
-    const int cardRadius = appearanceRadiusPx_ >= 0 ? appearanceRadiusPx_ : dp(std::max(0, s.contentRadius));
+    const int cardRadius = appearanceRadiusPx_ >= 0
+                               ? visualLogicalRadiusForPx(appearanceRadiusPx_, c.scaleFactor())
+                               : std::max(0, s.contentRadius);
     const Rect card(sideMargin, 0,
                     std::max(0, width() - sideMargin * 2),
                     std::max(0, height()));
@@ -3787,7 +3869,8 @@ void RibbonPage::paint(Canvas& c) {
     const int iconSmall = m.smallIcon;
     const int iconMedium = m.mediumIcon;
     const int textLineH = std::max(dp(12), measureTextStandalone("Ag", font, scaleFactor()).h);
-    const int radius = dp(std::max(0, s.radius));
+    // 逻辑 dp（不先乘 DPI）：Canvas 自己会换算，光晕 / 焦点环也用同口径。
+    const int radius = std::max(0, s.radius);
     const int lineW = std::max(1, visualStroke(c, 1));
     // PipeUI RibbonMetrics.hpp::cornerRadiusFor：max(2, min(base*factor, height*hFactor))。
     // 按钮圆角不是一个常数，而是随**这颗按钮自己的高度**和档位（大/中/小）现算 ——
@@ -3795,17 +3878,13 @@ void RibbonPage::paint(Canvas& c) {
     // 用"标称行高"代进去会让同一页里的圆角跟公式算出来的不一样（用户说的"有些按钮圆角
     // 没按公式走"就是这个）。封顶高度传 0 时退回标称行高，仅供没有矩形的地方使用。
     auto cornerRadiusFor = [&](Kind k, int h) {
-        const float base = static_cast<float>(dp(std::max(0, s.contentRadius)));
         const bool large = isLarge(k);
         const bool medium = isMedium(k);
-        const float factor = large ? 1.0f : (medium ? 0.72f : 0.50f);
-        const float hf = large ? 0.25f : (medium ? 0.16f : 0.14f);
-        const float fallback = large ? static_cast<float>(m.contentHeight)
-                                     : (medium ? static_cast<float>(std::max(m.smallRowHeight, m.contentHeight / 2))
-                                               : static_cast<float>(m.smallRowHeight));
-        const float capH = static_cast<float>(h > 0 ? h : static_cast<int>(fallback));
-        const int r = static_cast<int>(std::min(base * factor, capH * hf));
-        return std::max(dp(2), r);
+        const int fallback = large ? m.contentHeight
+                                   : (medium ? std::max(m.smallRowHeight, m.contentHeight / 2)
+                                             : m.smallRowHeight);
+        return ribbonCornerRadiusLogical(s, large, medium, h, fallback,
+                                         std::max(0.01f, c.scaleFactor()));
     };
 
     // 统一的"下拉 / 翻页 V"：几何照 PipeUI paintChevron
@@ -3941,7 +4020,7 @@ void RibbonPage::paint(Canvas& c) {
             if (!lr.isEmpty()) {
                 const bool hot = hoveredLauncher_ == g;
                 const Color fg = hot ? s.text : s.groupTitle;
-                if (hot && s.chipBgHover.a > 0) c.fillRoundRect(lr, dp(2), s.chipBgHover);
+                if (hot && s.chipBgHover.a > 0) c.fillRoundRect(lr, 2, s.chipBgHover);
                 // PipeUI paintDialogLauncher 的形状：一条 45° 斜箭杆 + 一个"直角弯"箭嘴
                 // （横边 + 竖边在右下角闭合）。
                 // 以前是"drawLine 斜杆 + 两个 fillRect 拼箭嘴"，加粗之后箭嘴跟斜杆之间
@@ -4368,11 +4447,10 @@ void RibbonPage::paint(Canvas& c) {
         }
 
         // C7：项外框（默认关）。颜色无效（a==0）时取主题边框色；半径 -1 跟随档位圆角。
-        // hover/按下也保留项外框：外沿与光晕同矩形（ir），底色内缩 1dp（background），
-        // 因此边框始终比 hover 底色每边大 1px。
-        if (it.borderOn && it.borderWidth > 0) {
+        // hover/按下时只画纯色底片、不描项外框（避免圆角处露出一圈边框）。
+        if (it.borderOn && it.borderWidth > 0 && !hov) {
             const int bw = std::max(1, dp(it.borderWidth));
-            const int br = it.borderRadius >= 0 ? dp(it.borderRadius) : cornerRadiusFor(fk, ir.h);
+            const int br = it.borderRadius >= 0 ? it.borderRadius : cornerRadiusFor(fk, ir.h);  // 逻辑 dp，交给画布换算
             const Color bc = it.borderColor.a > 0 ? it.borderColor : s.divider;
             c.strokeRoundRect(ir, br, bc, bw);
         }
@@ -4545,7 +4623,7 @@ void RibbonPage::paint(Canvas& c) {
             // 把手：一小块圆角底 + 六颗点（视觉上像"可以抓"，但按约定不接拖拽）
             const Rect hr = groupHandleRect(g);
             if (hr.isEmpty()) continue;
-            c.fillRoundRect(hr, dp(2), line);
+            c.fillRoundRect(hr, 2, line);
             const Color dot = (s.pageSurface.a > 0 ? s.pageSurface : s.pageBg);
             const int r = std::max(1, dp(1));
             for (int row = 0; row < 2; ++row) {
@@ -6043,8 +6121,9 @@ void RibbonBar::openCollapsePreview(int index, bool activated) {
     const int fullH = pageHeightFull();
     const int side = appearance_.contentSideMargin >= 0 ? dp(appearance_.contentSideMargin)
                                                        : dp(std::max(0, st.contentSideMargin));
-    const int radius = appearance_.contentRadius >= 0 ? dp(appearance_.contentRadius)
-                                                      : dp(std::max(0, st.contentRadius));
+    // 折叠预览的投影沿用 RibbonPage 的卡片逻辑圆角（drawShadow 内部换算一次）。
+    const int radius = appearance_.contentRadius >= 0 ? std::max(0, appearance_.contentRadius)
+                                                      : std::max(0, st.contentRadius);
     const Rect wr = windowRect();
     const int cardW = std::max(0, width() - 2 * side);
     // 与 Window 弹出面板同一套投影尺寸：四周留出足够投影 padding，不然影子会被控件矩形切掉。
@@ -6953,15 +7032,15 @@ void RibbonBar::paint(Canvas& c) {
         if (i != current_ || tabStyle_ == RibbonTabStyle::Underline) break;
         const Rect tr = tabRect(i);
         if (tr.isEmpty()) break;
-        const int r = dp(6);
+        const int tr6 = 6;
         if (tabStyle_ == RibbonTabStyle::Connected) {
             // 跟下方页面连成一片：铺到页签条底沿，底部不留圆角
             const Color bg = s.pageSurface.a > 0 ? s.pageSurface : s.pageBg;
             const Rect body(tr.x, tr.y, tr.w, std::max(0, th - tr.y));
-            c.fillRoundRect(Rect(body.x, body.y, body.w, body.h + r), r, bg);
-            c.fillRect(Rect(body.x, body.y + std::max(0, body.h - r), body.w, r), bg);
+            c.fillRoundRect(Rect(body.x, body.y, body.w, body.h + tr6), tr6, bg);
+            c.fillRect(Rect(body.x, body.y + std::max(0, body.h - tr6), body.w, tr6), bg);
         } else {
-            c.fillRoundRect(tr, r, s.btnBgChecked);
+            c.fillRoundRect(tr, tr6, s.btnBgChecked);
         }
         break;
     }
@@ -6969,10 +7048,11 @@ void RibbonBar::paint(Canvas& c) {
     // 2) 选中指示条 / hover 下划线：先统一画完再画文字。
     //    与 TabWidget 同一口径：选中条在最上层滑动，hover 下划线由中心展开。
     if (wantUnderline) {
+        const int indR = std::max(1, visualLogicalRadiusForPx(std::max(1, ih / 2), c.scaleFactor()));
         if (current_ >= 0 && current_ < pageCount()) {
             const Rect selInd = tabSelectedIndicatorRect();
             if (selInd.w > 0 && s.tabIndicator.a > 0)
-                c.fillRoundRect(selInd, ih / 2, s.tabIndicator);
+                c.fillRoundRect(selInd, indR, s.tabIndicator);
         }
         if (en && tabHoverAnim_ >= 0 && tabHoverAnim_ != current_ && tabHoverAnim_ < pageCount() &&
             tabHoverProgress_ > 0.01f && s.tabHoverUnderline.a > 0) {
@@ -6981,7 +7061,7 @@ void RibbonBar::paint(Canvas& c) {
                 const float p = std::clamp(tabHoverProgress_, 0.f, 1.f);
                 const int w = std::max(1, static_cast<int>(static_cast<float>(full.w) * p + 0.5f));
                 const Rect hr(full.x + (full.w - w) / 2, full.y, std::min(full.w, w), full.h);
-                c.fillRoundRect(hr, ih / 2, s.tabHoverUnderline);
+                c.fillRoundRect(hr, indR, s.tabHoverUnderline);
             }
         }
     }
@@ -7036,7 +7116,7 @@ void RibbonBar::paint(Canvas& c) {
             if (!xr.isEmpty()) {
                 const bool xhot = en && hoveredTabClose_ == i;
                 if (xhot && s.chipBgHover.a > 0)
-                    c.fillRoundRect(xr, std::max(dp(2), std::min(xr.w, xr.h) * 3 / 10), s.chipBgHover);
+                    c.fillRoundRect(xr, 3, s.chipBgHover);
                 const int lw = std::max(1, visualStroke(c, 1));
                 const int pad2 = std::max(dp(3), xr.w / 4);
                 const Color fg = xhot ? s.text : s.tabCloseIdle;
@@ -7053,7 +7133,7 @@ void RibbonBar::paint(Canvas& c) {
             if (ar.isEmpty()) continue;
             const bool hot = en && hoverTabArrow_ == k;
             const bool press = en && pressedTabArrow_ == k;
-            const int rr = std::max(dp(2), std::min(ar.w, ar.h) * 14 / 100);
+            const int rr = ribbonQatRadiusLogical(ar, c.scaleFactor());
             if (press) c.fillRoundRect(ar, rr, s.btnBgPressed);
             else if (hot) c.fillRoundRect(ar, rr, s.btnBgHover);
             const Color fg = hot ? s.text : s.icon;
@@ -7076,8 +7156,8 @@ void RibbonBar::paint(Canvas& c) {
         const bool hot = en && hoveredQuick_ == i;
         const bool press = en && pressedQuick_ == i;
         // 快速访问栏是"小而密"的一条：圆角跟 ▾/搜索同一档（约 4dp），
-        // 原来是 28% 边长（28px 按钮上≈8dp），看着像一排圆胶囊，跟 PipeUI 差得远。
-        const int radius = std::max(dp(2), std::min(r.w, r.h) * 14 / 100);
+        // 与 focusGlow 共用 ribbonQatRadiusLogical（逻辑值，由画布统一换算 DPI）。
+        const int radius = ribbonQatRadiusLogical(r, c.scaleFactor());
         if (press) c.fillRoundRect(r, radius, s.btnBgPressed);
         else if (q.checked) c.fillRoundRect(r, radius, s.btnBgChecked);
         else if (hot) c.fillRoundRect(r, radius, s.btnBgHover);
@@ -7103,7 +7183,7 @@ void RibbonBar::paint(Canvas& c) {
     {
         const Rect orr = quickOverflowRect();
         if (!orr.isEmpty()) {
-            const int rr = std::max(dp(2), std::min(orr.w, orr.h) * 14 / 100);
+            const int rr = ribbonQatRadiusLogical(orr, c.scaleFactor());
             const bool hotQuickMore = en && hoverQuickMore_;
             const bool pressQuickMore = en && pressedQuickMore_;
             if (pressQuickMore) c.fillRoundRect(orr, rr, s.btnBgPressed);
@@ -7124,7 +7204,7 @@ void RibbonBar::paint(Canvas& c) {
             const bool hotQuickDrop = en && hoverQuickDrop_;
             const Color fg = hotQuickDrop ? s.text : s.tabText;
             // 箭头跟按钮同圆角口径（按尺寸现算），不再拿功能区大圆角
-            const int rr2 = std::max(dp(2), std::min(dr.w, dr.h) * 14 / 100);
+            const int rr2 = ribbonQatRadiusLogical(dr, c.scaleFactor());
             if (en && pressedQuickDrop_) c.fillRoundRect(dr, rr2, s.btnBgPressed);
             else if (hotQuickDrop) c.fillRoundRect(dr, rr2, s.btnBgHover);
             const int cw = std::min(dp(11), std::max(0, dr.w - dp(8)));
@@ -7138,7 +7218,7 @@ void RibbonBar::paint(Canvas& c) {
     {
         const Rect sr = commandSearchRect();
         if (!sr.isEmpty()) {
-            const int sr2 = std::max(dp(2), std::min(sr.w, sr.h) * 14 / 100);
+            const int sr2 = ribbonQatRadiusLogical(sr, c.scaleFactor());
             const bool hotSearch = en && hoverSearch_;
             if (en && pressedSearch_) c.fillRoundRect(sr, sr2, s.btnBgPressed);
             else if (hotSearch) c.fillRoundRect(sr, sr2, s.btnBgHover);
@@ -7169,7 +7249,7 @@ void RibbonBar::paint(Canvas& c) {
     {
         const Rect cr = collapseButtonRect();
         if (!cr.isEmpty()) {
-            const int rr = std::max(dp(2), std::min(cr.w, cr.h) * 14 / 100);
+            const int rr = ribbonQatRadiusLogical(cr, c.scaleFactor());
             const bool hotCollapse = en && hoverCollapse_;
             if (hotCollapse) c.fillRoundRect(cr, rr, s.btnBgHover);
             const Color fg = hotCollapse ? s.text : s.tabText;
@@ -7264,6 +7344,7 @@ bool RibbonBar::focusGlow(FocusGlowSpec& out) const {
     Rect target;
     int radius = 4;
     float strength = 0.f;
+    auto smallRadius = [&](const Rect& r) { return ribbonQatRadiusLogical(r, scaleFactor()); };
 
     // 按下优先：光晕跟着被按住的页签 / 页签叉 / 翻页箭头 / QAT 项 / 折叠 / 搜索等内部按钮
     if (pressedTabClose_ >= 0) {
@@ -7272,21 +7353,27 @@ bool RibbonBar::focusGlow(FocusGlowSpec& out) const {
         strength = 0.85f;
     } else if (pressedTabArrow_ >= 0 && tabsOverflow()) {
         target = pressedTabArrow_ == 0 ? tabOverflowLeftRect() : tabOverflowRightRect();
+        radius = smallRadius(target);
         strength = 0.85f;
     } else if (pressedQuick_ >= 0) {
         target = quickAccessRect(pressedQuick_);
+        radius = ribbonQatRadiusLogical(target, scaleFactor());
         strength = 0.85f;
     } else if (pressedCollapse_) {
         target = collapseButtonRect();
+        radius = smallRadius(target);
         strength = 0.85f;
     } else if (pressedSearch_) {
         target = commandSearchRect();
+        radius = smallRadius(target);
         strength = 0.85f;
     } else if (pressedQuickMore_) {
         target = quickOverflowRect();
+        radius = smallRadius(target);
         strength = 0.85f;
     } else if (pressedQuickDrop_) {
         target = quickAccessDropRect();
+        radius = smallRadius(target);
         strength = 0.85f;
     } else if (pressed_ >= 0) {
         target = tabRect(pressed_);
@@ -7301,21 +7388,27 @@ bool RibbonBar::focusGlow(FocusGlowSpec& out) const {
             strength = 0.45f;
         } else if (hoverTabArrow_ >= 0) {
             target = hoverTabArrow_ == 0 ? tabOverflowLeftRect() : tabOverflowRightRect();
+            radius = smallRadius(target);
             strength = 0.45f;
         } else if (hoveredQuick_ >= 0) {
             target = quickAccessRect(hoveredQuick_);
+            radius = ribbonQatRadiusLogical(target, scaleFactor());
             strength = 0.45f;
         } else if (hoverCollapse_) {
             target = collapseButtonRect();
+            radius = smallRadius(target);
             strength = 0.45f;
         } else if (hoverSearch_) {
             target = commandSearchRect();
+            radius = smallRadius(target);
             strength = 0.45f;
         } else if (hoverQuickMore_) {
             target = quickOverflowRect();
+            radius = smallRadius(target);
             strength = 0.45f;
         } else if (hoverQuickDrop_) {
             target = quickAccessDropRect();
+            radius = smallRadius(target);
             strength = 0.45f;
         } else if (hovered_ >= 0 && hovered_ < pageCount()) {
             target = tabRect(hovered_);
@@ -7709,7 +7802,9 @@ public:
     }
 
     ~RibbonCommandPalette() override {
-        if (keyToken_ >= 0 && keyWindow_) keyWindow_->removeKeyListener(keyToken_);
+        // 顶层形态：监听挂在 PopupWindow 上，由 dismissed 回调在宿主销毁前摘除；
+        // 宿主被 owner 直接 delete 时本对象作为子控件一起析构，此时绝不能再访问宿主窗口成员。
+        if (keyToken_ >= 0 && keyWindow_ && !popupHost_) keyWindow_->removeKeyListener(keyToken_);
         keyToken_ = -1;
     }
 
@@ -7757,6 +7852,32 @@ public:
         if (!owner || !owner->window()) return nullptr;
         Window* w = owner->window();
         auto* p = new RibbonCommandPalette(std::move(rows));
+        if (w->usesTopLevelPopups()) {
+            const Point org = w->screenOrigin();
+            const Rect ag(org.x + anchorRect.x, org.y + anchorRect.y, anchorRect.w, anchorRect.h);
+            PopupWindow* host = createTopLevelPanel(w, p, ag, Placement::Below, 0, 8, 0, true, true);
+            if (!host) {
+                delete p;
+                return nullptr;
+            }
+            const Rect ow = owner->windowRect();
+            host->followAnchorWidget(owner,
+                                     Rect(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h),
+                                     Placement::Below, 0, 8, 0);
+            p->popupHost_ = host;
+            p->layoutEdit();
+            host->dismissed.connect(p->guard(), [p]() {
+                if (p->keyToken_ >= 0 && p->keyWindow_) p->keyWindow_->removeKeyListener(p->keyToken_);
+                p->keyToken_ = -1;
+                p->keyWindow_ = nullptr;
+            });
+            host->show();
+            if (p->edit_) p->edit_->setFocus();
+            else p->setFocus();
+            p->keyWindow_ = host;
+            p->keyToken_ = host->addKeyListener([pp = p](int key, int) { return pp->handleGlobalKey(key); });
+            return p;
+        }
         const Size want = p->sizeHint();
         PlacementResult pr = placeOverlay(anchorRect, want, Size(w->width(), w->height()), Placement::Below, 0,
                                           p->dp(8));
@@ -7769,6 +7890,14 @@ public:
         p->keyWindow_ = w;
         p->keyToken_ = w->addKeyListener([pp = p](int key, int) { return pp->handleGlobalKey(key); });
         return p;
+    }
+
+    void dismissSelf() {
+        if (popupHost_) {
+            if (popupHost_->guard().alive()) popupHost_->dismiss();
+            return;
+        }
+        if (Window* w = window()) w->closeOverlay(this);
     }
 
     const RibbonStyle& style() const {
@@ -7818,7 +7947,7 @@ public:
         recompute();
         const RibbonStyle& s = style();
         const Rect all(0, 0, width(), height());
-        const int radius = dp(std::max(0, s.radius));
+        const int radius = std::max(0, s.radius);
         // 弹层底板钩子：留空走库内默认两笔（popupBg → popupBorder），像素不变
         if (s.popupShape) {
             VisualState vs;
@@ -7836,7 +7965,7 @@ public:
 
         // 搜索框
         const Rect box = searchRect();
-        if (s.chipBgHover.a > 0) c.fillRoundRect(box, dp(4), s.chipBgHover);
+        if (s.chipBgHover.a > 0) c.fillRoundRect(box, 4, s.chipBgHover);
         const int iconPx = dp(std::max(1, s.popupIcon - 1));
         // 搜索图标以前用 groupTitle 那档灰，压在半透明底片上就"虚"了；提亮 + 加粗一档
         const Color fgIcon = s.searchIcon;
@@ -7865,7 +7994,7 @@ public:
             if (idx >= static_cast<int>(matched_.size())) break;
             const Row& r = rows_[static_cast<size_t>(matched_[static_cast<size_t>(idx)])];
             const Rect rr(padX(), searchRect().bottom() + dp(2) + i * rowH, std::max(0, width() - padX() * 2), rowH);
-            if (idx == cursor_ && s.chipBgHover.a > 0) c.fillRoundRect(rr, dp(4), s.chipBgHover);
+            if (idx == cursor_ && s.chipBgHover.a > 0) c.fillRoundRect(rr, 4, s.chipBgHover);
             int left = rr.x + dp(6);
             if ((r.icon != IconId::None || static_cast<bool>(r.bitmapIcon)) && iconPx > 0) {
                 if (r.bitmapIcon) {
@@ -7930,7 +8059,7 @@ public:
     bool keyPressEvent(KeyEvent& e) override {
         const int k = e.key();
         if (k == Key_Escape) {
-            if (Window* w = window()) w->closeOverlay(this);
+            dismissSelf();
             e.accept();
             return true;
         }
@@ -8055,7 +8184,7 @@ private:
         const Row& r = rows_[static_cast<size_t>(matched_[static_cast<size_t>(i)])];
         if (!r.enabled) return;
         const int id = r.id;
-        if (Window* w = window()) w->closeOverlay(this);
+        dismissSelf();
         chosen.emit(id);
     }
 
@@ -8071,6 +8200,7 @@ private:
     std::vector<int> matched_;
     std::string query_;
     LineEdit* edit_ = nullptr;      // 实体输入框（面板的搜索框就是它）
+    PopupWindow* popupHost_ = nullptr;
     int keyToken_ = -1;             // 窗口级按键监听（↑↓ / 回车）
     Window* keyWindow_ = nullptr;
     int cursor_ = 0;
@@ -10564,9 +10694,8 @@ bool RibbonCommandSearchButton::focusGlow(FocusGlowSpec& out) const {
     if (glow.a <= 0) return false;
     const Rect r = rect();
     if (r.isEmpty()) return false;
-    const float sc = std::max(0.01f, scaleFactor());
     out.rect = r;
-    out.radius = std::max(2, static_cast<int>(std::lround(static_cast<float>(std::min(r.w, r.h)) * 14.f / 100.f / sc)));
+    out.radius = ribbonQatRadiusLogical(r, scaleFactor());
     out.color = glow;
     out.strength = std::min(strength, 0.95f);
     return true;
@@ -10577,7 +10706,7 @@ void RibbonCommandSearchButton::paint(Canvas& c) {
     if (r.isEmpty()) return;
     const RibbonStyle& s = resolveRibbon(theme(), RibbonDensity::Normal);
     const bool en = isEnabled();
-    const int radius = std::max(dp(2), std::min(r.w, r.h) * 14 / 100);
+    const int radius = ribbonQatRadiusLogical(r, c.scaleFactor());
     if (en && (hover01_ > 0.001f || press01_ > 0.001f)) {
         Color bg = detail::mix01(Color(s.btnBgHover.r, s.btnBgHover.g, s.btnBgHover.b, 0), s.btnBgHover, hover01_);
         if (press01_ > 0.001f) bg = detail::mix01(bg, s.btnBgPressed, press01_);
@@ -10675,7 +10804,7 @@ bool RibbonQuickAccessBar::focusGlow(FocusGlowSpec& out) const {
     const Color glow = s.focusRing.a > 0 ? s.focusRing : theme().focusRing;
     if (glow.a <= 0) return false;
     out.rect = target;
-    out.radius = 4;
+    out.radius = ribbonQatRadiusLogical(target, scaleFactor());
     out.color = glow;
     out.strength = std::min(strength, 0.95f);
     return true;
@@ -10688,7 +10817,7 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
     const int iconPx = iconSide();
     auto paintCell = [&](const Rect& r, int idx, bool checked, IconId icon,
                          ImageRef bitmap = nullptr) {
-        const int radius = std::max(dp(2), std::min(r.w, r.h) * 14 / 100);
+        const int radius = ribbonQatRadiusLogical(r, c.scaleFactor());
         if (en && idx >= 0 && pressed_ == idx) c.fillRoundRect(r, radius, s.btnBgPressed);
         else if (en && idx >= 0 && checked) c.fillRoundRect(r, radius, s.btnBgChecked);
         else if (en && idx >= 0 && hovered_ == idx) c.fillRoundRect(r, radius, s.btnBgHover);
@@ -10718,7 +10847,7 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
     if (!o.isEmpty()) {
         const bool hotOverflow = en && hoveredOverflow_ == 1;
         const bool pressOverflow = en && pressed_ == -1 && pressKind_ == 2;
-        const int radius = std::max(dp(2), std::min(o.w, o.h) * 14 / 100);
+        const int radius = ribbonQatRadiusLogical(o, c.scaleFactor());
         if (pressOverflow) c.fillRoundRect(o, radius, s.btnBgPressed);
         else if (hotOverflow) c.fillRoundRect(o, radius, s.btnBgHover);
         const Color fg = !en ? s.textDisabled : (hotOverflow ? s.text : s.icon);
@@ -10731,7 +10860,7 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
     // 「▾」自定义快速访问栏：常驻在最后，和「⋯」同一套底色规则
     const Rect cz = customizeRect();
     if (!cz.isEmpty()) {
-        const int radius = std::max(dp(2), std::min(cz.w, cz.h) * 14 / 100);
+        const int radius = ribbonQatRadiusLogical(cz, c.scaleFactor());
         if (en && pressedCustomize_) c.fillRoundRect(cz, radius, s.btnBgPressed);
         else if (en && hoveredCustomize_) c.fillRoundRect(cz, radius, s.btnBgHover);
         const Color fg = !en ? s.textDisabled : ((hoveredCustomize_ || pressedCustomize_) ? s.text : s.icon);

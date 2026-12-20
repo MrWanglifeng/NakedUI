@@ -8,7 +8,6 @@
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
 
-#include <chrono>
 #include <string>
 #include <vector>
 
@@ -17,6 +16,7 @@ namespace nui {
 class ComboPopup;  // 定义在 .cpp 里：外部不需要知道下拉列表长什么样
 class ComboEdit;   // 可输入模式里的那枚 LineEdit（同样只在 .cpp 里定义）
 class LineEdit;
+class PopupWindow;
 
 class ComboBox : public Widget {
 public:
@@ -115,8 +115,9 @@ private:
     std::vector<int> popupIds_;  // 浮层第 i 行对应的 items_ 下标（过滤后顺序可能不同）
 
     ComboPopup* popup_ = nullptr;  // 浮层活着的时候非空
-    // 浮层刚被外部点击关掉的时间戳：用来躲开「关掉又立刻重开」的抖动
-    std::chrono::steady_clock::time_point lastDismiss_{};
+    PopupWindow* popupHost_ = nullptr;  // 顶层弹窗形态下的宿主窗口
+    // 标记本次点击是否在本控件上按过下：用于过滤"外部关闭浮层"那一下落在控件上的孤立 release
+    bool pressedForClick_ = false;
 
     mutable ComboStyle style_;
     mutable bool styleDirty_ = true;

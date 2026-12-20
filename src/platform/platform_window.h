@@ -34,6 +34,17 @@ public:
     virtual void* nativeHandle() const = 0;
     virtual void setModalOwner(WindowImpl* owner) { (void)owner; }
     virtual void setInputEnabled(bool on) { (void)on; }
+    // 把已创建的窗口改造成独立顶层弹窗：
+    // WS_POPUP + owner HWND + WS_EX_TOOLWINDOW + WS_EX_LAYERED（逐像素 alpha 上屏）。
+    // activate=false 用于输入型下拉等不能抢焦点的场景。
+    virtual void configurePopup(WindowImpl* owner, bool activate) { (void)owner; (void)activate; }
+    // 独立顶层弹窗的外投影图层：卡片窗自身尺寸 == 内容尺寸，投影画在独立的
+    // 分层伴生窗里（位于卡片窗正下方，按 paddingPx 向外扩展）。
+    virtual void configurePopupShadow(bool enabled, int paddingPx, int radiusDp) {
+        (void)enabled;
+        (void)paddingPx;
+        (void)radiusDp;
+    }
     // 拖出：把本地文件交给系统拖放协议。默认 false —— 没实现的平台明确说
     // "不能拖出"，而不是假装成功让宿主以为文件已经送出去了。
     virtual bool startFileDrag(const std::vector<std::string>& utf8Paths, unsigned allowedEffects,
@@ -44,6 +55,8 @@ public:
         return false;
     }
     virtual double scaleFactor() const = 0;
+    // 独立弹窗在显示/跨屏前把缩放口径对齐到目标显示器（后端绘制缓冲也按同一 scale）。
+    virtual void setScaleFactor(float scale) { (void)scale; }
     virtual Point screenPosition() const = 0;
     virtual Rect frameGeometry() const = 0;
     // 最小化时暂停动画，避免白烧 CPU

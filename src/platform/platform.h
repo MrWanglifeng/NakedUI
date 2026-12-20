@@ -40,6 +40,9 @@ double platformScaleFactor();
 // 也可能同一块屏该了系统缩放。前者靠这里的枚举判定，后者靠 WM_DPICHANGED。
 int platformScreenCount();                    // 至少返回 1（查询失败按单屏处理）
 Rect platformScreenRect(int index);           // 物理像素，虚拟桌面坐标；越界返回空矩形
+// 显示器工作区（物理像素，虚拟桌面坐标）：不含任务栏/停靠栏。独立弹窗按它避让。
+Rect platformScreenWorkRect(int index);
+Rect platformScreenWorkRectAtPoint(int x, int y);
 float platformScreenScale(int index);         // 1.0 / 1.25 / 1.5 / 2.0；越界返回 1.0
 int platformScreenIndexAtPoint(int x, int y); // 点所在屏的序号；失败返回 0
 

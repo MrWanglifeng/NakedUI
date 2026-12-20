@@ -118,8 +118,11 @@ void SegmentedControl::notifyStyleChanged() {
 
 int SegmentedControl::fontPt() const { return fontSize_ > 0 ? fontSize_ : style().fontPt; }
 int SegmentedControl::trackPadPx() const { return std::max(0, dp(style().padding)); }
-int SegmentedControl::radiusPx() const { return std::max(0, dp(style().radius)); }
-int SegmentedControl::thumbRadiusPx() const { return std::max(0, dp(style().thumbRadius)); }
+int SegmentedControl::segmentGapPx() const { return std::max(0, dp(style().gap)); }
+// 返回逻辑 dp：Canvas 的 fillRoundRect / strokeRoundRect 会在内部按 DPI 换算一次。
+// 选中滑块、hover 底片和焦点环/光晕必须用同一个逻辑圆角，否则高 DPI 下选中态会比 hover 更圆。
+int SegmentedControl::radiusPx() const { return std::max(0, style().radius); }
+int SegmentedControl::thumbRadiusPx() const { return std::max(0, style().thumbRadius); }
 
 Rect SegmentedControl::trackRect() const {
     const Rect r = rect();
@@ -135,10 +138,15 @@ Rect SegmentedControl::segmentRect(int index) const {
     const int x0 = r.x + pad;
     const int w = std::max(0, r.w - pad * 2);
     const int h = std::max(0, r.h - pad * 2);
-    // 用边界均分而不是"每段定宽"：除不尽的余数落到最后几段，整条永远不越界
-    const int left = x0 + static_cast<int>(static_cast<long long>(w) * index / n);
-    const int right = x0 + static_cast<int>(static_cast<long long>(w) * (index + 1) / n);
-    return Rect(left, r.y + pad, std::max(0, right - left), h);
+    // 相邻段之间保留 gap（默认 6dp）：先扣掉所有间隙，再把剩余宽度均分给各段，
+    // 除不尽的余数落到最前几段，整条永远不越界。
+    const int gap = n > 1 ? std::min(segmentGapPx(), w / (n - 1)) : 0;
+    const int usable = std::max(0, w - gap * (n - 1));
+    const int base = usable / n;
+    const int rem = usable % n;
+    const int left = x0 + index * (base + gap) + std::min(index, rem);
+    const int segW = base + (index < rem ? 1 : 0);
+    return Rect(left, r.y + pad, segW, h);
 }
 
 int SegmentedControl::segmentAt(const Point& local) const {
@@ -170,7 +178,8 @@ int SegmentedControl::naturalWidthPx(int index) const {
 Size SegmentedControl::sizeHint() const {
     const int n = static_cast<int>(items_.size());
     const int pad = trackPadPx();
-    int w = pad * 2;
+    const int gap = n > 1 ? segmentGapPx() * (n - 1) : 0;
+    int w = pad * 2 + gap;
     for (int i = 0; i < n; ++i) w += std::max(naturalWidthPx(i), dp(48));
     if (n == 0) w = std::max(w, dp(120));
     return Size(w, std::max(dp(style().height), dp(20)));
@@ -179,7 +188,8 @@ Size SegmentedControl::sizeHint() const {
 Size SegmentedControl::minimumSizeHint() const {
     const int n = std::max(1, static_cast<int>(items_.size()));
     const int pad = trackPadPx();
-    return Size(pad * 2 + n * dp(40), std::max(dp(style().height), dp(20)));
+    const int gap = n > 1 ? segmentGapPx() * (n - 1) : 0;
+    return Size(pad * 2 + gap + n * dp(40), std::max(dp(style().height), dp(20)));
 }
 
 void SegmentedControl::paint(Canvas& c) {

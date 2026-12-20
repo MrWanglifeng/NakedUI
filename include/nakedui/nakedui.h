@@ -119,6 +119,7 @@
 #include "widgets/titlebarbutton.h"
 #include "widgets/chiprow.h"
 #include "widgets/toast.h"
+#include "widgets/notification.h"
 #include "widgets/toolbar.h"
 #include "widgets/treeview.h"
 #include "widgets/virtuallist.h"

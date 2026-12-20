@@ -688,6 +688,7 @@ SegmentedStyle resolveSegmented(const Theme& t) {
     s.focusRing = t.focusRing;
     s.height = 28;
     s.padding = 2;
+    s.gap = 6;
     s.radius = t.radius - 1;
     s.thumbRadius = t.radius - 2;
     s.padX = 10;
@@ -746,18 +747,22 @@ SidebarStyle resolveSidebar(const Theme& t) {
     s.closeHoverBg = t.controlHover;
     s.closeGlyph = t.textSecondary;
     s.closeGlyphHover = t.textPrimary;
-    s.gripDot = t.textDisabled;
-    s.gripTrack = t.controlHover;
-    s.gripActive = mixColor(t.controlHover, t.accent, 0.45f);
+    // 抓手默认外观与文件对话框分割器保持一致：细竖线 + 三颗点 + 描边胶囊，悬停时线变亮、点变主色。
+    s.gripDot = t.windowFrame;
+    s.gripDotHover = t.accent;
+    s.gripTrack = Color(0, 0, 0, 0);
+    s.gripActive = Color(0, 0, 0, 0);
+    s.gripLine = t.windowFrame;
+    s.gripLineHover = t.textSecondary;
     s.frameBorder = t.border;
     s.dividerWidth = 1;
     s.closeRadius = 4;
     s.headerPadX = 10;
     s.closeGap = 6;
-    s.gripDotSize = 2;
-    s.gripDotGap = 6;
-    s.gripTrackWidth = 3;
-    s.gripTrackPadY = 10;
+    s.gripDotSize = 3;
+    s.gripDotGap = 5;
+    s.gripTrackWidth = 7;
+    s.gripTrackPadY = 6;
     s.gripRadius = 3;
     s.collapse = Motion{t.motionSlowMs, t.motionStandard};
     s.hover = hoverMotion(t);

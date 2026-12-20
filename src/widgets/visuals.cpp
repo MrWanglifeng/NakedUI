@@ -144,8 +144,8 @@ void paintSliderVisual(Canvas& c, const Rect& r, const Theme& t, const SliderSty
     const int trackLeft = r.x + pad;
     const int trackWidth = std::max(1, r.w - pad * 2);
     const Rect track(trackLeft, centerY - trackHeight / 2, trackWidth, trackHeight);
-    const int radius = trackHeight / 2;
-
+    // 轨道是细长胶囊：圆角取高度的逻辑一半（Canvas 会统一换算一次 DPI）。
+    const int radius = std::max(1, s.trackHeight / 2);
     c.fillRoundRect(track, radius, s.track);
 
     const float t01 = std::clamp(value01, 0.f, 1.f);
@@ -247,10 +247,11 @@ void paintPanelVisual(Canvas& c, const Rect& r, const Theme& t, const PanelStyle
         s.shape.call(c, r, st);
         return;
     }
-    const int radius = visualDp(c, s.radius);
+    const int radius = std::max(0, s.radius);
     if (s.bg.a > 0) c.fillRoundRect(r, radius, s.bg);
     if (s.border.a > 0 && s.borderWidth > 0) {
-        c.strokeRoundRect(insetForStroke(r), radius, s.border, visualStroke(c, s.borderWidth));
+        const SurfaceGeometry g = makeSurfaceGeometry(r, radius, s.borderWidth, true, c.scaleFactor());
+        paintSurfaceBorder(c, g, s.border);
     }
 }
 
@@ -260,7 +261,7 @@ void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBo
                          int highlightHeight, float highlight01, int highlightRadius,
                          int highlightInset, int highlightSpacingAfterDp) {
     if (r.isEmpty()) return;
-    const int radius = visualDp(c, s.radius);
+    const int radius = std::max(0, s.radius);
     const bool card = (look == GroupBoxLook::Card);
     // Flat：一列段共用的"平铺行"——不铺底、不描边、不画强调条，只画行反馈和标题。
     const bool flat = (look == GroupBoxLook::Flat);
@@ -302,11 +303,13 @@ void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBo
             if (highlightRadius >= 0) {
                 // 行底色圆角比卡片小（手风琴的 itemCornerRadius）：卡片照旧裁外轮廓，
                 // 淡底自己再裁一层并往里让开，看起来才是"带内一格底"，而不是"整张卡变色"。
-                const int hr = std::max(0, visualDp(c, highlightRadius));
-                const int inset = std::max(0, radius - hr);
+                const int hlR = highlightRadius >= 0 ? std::max(0, highlightRadius) : radius;
+                const int outerPx = visualDp(c, radius);
+                const int hrPx = visualDp(c, hlR);
+                const int inset = std::max(0, outerPx - hrPx);
                 const Rect row(r.x + inset, r.y + inset, std::max(0, r.w - inset * 2),
                                std::max(0, h - inset));
-                if (!row.isEmpty()) c.fillRoundRect(row, hr, tint);
+                if (!row.isEmpty()) c.fillRoundRect(row, hlR, tint);
             } else {
                 c.fillRect(Rect(r.x, r.y, r.w, h), tint);
             }
@@ -318,7 +321,7 @@ void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBo
         if (flat && highlightHeight > 0 && highlight01 > 0.001f) {
             const float t01 = std::min(1.f, highlight01);
             const int h = std::min(highlightHeight, r.h);
-            const int hr = highlightRadius >= 0 ? std::max(0, visualDp(c, highlightRadius)) : radius;
+            const int hr = highlightRadius >= 0 ? std::max(0, highlightRadius) : radius;
             const int inset = std::max(0, highlightInset);
             // 段间分割线是 1dp、画在每段上沿；hover 底上下各让出与线的间距（上 = 线宽 + 间距，下 = 间距），
             // 保证它贴合线而不盖住线，且与上下两条线的视觉距离一致。
@@ -353,7 +356,7 @@ void paintGroupBoxVisual(Canvas& c, const Rect& r, const Theme& t, const GroupBo
             if (!bar.isEmpty()) {
                 c.save();
                 c.clipRoundRect(r, radius);
-                c.fillRoundRect(bar, std::max(1, visualDp(c, 2)), accent);
+                c.fillRoundRect(bar, 2, accent);
                 c.restore();
             }
         }
@@ -453,8 +456,9 @@ void paintProgressVisual(Canvas& c, const Rect& trackRect, const Theme& t, const
     const bool en = st.enabled;
     if (trackRect.isEmpty()) return;
 
-    const int radius = visualDp(c, std::max(0, s.radius));
-    const int rr = std::min(radius, std::min(trackRect.w, trackRect.h) / 2);
+    // 进度条胶囊圆角同样传逻辑 dp，由 Canvas 统一换算一次 DPI。
+    const int radius = std::max(0, s.radius);
+    const int rr = radius;
 
     // ---- 轨道 ----
     const Color trackColor = en ? s.track : t.surfaceAlt;
@@ -527,7 +531,7 @@ void paintSwitchVisual(Canvas& c, const Rect& trackRect, const Theme& t, const S
     if (trackRect.isEmpty()) return;
 
     const float on = std::min(1.f, std::max(0.f, knob01));
-    const int rr = std::min(trackRect.w, trackRect.h) / 2;
+    const int rr = std::max(1, s.trackHeight / 2);
 
     // 轨道色 = 关态 → 开态插值；hover 再往文字色提一点点（只是"能点"的暗示，不改状态语义）
     Color track = mixColor(s.trackOff, s.trackOn, on);
@@ -549,7 +553,7 @@ void paintSwitchVisual(Canvas& c, const Rect& trackRect, const Theme& t, const S
     // 焦点环只框轨道（连同它的圆角外扩 2dp），不框文字——否则标签一长，环就是一条横贯的框
     if (en && st.focused) {
         const int pad = visualDp(c, 2);
-        c.strokeRoundRect(trackRect.adjusted(-pad, -pad, -pad, -pad), rr + pad, s.focusRing,
+        c.strokeRoundRect(trackRect.adjusted(-pad, -pad, -pad, -pad), rr + 2, s.focusRing,
                           visualStroke(c, 1));
     }
 

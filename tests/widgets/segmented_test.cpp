@@ -119,7 +119,10 @@ void testGeometry() {
     const Rect r2 = s.segmentRect(2);
     checkInt("首段左边留出轨道内边距", r0.x, pad);
     checkInt("末段右边留出轨道内边距", s.width() - r2.right(), pad);
-    checkInt("三段等分（首段宽）", r0.w, (300 - pad * 2) / 3);
+    const int gap = s.dp(6);
+    const int usable = 300 - pad * 2 - gap * 2;
+    checkInt("相邻段之间留 6dp 间距", s.segmentRect(1).x - r0.right(), gap);
+    checkInt("三段等分（首段宽）", r0.w, usable / 3 + (0 < usable % 3 ? 1 : 0));
     check(r0.w > 0, "段宽为正");
     checkInt("越界段为空矩形", s.segmentRect(5).w, 0);
     checkInt("首段中心命中 0", s.segmentAt(Point(r0.x + r0.w / 2, 14)), 0);

@@ -678,8 +678,8 @@ void drawCenterCross(const Widget* w, Canvas& c, const Rect& r, const Color& col
     const int side2 = static_cast<int>(half * 2.f);
     const Rect core(static_cast<int>(cx - half), static_cast<int>(cy - half), std::max(1, side2), std::max(1, side2));
 
-    c.fillRoundRect(core, w->dp(3), withAlpha(color, 0.16f));
-    c.strokeRoundRect(core, w->dp(3), withAlpha(color, 0.40f), 1);
+    c.fillRoundRect(core, 3, withAlpha(color, 0.16f));
+    c.strokeRoundRect(core, 3, withAlpha(color, 0.40f), 1);
 
     const Color solid = withAlpha(color, 0.45f);
     fillTriangle(c, {cx, cy - half}, {cx - len, cy - half - len}, {cx + len, cy - half - len}, solid);
@@ -701,9 +701,9 @@ void drawStackedPages(const Widget* host, Canvas& c, const Rect& r, const Color&
     const int off = static_cast<int>(offset + 0.5f);
 
     const Rect back(static_cast<int>(cx - w * 0.5f) + off, static_cast<int>(cy - h * 0.5f) - off, iw, ih);
-    c.strokeRoundRect(back, host->dp(3), withAlpha(color, 0.35f), 1);
+    c.strokeRoundRect(back, 3, withAlpha(color, 0.35f), 1);
     const Rect front(static_cast<int>(cx - w * 0.5f), static_cast<int>(cy - h * 0.5f), iw, ih);
-    c.strokeRoundRect(front, host->dp(3), withAlpha(color, 0.55f), 2);
+    c.strokeRoundRect(front, 3, withAlpha(color, 0.55f), 2);
     const int pad = std::max(1, static_cast<int>(w * 0.14f + 0.5f));
     for (int i = 1; i <= 3; ++i) {
         const int y = front.y + ih * i / 4;
@@ -739,8 +739,8 @@ void DockContainer::paintDropPreview(Canvas& c, const DockDropTarget& target, Do
             vs.hover01 = lit ? 1.f : 0.f;
             ds.previewShape.call(c, r, vs);
         } else {
-            c.fillRoundRect(r, dp(4), lit ? ds.previewLitBg : ds.previewIdleBg);
-            c.strokeRoundRect(r, dp(4), lit ? ds.previewLitEdge : ds.previewIdleEdge, lit ? 2 : 1);
+            c.fillRoundRect(r, 4, lit ? ds.previewLitBg : ds.previewIdleBg);
+            c.strokeRoundRect(r, 4, lit ? ds.previewLitEdge : ds.previewIdleEdge, lit ? 2 : 1);
         }
         // 字形按"格子本身"的尺寸画，不按长大后的占用块：命中中央格时 box 会变成整块区域，
         // 拿它当字号基准会画出四个盖住半个面板的巨箭头（PipeUI 的字形尺寸只跟 metric 走）。

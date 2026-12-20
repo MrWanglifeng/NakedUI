@@ -5,6 +5,7 @@
 #include "nakedui/core/visual.h"
 #include "nakedui/widgets/filterpanel.h"
 #include "nakedui/widgets/lineedit.h"
+#include "nakedui/widgets/popup_window.h"
 #include "nakedui/core/window.h"
 #include "../motion_util.h"
 
@@ -145,7 +146,14 @@ TableView::~TableView() {
     if (filterPanel_) {
         FilterPanel* p = filterPanel_;
         filterPanel_ = nullptr;
-        if (Window* w = window()) w->closeOverlay(p);
+        if (filterPanelHost_ && filterPanelHost_->guard().alive()) {
+            p->onDismiss = nullptr;
+            p->onClosed = nullptr;
+            filterPanelHost_->dismiss();
+        } else if (Window* w = window()) {
+            w->closeOverlay(p);
+        }
+        filterPanelHost_ = nullptr;
     }
 }
 
@@ -1450,7 +1458,7 @@ void TableView::paintHeader(Canvas& c, const Rect& hr, int firstCol, int lastCol
                 const int pad = dp(4);
                 const Rect bg = Rect::fromLTRB(fr.left() - pad, fr.top() - pad, fr.right() + pad,
                                                fr.bottom() + pad);
-                c.fillRoundRect(bg, dp(4), s.filterBgHover);
+                c.fillRoundRect(bg, 4, s.filterBgHover);
             }
             paintFunnel(c, fr, active ? s.filterIconActive : (hot ? s.filterIconHot : s.filterIcon), active,
                         s.filterGlyph);
@@ -1589,9 +1597,30 @@ void TableView::openFilterPanel(int col) {
     };
     p->onDismiss = [this] { closeFilterPanel(); };
     p->onClosed = [this] {
-        // 点外部 / Esc 由窗口关掉浮层，这里只负责复位指针（别再去 closeOverlay 一次）
+        // 点外部 / Esc 由窗口（或顶层弹窗）关掉面板，这里只负责复位指针（别再去 closeOverlay 一次）
         filterPanel_ = nullptr;
+        filterPanelHost_ = nullptr;
     };
+
+    if (w->usesTopLevelPopups()) {
+        const Size want = p->wantedSize(w0, 0);
+        const Point org = w->screenOrigin();
+        const Rect ag(org.x + anchor.x, org.y + anchor.y, anchor.w, anchor.h);
+        PopupWindow* host = createTopLevelPanel(w, p, ag, Placement::Below, 2, 8, 0, true, true);
+        if (!host) {
+            filterPanel_ = nullptr;
+            delete p;
+            return;
+        }
+        const Rect ownerWr = windowRect();
+        const Rect anchorLocal(anchor.x - ownerWr.x, anchor.y - ownerWr.y, anchor.w, anchor.h);
+        host->followAnchorWidget(this, anchorLocal, want, Placement::Below, 2, 8, 0);
+        filterPanelHost_ = host;
+        host->dismissed.connect(p->guard(), [p]() { p->overlayClosing(); });
+        host->show();
+        update();
+        return;
+    }
 
     const Size want = p->wantedSize(w0, maxH);
     const PlacementResult pr = placeOverlay(anchor, want, Size(w->width(), w->height()), Placement::Below, dp(2));
@@ -1604,7 +1633,13 @@ void TableView::closeFilterPanel() {
     if (!filterPanel_) return;
     FilterPanel* p = filterPanel_;
     filterPanel_ = nullptr;
-    if (Window* w = window()) w->closeOverlay(p);
+    if (filterPanelHost_) {
+        PopupWindow* host = filterPanelHost_;
+        filterPanelHost_ = nullptr;
+        if (host->guard().alive()) host->dismiss();
+    } else if (Window* w = window()) {
+        w->closeOverlay(p);
+    }
     update();
 }
 
