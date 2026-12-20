@@ -830,7 +830,7 @@ SplitterStyle resolveSplitter(const Theme& t) {
     s.handleIdle = t.surfaceAlt;
     s.handleHover = t.controlHover;
     s.gripIdle = t.textDisabled;
-    s.gripHover = t.textSecondary;
+    s.gripHover = t.accent;   // hover 抓握点变成主题色（以前是 textSecondary，和主题强调色脱节）
     s.hover = hoverMotion(t);
     return s;
 }

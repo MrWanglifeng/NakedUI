@@ -77,6 +77,7 @@ void CommandGroup::ensureStyle() const {
         if (p.padX >= 0) m.padX = dp(p.padX);
         if (p.minWidth >= 0) m.minWidth = dp(p.minWidth);
         if (p.height >= 0) m.height = dp(p.height);
+        if (p.fontPt > 0) m.fontPt = p.fontPt;
     }
 }
 
@@ -421,15 +422,23 @@ void CommandGroup::setItemMinExtent(int dpValue) {
 }
 
 void CommandGroup::setItemMetrics(CommandButtonSize sz, int iconDp, int padXDp, int minWidthDp,
-                                 int heightDp) {
+                                 int heightDp, int fontPt) {
     MetricsPatch& p = metricsPatch_[static_cast<int>(sz)];
     p.icon = iconDp;
     p.padX = padXDp;
     p.minWidth = minWidthDp;
     p.height = heightDp;
+    p.fontPt = fontPt;
     styleDirty_ = true;   // 让 ensureStyle 重新解析并套上覆盖
     relayout();
     updateGeometry();
+    update();
+}
+
+void CommandGroup::setItemAlignLeft(bool on) {
+    if (alignLeft_ == on) return;
+    alignLeft_ = on;
+    relayout();
     update();
 }
 
@@ -782,6 +791,8 @@ void CommandGroup::relayout() {
         if (it.button) {
             it.button->setSize(resolvedSize_);
             it.button->setMetrics(m);
+            it.button->setContentAlign(alignLeft_ ? CommandButton::ContentAlign::Left
+                                                  : CommandButton::ContentAlign::Center);
             // 按钮底板就是"这一档的行高"，不是宿主给的整块高：
             // 组被拉高时（功能区内容区比按钮行高、或宿主给 stretch）按钮必须保持自己那一档，
             // 否则选中底会拉成一条竖直长条。横向时垂直居中，竖向时按行高往下排。

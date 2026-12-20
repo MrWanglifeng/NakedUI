@@ -89,6 +89,10 @@ void LineEdit::setText(const std::string& text) {
     metricsDirty_ = true;
     scrollX_ = 0;
     scrollY_ = 0;
+    if (text_.empty()) {
+        clearHover_ = false;
+        setCursor(CursorShape::IBeam);
+    }
     ensureCaretVisible();
     update();
     textChanged.emit(text_);
@@ -392,12 +396,47 @@ size_t LineEdit::byteAtX(int px) const {
 
 int LineEdit::leftPadding() const {
     const int maxPad = std::max(0, (rect().w - dp(4)) / 2);
-    return std::min(dp(innerPadLogical_ + leftInsetLogical_), maxPad);
+    // 左侧引导图标：在原有内边距之外再让出一枚图标 + 间距
+    const int iconPad = leadingIcon_ != IconId::None ? 24 : 0;
+    return std::min(dp(innerPadLogical_ + leftInsetLogical_ + iconPad), maxPad);
 }
 
 int LineEdit::rightPadding() const {
     const int maxPad = std::max(0, (rect().w - dp(4)) / 2);
-    return std::min(dp(innerPadLogical_), maxPad);
+    // 启用清空按钮时恒定让出一格（不管当前有没有文本），避免输入时文本区来回跳
+    const int clearPad = clearButton_ ? 24 : 0;
+    return std::min(dp(innerPadLogical_ + clearPad), maxPad);
+}
+
+bool LineEdit::clearButtonVisible() const {
+    return clearButton_ && !text_.empty() && isEnabled() && !readOnly_;
+}
+
+Rect LineEdit::clearButtonRect() const {
+    const int side = dp(18);
+    const int marginR = dp(6);
+    const Rect r = rect();
+    return Rect(r.w - marginR - side, (r.h - side) / 2, side, side);
+}
+
+void LineEdit::setLeadingIcon(IconId icon) {
+    if (leadingIcon_ == icon) return;
+    leadingIcon_ = icon;
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    update();
+}
+
+void LineEdit::setClearButtonEnabled(bool on) {
+    if (clearButton_ == on) return;
+    clearButton_ = on;
+    if (!on) {
+        clearHover_ = false;
+        setCursor(CursorShape::IBeam);
+    }
+    metricsDirty_ = true;
+    ensureCaretVisible();
+    update();
 }
 
 int LineEdit::innerPadding() const {
@@ -777,6 +816,25 @@ void LineEdit::paint(Canvas& c) {
     // 左/上与右/下保持对称，边框外不会再露出 1px 白色底。
     c.strokeRoundRect(r, radius, borderCol, visualStroke(c, s.borderWidth));
 
+    // 左侧引导图标（纯视觉，不拦截输入）
+    if (leadingIcon_ != IconId::None) {
+        const int side = std::max(1, std::min(dp(15), r.h - dp(6)));
+        const int ix = std::max(dp(4), (leftPadding() - side) / 2);
+        paintIcon(c, leadingIcon_, Point(ix, r.y + (r.h - side) / 2), side,
+                  isEnabled() ? s.placeholder : detail::mix01(s.placeholder, s.bg, 0.5f));
+    }
+    // 右侧清空按钮：有文本时出现，悬停时手型 + 圆形浅底
+    if (clearButtonVisible()) {
+        const Rect cr = clearButtonRect();
+        if (clearHover_) {
+            c.fillRoundRect(cr, 9, theme().controlHover);   // 圆形浅底（逻辑半径 9dp = 18dp 边长的一半）
+        }
+        const int closeSize = std::max(1, std::min(dp(11), cr.h - dp(6)));
+        paintIcon(c, IconId::Close,
+                  Point(cr.x + (cr.w - closeSize) / 2, cr.y + (cr.h - closeSize) / 2), closeSize,
+                  clearHover_ ? s.text : s.placeholder);
+    }
+
     c.setFont(editFontSpec());
 
     const Rect area = textArea();
@@ -910,6 +968,14 @@ bool LineEdit::mousePressEvent(MouseEvent& e) {
     if (e.button() != MouseButton::Left) return false;
     if (!rect().contains(e.pos())) return false;
     setFocus();
+    // 点中清空按钮：清空文本（走 setText，textChanged 照常发），不移动光标/不起选区
+    if (clearButtonVisible() && clearButtonRect().contains(e.pos())) {
+        clearHover_ = false;
+        setCursor(CursorShape::IBeam);
+        setText("");
+        e.accept();
+        return true;
+    }
     const Rect area = textArea();
     caret_ = clampEditable(byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area)));
     if ((e.modifiers() & ShiftModifier) != 0) {
@@ -938,6 +1004,13 @@ bool LineEdit::mouseReleaseEvent(MouseEvent& e) {
 }
 
 bool LineEdit::mouseMoveEvent(MouseEvent& e) {
+    // 悬停到清空按钮上换成手型光标并给按钮加浅底
+    const bool over = clearButtonVisible() && clearButtonRect().contains(e.pos());
+    if (over != clearHover_) {
+        clearHover_ = over;
+        setCursor(over ? CursorShape::Hand : CursorShape::IBeam);
+        update();
+    }
     if (!dragging_) return false;
     const Rect area = textArea();
     const size_t at = clampEditable(byteAtPoint(e.pos().x - area.x + scrollX_, contentY(e.pos().y, area)));
@@ -1103,6 +1176,10 @@ void LineEdit::enterEvent() {
 }
 
 void LineEdit::leaveEvent() {
+    if (clearHover_) {
+        clearHover_ = false;
+        setCursor(CursorShape::IBeam);
+    }
     detail::animate01(this, hover01_, false, style().focus);
     update();
 }

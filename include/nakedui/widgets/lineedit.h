@@ -3,6 +3,7 @@
 // 平台层只做两件事：把按键和字符送进来，把系统输入法的组合串翻译成 compositionEvent。
 #pragma once
 
+#include "nakedui/graphics/icon.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
@@ -59,6 +60,14 @@ public:
     // 额外的左侧缩进（逻辑像素，默认 0）：表格名称格编辑时给左边的图标留位置
     void setLeftInset(int logicalPx);
     int leftInsetLogical() const { return leftInsetLogical_; }
+
+    // ---- 内嵌引导图标 / 清空按钮 ----
+    // 左侧引导图标（如放大镜）：画在文本区左侧并自动为文字留出空间；IconId::None 关闭
+    void setLeadingIcon(IconId icon);
+    IconId leadingIcon() const { return leadingIcon_; }
+    // 清空按钮：有文本时右侧显示叉号，悬停变手型，点击清空（走 setText("")，会发 textChanged）
+    void setClearButtonEnabled(bool on);
+    bool isClearButtonEnabled() const { return clearButton_; }
 
     // 只读前缀 / 后缀（UTF-8 字节数，默认 0）：用于数字框的前缀后缀、重命名锁扩展名。
     // 光标 / 选区 / 删除 / 粘贴都不会越过可编辑区，全选也只选中间可编辑部分。
@@ -215,6 +224,8 @@ private:
     int innerPadding() const;
     int leftPadding() const;
     int rightPadding() const;
+    bool clearButtonVisible() const;
+    Rect clearButtonRect() const;
     size_t editableStart() const;
     size_t editableEnd() const;
     size_t clampEditable(size_t byte) const;
@@ -232,6 +243,9 @@ private:
     int scrollY_ = 0;          // 只有换行模式会用到：纵向滚到第几行
     int innerPadLogical_ = 6;
     int leftInsetLogical_ = 0;
+    IconId leadingIcon_ = IconId::None;
+    bool clearButton_ = false;
+    bool clearHover_ = false;
     size_t readOnlyPrefix_ = 0;
     size_t readOnlySuffix_ = 0;
     int radiusOverride_ = -1;   // <0 = 跟随样式

@@ -194,7 +194,8 @@ Rect CommandButton::labelRect() const {
     const int shownTw = std::min(tw, std::max(0, avail - (hasIcon ? m.iconPx + gap : 0)));
     if (shownTw <= 0) return Rect();
     const int contentW = (hasIcon ? m.iconPx : 0) + gap + shownTw;
-    const int x = r.x + std::max(0, (r.w - contentW) / 2) + (hasIcon ? m.iconPx + gap : 0);
+    const int startX = contentAlign_ == ContentAlign::Left ? m.padX : std::max(0, (r.w - contentW) / 2);
+    const int x = r.x + startX + (hasIcon ? m.iconPx + gap : 0);
     return Rect(x, r.y, shownTw, r.h);
 }
 
@@ -317,7 +318,8 @@ void CommandButton::paint(Canvas& c) {
         const int avail = std::max(0, r.w - m.padX * 2);
         const int shownTw = std::min(tw, std::max(0, avail - (hasIcon ? m.iconPx + gap : 0)));
         const int contentW = (hasIcon ? m.iconPx : 0) + gap + shownTw;
-        int x = r.x + std::max(0, (r.w - contentW) / 2);
+        const int startX = contentAlign_ == ContentAlign::Left ? m.padX : std::max(0, (r.w - contentW) / 2);
+        int x = r.x + startX;
         if (hasIcon) {
             const PathRef g = iconPaintGeometry(icon_, m.iconPx, std::max(1.f, m.iconPx / 12.f));
             if (g) {

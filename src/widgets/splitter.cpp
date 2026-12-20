@@ -1,5 +1,6 @@
 #include "nakedui/widgets/splitter.h"
 
+#include "nakedui/core/window.h"
 #include "nakedui/core/visual.h"
 #include "motion_util.h"
 
@@ -282,7 +283,8 @@ void Splitter::paint(Canvas& c) {
             const int dot = dp(std::max(1, s.dotSize));
             const int gap = dp(std::max(1, s.dotGap));
             const int n = std::max(1, std::min(5, s.dotCount));
-            const Color col = hot ? s.gripHover : s.gripIdle;
+            const float ht = hot ? hover01_ : 0.f;
+            const Color col = detail::mix01(s.gripIdle, s.gripHover, ht);
             // 中心用 2 倍坐标算：把手宽/高为奇数时真实中心落在半像素上，
             // 画出来的点、胶囊、拉线按把手同奇偶对齐宽度，才不会被整除截断整体偏半个像素。
             const int c2x = 2 * r.x + r.w;
@@ -310,19 +312,30 @@ void Splitter::paint(Canvas& c) {
                     c.fillRect(Rect(r.x, (c2y - railY) / 2, r.w, railY), col);
                 }
             }
-            // 胶囊：外圈填边框色 + 内圈填底色，两次实心圆角填充画出实心描边
-            // （不用 strokeRoundRect：透明窗体下描边在部分后端会被衰减成半透明）
-            if (s.gripCapFill.a > 0 || s.gripCapBorder.a > 0) {
-                const Color fill = s.gripCapFill.a > 0 ? s.gripCapFill : s.gripCapBorder;
-                if (s.gripCapBorder.a > 0) {
-                    const Color border = detail::mix01(s.gripCapBorder, s.gripHover, hot ? hover01_ : 0.f);
+            // 胶囊：只有显式配了胶囊色、或窗口开了透明（Acrylic）材质时才填底色；
+            // 普通窗体默认保持透明，只露三颗抓握点。hover 时底色向主题强调色过渡。
+            Color capFill = s.gripCapFill;
+            Color capBorder = s.gripCapBorder;
+            if (capFill.a == 0 && capBorder.a == 0) {
+                const Window* win = window();
+                if (win && win->acrylicBackdropActive()) {
+                    const Color idle = c.deriveSurfaceFill(theme().surfaceAlt);
+                    const Color accent = s.gripHover.withAlpha(std::max<int>(idle.a, 130));
+                    capFill = detail::mix01(idle, accent, ht);
+                }
+            }
+            if (capFill.a > 0 || capBorder.a > 0) {
+                if (capBorder.a > 0) {
+                    const Color border = detail::mix01(capBorder, s.gripHover, ht);
                     c.fillRoundRect(cap, capR, border);
                     const int t = std::max(1, dp(1));
                     const Rect inner = cap.adjusted(t, t, t, t);
-                    if (inner.w > 0 && inner.h > 0)
-                        c.fillRoundRect(inner, std::max(0, capR - t), fill);
+                    if (inner.w > 0 && inner.h > 0) {
+                        const Color innerFill = detail::mix01(capFill, s.gripHover.withAlpha(capFill.a), ht);
+                        c.fillRoundRect(inner, std::max(0, capR - t), innerFill);
+                    }
                 } else {
-                    c.fillRoundRect(cap, capR, fill);
+                    c.fillRoundRect(cap, capR, capFill);
                 }
             }
             for (int k = 0; k < n; ++k) {

@@ -1289,6 +1289,9 @@ const TableViewStyle& TableView::style() const {
 void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int lastCol) {
     const TableViewStyle& s = style();
     const bool rangeMode = (selectionMode_ == SelectionMode::Range);
+    // hover 口径与选中口径同步：按行选的模式整行 hover，按单元格选的模式只 hover 当前格
+    const bool rowSelectMode =
+        (selectionMode_ == SelectionMode::SingleRow || selectionMode_ == SelectionMode::MultiRow);
     const bool rowSel = !rangeMode && isRowSelected(row);
     // 焦点框只画在当前行上：多选几十行时每行都描一圈焦点环，看着像全坏了
     const bool focusRow = rowSel && hasFocus() &&
@@ -1315,12 +1318,16 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
         // 否则和 hover 抢眼（hover 是 controlHover，斑马是它的 35% 混合）
         c.fillRect(band, s.rowAlt);
     }
-    // 行底已由 rowShape 整行铺过 hover 底色时不再给当前格叠第二层
-    //（两层半透明同色相叠会让鼠标所在格明显更暗，整行看起来深浅不一）
-    if (hov && !s.rowShape && visualColumnIndex(hoverCol_) >= firstCol && visualColumnIndex(hoverCol_) <= lastCol) {
-        const Rect hc(columnX(hoverCol_), rr.y, columnWidth(hoverCol_), rr.h);
+    // 行底已由 rowShape 整行铺过 hover 底色时不再叠第二层
+    if (hov && !s.rowShape) {
         const Color& hb = s.rowHover;
-        c.fillRect(hc, detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_));
+        const Color hcCol = detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_);
+        if (rowSelectMode) {
+            c.fillRect(band, hcCol);   // 整行选择：hover 也整行
+        } else if (visualColumnIndex(hoverCol_) >= firstCol && visualColumnIndex(hoverCol_) <= lastCol) {
+            const Rect hc(columnX(hoverCol_), rr.y, columnWidth(hoverCol_), rr.h);
+            c.fillRect(hc, hcCol);     // 单元格选择：hover 只画当前格
+        }
     }
 
     CellState st;
@@ -1356,7 +1363,7 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
         // 接管了就返回空 text —— 这样默认文字不会盖在自绘内容上。
         CellState cellState = st;
         cellState.selected = st.selected || cellSel;
-        cellState.hovered = hov && col == hoverCol_;
+        cellState.hovered = hov && (rowSelectMode || col == hoverCol_);
         cellState.hover01 = cellState.hovered ? 1.f : 0.f;
         cellState.hoverPart = (row == hoverPartRow_ && col == hoverPartCol_) ? hoverPartId_ : 0;
         cellState.pressedPart = (row == pressPartRow_ && col == pressPartCol_) ? pressPartId_ : 0;
