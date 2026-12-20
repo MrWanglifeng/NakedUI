@@ -461,17 +461,14 @@ public:
         Window* w = owner->window();
         auto* p = new RibbonChipPopup(std::move(title), std::move(entries), columns);
         if (w->usesTopLevelPopups()) {
-            const Point org = w->screenOrigin();
-            const Rect ag(org.x + anchorRect.x, org.y + anchorRect.y, anchorRect.w, anchorRect.h);
-            PopupWindow* host = createTopLevelPanel(w, p, ag, Placement::Below, 0, 4, 0, true, true);
+            const Rect ow = owner->windowRect();
+            const Rect anchorLocal(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h);
+            PopupWindow* host = createTopLevelPanel(w, p, owner, anchorLocal, Placement::Below, 0, 4, 0,
+                                                    true, true);
             if (!host) {
                 delete p;
                 return nullptr;
             }
-            const Rect ow = owner->windowRect();
-            host->followAnchorWidget(owner,
-                                     Rect(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h),
-                                     Placement::Below, 0, 4, 0);
             p->popupHost_ = host;
             host->show();
             return p;
@@ -764,17 +761,14 @@ public:
         Window* w = owner->window();
         auto* p = new RibbonGroupPanel(std::move(title), std::move(entries), wantWidth);
         if (w->usesTopLevelPopups()) {
-            const Point org = w->screenOrigin();
-            const Rect ag(org.x + anchorRect.x, org.y + anchorRect.y, anchorRect.w, anchorRect.h);
-            PopupWindow* host = createTopLevelPanel(w, p, ag, Placement::Below, 0, 8, 0, true, true);
+            const Rect ow = owner->windowRect();
+            const Rect anchorLocal(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h);
+            PopupWindow* host = createTopLevelPanel(w, p, owner, anchorLocal, Placement::Below, 0, 8, 0,
+                                                    true, true);
             if (!host) {
                 delete p;
                 return nullptr;
             }
-            const Rect ow = owner->windowRect();
-            host->followAnchorWidget(owner,
-                                     Rect(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h),
-                                     Placement::Below, 0, 8, 0);
             p->popupHost_ = host;
             p->ensureFieldEditors();
             p->layoutFieldEditors();
@@ -7853,17 +7847,14 @@ public:
         Window* w = owner->window();
         auto* p = new RibbonCommandPalette(std::move(rows));
         if (w->usesTopLevelPopups()) {
-            const Point org = w->screenOrigin();
-            const Rect ag(org.x + anchorRect.x, org.y + anchorRect.y, anchorRect.w, anchorRect.h);
-            PopupWindow* host = createTopLevelPanel(w, p, ag, Placement::Below, 0, 8, 0, true, true);
+            const Rect ow = owner->windowRect();
+            const Rect anchorLocal(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h);
+            PopupWindow* host = createTopLevelPanel(w, p, owner, anchorLocal, Placement::Below, 0, 8, 0,
+                                                    true, true);
             if (!host) {
                 delete p;
                 return nullptr;
             }
-            const Rect ow = owner->windowRect();
-            host->followAnchorWidget(owner,
-                                     Rect(anchorRect.x - ow.x, anchorRect.y - ow.y, anchorRect.w, anchorRect.h),
-                                     Placement::Below, 0, 8, 0);
             p->popupHost_ = host;
             p->layoutEdit();
             host->dismissed.connect(p->guard(), [p]() {

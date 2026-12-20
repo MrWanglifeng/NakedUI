@@ -235,14 +235,9 @@ int main() {
     Popover* followPop = Popover::popup(follower, new Box(Size(130, 70)), Placement::Below);
     PopupWindow* popHost = nullptr;
     for (Window* p : followWin.popupWindows()) {
-        if (auto* pw = dynamic_cast<PopupWindow*>(p); pw && pw->content() == followPop) popHost = pw;
-    }
-    if (!popHost) {
-        for (Window* p : followWin.popupWindows()) {
-            if (auto* pw = dynamic_cast<PopupWindow*>(p)) {
-                popHost = pw;
-                break;
-            }
+        if (auto* pw = dynamic_cast<PopupWindow*>(p); pw && pw->content() == followPop) {
+            popHost = pw;
+            break;
         }
     }
     check(followPop != nullptr && popHost != nullptr, "滚动区域内的顶层 Popover 已创建", "");

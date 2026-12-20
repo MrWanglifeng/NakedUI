@@ -174,17 +174,14 @@ Popover* Popover::popupAt(Widget* owner, const Rect& anchorRect, Widget* content
         p->owner_ = owner;
         p->prevFocus_ = w->focusWidget();
         p->ownerWindow_ = w;
-        const Point org = w->screenOrigin();
-        const Rect anchorGlobal(org.x + anchorRect.x, org.y + anchorRect.y, anchorRect.w, anchorRect.h);
-        PopupWindow* host = createTopLevelPanel(w, p, anchorGlobal, pref, 4, 8, 0, true, true);
+        // 跟随触发控件：所在滚动区域滚动时 Popover 一起移动。
+        const Rect ownerWr = owner->windowRect();
+        const Rect anchorLocal(anchorRect.x - ownerWr.x, anchorRect.y - ownerWr.y, anchorRect.w, anchorRect.h);
+        PopupWindow* host = createTopLevelPanel(w, p, owner, anchorLocal, pref, 4, 8, 0, true, true);
         if (!host) {
             delete p;
             return nullptr;
         }
-        // 跟随触发控件：所在滚动区域滚动时 Popover 一起移动。
-        const Rect ownerWr = owner->windowRect();
-        const Rect anchorLocal(anchorRect.x - ownerWr.x, anchorRect.y - ownerWr.y, anchorRect.w, anchorRect.h);
-        host->followAnchorWidget(owner, anchorLocal, pref, 4, 8, 0);
         p->popupHost_ = host;
         host->dismissed.connect(p->guard(), [p]() { p->overlayClosing(); });
         host->show();

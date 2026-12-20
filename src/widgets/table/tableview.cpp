@@ -1604,17 +1604,15 @@ void TableView::openFilterPanel(int col) {
 
     if (w->usesTopLevelPopups()) {
         const Size want = p->wantedSize(w0, 0);
-        const Point org = w->screenOrigin();
-        const Rect ag(org.x + anchor.x, org.y + anchor.y, anchor.w, anchor.h);
-        PopupWindow* host = createTopLevelPanel(w, p, ag, Placement::Below, 2, 8, 0, true, true);
+        const Rect ownerWr = windowRect();
+        const Rect anchorLocal(anchor.x - ownerWr.x, anchor.y - ownerWr.y, anchor.w, anchor.h);
+        PopupWindow* host = createTopLevelPanel(w, p, this, anchorLocal, want, Placement::Below, 2, 8, 0,
+                                                true, true);
         if (!host) {
             filterPanel_ = nullptr;
             delete p;
             return;
         }
-        const Rect ownerWr = windowRect();
-        const Rect anchorLocal(anchor.x - ownerWr.x, anchor.y - ownerWr.y, anchor.w, anchor.h);
-        host->followAnchorWidget(this, anchorLocal, want, Placement::Below, 2, 8, 0);
         filterPanelHost_ = host;
         host->dismissed.connect(p->guard(), [p]() { p->overlayClosing(); });
         host->show();

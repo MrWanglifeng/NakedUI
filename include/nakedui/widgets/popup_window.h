@@ -46,7 +46,6 @@ public:
     void followAnchorWidget(Widget* anchor, const Rect& anchorLocal, const Size& cardSize,
                             Placement pref = Placement::Auto, int gapDp = 4, int marginDp = 8,
                             int maxHeightDp = 0);
-    void clearAnchorTracking();
 
     // 关闭弹窗：隐藏、通知 dismissed、从 owner 弹窗栈摘除，并在本轮事件结束后释放自身。
     void dismiss();
@@ -60,6 +59,8 @@ protected:
 
 private:
     void finishDismiss();
+    void setTrackedAnchor(Widget* anchor, const Rect& anchorLocal, const Size* cardSize, Placement pref,
+                          int gapDp, int marginDp, int maxHeightDp);
 
     Window* ownerRoot_ = nullptr;
     Guard ownerGuard_;
@@ -76,14 +77,18 @@ private:
     int trackedGapDp_ = 4;
     int trackedMarginDp_ = 8;
     int trackedMaxHeightDp_ = 0;
-    Rect lastTrackedAnchorGlobal_;
-    bool hasTrackedAnchorGlobal_ = false;
+    Rect lastTrackedAnchorGlobal_;  // 空矩形 = 尚未定位
 };
 
 // 按统一口径创建并定位一个顶层弹出面板宿主（内容所有权转交宿主）。
-// 调用方设置好回调后再调用 host->show()。anchorGlobal 为虚拟桌面物理像素坐标。
-PopupWindow* createTopLevelPanel(Window* owner, Widget* content, const Rect& anchorGlobal,
+// 调用方设置好回调后再调用 host->show()。anchor 为触发控件，anchorLocal 为其局部坐标中的锚点矩形。
+PopupWindow* createTopLevelPanel(Window* owner, Widget* content, Widget* anchor, const Rect& anchorLocal,
                                  Placement pref = Placement::Auto, int gapDp = 4, int marginDp = 8,
                                  int maxHeightDp = 0, bool activate = true, bool backdropBlur = true);
+// 内容尺寸由调用方锁定的版本（如 ComboBox 下拉、表格筛选面板）。
+PopupWindow* createTopLevelPanel(Window* owner, Widget* content, Widget* anchor, const Rect& anchorLocal,
+                                 const Size& cardSize, Placement pref = Placement::Auto, int gapDp = 4,
+                                 int marginDp = 8, int maxHeightDp = 0, bool activate = true,
+                                 bool backdropBlur = true);
 
 } // namespace nui

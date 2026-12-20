@@ -178,9 +178,7 @@ void ScrollView::setScrollOffset(int x, int y) {
         w->refreshHover(true);
         // 顶层弹出面板独立于主窗，滚动只改画布平移、不移动弹窗窗口：
         // 让所有跟随锚点控件的弹窗按新的锚点屏幕位置重新贴合。
-        Window* root = w->isPopup() ? w->popupFamilyRoot() : w;
-        if (root) root->refreshTrackedPopups();
-        if (w != root) w->refreshTrackedPopups();
+        w->popupFamilyRoot()->refreshTrackedPopups();
     }
     scrolled.emit(scrollX_, scrollY_);
 }

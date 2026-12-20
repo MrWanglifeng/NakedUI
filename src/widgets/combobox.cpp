@@ -858,18 +858,15 @@ void ComboBox::openPopup() {
 
     const Size want = p->wantedSize(width());
     if (w->usesTopLevelPopups()) {
-        const Point org = w->screenOrigin();
-        const Rect wr = windowRect();
-        const Rect anchorGlobal(org.x + wr.x, org.y + wr.y, wr.w, wr.h);
         const bool activate = !(editable_ && edit_);
-        PopupWindow* host = createTopLevelPanel(w, p, anchorGlobal, Placement::Below, 4, 8, 0, activate, true);
+        const Rect anchorLocal(0, 0, std::max(1, width()), std::max(1, height()));
+        PopupWindow* host = createTopLevelPanel(w, p, this, anchorLocal, want, Placement::Below, 4, 8, 0,
+                                                activate, true);
         if (!host) {
             popup_ = nullptr;
             delete p;
             return;
         }
-        host->followAnchorWidget(this, Rect(0, 0, std::max(1, width()), std::max(1, height())), want,
-                                 Placement::Below, 4, 8, 0);
         popupHost_ = host;
         host->dismissed.connect(p->guard(), [p]() { p->overlayClosing(); });
         host->show();

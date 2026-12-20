@@ -104,56 +104,43 @@ void PopupWindow::placeAnchored(const Rect& anchorGlobal, Placement pref, int ga
     placeAnchored(anchorGlobal, content_->sizeHint(), pref, gapDp, marginDp, maxHeightDp);
 }
 
-void PopupWindow::followAnchorWidget(Widget* anchor, const Rect& anchorLocal, Placement pref, int gapDp,
-                                     int marginDp, int maxHeightDp) {
+void PopupWindow::setTrackedAnchor(Widget* anchor, const Rect& anchorLocal, const Size* cardSize, Placement pref,
+                                   int gapDp, int marginDp, int maxHeightDp) {
     trackedAnchor_ = anchor;
     trackedAnchorGuard_ = anchor ? anchor->guard() : Guard();
     trackedAnchorLocal_ = anchorLocal;
-    trackedHasCardSize_ = false;
+    trackedHasCardSize_ = cardSize != nullptr;
+    if (cardSize) trackedCardSize_ = *cardSize;
     trackedPref_ = pref;
     trackedGapDp_ = gapDp;
     trackedMarginDp_ = marginDp;
     trackedMaxHeightDp_ = maxHeightDp;
     lastTrackedAnchorGlobal_ = Rect();
-    hasTrackedAnchorGlobal_ = false;
     refreshPopupAnchor();
+}
+
+void PopupWindow::followAnchorWidget(Widget* anchor, const Rect& anchorLocal, Placement pref, int gapDp,
+                                     int marginDp, int maxHeightDp) {
+    setTrackedAnchor(anchor, anchorLocal, nullptr, pref, gapDp, marginDp, maxHeightDp);
 }
 
 void PopupWindow::followAnchorWidget(Widget* anchor, const Rect& anchorLocal, const Size& cardSize, Placement pref,
                                      int gapDp, int marginDp, int maxHeightDp) {
-    trackedAnchor_ = anchor;
-    trackedAnchorGuard_ = anchor ? anchor->guard() : Guard();
-    trackedAnchorLocal_ = anchorLocal;
-    trackedCardSize_ = cardSize;
-    trackedHasCardSize_ = true;
-    trackedPref_ = pref;
-    trackedGapDp_ = gapDp;
-    trackedMarginDp_ = marginDp;
-    trackedMaxHeightDp_ = maxHeightDp;
-    lastTrackedAnchorGlobal_ = Rect();
-    hasTrackedAnchorGlobal_ = false;
-    refreshPopupAnchor();
-}
-
-void PopupWindow::clearAnchorTracking() {
-    trackedAnchor_ = nullptr;
-    trackedAnchorGuard_ = Guard();
-    hasTrackedAnchorGlobal_ = false;
+    setTrackedAnchor(anchor, anchorLocal, &cardSize, pref, gapDp, marginDp, maxHeightDp);
 }
 
 void PopupWindow::refreshPopupAnchor() {
     if (!trackedAnchor_) return;
     if (!trackedAnchorGuard_.alive()) {
         trackedAnchor_ = nullptr;
-        hasTrackedAnchorGlobal_ = false;
+        lastTrackedAnchorGlobal_ = Rect();
         if (!dismissing_) dismiss();
         return;
     }
     const Point tl = trackedAnchor_->mapToGlobal(Point(trackedAnchorLocal_.x, trackedAnchorLocal_.y));
     const Rect anchorGlobal(tl.x, tl.y, std::max(1, trackedAnchorLocal_.w), std::max(1, trackedAnchorLocal_.h));
-    if (hasTrackedAnchorGlobal_ && anchorGlobal == lastTrackedAnchorGlobal_) return;
+    if (!lastTrackedAnchorGlobal_.isEmpty() && anchorGlobal == lastTrackedAnchorGlobal_) return;
     lastTrackedAnchorGlobal_ = anchorGlobal;
-    hasTrackedAnchorGlobal_ = true;
     if (trackedHasCardSize_) {
         placeAnchored(anchorGlobal, trackedCardSize_, trackedPref_, trackedGapDp_, trackedMarginDp_,
                       trackedMaxHeightDp_);
@@ -170,7 +157,9 @@ void PopupWindow::show() {
 void PopupWindow::dismiss() {
     if (dismissing_) return;
     dismissing_ = true;
-    clearAnchorTracking();
+    trackedAnchor_ = nullptr;
+    trackedAnchorGuard_ = Guard();
+    lastTrackedAnchorGlobal_ = Rect();
     // 一进入关闭动画就放行 owner 点击：不再等动画播放完才恢复按钮响应。
     setPopupBlocksOwnerInput(false);
 
@@ -207,13 +196,31 @@ void PopupWindow::finishDismiss() {
     post([this]() { delete this; });
 }
 
-PopupWindow* createTopLevelPanel(Window* owner, Widget* content, const Rect& anchorGlobal, Placement pref,
-                                 int gapDp, int marginDp, int maxHeightDp, bool activate, bool backdropBlur) {
-    if (!owner || !content) return nullptr;
-    Window* root = owner->isPopup() ? owner->popupFamilyRoot() : owner;
-    auto* host = new PopupWindow(root ? root : owner, nullptr, activate, true, backdropBlur);
+namespace {
+PopupWindow* makeTopLevelPanelHost(Window* owner, Widget* content, Widget* anchor, bool activate,
+                                   bool backdropBlur) {
+    if (!owner || !content || !anchor) return nullptr;
+    auto* host = new PopupWindow(owner->popupFamilyRoot(), nullptr, activate, true, backdropBlur);
     host->setContent(content);
-    host->placeAnchored(anchorGlobal, pref, gapDp, marginDp, maxHeightDp);
+    return host;
+}
+} // namespace
+
+PopupWindow* createTopLevelPanel(Window* owner, Widget* content, Widget* anchor, const Rect& anchorLocal,
+                                 Placement pref, int gapDp, int marginDp, int maxHeightDp, bool activate,
+                                 bool backdropBlur) {
+    PopupWindow* host = makeTopLevelPanelHost(owner, content, anchor, activate, backdropBlur);
+    if (!host) return nullptr;
+    host->followAnchorWidget(anchor, anchorLocal, pref, gapDp, marginDp, maxHeightDp);
+    return host;
+}
+
+PopupWindow* createTopLevelPanel(Window* owner, Widget* content, Widget* anchor, const Rect& anchorLocal,
+                                 const Size& cardSize, Placement pref, int gapDp, int marginDp, int maxHeightDp,
+                                 bool activate, bool backdropBlur) {
+    PopupWindow* host = makeTopLevelPanelHost(owner, content, anchor, activate, backdropBlur);
+    if (!host) return nullptr;
+    host->followAnchorWidget(anchor, anchorLocal, cardSize, pref, gapDp, marginDp, maxHeightDp);
     return host;
 }
 
