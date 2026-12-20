@@ -133,6 +133,7 @@ Android 层的 `android:id` 必须唯一并能跨重建复用。C++ 层以页面
 | 软件渲染 | 每个视图保留预乘 BGRA 和可复用 ARGB_8888 Bitmap，按实际行跨度转换，表面重建全量刷新。`renderStatistics()` 返回累计帧数、渲染纳秒、转换阶段纳秒和 C++ 像素缓存容量字节 |
 | 字体与图像 | 默认 Roboto，使用系统字体目录与 Noto 系列回退。将字体和图片放入应用 `src/main/assets`，通过 `registerAssetFont("fonts/demo.ttf")`、`loadAssetBitmap("images/demo.png")` 读取。使用位图时包含 `nakedui/graphics/image.h`。内置 PNG、BMP，系统字体缺字时由应用补充资产 |
 | 窗口与浮层 | 宿主决定 View 位置和大小，弹层使用 Overlay。桌面顶层弹窗、系统拖窗、最大化、置顶、DWM Acrylic、桌面背景采样不适用 |
+| 表格查找与替换 | `TableView` 的 Ctrl+F 工具窗使用独立桌面窗口，当前 Android 宿主无法显示它。请保留默认的 `setFindReplaceEnabled(false)`，需要时用页面内控件调用 `findNext` 和 `replaceAll` |
 | 文件 | 可用应用私有文件目录、磁盘空间和普通重命名。系统选择器返回空结果并记录提示，请由宿主用 Android 文档选择器接入。回收站、网络位置、文件剪贴板和系统文件夹转移返回失败或空结果 |
 | 剪贴板与图标 | 系统文本剪贴板。系统 Shell 图标接口返回空图像，控件可使用通用图标。未接入桌面文件拖放和全屏吸色 |
 | 系统服务 | Activity 管理退出和前后台，主线程投递与定时器由 Handler 驱动。阻塞消息循环、同步模态等待不支持。屏幕信息按宿主显示环境提供，不包含桌面窗口枚举 |
