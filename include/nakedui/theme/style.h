@@ -1130,8 +1130,8 @@ struct SplitterStyle {
     bool showGrip = true;
     // 抓握胶囊 + 拉线：三点外面包一颗实心胶囊，一条细线贯穿把手、从胶囊两端接入。
     // 胶囊边框用"外圈填边框色 + 内圈填底色"两次实心圆角填充画出（不走描边路径）。
-    Color gripCapFill;       // 胶囊底色；留空 = 不画胶囊
-    Color gripCapBorder;     // 胶囊边框色；留空 = 无边框
+    Color gripCapFill = Color(0, 0, 0, 0);    // 底色和边框均透明时只画握把点
+    Color gripCapBorder = Color(0, 0, 0, 0);  // 默认无边框
     int gripCapPadX = 0;     // 胶囊相对三点包围盒的外扩（逻辑像素）
     int gripCapPadY = 0;
     int gripRailLogical = 0; // 贯穿把手的拉线宽度（逻辑像素，0 = 不画）

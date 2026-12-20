@@ -237,6 +237,35 @@ void testHandleBackground() {
     expectInt("再打开恢复底色", fills, handleArea);
 }
 
+void testGripCapsule() {
+    std::printf("\n[7] 自定义握把胶囊\n");
+    Splitter sp;
+    makePane(&sp, 20, 0);
+    makePane(&sp, 20, 0);
+    sp.setGeometry(Rect(0, 0, 300, 200));
+    SplitterStyle style = sp.style();
+    style.gripIdle = Color::rgb(21, 34, 55);
+    style.gripCapFill = Color::rgb(233, 244, 255);
+    style.gripCapBorder = Color::rgb(65, 83, 105);
+    style.gripCapPadX = 1;
+    style.gripCapPadY = 3;
+    sp.setStyle(style);
+
+    DisplayList list;
+    DisplayListCanvas canvas(list, sp.rect(), 1.f);
+    sp.paint(canvas);
+    int dots = 0, fills = 0, borders = 0;
+    for (const DrawCmd& cmd : list.cmds) {
+        if (cmd.type != CmdType::FillRoundRect) continue;
+        if (cmd.color == style.gripIdle) ++dots;
+        if (cmd.color == style.gripCapFill) ++fills;
+        if (cmd.color == style.gripCapBorder) ++borders;
+    }
+    expectInt("开启胶囊后保留三个点", dots, 3);
+    expectInt("显式胶囊底色只画一次", fills, 1);
+    expectInt("显式胶囊边框只画一次", borders, 1);
+}
+
 }  // namespace
 
 int main() {
@@ -248,6 +277,7 @@ int main() {
     testVertical();
     testResize();
     testHandleBackground();
+    testGripCapsule();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

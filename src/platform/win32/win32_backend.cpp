@@ -25,6 +25,12 @@
 #include <ole2.h>       // OleInitialize / OleUninitialize（OLE 拖放的前置）
 #include <shellapi.h>   // DragAcceptFiles / DragQueryFileW（WM_DROPFILES 降级路径）
 
+// MinGW 的 winuser.h 在 WINVER 低于 Windows 8 时隐藏此标志。
+// 仅补齐样式常量，实际启用 Acrylic 仍由运行时系统版本决定。
+#ifndef WS_EX_NOREDIRECTIONBITMAP
+#define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
+#endif
+
 #include "win32_drop_target.h"
 
 #include <algorithm>
