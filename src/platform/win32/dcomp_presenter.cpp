@@ -30,10 +30,11 @@ void DcompPresenter::releaseSizeDependent() {
         visual_->SetContent(nullptr);
     }
     if (swapChain_) {
-        if (visual_ && dcomp_) dcomp_->Commit();
+        if (visual_ && dcomp_ && visualAttached_) dcomp_->Commit();
         swapChain_->Release();
         swapChain_ = nullptr;
     }
+    visualAttached_ = false;
     width_ = 0;
     height_ = 0;
 }
@@ -165,14 +166,39 @@ bool DcompPresenter::createSwapChain(int width, int height) {
         return false;
     }
 
-    hr = visual_->SetContent(swapChain_);
-    if (FAILED(hr)) {
-        releaseSizeDependent();
-        return false;
-    }
-    dcomp_->Commit();
     width_ = width;
     height_ = height;
+    visualAttached_ = false;
+    return true;
+}
+
+bool DcompPresenter::resizeSwapChain(int width, int height) {
+    if (!swapChain_ || width <= 0 || height <= 0) return false;
+    // 原地调整交换链缓冲：visual 始终挂着同一个交换链，不向 DWM 提交“空内容”，
+    // Acrylic 窗口在拖动缩放的每一帧之间都能继续显示上一帧，不再闪透明/黑底。
+    const HRESULT hr = swapChain_->ResizeBuffers(2, static_cast<UINT>(width), static_cast<UINT>(height),
+                                                 DXGI_FORMAT_UNKNOWN, 0);
+    if (FAILED(hr)) return false;
+    width_ = width;
+    height_ = height;
+    releaseCom(staging_);
+    if (!createStagingTexture(width, height)) {
+        // 交换链已经改了尺寸但临时纹理没建成：清空记录尺寸，让下一次 present 重新走 ResizeBuffers 重试。
+        width_ = 0;
+        height_ = 0;
+        return false;
+    }
+    return true;
+}
+
+bool DcompPresenter::attachVisual() {
+    if (visualAttached_) return true;
+    if (!visual_ || !swapChain_ || !dcomp_) return false;
+    HRESULT hr = visual_->SetContent(swapChain_);
+    if (FAILED(hr)) return false;
+    hr = dcomp_->Commit();
+    if (FAILED(hr)) return false;
+    visualAttached_ = true;
     return true;
 }
 
@@ -193,9 +219,10 @@ bool DcompPresenter::upload(const Surface& surface, const std::vector<Rect>& dir
 
 bool DcompPresenter::present(const Surface& surface, const std::vector<Rect>& dirtyRects) {
     if (!valid() || surface.isEmpty()) return false;
-    if (surface.width != width_ || surface.height != height_) {
-        releaseSizeDependent();
+    if (!swapChain_) {
         if (!createSwapChain(surface.width, surface.height)) return false;
+    } else if (surface.width != width_ || surface.height != height_) {
+        if (!resizeSwapChain(surface.width, surface.height)) return false;
     }
     if (!upload(surface, dirtyRects)) return false;
 
@@ -206,8 +233,11 @@ bool DcompPresenter::present(const Surface& surface, const std::vector<Rect>& di
     backBuffer->Release();
 
     hr = swapChain_->Present(1, 0);
+    if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) return false;
+    // 首次展示时等第一帧已经进入交换链，再把交换链挂到 visual 上，
+    // 避免像旧逻辑那样先把空交换链 Commit 给 DWM 再等第一帧。
+    if (!attachVisual()) return false;
     if (hr == DXGI_STATUS_OCCLUDED) return true;
-    if (FAILED(hr)) return false;
     return true;
 }
 

@@ -1128,6 +1128,13 @@ struct SplitterStyle {
     int dotGap = 6;
     int dotCount = 3;        // 抓握点个数（1..5，奇数更好看）
     bool showGrip = true;
+    // 抓握胶囊 + 拉线：三点外面包一颗实心胶囊，一条细线贯穿把手、从胶囊两端接入。
+    // 胶囊边框用"外圈填边框色 + 内圈填底色"两次实心圆角填充画出（不走描边路径）。
+    Color gripCapFill;       // 胶囊底色；留空 = 不画胶囊
+    Color gripCapBorder;     // 胶囊边框色；留空 = 无边框
+    int gripCapPadX = 0;     // 胶囊相对三点包围盒的外扩（逻辑像素）
+    int gripCapPadY = 0;
+    int gripRailLogical = 0; // 贯穿把手的拉线宽度（逻辑像素，0 = 不画）
     Motion hover{90, ease::outCubic()};
     VisualPaint shape;       // 接管拖动条（背景+抓握点一起画）
     VisualPaint decor;
@@ -1137,7 +1144,9 @@ struct SplitterStyle {
                gripIdle == o.gripIdle && gripHover == o.gripHover &&
                handleLogical == o.handleLogical && dotSize == o.dotSize && dotGap == o.dotGap &&
                dotCount == o.dotCount && showGrip == o.showGrip && hover == o.hover && shape == o.shape &&
-               decor == o.decor;
+               decor == o.decor && gripCapFill == o.gripCapFill && gripCapBorder == o.gripCapBorder &&
+               gripCapPadX == o.gripCapPadX && gripCapPadY == o.gripCapPadY &&
+               gripRailLogical == o.gripRailLogical;
     }
     bool operator!=(const SplitterStyle& o) const { return !(*this == o); }
 };

@@ -687,11 +687,19 @@ void Win32WindowImpl::close() {
 
 void Win32WindowImpl::setClientSize(const Size& size) {
     if (!hwnd_ || size.w <= 0 || size.h <= 0) return;
-    RECT rc{0, 0, size.w, size.h};
-    AdjustWindowRectEx(&rc, static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_STYLE)), FALSE,
-                       static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE)));
-    SetWindowPos(hwnd_, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
-                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    int w = size.w;
+    int h = size.h;
+    // 无边框窗口在 WM_NCCALCSIZE 里把客户区铺满整个窗口矩形，客户区尺寸就等于窗口尺寸；
+    // 此时再调 AdjustWindowRectEx 会把 WS_CAPTION / 边框厚度重复加一遍（原生 Acrylic 保留
+    // WS_CAPTION 后会凭空多出标题栏高度）。
+    if (!frameless_) {
+        RECT rc{0, 0, size.w, size.h};
+        AdjustWindowRectEx(&rc, static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_STYLE)), FALSE,
+                           static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE)));
+        w = rc.right - rc.left;
+        h = rc.bottom - rc.top;
+    }
+    SetWindowPos(hwnd_, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void Win32WindowImpl::setFrame(const Rect& frame) {
@@ -1111,8 +1119,10 @@ void Win32WindowImpl::setFrameless(bool on) {
     } else {
         style |= WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     }
-    // 原生 Acrylic 期间去掉 WS_CAPTION，避免 DWM 在透明表面后绘制系统标题栏按钮。
-    if (acrylicNative_) style &= ~static_cast<LONG_PTR>(WS_CAPTION);
+    // 原生 Acrylic 期间保留 WS_CAPTION（DWM 靠它识别标准窗口框架并播放最小化/最大化动画），
+    // 去掉触发系统自绘标题栏按钮的 WS_SYSMENU / WS_MINIMIZEBOX；WS_MAXIMIZEBOX 单独保留不会画出
+    // 系统按钮，却能让 WM_NCHITTEST 返回 HTMAXBUTTON 的按钮正常唤起 Win11 Snap Layouts 浮层。
+    if (acrylicNative_) style &= ~static_cast<LONG_PTR>(WS_SYSMENU | WS_MINIMIZEBOX);
     // 固定窗口：去掉可拖拽边框与最大化盒；setFrameless 在 show() 会重新执行，所以每次都要按当前能力裁剪
     if (!resizable_) style &= ~WS_THICKFRAME;
     if (!resizable_ || !maximizable_) style &= ~WS_MAXIMIZEBOX;
@@ -1161,8 +1171,9 @@ void Win32WindowImpl::applyWindowCapabilities() {
     else style &= ~WS_THICKFRAME;
     if (resizable_ && maximizable_) style |= WS_MAXIMIZEBOX;
     else style &= ~WS_MAXIMIZEBOX;
-    // 原生 Acrylic 窗口不带 WS_CAPTION，能力切换后也要保持，避免系统标题栏按钮重新透出。
-    if (acrylicNative_) style &= ~static_cast<LONG_PTR>(WS_CAPTION);
+    // 原生 Acrylic 窗口保留 WS_CAPTION，仅隐藏触发系统标题栏按钮的 WS_SYSMENU / WS_MINIMIZEBOX；
+    // 可最大化时保留 WS_MAXIMIZEBOX，以便自绘最大化按钮仍能唤起系统 Snap Layouts 浮层。
+    if (acrylicNative_) style &= ~static_cast<LONG_PTR>(WS_SYSMENU | WS_MINIMIZEBOX);
     SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -1208,13 +1219,18 @@ bool Win32WindowImpl::recreateWindowForAcrylic(bool noRedirection) {
     ex &= ~(static_cast<LONG_PTR>(WS_EX_LAYERED) | static_cast<LONG_PTR>(WS_EX_NOREDIRECTIONBITMAP));
     if (noRedirection) {
         ex |= static_cast<LONG_PTR>(WS_EX_NOREDIRECTIONBITMAP);
-        // 标准 WS_OVERLAPPEDWINDOW 自带的非客户区标题栏按钮仍会被 DWM 绘制；
-        // DirectComposition 透明表面会让它们透过半透明自绘标题栏露出“重影”。
-        // 只在原生 Acrylic 期间去掉 WS_CAPTION（保留 WS_THICKFRAME / 最小化 / 最大化 / 系统菜单，
-        // 窗口阴影、缩放与最大化动画仍由系统提供）；退出 Acrylic 时恢复。
-        style &= ~static_cast<DWORD>(WS_CAPTION);
-    } else {
+        // DirectComposition 透明表面会让系统非客户区的标题栏按钮透过半透明自绘标题栏露出“重影”。
+        // 保留 WS_CAPTION 以维持标准窗口框架和最小化/最大化系统动画；WS_SYSMENU / WS_MINIMIZEBOX
+        // 会触发系统自绘标题栏按钮必须去掉，WS_MAXIMIZEBOX 单独保留不会重影且能保留 Win11 Snap Layouts。
+        // 自绘标题栏按钮仍然通过 ShowWindow(SW_MINIMIZE / SW_MAXIMIZE) 驱动窗口。
         style |= static_cast<DWORD>(WS_CAPTION);
+        style &= ~static_cast<DWORD>(WS_SYSMENU | WS_MINIMIZEBOX);
+        if (resizable_ && maximizable_) style |= static_cast<DWORD>(WS_MAXIMIZEBOX);
+        else style &= ~static_cast<DWORD>(WS_MAXIMIZEBOX);
+    } else {
+        style |= static_cast<DWORD>(WS_CAPTION | WS_SYSMENU);
+        if (!nativeModalOwned_) style |= static_cast<DWORD>(WS_MINIMIZEBOX);
+        if (resizable_ && maximizable_) style |= static_cast<DWORD>(WS_MAXIMIZEBOX);
     }
 
     HWND ownerHwnd = GetWindow(oldHwnd, GW_OWNER);
@@ -2274,11 +2290,17 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         const Size logical = self->owner_->minimumWindowSize();
         const int minW = std::max(1, static_cast<int>(logical.w * self->scale_));
         const int minH = std::max(1, static_cast<int>(logical.h * self->scale_));
-        RECT rc{0, 0, minW, minH};
-        AdjustWindowRectEx(&rc, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)), FALSE,
-                           static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)));
-        mmi->ptMinTrackSize.x = rc.right - rc.left;
-        mmi->ptMinTrackSize.y = rc.bottom - rc.top;
+        if (self->frameless_) {
+            // 无边框客户区与窗口矩形一致，最小跟踪尺寸不需要再叠加标题栏/边框。
+            mmi->ptMinTrackSize.x = minW;
+            mmi->ptMinTrackSize.y = minH;
+        } else {
+            RECT rc{0, 0, minW, minH};
+            AdjustWindowRectEx(&rc, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)), FALSE,
+                               static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)));
+            mmi->ptMinTrackSize.x = rc.right - rc.left;
+            mmi->ptMinTrackSize.y = rc.bottom - rc.top;
+        }
 
         // 无边框：最大化必须正好落在工作区（否则会盖住/露出任务栏）
         if (self->frameless_) {

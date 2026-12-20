@@ -79,7 +79,7 @@ void Tooltip::paint(Canvas& c) {
     } else {
         // 硬阴影：软件光栅没有模糊，用错位半透明圆角块近似
         c.fillRoundRect(body.translated(shadow, shadow), radius, st.shadow);
-        c.fillRoundRect(body, radius, st.cardBg);
+        c.fillRoundRect(body, radius, c.deriveSurfaceFill(st.cardBg));
         c.strokeRoundRect(body, radius, st.cardBorder, visualStroke(c, st.borderWidth));
     }
 

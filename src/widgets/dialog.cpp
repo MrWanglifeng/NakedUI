@@ -532,10 +532,18 @@ void Dialog::paint(Canvas& c) {
     // PipeUI 对话框两级底：正文 backgroundColorMain1、标题栏 backgroundColorMain2 偏移一档。
     // 只改了 cardBg 的自定义皮（dialogBg 透明）仍然退回 cardBg，不破坏旧的换皮用法。
     const Color bodyBg = st.dialogBg.a > 0 ? st.dialogBg : st.cardBg;
-    const Color headBg = st.dialogHeaderBg.a > 0 ? st.dialogHeaderBg : bodyBg;
+    const Color headBgSrc = st.dialogHeaderBg.a > 0 ? st.dialogHeaderBg : bodyBg;
+    // 卡片是"浮层表面"：透明窗体下按窗口着色强度派生 alpha，文字/描边不透明。
+    const Color bodyFill = c.deriveSurfaceFill(bodyBg);
+    // 标题带是压在卡片上的第二层，派生后若照原 alpha 再铺一遍，两层叠加会把标题带
+    // 压成明显更实的一块（暗色 k=0.38 时合成 0.62，亮色 k=0.63 时 0.86）。
+    // 所以派生状态下按半强度铺，只保留"比正文亮一档"的层次差。
+    Color headFill = c.deriveSurfaceFill(headBgSrc);
+    if (headFill.a < 255) headFill = headFill.withAlpha(static_cast<uint8_t>((headFill.a * 127) / 255));
+    const Color headBg = headFill;
     VisualState vs;
     if (!overlay) {
-        c.fillRect(card, bodyBg);
+        c.fillRect(card, bodyFill);
     } else if (st.shape) {
         st.shape.call(c, card, vs);
     } else {
@@ -553,7 +561,7 @@ void Dialog::paint(Canvas& c) {
             c.fillRoundRect(Rect(shadow.x + dp(st.shadowDx), shadow.y + dp(st.shadowDy),
                                  shadow.w, shadow.h), radius + std::max(0, st.shadowPad), st.shadow);
         }
-        c.fillRoundRect(card, radius, bodyBg);
+        c.fillRoundRect(card, radius, bodyFill);
         c.strokeRoundRect(card, radius, st.cardBorder, visualStroke(c, st.borderWidth));
     }
 

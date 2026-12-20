@@ -32,7 +32,8 @@ public:
     void release();
     bool valid() const { return device_ != nullptr && context_ != nullptr && dcomp_ != nullptr && target_ != nullptr; }
 
-    // 把预乘 BGRA 表面提交到交换链并呈现。尺寸变化时自动重建交换链缓冲。
+    // 把预乘 BGRA 表面提交到交换链并呈现。尺寸变化时用 ResizeBuffers 原地调整，
+    // 不解除 visual 与交换链的绑定，避免透明窗口在缩放时出现空帧闪烁。
     bool present(const Surface& surface);
     bool present(const Surface& surface, const std::vector<Rect>& dirtyRects);
 
@@ -43,7 +44,9 @@ public:
 
 private:
     bool createSwapChain(int width, int height);
+    bool resizeSwapChain(int width, int height);
     bool createStagingTexture(int width, int height);
+    bool attachVisual();
     void releaseSizeDependent();
     bool upload(const Surface& surface, const std::vector<Rect>& dirtyRects);
 
@@ -55,6 +58,7 @@ private:
     IDCompositionDevice* dcomp_ = nullptr;
     IDCompositionTarget* target_ = nullptr;
     IDCompositionVisual* visual_ = nullptr;
+    bool visualAttached_ = false;
     int width_ = 0;
     int height_ = 0;
 };

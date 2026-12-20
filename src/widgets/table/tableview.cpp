@@ -188,6 +188,9 @@ void TableView::setModel(TableModel* m) {
     hover_ = -1;
     hoverCol_ = -1;
     pressed_ = -1;
+    selRows_.clear();
+    selAnchor_ = -1;
+    rowDragging_ = false;
     anchorRow_ = anchorCol_ = activeRow_ = activeCol_ = -1;
     sortCol_ = -1;
     syncHeaderAuto();
@@ -212,6 +215,22 @@ void TableView::onModelChanged() {
         if (anchorRow_ >= rows || anchorCol_ >= model_->columnCount()) {
             anchorRow_ = anchorCol_ = activeRow_ = activeCol_ = -1;
         }
+        // 多选集跟着夹：排序/筛选换了行序，旧行号就指到别人身上了，
+        // 与其留着错的选择，不如只保留仍合法的那些（越界一律丢）。
+        // 当前行掉出去时退到选集里最后一行，而不是把整份选择清掉 —— 删几条结果
+        // 不该让用户重选一遍。
+        if (!selRows_.empty()) {
+            selRows_.erase(std::remove_if(selRows_.begin(), selRows_.end(),
+                                          [rows](int r) { return r < 0 || r >= rows; }),
+                           selRows_.end());
+        }
+        if (selectionMode_ == SelectionMode::MultiRow) {
+            if (selected_ < 0) selected_ = selRows_.empty() ? -1 : selRows_.back();
+            else if (!std::binary_search(selRows_.begin(), selRows_.end(), selected_))
+                selected_ = selRows_.empty() ? -1 : selRows_.back();
+        }
+        if (selAnchor_ >= rows) selAnchor_ = -1;
+        if (selected_ < 0) selRows_.clear();
     }
     hover_ = -1;
     hoverCol_ = -1;
@@ -892,6 +911,10 @@ int TableView::columnEdgeAt(int localX) const {
 void TableView::setSelectionMode(SelectionMode m) {
     if (m == selectionMode_) return;
     selectionMode_ = m;
+    // 换模式一律把"另一套"选择状态清干净：两套语义混着留，等于给上层埋脏数据
+    selRows_.clear();
+    selAnchor_ = -1;
+    rowDragging_ = false;
     if (m == SelectionMode::None) {
         const int old = selected_;
         selected_ = -1;
@@ -900,12 +923,32 @@ void TableView::setSelectionMode(SelectionMode m) {
         update();
     } else if (m == SelectionMode::SingleRow) {
         anchorRow_ = anchorCol_ = activeRow_ = activeCol_ = -1;
+    } else if (m == SelectionMode::MultiRow) {
+        // 进多选时把原来的单选那一行接过来，别让"切模式"看起来像"清选择"
+        anchorRow_ = anchorCol_ = activeRow_ = activeCol_ = -1;
+        if (selected_ >= 0) {
+            selRows_.push_back(selected_);
+            selAnchor_ = selected_;
+        }
+        update();
     }
 }
 
-void TableView::selectRow(int row) { setSelectedRow(row, false); }
+void TableView::selectRow(int row) {
+    if (selectionMode_ == SelectionMode::MultiRow) {
+        setRowSelection(row >= 0 ? std::vector<int>{row} : std::vector<int>{}, row, false);
+        selAnchor_ = row;
+        return;
+    }
+    setSelectedRow(row, false);
+}
 
 void TableView::setSelectedRow(int row, bool ensureScroll) {
+    // 多选模式下"程序设当前行"就是"只选这一行"，不留下前后不一致的两份状态
+    if (selectionMode_ == SelectionMode::MultiRow) {
+        setRowSelection(row >= 0 ? std::vector<int>{row} : std::vector<int>{}, row, ensureScroll);
+        return;
+    }
     const int rows = model_ ? model_->rowCount() : 0;
     if (rows <= 0) row = -1;
     else row = std::clamp(row, -1, rows - 1);
@@ -919,6 +962,112 @@ void TableView::setSelectedRow(int row, bool ensureScroll) {
     updateRow(old);
     updateRow(row);
     if (row >= 0) rowSelected.emit(row);
+}
+
+void TableView::selectRows(const std::vector<int>& rows) {
+    // 当前行取"最后一个仍合法"的那一行（上层通常是"这批里最后点的那条"）
+    std::vector<int> in;
+    in.reserve(rows.size());
+    const int n = model_ ? model_->rowCount() : 0;
+    for (int r : rows)
+        if (r >= 0 && r < n) in.push_back(r);
+    const int current = in.empty() ? -1 : in.back();
+    if (selectionMode_ != SelectionMode::MultiRow) {
+        setSelectedRow(current, false);
+        return;
+    }
+    if (selAnchor_ < 0 && current >= 0) selAnchor_ = current;
+    setRowSelection(std::move(in), current, false);
+}
+
+void TableView::setRowSelection(std::vector<int> rows, int current, bool ensureScroll) {
+    const int n = model_ ? model_->rowCount() : 0;
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    rows.erase(std::remove_if(rows.begin(), rows.end(), [n](int r) { return r < 0 || r >= n; }),
+               rows.end());
+    current = (n <= 0) ? -1 : std::clamp(current, -1, n - 1);
+    if (rows == selRows_ && current == selected_) {
+        if (ensureScroll && current >= 0) ensureRowVisible(current);
+        return;
+    }
+    const int oldRow = selected_;
+    selRows_.swap(rows);
+    selected_ = current;
+    if (ensureScroll && current >= 0) ensureRowVisible(current);
+    // 多选可能一次改动几百行，逐个 updateRow 反而更贵：脏整表，
+    // 而 TableView 一帧只画可见那几行，代价被视口高度锁死
+    updateRow(oldRow);
+    update();
+    if (current != oldRow && current >= 0) rowSelected.emit(current);
+    selectionChanged.emit();
+}
+
+void TableView::toggleRowSelected(int row) {
+    const int n = model_ ? model_->rowCount() : 0;
+    if (row < 0 || row >= n) return;
+    std::vector<int> rows = selRows_;
+    const auto it = std::lower_bound(rows.begin(), rows.end(), row);
+    const bool wasSelected = (it != rows.end() && *it == row);
+    if (wasSelected) rows.erase(it);
+    else rows.insert(it, row);
+    // 当前行必须落在选集里：取消掉当前行时，光标退到最近的邻居（优先较小的那一行），
+    // 否则会出现"有焦点框却没选中"的怪状态，键盘也没法接着走
+    int current = row;
+    if (wasSelected) {
+        if (rows.empty()) {
+            current = -1;
+        } else {
+            const auto next = std::lower_bound(rows.begin(), rows.end(), row);
+            current = (next == rows.end()) ? rows.back() : *next;
+        }
+    }
+    setRowSelection(std::move(rows), current, false);
+}
+
+void TableView::extendRowSelectionTo(int row) {
+    const int n = model_ ? model_->rowCount() : 0;
+    if (n <= 0) return;
+    row = std::clamp(row, 0, n - 1);
+    const int from = (selAnchor_ >= 0) ? selAnchor_ : row;
+    const int lo = std::min(from, row);
+    const int hi = std::max(from, row);
+    std::vector<int> rows;
+    rows.reserve(static_cast<size_t>(hi - lo + 1));
+    for (int r = lo; r <= hi; ++r) rows.push_back(r);
+    setRowSelection(std::move(rows), row, true);
+}
+
+bool TableView::isRowSelected(int row) const {
+    if (row < 0) return false;
+    if (selectionMode_ == SelectionMode::SingleRow) return row == selected_;
+    if (selectionMode_ != SelectionMode::MultiRow) return false;
+    return std::binary_search(selRows_.begin(), selRows_.end(), row);
+}
+
+void TableView::selectAll() {
+    const int n = model_ ? model_->rowCount() : 0;
+    if (n <= 0) return;
+    if (selectionMode_ != SelectionMode::MultiRow) {
+        setSelectedRow(0, true);
+        return;
+    }
+    if (static_cast<int>(selRows_.size()) == n) return;   // 已全选，别白造一遍 1M 个整数
+    std::vector<int> rows(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) rows[static_cast<size_t>(i)] = i;
+    selAnchor_ = 0;
+    setRowSelection(std::move(rows), selected_ >= 0 ? selected_ : 0, false);
+}
+
+void TableView::clearSelection() {
+    if (selectionMode_ == SelectionMode::MultiRow) {
+        selAnchor_ = -1;
+        setRowSelection({}, -1, false);
+        return;
+    }
+    setSelectedRow(-1, false);
+    anchorRow_ = anchorCol_ = activeRow_ = activeCol_ = -1;
+    update();
 }
 
 void TableView::selectRange(const CellRange& r) {
@@ -938,6 +1087,7 @@ TableView::CellRange TableView::selection() const {
 
 bool TableView::isCellSelected(int row, int col) const {
     if (selectionMode_ == SelectionMode::SingleRow) return row == selected_;
+    if (selectionMode_ == SelectionMode::MultiRow) return isRowSelected(row);
     if (selectionMode_ != SelectionMode::Range) return false;
     const CellRange r = selection();
     return r.valid() && row >= r.top && row <= r.bottom && col >= r.left && col <= r.right;
@@ -1162,7 +1312,10 @@ const TableViewStyle& TableView::style() const {
 void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int lastCol) {
     const TableViewStyle& s = style();
     const bool rangeMode = (selectionMode_ == SelectionMode::Range);
-    const bool rowSel = !rangeMode && (row == selected_);
+    const bool rowSel = !rangeMode && isRowSelected(row);
+    // 焦点框只画在当前行上：多选几十行时每行都描一圈焦点环，看着像全坏了
+    const bool focusRow = rowSel && hasFocus() &&
+                          (selectionMode_ != SelectionMode::MultiRow || row == selected_);
     const bool hov = !rowSel && (row == hover_);
 
     // 行底/底色只画到"表格实际宽度"为止：列宽合计比视口窄时（没开末列铺满），
@@ -1174,7 +1327,7 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
         VisualState vs;
         vs.enabled = isEnabled();
         vs.hovered = hov;
-        vs.focused = rowSel && hasFocus();
+        vs.focused = focusRow;
         vs.hover01 = hov ? hover01_ : 0.f;
         vs.checkT = rowSel ? 1.f : 0.f;
         s.rowShape.call(c, band, vs);
@@ -1196,7 +1349,7 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
     CellState st;
     st.selected = rowSel;
     st.hovered = false;      // 逐格判定，见下面的 cellState
-    st.focused = rowSel && hasFocus();
+    st.focused = focusRow;
     st.enabled = isEnabled();
     st.hover01 = 0.f;
 
@@ -1397,12 +1550,14 @@ void TableView::paintHeader(Canvas& c, const Rect& hr, int firstCol, int lastCol
     const int stroke = visualStroke(c, 1);
     // 表头底色也只铺到表格宽度：右边空白不画线、也不铺表头色（否则像多出一个空格子）
     const Rect band(hr.x, hr.y, std::min(hr.w, totalColumnWidth()), hr.h);
+    // 表头是"表面"而不是指示器：透明窗体下按窗口着色强度派生 alpha。
+    const Color headerFill = c.deriveSurfaceFill(s.headerBg);
     if (s.headerShape) {
         VisualState vs;
         vs.enabled = isEnabled();
         s.headerShape.call(c, band, vs);
     } else {
-        c.fillRect(band, s.headerBg);
+        c.fillRect(band, headerFill);
     }
     c.drawLine(Point(band.x, band.bottom()), Point(band.right(), band.bottom()), s.headerBottomLine, stroke);
 
@@ -1443,10 +1598,12 @@ void TableView::paintHeader(Canvas& c, const Rect& hr, int firstCol, int lastCol
                 c.drawText(tr, std::string(sv), s.headerText, flags);
             }
         }
-        // 图标条铺一层表头底色再画图标：文字绝不会从图标缝里透出来
-        if (hasIcon) {
+        // 图标条铺一层表头底色再画图标：文字绝不会从图标缝里透出来。
+        // 只在表头完全不透明时补这一层——派生过的表头再叠一次同色会把图标条压暗成一条。
+        // 半透明表头靠文字矩形右边界 + TextClip 兜住，本来就画不到图标下面。
+        if (hasIcon && headerFill.a >= 255) {
             const Rect iconBg(iconLeft - dp(2), cell.y, cell.right() - iconLeft + dp(2), cell.h);
-            c.fillRect(iconBg, s.headerBg);
+            c.fillRect(iconBg, headerFill);
         }
         if (sorted) paintSortArrow(c, ar, sortAsc_, s.sortArrow);
         if (wantsFunnel) {
@@ -1746,7 +1903,26 @@ bool TableView::mousePressEvent(MouseEvent& e) {
     }
 
     pressed_ = row;
-    if (selectionMode_ == SelectionMode::SingleRow) {
+    if (selectionMode_ == SelectionMode::MultiRow) {
+        // 修饰键语义对齐资源管理器 / TreeView::Extended：
+        //   Ctrl    切换这一行（不动别人）
+        //   Shift   锚点到这一行的一条（替换，不累加）
+        //   裸按    只选这一行，并允许按住往下拖出一段
+        const int mods = e.modifiers();
+        if ((mods & ControlModifier) != 0) {
+            toggleRowSelected(row);
+            selAnchor_ = row;
+            pressed_ = -1;   // Ctrl 点选不算一次"点击"（上层常把 rowClicked 当"打开"）
+        } else if ((mods & ShiftModifier) != 0 && selAnchor_ >= 0) {
+            extendRowSelectionTo(row);
+            pressed_ = -1;
+        } else {
+            selAnchor_ = row;
+            rowDragging_ = true;
+            rowDragMoved_ = false;
+            setRowSelection({row}, row, false);
+        }
+    } else if (selectionMode_ == SelectionMode::SingleRow) {
         setSelectedRow(row, false);
     } else if (selectionMode_ == SelectionMode::Range) {
         const int col = columnIndexAt(lp.x + scrollX());
@@ -1801,6 +1977,15 @@ bool TableView::mouseReleaseEvent(MouseEvent& e) {
         e.accept();
         return true;
     }
+    if (rowDragging_) {
+        rowDragging_ = false;
+        // 按下后没拖动过 = 一次普通的整行点击（上层常拿 rowClicked 当"打开"）
+        const int clicked = pressed_;
+        pressed_ = -1;
+        if (!rowDragMoved_ && clicked >= 0 && rowAtLocal(e.pos().y) == clicked) rowClicked.emit(clicked);
+        e.accept();
+        return true;
+    }
     if (rangeDragging_) {
         rangeDragging_ = false;
         e.accept();
@@ -1825,6 +2010,16 @@ bool TableView::mouseMoveEvent(MouseEvent& e) {
         // Qt 语义：拖的是这一列的右边界，只改这一列，右边的列整体跟着平移。
         // （以前是"左加右减、总宽不变"的 Excel 分割线语义，跟 QHeaderView 不一致，已废弃）
         applyDeviceWidth(resizeCol_, resizeStartW_ + (e.pos().x + scrollX() - resizeStartX_));
+        e.accept();
+        return true;
+    }
+    if (rowDragging_) {
+        // 按住左键拖：从锚点拉出一段（替换，和 Shift 连选同义）
+        const int row = rowAtLocalClamped(e.pos().y);
+        if (row >= 0 && selAnchor_ >= 0 && row != selected_) {
+            extendRowSelectionTo(row);
+            rowDragMoved_ = true;
+        }
         e.accept();
         return true;
     }
@@ -2332,6 +2527,44 @@ bool TableView::keyPressEvent(KeyEvent& e) {
             e.accept();
             return true;
         }
+    }
+
+    // 整行多选：Ctrl+A 全选、空格切换当前行、Shift+方向键扩展、裸方向键"只选这一行"
+    if (selectionMode_ == SelectionMode::MultiRow) {
+        const int mods = e.modifiers();
+        const bool ctrl = (mods & ControlModifier) != 0;
+        const bool shift = (mods & ShiftModifier) != 0;
+        // 0x41 = VK_A（Key 枚举没收录字母键，键值就是 VK 码）
+        if (ctrl && e.key() == 0x41) {
+            selectAll();
+            e.accept();
+            return true;
+        }
+        if (e.key() == Key_Space) {
+            if (selected_ >= 0) toggleRowSelected(selected_);
+            e.accept();
+            return true;
+        }
+        const int base = selected_ >= 0 ? selected_ : firstVisibleRow();
+        int target = base;
+        switch (e.key()) {
+        case Key_Up:       target = selected_ < 0 ? base : std::max(0, base - 1); break;
+        case Key_Down:     target = selected_ < 0 ? base : std::min(rows - 1, base + 1); break;
+        case Key_PageUp:   target = std::max(0, base - visibleRowCount()); break;
+        case Key_PageDown: target = std::min(rows - 1, base + visibleRowCount()); break;
+        case Key_Home:     target = 0; break;
+        case Key_End:      target = rows - 1; break;
+        default:           return ScrollView::keyPressEvent(e);
+        }
+        if (shift && selAnchor_ >= 0) {
+            extendRowSelectionTo(target);
+            ensureRowVisible(target);
+        } else {
+            selAnchor_ = target;
+            setRowSelection({target}, target, true);
+        }
+        e.accept();
+        return true;
     }
 
     // 框选模式：方向键移动活动格，按住 Shift 从锚点拉出一片

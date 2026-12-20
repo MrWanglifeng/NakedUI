@@ -4,7 +4,7 @@
 > 本文是唯一的总览文档，回答三件事：**已具备什么能力 / 还欠什么 / 已完成的部件有哪些已知缺陷**。
 > 下一步做什么、每个部件的功能规格，见 `docs/HANDOFF.md`。
 >
-> 基线：2026-12-13，`master` 分支（提交 `7115804`）；2026-12-20 增补手风琴窗体、原生 Acrylic 与 NakedUIDemo。
+> 基线：2026-12-13，`master` 分支（提交 `7115804`）；2026-12-20 增补手风琴窗体、原生 Acrylic、NakedUIDemo 与 NakedZip 应用展示。
 
 ## 一、规模与形态
 
@@ -80,6 +80,20 @@
 - **Dialog**：卡片式布局，`OverlayPolicy::Modal`，`setCardWidth` / `setCardMaxHeight` / `setBodyMinHeight` / `setBodyScrollable` / `buttonAt` / `setButtonEnabled` / `cardSize`。
 - **Dock**：分割树、四步落点（容器四边条 + 区域十字 + 页签插入光标）、页签拖拽浮出与拖回、整组浮出（拖标题带 / 拖页签组）、浮窗停回原位（记父分割器路径 + 索引 + 比例）、跟手窗透明度（拖动 0.88 / 收进自动隐藏边 0.66）、拖拽中抑制 tooltip、Esc 取消、Flyout 四边自动隐藏、页签溢出改滚动键、JSON v2 快照、命名视角（perspective）、真中央块、Toast 抬到模态之上、F6 区域轮换与 Ctrl+Tab 面板轮换、跨窗口（主窗 ↔ 浮窗）拖拽。
 - **字体**：双路径可切换——GDI `GetGlyphOutlineW` 与自研 `TtfFontEngine`（`nkfont`：GPOS、CFF、可变字体、彩色字形、子集化、回退链），默认走自研路径。
+
+### 3.3 基于 NakedUI 的应用与界面展示（2026-12-20 更新）
+
+![手风琴窗体 · 原生 Windows 11 Acrylic](images/readme-accordion.png)
+
+`AccordionForm` 手风琴窗体：原生 Acrylic 半透明主窗体、展开段与可收起窄轨、窄轨点击弹出面板、圆角联动，以及按窗口强度派生的控件表面透明度。
+
+![NakedZip · 基于 NakedUI 的解压缩工具](images/readme-nakedzip.png)
+
+**NakedZip**：基于 NakedUI 构建的独立解压缩工具。界面使用无边框 Acrylic 半透明主窗体、自绘命令工具栏、最近打开列表和快捷操作卡片，是 NakedUI 在完整桌面应用中的实际落地案例。
+
+更多通用组件截图（选择与分段、文本输入与下拉、数值与取色、树/表数据视图、主题总览）见仓库根目录 `README.md` 的「界面展示」。
+
+本轮补充的库能力：窗口级派生表面透明度总开关（`Window::setSurfaceDerivationEnabled` / `setSurfaceDeriveOpacity`）、`TableView::SelectionMode::MultiRow` 整行多选、`Splitter` 抓手胶囊与拉线样式、原生 Acrylic 交换链 `ResizeBuffers` 原地缩放，以及恢复 `WS_CAPTION` 后的最大化/最小化系统动画与 Snap Layouts 浮层。
 
 ## 四、尾项清单
 

@@ -1670,6 +1670,105 @@ void testHeaderClickSort() {
     check(order == SortOrder::None, "关掉点击排序后不再变化", std::to_string(static_cast<int>(order)));
 }
 
+// ---- 34. 整行多选：Ctrl 点选 / Shift 连选 / 拖选 / Ctrl+A / 键盘 / 模型缩水 ----
+void testMultiRowSelection() {
+    std::printf("\n[34] 整行多选\n");
+    VectorTableModel m;
+    m.setRowCount(200);
+    m.setColumnCount(4);
+    TestTable v;
+    v.setModel(&m);
+    v.setSelectionMode(TableView::SelectionMode::MultiRow);
+    v.setGeometry(Rect(0, 0, 500, 400));
+
+    const int r = v.rowHeight();
+    auto yOf = [r](int row) { return row * r + r / 2; };
+    auto press = [&](int row, int mods) {
+        MouseEvent e(MouseAction::MousePress, Point(40, yOf(row)), Point(0, 0), MouseButton::Left, LeftButton, 0,
+                     mods);
+        v.mousePressEvent(e);
+    };
+    auto release = [&](int row, int mods) {
+        MouseEvent e(MouseAction::MouseRelease, Point(40, yOf(row)), Point(0, 0), MouseButton::Left, LeftButton, 0,
+                     mods);
+        v.mouseReleaseEvent(e);
+    };
+
+    int clicks = 0;
+    v.rowClicked.connect([&](int) { ++clicks; });
+    int selChanges = 0;
+    v.selectionChanged.connect([&] { ++selChanges; });
+
+    press(2, NoModifier);
+    release(2, NoModifier);
+    expectInt("裸点只选一行", v.selectedRowCount(), 1);
+    check(v.isRowSelected(2), "选中的是第 3 行", "ok");
+    expectInt("rowClicked 照常发", clicks, 1);
+
+    press(5, ControlModifier);
+    release(5, ControlModifier);
+    expectInt("Ctrl 点选累加", v.selectedRowCount(), 2);
+    check(v.isRowSelected(2) && v.isRowSelected(5), "两行都在", "ok");
+    expectInt("Ctrl 点选不算一次点击", clicks, 1);
+    expectInt("当前行跟到最后点的", v.selectedRow(), 5);
+
+    press(5, ControlModifier);
+    release(5, ControlModifier);
+    expectInt("Ctrl 再点取消", v.selectedRowCount(), 1);
+    check(!v.isRowSelected(5), "第 6 行已取消", "ok");
+    check(v.isRowSelected(v.selectedRow()), "当前行永远落在选集里", "row=" + std::to_string(v.selectedRow()));
+
+    press(9, ShiftModifier);
+    release(9, ShiftModifier);
+    expectInt("Shift 连选 5..9", v.selectedRowCount(), 5);
+    check(v.isRowSelected(5) && v.isRowSelected(9), "两端都在", "ok");
+
+    // 按住第 2 行拖到第 5 行：拉出一段
+    press(1, NoModifier);
+    MouseEvent mv(MouseAction::MouseMove, Point(40, yOf(4)), Point(0, 0), MouseButton::Left, LeftButton, 0,
+                  NoModifier);
+    v.mouseMoveEvent(mv);
+    expectInt("拖出 1..4 共 4 行", v.selectedRowCount(), 4);
+    release(4, NoModifier);
+
+    v.clearSelection();
+    expectInt("clearSelection 清空选集", v.selectedRowCount(), 0);
+    expectInt("clearSelection 清当前行", v.selectedRow(), -1);
+
+    KeyEvent ctrlA(0x41, ControlModifier, "");
+    v.keyPressEvent(ctrlA);
+    expectInt("Ctrl+A 全选", v.selectedRowCount(), 200);
+    check(v.isRowSelected(0) && v.isRowSelected(199), "首末行都选中", "ok");
+    expectInt("全选仍是虚拟化", v.liveChildren(), 0);
+
+    v.selectRows({7});
+    KeyEvent down(Key_Down, NoModifier, "");
+    v.keyPressEvent(down);
+    expectInt("裸 Down 塌成一行", v.selectedRowCount(), 1);
+    expectInt("裸 Down 落到下一行", v.selectedRow(), 8);
+
+    KeyEvent shiftDown(Key_Down, ShiftModifier, "");
+    v.keyPressEvent(shiftDown);
+    expectInt("Shift+Down 扩成两行", v.selectedRowCount(), 2);
+    check(v.isRowSelected(8) && v.isRowSelected(9), "8/9 都在", "ok");
+
+    KeyEvent space(Key_Space, NoModifier, "");
+    v.keyPressEvent(space);
+    expectInt("空格取消当前行", v.selectedRowCount(), 1);
+
+    check(selChanges >= 10, "selectionChanged 有通知", "n=" + std::to_string(selChanges));
+
+    // 行数缩水：越界行号必须自己消失，不留给上层一堆假行
+    v.selectRows({0, 5, 150});
+    m.setRowCount(100);
+    expectInt("模型缩水后越界项被丢", v.selectedRowCount(), 2);
+    check(!v.isRowSelected(150), "第 151 行已不在选集里", "ok");
+
+    // 回到单选：多选集必须清干净
+    v.setSelectionMode(TableView::SelectionMode::SingleRow);
+    expectInt("换回单选清多选集", v.selectedRowCount(), 0);
+}
+
 } // namespace
 
 int main() {
@@ -1709,6 +1808,7 @@ int main() {
     testFilterSearchApply();
     testSortModel();
     testHeaderClickSort();
+    testMultiRowSelection();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

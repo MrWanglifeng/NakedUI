@@ -680,14 +680,27 @@ void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
 
     // 派生表面透明度：在整棵子树绘制期间把画布的表面填充 alpha 切到窗口 Acrylic 着色强度；
     // 离开作用域（含图层提前 return）必须恢复，不能漏给兄弟控件。
+    // 判定顺序：
+    //   · 透明窗体（原生 Acrylic 生效）整窗自动派生，不需要每个控件单独声明；
+    //   · 控件自己 setDerivedSurfaceOpacity(true) 也照样生效（普通窗体上由宿主给半透明底色）；
+    //   · 窗口总开关关掉时一律不派生，整窗按实色绘制；
+    //   · 非 Acrylic 窗口没有材质强度可用，k=1，派生等于无操作。
     const float prevSurfaceOpacity = c.surfaceFillOpacity();
-    if (derivedSurfaceOpacity_) {
-        // 自身在 Acrylic 窗口内用窗口着色强度；独立顶层弹窗（Popover/菜单）自身没有
-        // Acrylic，但内容从主窗迁出时仍应沿用所属主窗的 Acrylic 强度，避免弹层里控件变回实心。
+    {
         const Window* host = window();
         float k = 1.f;
+        bool derive = derivedSurfaceOpacity_;
         for (int depth = 0; host && depth < 8; ++depth) {
+            // 总开关关掉：整窗一律实色，连控件自己的声明也不生效。
+            if (!host->surfaceDerivationEnabled()) break;
+            // 普通窗体显式给过强度：按它派生（没有 Acrylic 也能出半透明表面）。
+            if (host->surfaceDeriveOpacity() >= 0.f) {
+                derive = true;
+                k = std::clamp(host->surfaceDeriveOpacity(), 0.f, 1.f);
+                break;
+            }
             if (host->acrylicBackdropActive()) {
+                derive = true;
                 k = std::clamp(host->acrylicBackdropOpacity(), 0.f, 1.f);
                 break;
             }
@@ -695,7 +708,8 @@ void Widget::paintTreeCulled(Canvas& c, const Rect& cull) {
             if (!owner || owner == host) break;
             host = owner;
         }
-        c.setSurfaceFillOpacity(k);
+        if (!derive) k = 1.f;
+        if (k < 0.999f) c.setSurfaceFillOpacity(k);
     }
     struct SurfaceOpacityGuard {
         Canvas& canvas;

@@ -32,6 +32,11 @@ public:
         None,
         SingleRow,   // 整行一条
         Range,       // 框选：一个矩形，按格判断
+        // 整行多选（语义对齐 TreeView::Extended）：
+        //   Ctrl 点选切换、Shift 连选、Ctrl+A 全选、空白起拖拉一段、方向键移动当前行、
+        //   Shift+方向键扩展。selected_ 仍是"当前行"（键盘锚点 / 编辑目标 / 焦点框），
+        //   多选集另存一份升序行号表，与虚拟化无关（1M 行也只是几个整数）。
+        MultiRow,
     };
 
     // 选中的格子矩形（内容坐标的行列号，闭区间）。top/left 为 -1 表示没选
@@ -183,6 +188,16 @@ public:
     CellRange selection() const;
     bool isCellSelected(int row, int col) const;   // 委托据此画自己那格
 
+    // ---- 整行多选（SelectionMode::MultiRow）----
+    // 多选集是"整行"的集合，没有格概念（对齐资源管理器的文件列表）。
+    // 一次操作只发一次 selectionChanged；rowSelected 只在当前行真的变了时发。
+    void selectRows(const std::vector<int>& rows);       // 整份替换（越界项丢弃，当前行取最后一个）
+    std::vector<int> selectedRows() const { return selRows_; }   // 升序、去重
+    int selectedRowCount() const { return static_cast<int>(selRows_.size()); }
+    bool isRowSelected(int row) const;                   // 其余模式等价 row == selectedRow()
+    void selectAll();                                    // MultiRow 全选；其余模式选第一行
+    void clearSelection();                               // 清空（当前行也置 -1）
+
     // ---- 自动换行 ----
     // 开了之后一格里按列宽折行；auto_row_height 打开时行高按内容实时算
     // （列宽变化、换模型都会重算），关掉时行高固定，超出部分裁掉。
@@ -259,6 +274,7 @@ public:
 
     Signal<int> rowSelected;      // 选择落到某一行（键盘/点击都发）
     Signal<int> rowClicked;       // 左键按下与松开在同一行
+    Signal<> selectionChanged;    // 多选集变了（拖选整段只发一次）
     Signal<int> headerClicked;    // 点表头某一列（排序请 Model 自己换顺序后发 changed）
     Signal<int, SortOrder> sortChanged;   // 点表头完成了一次排序（列号 / 新方向）
     Signal<int, int> columnResized;   // (列号, 新宽度/设备像素)，拖完松手才发
@@ -301,6 +317,10 @@ private:
     void paintRow(Canvas& c, int row, const Rect& rowRect, int firstCol, int lastCol);
     void paintHeader(Canvas& c, const Rect& headerRect, int firstCol, int lastCol);
     void setSelectedRow(int row, bool ensureScroll);
+    // 多选集统一入口：排好序、去重、夹边界，脏整表（虚拟化只重画可见行）后发信号
+    void setRowSelection(std::vector<int> rows, int current, bool ensureScroll);
+    void toggleRowSelected(int row);
+    void extendRowSelectionTo(int row);     // 从 selAnchor_ 拉/收到 row（替换，不累加）
     void ensureRowVisible(int row);
     void updateRow(int row);
     void setRangeFrom(int anchorRow, int anchorCol, int activeRow, int activeCol);
@@ -404,6 +424,13 @@ private:
     int anchorRow_ = -1, anchorCol_ = -1;
     int activeRow_ = -1, activeCol_ = -1;
     bool rangeDragging_ = false;
+
+    // 整行多选：升序行号表 + Shift 连选/拖选的锚点 + "按住左键拖一段"标志。
+    // 只存整数，和一张表有几百万行无关。
+    std::vector<int> selRows_;
+    int selAnchor_ = -1;
+    bool rowDragging_ = false;
+    bool rowDragMoved_ = false;   // 这次按下有没有真拖出一段（决定松手算不算 rowClicked）
 
     // 拖列宽（Qt 语义）：只改被拖的那一列，右边的列跟着平移，总宽会变（超了出横条）
     int resizeCol_ = -1;

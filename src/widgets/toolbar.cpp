@@ -825,7 +825,7 @@ void Toolbar::paint(Canvas& c) {
     if (s.shape) {
         s.shape.call(c, r, st);
     } else if (s.bg.a > 0) {
-        c.fillRoundRect(r, panelR, s.bg);
+        c.fillRoundRect(r, panelR, c.deriveSurfaceFill(s.bg));
     }
     const int bw = visualStroke(c, s.borderWidth);
     if (s.border.a > 0 && bw > 0) {

@@ -346,8 +346,15 @@ void Window::paintPopupSurface(Canvas& canvas, const Size& clientSize) {
         float derivedK = 1.f;
         bool derivedBackdrop = false;
         if (popupContent_ && (popupContent_->derivedSurfaceOpacity() ||
-                              popupContent_->inDerivedSurfaceOpacityTree())) {
+                              popupContent_->inDerivedSurfaceOpacityTree() ||
+                              (popupOwner_ && popupOwner_->surfaceDerivationEnabled()))) {
             for (Window* o = popupOwner_; o;) {
+                if (!o->surfaceDerivationEnabled()) break;
+                if (o->surfaceDeriveOpacity() >= 0.f) {
+                    derivedK = std::clamp(o->surfaceDeriveOpacity(), 0.f, 1.f);
+                    derivedBackdrop = true;
+                    break;
+                }
                 if (o->acrylicBackdropActive()) {
                     derivedK = std::clamp(o->acrylicBackdropOpacity(), 0.f, 1.f);
                     derivedBackdrop = true;
@@ -575,6 +582,29 @@ Color Window::acrylicTint(const Color& base, float factor) const {
     const float k = std::clamp(acrylicOpacity_ * std::clamp(factor, 0.f, 1.5f), 0.f, 1.f);
     const int a = std::clamp(static_cast<int>(static_cast<float>(base.a) * k + 0.5f), 0, 255);
     return Color(base.r, base.g, base.b, static_cast<uint8_t>(a));
+}
+
+void Window::setSurfaceDerivationEnabled(bool on) {
+    if (surfaceDerivation_ == on) return;
+    surfaceDerivation_ = on;
+    // 整窗表面都会跟着变：弹层与伴生投影层也必须重画，否则会残留上一帧的实色底。
+    invalidateAll();
+    for (Window* p : popupWindows_) {
+        if (p) p->invalidateAll();
+    }
+    if (shown_ && impl_) impl_->invalidate();
+}
+
+void Window::setSurfaceDeriveOpacity(float k) {
+    const float v = std::isfinite(k) ? k : -1.f;
+    const float clamped = v < 0.f ? -1.f : std::clamp(v, 0.25f, 1.f);
+    if (surfaceDeriveOverride_ == clamped) return;
+    surfaceDeriveOverride_ = clamped;
+    invalidateAll();
+    for (Window* p : popupWindows_) {
+        if (p) p->invalidateAll();
+    }
+    if (shown_ && impl_) impl_->invalidate();
 }
 
 void Window::setBackdropBlur(bool on, float radiusDp, float tintOpacity) {
@@ -1221,7 +1251,13 @@ void Window::framePaint(Canvas& canvas, const Size& clientSize) {
     canvas.restore();
 
     // 主树 + 浮层
+    // 浮层（对话框/Toast/Tooltip 这些 overlay 控件）不挂在控件树里、由窗口直接画，
+    // 所以窗口级派生强度要在这里给一次基线：透明窗体下浮层卡片同样按着色强度派生。
     canvas.save();
+    if (surfaceDerivation_ && acrylic) {
+        const float k = std::clamp(acrylicOpacity_, 0.f, 1.f);
+        if (k < 0.999f) canvas.setSurfaceFillOpacity(k);
+    }
     paintTree(canvas);
     paintOverlays(canvas);
     canvas.restore();

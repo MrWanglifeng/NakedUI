@@ -14,19 +14,39 @@
 
 12 套内置主题可实时切换；同一套控件和绘制内核覆盖深色、浅色与高对比配色。
 
+### 通用组件
+
+![选择与分段](docs/images/readme-selection.png)
+
+![文本输入与下拉](docs/images/readme-inputs.png)
+
+![数值与取色](docs/images/readme-numeric-color.png)
+
+![数据视图：TreeView / TableView / Splitter](docs/images/readme-data.png)
+
+![主题总览](docs/images/readme-themes.png)
+
+选择与分段、文本输入与下拉、数值与取色、树/表数据视图、主题切换均由同一套控件与渲染内核实现。
+
+### Ribbon 与 Dock
+
 ![Ribbon 功能区 + Dock 停靠工作区](docs/images/readme-ribbon.png)
 
 ![Dock 自动隐藏侧条](docs/images/readme-dock.png)
 
 Ribbon 三档密度、组折叠与溢出收纳；Dock 四边停靠、并页签、浮出、自动隐藏侧条、布局保存与恢复。
 
+### 手风琴窗体
+
 ![手风琴窗体 · 原生 Windows 11 Acrylic](docs/images/readme-accordion.png)
 
-![手风琴控件 · 派生表面透明度](docs/images/readme-accordion-controls.png)
-
-![手风琴折叠窄轨 · 属性弹出面板](docs/images/readme-accordion-popup.png)
-
 `AccordionForm` 手风琴窗体：原生 Acrylic 半透明窗体、可收起窄轨、窄轨点击弹出面板、控件表面按窗口透明度派生，同时保持文字、边框和交互指示器清晰不透明。
+
+## 基于 NakedUI 的应用
+
+![NakedZip · 基于 NakedUI 的解压缩工具](docs/images/readme-nakedzip.png)
+
+**NakedZip**：基于 NakedUI 构建的解压缩工具。界面采用无边框 Acrylic 半透明主窗体、自绘命令工具栏、最近打开列表与快捷操作卡片，是 NakedUI 在完整桌面应用中的实际落地案例。
 
 ## 特性
 

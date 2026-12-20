@@ -20,10 +20,6 @@ NakedUI 组件示例，拆成 **三个独立可执行程序**，位于 `examples
 
 ![手风琴窗体 · 原生 Acrylic](docs/05-accordion.png)
 
-![手风琴控件 · 派生表面透明度](docs/06-accordion-controls.png)
-
-![手风琴折叠窄轨 · 属性弹出面板](docs/07-accordion-popup.png)
-
 ## 构建（Windows + MinGW）
 
 ```powershell

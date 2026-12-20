@@ -129,6 +129,22 @@ public:
     // 控件层级系数折算；非 Acrylic 窗口原样返回。
     Color acrylicTint(const Color& base, float factor = 1.f) const;
 
+    // ---- 表面透明度派生（总开关）----
+    // 打开（默认）后，凡是用了原生 Acrylic 的窗口（即“透明窗体”），整窗控件表面自动按
+    // 窗口着色强度派生 alpha，不需要逐个控件再调 Widget::setDerivedSurfaceOpacity()；
+    // 文字、描边、图标、进度/开关/滑杆这类指示器本来就不吃派生，保持原样。
+    // 关掉则整窗一律按实色绘制（含弹层的背景压暗层）。
+    // 普通（非 Acrylic）窗体：本开关不会让它们变透明——派生强度 k 由 Acrylic 提供，
+    // 没有材质时 k=1，等于未开启；要在普通窗体上使用半透明表面，必须显式调用
+    // Widget::setDerivedSurfaceOpacity(true) 并由宿主自己给出半透明底色。
+    void setSurfaceDerivationEnabled(bool on);
+    bool surfaceDerivationEnabled() const { return surfaceDerivation_; }
+    // 普通窗体显式指定派生强度：默认 <0 = 只跟随 Acrylic（没有材质就不派生）。
+    // 给 >=0 的值后，即使窗口没有 Acrylic，也会按该强度（夹到 0.25..1）派生表面 alpha，
+    // 用于"抓屏模糊 / 自绘半透明底"这类没有系统材质的窗体。
+    void setSurfaceDeriveOpacity(float k);
+    float surfaceDeriveOpacity() const { return surfaceDeriveOverride_; }
+
     // ---- 高斯模糊毛玻璃背景 ----
     // 抓取窗口背后的桌面，降采样后用三次盒式模糊近似高斯，再以 tintOpacity 的深色底
     // 压暗作为窗口背景。配合半透明主题表面即可得到真正的“毛玻璃”效果。
@@ -449,6 +465,8 @@ private:
     bool popupBackdrop_ = true;
     bool acrylicBackdrop_ = false;
     float acrylicOpacity_ = 0.88f;
+    bool surfaceDerivation_ = true;
+    float surfaceDeriveOverride_ = -1.f;
     int popupPadding_ = 0;
     int popupRadiusDp_ = 8;
     float popupReveal_ = 1.f;

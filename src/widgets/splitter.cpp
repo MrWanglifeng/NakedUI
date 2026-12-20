@@ -259,8 +259,10 @@ void Splitter::paint(Canvas& c) {
             if (hasPaneBg) {
                 // 两侧分别取自相邻面板底色：左右/上下分栏都在把手处按中线切开，
                 // 面板颜色在视觉上直接接到把手边缘，不再出现一条异色灰条。
-                const Color l = leftBg.a > 0 ? leftBg : s.handleIdle;
-                const Color rgt = rightBg.a > 0 ? rightBg : s.handleIdle;
+                // 面板报的是表面令牌（实色），要和面板自己 paint 时一样走派生，
+                // 否则透明窗体下两侧面板是半透明、把手却是同令牌的实色，会露出一条实色竖条。
+                const Color l = c.deriveSurfaceFill(leftBg.a > 0 ? leftBg : s.handleIdle);
+                const Color rgt = c.deriveSurfaceFill(rightBg.a > 0 ? rightBg : s.handleIdle);
                 if (orientation_ == Orientation::Horizontal) {
                     const int mid = r.x + r.w / 2;
                     if (mid > r.x) c.fillRect(Rect(r.x, r.y, mid - r.x, r.h), l);
@@ -281,15 +283,56 @@ void Splitter::paint(Canvas& c) {
             const int gap = dp(std::max(1, s.dotGap));
             const int n = std::max(1, std::min(5, s.dotCount));
             const Color col = hot ? s.gripHover : s.gripIdle;
-            const int cx = r.x + r.w / 2;
-            const int cy = r.y + r.h / 2;
+            // 中心用 2 倍坐标算：把手宽/高为奇数时真实中心落在半像素上，
+            // 画出来的点、胶囊、拉线按把手同奇偶对齐宽度，才不会被整除截断整体偏半个像素。
+            const int c2x = 2 * r.x + r.w;
+            const int c2y = 2 * r.y + r.h;
             const int first = -((n - 1) / 2);
+            auto sameParity = [](int v, int ref) { return ((v ^ ref) & 1) != 0 ? v + 1 : v; };
+            const int dotX = sameParity(dot, r.w);
+            const int dotY = sameParity(dot, r.h);
+            // 抓握胶囊：三点包围盒按 pad 外扩，宽高与把手同奇偶，居中不偏
+            const int dotsH = (n - 1) * gap + dotY;
+            const int padX = std::max(0, dp(std::max(0, s.gripCapPadX)));
+            const int padY = std::max(0, dp(std::max(0, s.gripCapPadY)));
+            const int capWAligned = sameParity(std::max(dotX, dotX + padX * 2), r.w);
+            const int capHAligned = std::min(r.h, sameParity(std::min(r.h, dotsH + padY * 2), r.h));
+            const Rect cap((c2x - capWAligned) / 2, (c2y - capHAligned) / 2, capWAligned, capHAligned);
+            const int capR = std::min(capWAligned, capHAligned) / 2;
+            // 拉线贯穿把手整段，胶囊底色随后把中段盖住，线从胶囊两端接入
+            if (s.gripRailLogical > 0) {
+                const int rail = std::max(1, dp(std::max(1, s.gripRailLogical)));
+                if (orientation_ == Orientation::Horizontal) {
+                    const int railX = sameParity(rail, r.w);
+                    c.fillRect(Rect((c2x - railX) / 2, r.y, railX, r.h), col);
+                } else {
+                    const int railY = sameParity(rail, r.h);
+                    c.fillRect(Rect(r.x, (c2y - railY) / 2, r.w, railY), col);
+                }
+            }
+            // 胶囊：外圈填边框色 + 内圈填底色，两次实心圆角填充画出实心描边
+            // （不用 strokeRoundRect：透明窗体下描边在部分后端会被衰减成半透明）
+            if (s.gripCapFill.a > 0 || s.gripCapBorder.a > 0) {
+                const Color fill = s.gripCapFill.a > 0 ? s.gripCapFill : s.gripCapBorder;
+                if (s.gripCapBorder.a > 0) {
+                    const Color border = detail::mix01(s.gripCapBorder, s.gripHover, hot ? hover01_ : 0.f);
+                    c.fillRoundRect(cap, capR, border);
+                    const int t = std::max(1, dp(1));
+                    const Rect inner = cap.adjusted(t, t, t, t);
+                    if (inner.w > 0 && inner.h > 0)
+                        c.fillRoundRect(inner, std::max(0, capR - t), fill);
+                } else {
+                    c.fillRoundRect(cap, capR, fill);
+                }
+            }
             for (int k = 0; k < n; ++k) {
                 const int off = (first + k) * gap;
                 if (orientation_ == Orientation::Horizontal) {
-                    c.fillRoundRect(Rect(cx - dot / 2, cy + off - dot / 2, dot, dot), dot, col);
+                    c.fillRoundRect(Rect((c2x - dotX) / 2, (c2y - dotY) / 2 + off, dotX, dotY),
+                                    std::min(dotX, dotY), col);
                 } else {
-                    c.fillRoundRect(Rect(cx + off - dot / 2, cy - dot / 2, dot, dot), dot, col);
+                    c.fillRoundRect(Rect((c2x - dotX) / 2 + off, (c2y - dotY) / 2, dotX, dotY),
+                                    std::min(dotX, dotY), col);
                 }
             }
         }

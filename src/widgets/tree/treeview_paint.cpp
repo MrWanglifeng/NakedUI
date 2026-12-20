@@ -318,7 +318,7 @@ void TreeView::paint(Canvas& c) {
         vs.enabled = isEnabled();
         s.headerShape.call(c, headerRect, vs);
     } else {
-        c.fillRect(headerRect, s.headerBg);
+        c.fillRect(headerRect, c.deriveSurfaceFill(s.headerBg));
     }
     c.setFont(font);
     int x = -scrollX();
