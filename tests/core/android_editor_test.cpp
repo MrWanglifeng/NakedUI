@@ -8,11 +8,20 @@ using namespace nui;
 
 int main() {
     Window w;
+    w.Widget::setVisible(true);
     auto* line = new LineEdit(&w);
     auto* plain = new PlainTextEdit(&w);
+    line->setGeometry({16, 20, 260, 44});
     w.setFocusWidget(line);
     const auto old = w.focusGeneration();
     line->setText("A😀中B");
+    // 前置图标占用的空间必须同时作用于 Android 手柄、输入法光标和触摸命中。
+    const auto beforeIcon = line->textPositionRect(0);
+    line->setLeadingIcon(IconId::Search);
+    line->setClearButtonEnabled(true);
+    const auto start = line->textPositionRect(0);
+    CHECK(start.x > beforeIcon.x && line->inputMethodRect().x == start.x);
+    CHECK(line->textOffsetAt({start.x, start.y + start.h / 2}) == 0);
     line->setSelectionUtf16(1, 3);
     CHECK(line->selectedText() == "😀");
     line->replaceSelectionFromPlatform("好");
@@ -24,6 +33,18 @@ int main() {
     line->replaceSelectionFromPlatform("X");
     CHECK(line->text() == "A😀中B");
     line->setReadOnly(false);
+    const Rect bounds = line->windowRect();
+    const Point clear{bounds.right() - line->dp(15), bounds.y + bounds.h / 2};
+    CHECK(w.frameTouch({TouchAction::Down, 1, clear}) == TouchResponse::Pending);
+    w.frameTouchCancel();
+    CHECK(line->text() == "A😀中B");
+    w.frameComposition("zhong", false, 2);
+    CHECK(line->compositionCursor() == 2);
+    w.frameTouch({TouchAction::Down, 2, clear});
+    CHECK(w.frameTouch({TouchAction::Up, 2, clear}) == TouchResponse::Editor);
+    CHECK(line->text().empty() && line->compositionCursor() == 0 && w.focusWidget() == line);
+    line->undo();
+    CHECK(line->text() == "A😀中B");
     line->setText("pre-body-suf");
     line->setReadOnlyPrefix(4);
     line->setReadOnlySuffix(4);
@@ -51,5 +72,5 @@ int main() {
     const auto token = w.focusGeneration();
     delete plain;
     CHECK(w.focusGeneration() != token && w.focusWidget() == nullptr);
-    std::puts("PASS editor ranges, composition, undo, guarded focus");
+    std::puts("PASS editor ranges, leading icon, touch clear, composition, undo, guarded focus");
 }
