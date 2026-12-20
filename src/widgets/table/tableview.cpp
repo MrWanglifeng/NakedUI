@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <numeric>
 #include <string>
 
 namespace nui {
@@ -91,45 +92,6 @@ void paintSortArrow(Canvas& c, const Rect& r, bool up, const Color& col) {
     c.fillPath(g, Point(r.x, r.y), col);
 }
 
-int columnXOf(const std::vector<int>& widths, int col) {
-    int x = 0;
-    for (int i = 0; i < col && i < static_cast<int>(widths.size()); ++i) x += widths[i];
-    return x;
-}
-
-// ---- 查找用的小工具：UTF-8 安全（只在 ASCII 上做大小写折叠，中文没有大小写）----
-char lowerAscii(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; }
-
-bool wordByte(unsigned char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80;
-}
-
-// 返回字节下标，找不到返回 std::string_view::npos
-std::size_t findText(std::string_view hay, std::string_view needle, bool matchCase, bool wholeWord) {
-    if (needle.empty() || needle.size() > hay.size()) return std::string_view::npos;
-    const std::size_t last = hay.size() - needle.size();
-    for (std::size_t i = 0; i <= last; ++i) {
-        bool ok = true;
-        for (std::size_t k = 0; k < needle.size(); ++k) {
-            const char a = matchCase ? hay[i + k] : lowerAscii(hay[i + k]);
-            const char b = matchCase ? needle[k] : lowerAscii(needle[k]);
-            if (a != b) {
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) continue;
-        if (wholeWord) {
-            const bool leftOk = i == 0 || !wordByte(static_cast<unsigned char>(hay[i - 1]));
-            const bool rightOk = i + needle.size() >= hay.size() ||
-                                 !wordByte(static_cast<unsigned char>(hay[i + needle.size()]));
-            if (!leftOk || !rightOk) continue;
-        }
-        return i;
-    }
-    return std::string_view::npos;
-}
-
 } // namespace
 
 TableView::TableView(Widget* parent) : ScrollView(parent) {
@@ -160,6 +122,10 @@ TableView::~TableView() {
 
 void TableView::setModel(TableModel* m) {
     if (m == model_) return;
+    closeFindReplace();
+    currentCol_ = -1;
+    cancelHeaderDrag();
+    columnOrder_.clear();
     cancelEdit();   // 换模型后原来那一格可能已经不存在了
     if (model_) {
         model_->changed.disconnect(changedConn_);
@@ -175,14 +141,14 @@ void TableView::setModel(TableModel* m) {
     rowsInsertedConn_ = 0;
     rowsRemovedConn_ = 0;
     if (model_) {
-        changedConn_ = model_->changed.connect([this]() { onModelChanged(); });
-        cellConn_ = model_->cellChanged.connect([this](int r, int c) { onModelCellChanged(r, c); });
+        changedConn_ = model_->changed.connect(guard(), [this]() { onModelChanged(); });
+        cellConn_ = model_->cellChanged.connect(guard(), [this](int r, int c) { onModelCellChanged(r, c); });
         // 区间通知：一条信号覆盖"一整段变了"，View 只脏可见交集
-        dataConn_ = model_->dataChanged.connect(
+        dataConn_ = model_->dataChanged.connect(guard(),
             [this](int r0, int r1, int c0, int c1) { onModelDataChanged(r0, r1, c0, c1); });
         // 结构变化（行增删）：行高缓存按行索引存，必须整体重排 —— 这条不能省
-        rowsInsertedConn_ = model_->rowsInserted.connect([this](int, int) { onModelChanged(); });
-        rowsRemovedConn_ = model_->rowsRemoved.connect([this](int, int) { onModelChanged(); });
+        rowsInsertedConn_ = model_->rowsInserted.connect(guard(), [this](int, int) { onModelChanged(); });
+        rowsRemovedConn_ = model_->rowsRemoved.connect(guard(), [this](int, int) { onModelChanged(); });
     }
     selected_ = -1;
     hover_ = -1;
@@ -204,6 +170,7 @@ void TableView::setModel(TableModel* m) {
 
 void TableView::onModelChanged() {
     ++resets_;
+    currentCol_ = -1;
     if (isEditing()) {
         // 换顺序/换筛选之后原来那一格可能已经不是它了，直接收掉编辑态
         cancelEdit();
@@ -212,7 +179,8 @@ void TableView::onModelChanged() {
         const int rows = model_->rowCount();
         if (selected_ >= rows) selected_ = -1;
         if (hover_ >= rows) hover_ = -1;
-        if (anchorRow_ >= rows || anchorCol_ >= model_->columnCount()) {
+        if (anchorRow_ >= rows || activeRow_ >= rows || anchorCol_ >= model_->columnCount() ||
+            activeCol_ >= model_->columnCount()) {
             anchorRow_ = anchorCol_ = activeRow_ = activeCol_ = -1;
         }
         // 多选集跟着夹：排序/筛选换了行序，旧行号就指到别人身上了，
@@ -236,10 +204,8 @@ void TableView::onModelChanged() {
     hoverCol_ = -1;
     syncHeaderAuto();
     // 排序/筛选只是换显示顺序，列宽不该跟着被"打回设计值"：只有列数真变了才重建度量
-    if ((model_ ? model_->columnCount() : 0) != metricsCols_) {
-        syncMetrics();
-        resizeSections();
-    }
+    if (!headerVisible_) cancelHeaderDrag();
+    if (columnCount() != static_cast<int>(columnOrder_.size())) resizeSections();
     recomputeRowHeights();   // 筛选/排序会换掉整批行，行高跟着重算
     updateScrollBars();
     setScrollOffset(scrollX(), scrollY());
@@ -256,10 +222,8 @@ void TableView::onModelCellChanged(int row, int col) {
         setScrollOffset(scrollX(), scrollY());
     }
     if (row < firstVisibleRow() || row > lastVisibleRow()) return;      // 视口外的格子不值得脏
-    if (col < firstVisibleColumn() || col > lastVisibleColumn()) return;
     const Rect cr = cellRect(row, col);
-    if (cr.isEmpty()) return;
-    update(Rect(cr.x, cr.y - scrollY(), cr.w, rowHeightAt(row)));
+    update(cr.translated(-scrollX(), -scrollY()).intersected(viewport()));
 }
 
 void TableView::onModelDataChanged(int firstRow, int lastRow, int firstCol, int lastCol) {
@@ -275,19 +239,22 @@ void TableView::onModelDataChanged(int firstRow, int lastRow, int firstCol, int 
     // 只脏"可见窗口 ∩ 区间"：一页 40 张缩略图渲染完，视口里可能只露出 6 张
     const int r0 = std::max(firstRow, firstVisibleRow());
     const int r1 = std::min(lastRow, lastVisibleRow());
-    const int c0 = std::max(firstCol, firstVisibleColumn());
-    const int c1 = std::min(lastCol, lastVisibleColumn());
-    if (r0 > r1 || c0 > c1) return;   // 区间整个在视口外
-    const Rect a = cellRect(r0, c0);
-    const Rect b = cellRect(r1, c1);
-    if (a.isEmpty() || b.isEmpty()) return;
-    // 一次外接矩形，而不是逐格 update：40 格逐格会排 40 个脏区、40 次迭代，
-    // 而它们本来就是连成一片的
-    const int x0 = std::min(a.x, b.x);
-    const int y0 = std::min(a.y, b.y);
-    const int x1 = std::max(a.x + a.w, b.x + b.w);
-    const int y1 = std::max(a.y + a.h, b.y + b.h);
-    update(Rect(x0, y0 - scrollY(), x1 - x0, y1 - y0));
+    if (r0 < 0 || r0 > r1) return;
+    // 模型列区间在换序后可能不连续，只扫描可见列，合并成一个脏矩形。
+    const int first = visualIndexAt(scrollX());
+    const int last = lastVisibleVisualIndex();
+    if (first < 0) return;
+    int x0 = -1, x1 = -1;
+    for (int i = first; i <= last; ++i) {
+        const int col = columnOrder_[i];
+        if (col < firstCol || col > lastCol) continue;
+        if (x0 < 0) x0 = columnX(col);
+        x1 = columnEdges_[i];
+    }
+    if (x0 < 0) return;
+    const int y0 = rowTop(r0);
+    update(Rect(x0 - scrollX(), y0 - scrollY(), x1 - x0, rowTop(r1) + rowHeightAt(r1) - y0)
+               .intersected(viewport()));
 }
 
 void TableView::syncHeaderAuto() {
@@ -303,14 +270,6 @@ void TableView::syncHeaderAuto() {
 void TableView::syncMetrics() {
     rowH_ = std::max(1, dp(rowHeightLogical_));
     headerH_ = dp(headerHeightLogical_);
-    const int cols = columnCount();
-    metricsCols_ = cols;
-    widths_.assign(static_cast<size_t>(std::max(0, cols)), 0);
-    for (int c = 0; c < cols; ++c) {
-        const int logical = c < static_cast<int>(columnLogical_.size()) ? columnLogical_[c]
-                                                                        : defaultColumnLogical_;
-        widths_[static_cast<size_t>(c)] = std::max(1, dp(logical));
-    }
 }
 
 void TableView::notifyStyleChanged() {
@@ -361,8 +320,7 @@ void TableView::setRowHeight(int logicalPx) {
 }
 
 void TableView::setColumnWidths(std::vector<int> logicalWidths) {
-    columnLogical_ = std::move(logicalWidths);
-    syncMetrics();
+    columnLogical_.assign(logicalWidths.begin(), logicalWidths.end());
     resizeSections();   // 末列铺满要在列宽重建之后做
     recomputeRowHeights();      // 列宽变了：自动换行的行高要重算
     positionEditor();   // 列宽变了，编辑框要跟着格子走（尤其是最后一列）
@@ -373,9 +331,6 @@ void TableView::setColumnWidths(std::vector<int> logicalWidths) {
 
 void TableView::setMinimumColumnWidth(int logicalPx) {
     minColumnLogical_ = std::max(8, logicalPx);
-    const int lo = dp(minColumnLogical_);
-    for (int& w : widths_) w = std::max(w, lo);
-    syncMetrics();
     resizeSections();
     recomputeRowHeights();
     positionEditor();
@@ -394,7 +349,6 @@ void TableView::setColumnWidth(int col, int logicalPx) {
     int v = std::max(minColumnLogical_, logicalPx);
     if (maxColumnLogical_ > 0) v = std::min(v, std::max(minColumnLogical_, maxColumnLogical_));
     columnLogical_[static_cast<size_t>(col)] = v;
-    syncMetrics();
     resizeSections();
     recomputeRowHeights();
     positionEditor();
@@ -405,10 +359,10 @@ void TableView::setColumnWidth(int col, int logicalPx) {
 
 // 这一列"存着的宽度"（设备像素）：逻辑值是源，DPI 变了按同一比例重算
 int TableView::storedWidth(int col) const {
-    const int logical = col >= 0 && col < static_cast<int>(columnLogical_.size())
-                            ? columnLogical_[static_cast<size_t>(col)]
-                            : defaultColumnLogical_;
-    return std::max(1, dp(logical));
+    const float logical = col >= 0 && col < static_cast<int>(columnLogical_.size())
+                              ? columnLogical_[static_cast<size_t>(col)]
+                              : defaultColumnLogical_;
+    return std::max(1, static_cast<int>(std::lround(logical * scaleFactor())));
 }
 
 void TableView::applyDeviceWidth(int col, int deviceWidth) {
@@ -420,12 +374,13 @@ void TableView::applyDeviceWidth(int col, int deviceWidth) {
     const int maxW = maxColumnLogical_ > 0 ? std::max(minW, dp(maxColumnLogical_)) : 0;
     int w = std::max(minW, deviceWidth);
     if (maxW > 0) w = std::min(w, maxW);
+    if (w == columnWidth(col)) return;
     // 逻辑宽度跟着回写：下次换 DPI 还能按同比例重算，而不是退回默认值
     const float s = scaleFactor() > 0.f ? scaleFactor() : 1.f;
     if (col >= static_cast<int>(columnLogical_.size())) {
         columnLogical_.resize(static_cast<size_t>(col) + 1, defaultColumnLogical_);
     }
-    columnLogical_[static_cast<size_t>(col)] = std::max(minColumnLogical_, static_cast<int>(std::lround(w / s)));
+    columnLogical_[static_cast<size_t>(col)] = w / s;
     resizeSections();
     recomputeRowHeights();   // 拖列宽时行高实时跟着变
     positionEditor();        // 编辑框得跟着变宽变窄
@@ -441,10 +396,7 @@ int TableView::columnWidth(int col) const {
 }
 
 int TableView::totalColumnWidth() const {
-    const int cols = columnCount();
-    int w = 0;
-    for (int c = 0; c < cols; ++c) w += columnWidth(c);
-    return w;
+    return columnEdges_.empty() ? 0 : columnEdges_.back();
 }
 
 // ---- 列宽重算（Qt QHeaderView::resizeSections 的口径）----
@@ -459,11 +411,21 @@ int TableView::totalColumnWidth() const {
 // 合计超过视口就照实超：横向滚动条自己会出来（AsNeeded），不在这里硬压列宽。
 void TableView::resizeSections() {
     const int cols = columnCount();
+    if (cols != static_cast<int>(columnOrder_.size())) {
+        cancelHeaderDrag();
+        columnOrder_.resize(std::max(0, cols));
+        std::iota(columnOrder_.begin(), columnOrder_.end(), 0);
+    }
     if (cols <= 0) {
         widths_.clear();
+        visualIndices_.clear();
+        columnEdges_.clear();
         return;
     }
     widths_.resize(static_cast<size_t>(cols), 1);
+    visualIndices_.resize(cols);
+    columnEdges_.resize(cols);
+    for (int i = 0; i < cols; ++i) visualIndices_[columnOrder_[i]] = i;
 
     const int minW = std::max(1, dp(minColumnLogical_));
     const int maxW = maxColumnLogical_ > 0 ? std::max(minW, dp(maxColumnLogical_)) : 0;
@@ -502,19 +464,23 @@ void TableView::resizeSections() {
         int share = avail / stretchCount;
         if (share < minW) share = minW;
         int lastStretch = -1;
-        for (int c = 0; c < cols; ++c) {
-            if (columnResizeMode(c) == ResizeMode::Stretch) lastStretch = c;
-        }
-        for (int c = 0; c < cols; ++c) {
-            if (columnResizeMode(c) == ResizeMode::Stretch) widths_[static_cast<size_t>(c)] = share;
+        for (int c : columnOrder_) {
+            if (columnResizeMode(c) != ResizeMode::Stretch) continue;
+            lastStretch = c;
+            widths_[c] = share;
         }
         // 除不尽的零头给最后一个 Stretch 段：合计正好等于视口，右边不留一条缝
         const int rest = avail - share * stretchCount;
         if (rest > 0 && lastStretch >= 0) widths_[static_cast<size_t>(lastStretch)] += rest;
     } else if (stretchLast_ && cols > 0) {
-        int others = 0;
-        for (int c = 0; c < cols - 1; ++c) others += widths_[static_cast<size_t>(c)];
-        widths_[static_cast<size_t>(cols - 1)] = std::max(minW, vpw - others);
+        const int last = columnOrder_.back();
+        const int others = sum - widths_[last];
+        widths_[last] = std::max(minW, vpw - others);
+    }
+    int x = 0;
+    for (int i = 0; i < cols; ++i) {
+        x += widths_[columnOrder_[i]];
+        columnEdges_[i] = x;
     }
 }
 
@@ -528,7 +494,7 @@ TableView::ResizeMode TableView::columnResizeMode(int col) const {
 
 bool TableView::columnUserResizable(int col) const {
     if (col < 0 || col >= columnCount()) return false;
-    if (stretchLast_ && col == columnCount() - 1) return false;   // 被末列铺满接管
+    if (stretchLast_ && visualColumnIndex(col) == columnCount() - 1) return false;
     return columnResizeMode(col) == ResizeMode::Interactive;
 }
 
@@ -663,6 +629,7 @@ void TableView::setHeaderVisible(bool on) {
     headerExplicit_ = true;
     if (on == headerVisible_) return;
     headerVisible_ = on;
+    if (!on) cancelHeaderDrag();
     setScrollOffset(scrollX(), scrollY());
     update();
 }
@@ -671,6 +638,7 @@ void TableView::setHeaderHeight(int logicalPx) {
     logicalPx = std::max(0, logicalPx);
     if (logicalPx == headerHeightLogical_) return;
     headerHeightLogical_ = logicalPx;
+    if (!logicalPx) cancelHeaderDrag();
     syncMetrics();
     setScrollOffset(scrollX(), scrollY());
     update();
@@ -726,7 +694,7 @@ Rect TableView::rowRect(int row) const {
 Rect TableView::cellRect(int row, int col) const {
     if (row < 0 || col < 0 || !model_) return Rect();
     if (row >= model_->rowCount() || col >= model_->columnCount()) return Rect();
-    return Rect(columnXOf(widths_, col), rowTop(row), columnWidth(col), rowHeightAt(row));
+    return Rect(columnX(col), rowTop(row), columnWidth(col), rowHeightAt(row));
 }
 
 int TableView::rowIndexAt(int contentY) const {
@@ -745,15 +713,27 @@ int TableView::rowIndexAt(int contentY) const {
     return row < rows ? row : -1;
 }
 
+int TableView::logicalColumnIndex(int visualIndex) const {
+    return visualIndex >= 0 && visualIndex < static_cast<int>(columnOrder_.size()) ? columnOrder_[visualIndex] : -1;
+}
+
+int TableView::visualColumnIndex(int col) const {
+    return col >= 0 && col < static_cast<int>(visualIndices_.size()) ? visualIndices_[col] : -1;
+}
+
+int TableView::columnX(int col) const {
+    const int index = visualColumnIndex(col);
+    return index > 0 ? columnEdges_[index - 1] : 0;
+}
+
+int TableView::visualIndexAt(int contentX) const {
+    if (contentX < 0 || contentX >= totalColumnWidth()) return -1;
+    const auto it = std::upper_bound(columnEdges_.begin(), columnEdges_.end(), contentX);
+    return static_cast<int>(it - columnEdges_.begin());
+}
+
 int TableView::columnIndexAt(int contentX) const {
-    const int cols = columnCount();
-    if (contentX < 0) return -1;
-    int x = 0;
-    for (int c = 0; c < cols; ++c) {
-        x += columnWidth(c);
-        if (contentX < x) return c;
-    }
-    return -1;
+    return logicalColumnIndex(visualIndexAt(contentX));
 }
 
 int TableView::rowAtLocal(int localY) const { return rowIndexAt(localY + scrollY()); }
@@ -792,26 +772,15 @@ int TableView::lastVisibleRow() const {
 }
 
 int TableView::firstVisibleColumn() const {
-    const int cols = columnCount();
-    if (cols <= 0) return -1;
-    int x = 0;
-    for (int c = 0; c < cols; ++c) {
-        x += columnWidth(c);
-        if (x > scrollX()) return c;  // 这一列至少露出 1px
-    }
-    return cols - 1;
+    return columnIndexAt(scrollX());
+}
+
+int TableView::lastVisibleVisualIndex() const {
+    return visualIndexAt(std::min(totalColumnWidth(), scrollX() + viewport().w) - 1);
 }
 
 int TableView::lastVisibleColumn() const {
-    const int cols = columnCount();
-    if (cols <= 0) return -1;
-    const int limit = scrollX() + std::max(1, viewport().w);
-    int x = 0;
-    for (int c = 0; c < cols; ++c) {
-        x += columnWidth(c);
-        if (x >= limit) return c;
-    }
-    return cols - 1;
+    return logicalColumnIndex(lastVisibleVisualIndex());
 }
 
 int TableView::visibleRowCount() const {
@@ -888,22 +857,12 @@ void TableView::autoFitColumn(int col) {
 }
 
 int TableView::columnEdgeAt(int localX) const {
-    const int cols = columnCount();
-    if (cols <= 0) return -1;
     const int grab = dp(kEdgeGrab);
     const int contentX = localX + scrollX();
-    int x = 0;
-    for (int c = 0; c < cols; ++c) {
-        x += columnWidth(c);
-        // 只认可拖的边界：Fixed / Stretch / ResizeToContents 的宽度用户改不了
-        // （Qt 同口径：这几档连 SizeWE 光标都不给，不然像"能拖但拖不动"的坏控件）
-        if (!columnUserResizable(c)) continue;
-        // 只认可见范围内的边界，免得在视口外"隔空"命中
-        if (x - scrollX() < -grab) continue;
-        if (x - scrollX() > viewport().w + grab) break;
-        if (std::abs(contentX - x) <= grab) return c;
-    }
-    return -1;
+    const auto it = std::lower_bound(columnEdges_.begin(), columnEdges_.end(), contentX - grab);
+    if (it == columnEdges_.end() || *it > contentX + grab) return -1;
+    const int col = columnOrder_[it - columnEdges_.begin()];
+    return columnUserResizable(col) ? col : -1;
 }
 
 // ------------------------------------------------------------------ 选择
@@ -1060,6 +1019,7 @@ void TableView::selectAll() {
 }
 
 void TableView::clearSelection() {
+    currentCol_ = -1;
     if (selectionMode_ == SelectionMode::MultiRow) {
         selAnchor_ = -1;
         setRowSelection({}, -1, false);
@@ -1071,8 +1031,10 @@ void TableView::clearSelection() {
 }
 
 void TableView::selectRange(const CellRange& r) {
-    if (!r.valid()) return;
-    setRangeFrom(r.top, r.left, r.bottom, r.right);
+    const int last = columnCount() - 1;
+    if (!r.valid() || last < 0) return;
+    setRangeFrom(r.top, logicalColumnIndex(std::min(r.left, last)),
+                 r.bottom, logicalColumnIndex(std::min(r.right, last)));
 }
 
 TableView::CellRange TableView::selection() const {
@@ -1080,8 +1042,10 @@ TableView::CellRange TableView::selection() const {
     if (anchorRow_ < 0 || anchorCol_ < 0 || activeRow_ < 0 || activeCol_ < 0) return r;
     r.top = std::min(anchorRow_, activeRow_);
     r.bottom = std::max(anchorRow_, activeRow_);
-    r.left = std::min(anchorCol_, activeCol_);
-    r.right = std::max(anchorCol_, activeCol_);
+    const int a = visualColumnIndex(anchorCol_);
+    const int b = visualColumnIndex(activeCol_);
+    r.left = std::min(a, b);
+    r.right = std::max(a, b);
     return r;
 }
 
@@ -1090,7 +1054,8 @@ bool TableView::isCellSelected(int row, int col) const {
     if (selectionMode_ == SelectionMode::MultiRow) return isRowSelected(row);
     if (selectionMode_ != SelectionMode::Range) return false;
     const CellRange r = selection();
-    return r.valid() && row >= r.top && row <= r.bottom && col >= r.left && col <= r.right;
+    const int visual = visualColumnIndex(col);
+    return r.valid() && row >= r.top && row <= r.bottom && visual >= r.left && visual <= r.right;
 }
 
 void TableView::setRangeFrom(int ar, int ac, int br, int bc) {
@@ -1101,6 +1066,7 @@ void TableView::setRangeFrom(int ar, int ac, int br, int bc) {
     anchorCol_ = std::clamp(ac, 0, cols - 1);
     activeRow_ = std::clamp(br, 0, rows - 1);
     activeCol_ = std::clamp(bc, 0, cols - 1);
+    currentCol_ = activeCol_;
     update();
     const CellRange r = selection();
     rangeChanged.emit(r.top, r.left, r.bottom, r.right);
@@ -1210,7 +1176,7 @@ bool TableView::focusGlow(FocusGlowSpec& out) const {
         const int col = headerOn ? headerHoverCol_ : lastHeaderHoverCol_;
         const float hs = headerHover01_ * 0.45f;
         if (col >= 0 && col < model_->columnCount() && hs > 0.001f) {
-            const Rect cell(columnXOf(widths_, col), sy, columnWidth(col), headerHeight());
+            const Rect cell(columnX(col), sy, columnWidth(col), headerHeight());
             const Rect fr = funnelRect(cell);
             const int pad = dp(4);
             const Rect target = Rect(fr.x - pad, fr.y - pad, fr.w + pad * 2, fr.h + pad * 2).translated(-sx, -sy);
@@ -1250,8 +1216,9 @@ void TableView::paintContent(Canvas& c, const Rect& view) {
     const int hh = headerHeight();
     const Theme& t = theme();
 
-    const int firstCol = firstVisibleColumn();
-    const int lastCol = lastVisibleColumn();
+    const int firstCol = visualIndexAt(scrollX());
+    const int lastCol = lastVisibleVisualIndex();
+    const Rect body(scrollX(), scrollY() + hh, viewport().w, bodyHeight());
     const int first = firstVisibleRow();
     const int last = lastVisibleRow();
     if (rows > 0 && first >= 0 && last >= first && firstCol >= 0) {
@@ -1259,7 +1226,7 @@ void TableView::paintContent(Canvas& c, const Rect& view) {
         // 滚到表头底下的行会从表头里透出来，和列名叠在一起。
         if (hh > 0) {
             c.save();
-            c.clipRect(Rect(view.x, view.y + hh, view.w, std::max(0, view.h - hh)));
+            c.clipRect(body);
         }
         // 字体一帧设一次：setFont 会打断文本图元的分批
         c.setFont(FontSpec{t.fontFamily, t.fontNormal, false, false});
@@ -1268,6 +1235,11 @@ void TableView::paintContent(Canvas& c, const Rect& view) {
             if (rr.intersected(view).isEmpty()) continue;  // 半截行只在视口外才跳过
             paintRow(c, r, rr, firstCol, lastCol);
             ++paintedRows_;
+        }
+        if (findReplaceOpen() && currentCol_ >= 0) {
+            const int row = selectionMode_ == SelectionMode::Range ? activeRow_ : selected_;
+            const Rect hit = cellRect(row, currentCol_);
+            if (!hit.isEmpty()) c.strokeRect(hit, t.accent, dp(2), StrokeAlign::Inner);
         }
         if (hh > 0) c.restore();
     }
@@ -1278,7 +1250,12 @@ void TableView::paintContent(Canvas& c, const Rect& view) {
     }
 
     // 编辑态那一个 LineEdit 是唯一的子控件，按内容坐标画在最上层（滚动由 childOffset 负责）
-    if (editor_) paintChildrenInView(c, view, nullptr);
+    if (editor_) {
+        c.save();
+        c.clipRect(body);
+        paintChildrenInView(c, view, nullptr);
+        c.restore();
+    }
 }
 
 void TableView::setStyle(const TableViewStyle& s) {
@@ -1340,8 +1317,8 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
     }
     // 行底已由 rowShape 整行铺过 hover 底色时不再给当前格叠第二层
     //（两层半透明同色相叠会让鼠标所在格明显更暗，整行看起来深浅不一）
-    if (hov && !s.rowShape && hoverCol_ >= firstCol && hoverCol_ <= lastCol) {
-        const Rect hc(columnXOf(widths_, hoverCol_), rr.y, columnWidth(hoverCol_), rr.h);
+    if (hov && !s.rowShape && visualColumnIndex(hoverCol_) >= firstCol && visualColumnIndex(hoverCol_) <= lastCol) {
+        const Rect hc(columnX(hoverCol_), rr.y, columnWidth(hoverCol_), rr.h);
         const Color& hb = s.rowHover;
         c.fillRect(hc, detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_));
     }
@@ -1358,8 +1335,9 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
     const int stroke = visualStroke(c, 1);
     const int gap = dp(6);
 
-    int x = columnXOf(widths_, firstCol);
-    for (int col = firstCol; col <= lastCol; ++col) {
+    int x = firstCol > 0 ? columnEdges_[firstCol - 1] : 0;
+    for (int i = firstCol; i <= lastCol; ++i) {
+        const int col = columnOrder_[i];
         const Rect cell(x, rr.y, columnWidth(col), rr.h);
         ++paintedCells_;
         const bool cellSel = rangeMode && isCellSelected(row, col);
@@ -1413,9 +1391,8 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
         c.drawLine(Point(band.x, rr.bottom()), Point(band.right(), rr.bottom()), s.gridLine, stroke);
     }
     if (verticalGrid_) {
-        int gx = columnXOf(widths_, firstCol);
-        for (int col = firstCol; col < lastCol; ++col) {
-            gx += columnWidth(col);
+        for (int i = firstCol; i < lastCol; ++i) {
+            const int gx = columnEdges_[i];
             c.drawLine(Point(gx, rr.y), Point(gx, rr.bottom()), s.gridLine, stroke);
         }
     }
@@ -1565,14 +1542,18 @@ void TableView::paintHeader(Canvas& c, const Rect& hr, int firstCol, int lastCol
     const int padX = dp(kCellPadX);
     const int h = hr.h;
 
-    int x = columnXOf(widths_, firstCol);
-    for (int col = firstCol; col <= lastCol; ++col) {
+    int x = firstCol > 0 ? columnEdges_[firstCol - 1] : 0;
+    for (int i = firstCol; i <= lastCol; ++i) {
+        const int col = columnOrder_[i];
         const int w = columnWidth(col);
         const Rect cell(x, hr.y, w, h);
         const std::string_view sv = model_->headerText(col);
         const bool sorted = (col == sortCol_);
         const bool wantsFunnel = filterEnabled_;
-        const bool needsClip = cell.x < scrollX() || cell.right() > scrollX() + viewport().w;
+        const Rect fr = funnelRect(cell);
+        const Rect ar = sortRect(cell, col);
+        const bool needsClip = cell.x < hr.x || cell.right() > hr.right() ||
+                               (wantsFunnel && fr.x - dp(4) < cell.x) || (sorted && ar.x - dp(2) < cell.x);
         if (needsClip) {
             c.save();
             c.clipRect(cell);
@@ -1580,8 +1561,6 @@ void TableView::paintHeader(Canvas& c, const Rect& hr, int firstCol, int lastCol
         // 图标永不隐藏：右端漏斗、漏斗左边的排序箭头位置定死。
         // 文字只画到图标左侧，不再"让不开就滑到图标底下"——图标那一条最后用表头底色盖一遍，
         // 这样窄列里也不会出现"字压在漏斗上"的糊字。
-        const Rect fr = funnelRect(cell);
-        const Rect ar = sortRect(cell, col);
         const bool hasIcon = wantsFunnel || sorted;
         const int iconLeft = wantsFunnel ? fr.x : (sorted ? ar.x : cell.right() - padX);
 
@@ -1624,15 +1603,24 @@ void TableView::paintHeader(Canvas& c, const Rect& hr, int firstCol, int lastCol
     }
 
     // 列分隔线（表头里也画，才跟表体的竖线接得上）
-    int gx = columnXOf(widths_, firstCol);
-    for (int col = firstCol; col < lastCol; ++col) {
-        gx += columnWidth(col);
+    for (int i = firstCol; i < lastCol; ++i) {
+        const int gx = columnEdges_[i];
         c.drawLine(Point(gx, hr.y + dp(6)), Point(gx, hr.bottom() - dp(6)), s.headerDivider, stroke);
     }
     if (s.decor) {
         VisualState vs;
         vs.enabled = isEnabled();
         s.decor.call(c, hr, vs);
+    }
+    if (moveTarget_ >= 0) {
+        const int from = visualColumnIndex(headerPressCol_);
+        const int line = std::max(1, dp(2));
+        c.fillRect(Rect(columnX(headerPressCol_), hr.bottom() - line, columnWidth(headerPressCol_), line), t.accent);
+        if (from != moveTarget_) {
+            const int edge = moveTarget_ < from ? columnX(columnOrder_[moveTarget_]) : columnEdges_[moveTarget_];
+            const int left = std::clamp(edge - line / 2, hr.x, std::max(hr.x, hr.right() - line));
+            c.fillRect(Rect(left, hr.y, line, hr.h), t.accent);
+        }
     }
 }
 
@@ -1657,20 +1645,13 @@ Rect TableView::sortRect(const Rect& cell, int col) const {
 
 int TableView::filterIconAt(int localX) const {
     if (!filterEnabled_ || headerHeight() <= 0 || !model_) return -1;
-    const int first = firstVisibleColumn();
-    const int last = lastVisibleColumn();
-    if (first < 0 || last < first) return -1;
     const int contentX = localX + scrollX();
-    const int pad = dp(1);   // 只放宽一点点：右边紧邻排序箭头，别把点箭头也判成漏斗
-    int x = columnXOf(widths_, first);
-    for (int col = first; col <= last; ++col) {
-        const int w = columnWidth(col);
-        // 图标永不隐藏，命中也就没有条件：只要开着筛选，右端那一块就一定是漏斗
-        const Rect f = funnelRect(Rect(x, scrollY(), w, headerHeight()));
-        if (contentX >= f.x - pad && contentX <= f.right() + pad) return col;
-        x += w;
-    }
-    return -1;
+    const int col = columnIndexAt(contentX);
+    // 窄列图标可能贴住左边界。和绘制一样限制在本列内，给分隔线留出拖动区。
+    if (col < 0 || columnEdgeAt(localX) >= 0) return -1;
+    const Rect f = funnelRect(Rect(columnX(col), scrollY(), columnWidth(col), headerHeight()));
+    const int pad = dp(1);
+    return contentX >= f.x - pad && contentX <= f.right() + pad ? col : -1;
 }
 
 void TableView::setFilterEnabled(bool on) {
@@ -1712,7 +1693,7 @@ void TableView::openFilterPanel(int col) {
     closeFilterPanel();
 
     // 锚点 = 表头那一格的窗口坐标（面板贴在它下沿；下面放不下自动翻到上方）
-    const int x = columnXOf(widths_, col) - scrollX();
+    const int x = columnX(col) - scrollX();
     const int w0 = columnWidth(col);
     const Rect anchor = Rect(windowRect().x + x, windowRect().y, w0, headerHeight());
 
@@ -1830,7 +1811,59 @@ void TableView::onViewportResized() {
 int TableView::wheelStep() const { return std::max(1, rowH_ * 3); }
 int TableView::lineStep() const { return std::max(1, rowH_); }
 
+void TableView::setColumnsMovable(bool on) {
+    columnsMovable_ = on;
+    if (!on && headerPressCol_ >= 0) cancelHeaderDrag();
+}
+
+void TableView::clickHeader(int col) {
+    headerClicked.emit(col);
+    if (clickSort_) applyHeaderSort(col);
+}
+
+void TableView::cancelHeaderDrag() {
+    if (resizeCol_ < 0 && headerPressCol_ < 0) return;
+    resizeCol_ = headerPressCol_ = moveTarget_ = -1;
+    setCursor(CursorShape::Arrow);
+    updateHeaderBand();
+}
+
+void TableView::updateHeaderDrag(int localX) {
+    const int dx = localX - headerStartX_;
+    if (resizeCol_ >= 0) {
+        // 缩窄时 scrollX 可能被夹回新的最大值，不能把这个变化再算成鼠标位移。
+        if (columnUserResizable(resizeCol_)) applyDeviceWidth(resizeCol_, resizeStartW_ + dx);
+        else cancelHeaderDrag();
+        return;
+    }
+    if (headerPressCol_ < 0 || (moveTarget_ < 0 && std::abs(dx) < dp(5))) return;
+    const int x = std::clamp(localX + scrollX(), 0, std::max(0, totalColumnWidth() - 1));
+    const int target = visualIndexAt(x);
+    if (target == moveTarget_) return;
+    moveTarget_ = target;
+    setCursor(CursorShape::SizeAll);
+    updateHeaderBand();
+}
+
+void TableView::moveColumn(int from, int to) {
+    if (from == to) return;
+    const int col = columnOrder_[from];
+    const CellRange before = selection();
+    columnOrder_.erase(columnOrder_.begin() + from);
+    columnOrder_.insert(columnOrder_.begin() + to, col);
+    resizeSections();   // 末列铺满跟着显示顺序走
+    recomputeRowHeights();
+    positionEditor();
+    setScrollOffset(scrollX(), scrollY());
+    update();
+    const CellRange after = selection();
+    if (before.left != after.left || before.right != after.right)
+        rangeChanged.emit(after.top, after.left, after.bottom, after.right);
+    columnMoved.emit(col, from, to);
+}
+
 bool TableView::mousePressEvent(MouseEvent& e) {
+    if (e.button() == MouseButton::Left) cancelHeaderDrag();
     if (ScrollView::mousePressEvent(e)) return true;  // 滚动条优先，别当成点行
     if (e.button() != MouseButton::Left || !model_) return false;
     const Point lp = e.pos();
@@ -1844,8 +1877,7 @@ bool TableView::mousePressEvent(MouseEvent& e) {
     }
 
     if (hh > 0 && lp.y < hh) {
-        // 表头优先级（写死，别调）：漏斗 > 列边界 > 点列排序。
-        // 漏斗区在格右端、和列边界容差特意错开，否则点漏斗会拉出一根拖拽线。
+        // 漏斗、分隔线各自独占命中区，剩下的标题区才判断点击或换序。
         const int funnel = filterIconAt(lp.x);
         if (funnel >= 0) {
             filterClicked.emit(funnel);
@@ -1858,7 +1890,7 @@ bool TableView::mousePressEvent(MouseEvent& e) {
         const int edge = columnEdgeAt(lp.x);
         if (edge >= 0) {
             resizeCol_ = edge;
-            resizeStartX_ = lp.x + scrollX();
+            headerStartX_ = lp.x;
             resizeStartW_ = columnWidth(edge);
             setCursor(CursorShape::SizeWE);
             e.accept();
@@ -1866,18 +1898,24 @@ bool TableView::mousePressEvent(MouseEvent& e) {
         }
         const int col = columnIndexAt(lp.x + scrollX());
         if (col < 0) return false;
-        headerClicked.emit(col);
-        if (clickSort_) applyHeaderSort(col);
+        if (columnsMovable_) {
+            headerPressCol_ = col;
+            headerStartX_ = lp.x;
+        } else {
+            clickHeader(col);
+        }
         e.accept();
         return true;
     }
 
     const int row = rowAtLocal(lp.y);
     if (row < 0) return false;
+    currentCol_ = columnIndexAt(lp.x + scrollX());
+    if (findReplaceOpen()) updateRow(row);
 
     // 格内部件优先于"整行点击"：先问这一格有没有布局树，命中就记下按下的是哪个部件
     {
-        const int c0 = columnIndexAt(lp.x + scrollX());
+        const int c0 = currentCol_;
         if (c0 >= 0) {
             const Rect cell = cellRect(row, c0);
             CellLayout lay;
@@ -1936,6 +1974,25 @@ bool TableView::mousePressEvent(MouseEvent& e) {
 }
 
 bool TableView::mouseReleaseEvent(MouseEvent& e) {
+    if (resizeCol_ >= 0 || headerPressCol_ >= 0) {
+        if (e.button() != MouseButton::Left) return false;
+        // 最后一段移动可能被系统合并，松手时用最终坐标再算一次。
+        updateHeaderDrag(e.pos().x);
+        const int resize = resizeCol_;
+        const int col = headerPressCol_;
+        const int target = moveTarget_;
+        cancelHeaderDrag();
+        e.accept();
+        if (resize >= 0) {
+            if (columnWidth(resize) != resizeStartW_) columnResized.emit(resize, columnWidth(resize));
+        } else if (target >= 0) {
+            moveColumn(visualColumnIndex(col), target);
+        } else if (col >= 0 && e.pos().y >= 0 && e.pos().y < headerHeight() &&
+                   columnIndexAt(e.pos().x + scrollX()) == col) {
+            clickHeader(col);
+        }
+        return true;
+    }
     // 格内部件：按下与松开在同一部件上才算一次点击
     if (pressPartId_ != 0) {
         const int pr = pressPartRow_;
@@ -1967,16 +2024,6 @@ bool TableView::mouseReleaseEvent(MouseEvent& e) {
         return true;
     }
 
-    if (resizeCol_ >= 0) {
-        const int col = resizeCol_;
-        resizeCol_ = -1;
-        // 松手直接落位：拖拽过程中每帧已经 resizeSections() 过了，这里不用再补
-        setCursor(CursorShape::Arrow);
-        update();
-        columnResized.emit(col, columnWidth(col));
-        e.accept();
-        return true;
-    }
     if (rowDragging_) {
         rowDragging_ = false;
         // 按下后没拖动过 = 一次普通的整行点击（上层常拿 rowClicked 当"打开"）
@@ -2006,10 +2053,9 @@ bool TableView::mouseReleaseEvent(MouseEvent& e) {
 }
 
 bool TableView::mouseMoveEvent(MouseEvent& e) {
-    if (resizeCol_ >= 0) {
-        // Qt 语义：拖的是这一列的右边界，只改这一列，右边的列整体跟着平移。
-        // （以前是"左加右减、总宽不变"的 Excel 分割线语义，跟 QHeaderView 不一致，已废弃）
-        applyDeviceWidth(resizeCol_, resizeStartW_ + (e.pos().x + scrollX() - resizeStartX_));
+    if (resizeCol_ >= 0 || headerPressCol_ >= 0) {
+        if (e.buttons() & LeftButton) updateHeaderDrag(e.pos().x);
+        else cancelHeaderDrag();   // 窗口失去抓取，未收到松手事件
         e.accept();
         return true;
     }
@@ -2132,7 +2178,7 @@ void TableView::leaveEvent() {
     hoverCol_ = -1;
     updateRow(old);
     clearPartHover();
-    if (resizeCol_ < 0 && cursor() != CursorShape::Arrow) setCursor(CursorShape::Arrow);
+    if (resizeCol_ < 0 && moveTarget_ < 0 && cursor() != CursorShape::Arrow) setCursor(CursorShape::Arrow);
 }
 
 // ------------------------------------------------------------------ 换行 / 编辑
@@ -2320,6 +2366,7 @@ bool TableView::beginEdit(int row, int col) {
     }
 
     // 先滚到该行，再定位编辑框：顺序反了会按旧滚动量摆错位置
+    currentCol_ = col;
     setSelectedRow(row, true);
 
     if (!editor_) {
@@ -2387,70 +2434,6 @@ void TableView::cancelEdit() {
     update();
 }
 
-// ------------------------------------------------------------------ 查找 / 替换
-
-int TableView::findNext(const FindSpec& spec, int fromRow) {
-    if (!model_ || spec.text.empty()) return -1;
-    const int rows = model_->rowCount();
-    const int cols = columnCount();
-    if (rows <= 0 || cols <= 0) return -1;
-
-    const int dir = spec.backwards ? -1 : 1;
-    const int start = std::clamp(fromRow < 0 ? 0 : fromRow, 0, rows - 1);
-    for (int n = 0; n < rows; ++n) {
-        int r = start + n * dir;
-        if (r < 0) r += rows;
-        if (r >= rows) r -= rows;
-        for (int ci = 0; ci < cols; ++ci) {
-            const int c = spec.column >= 0 && spec.column < cols
-                              ? spec.column
-                              : (spec.backwards ? cols - 1 - ci : ci);
-            if (findText(model_->cellText(r, c), spec.text, spec.matchCase, spec.wholeWord) ==
-                std::string_view::npos)
-                continue;
-            setRangeFrom(r, c, r, c);
-            setSelectedRow(r, true);
-            return r;
-        }
-    }
-    return -1;
-}
-
-bool TableView::replaceAt(int row, int col, const std::string& find, const std::string& with, bool matchCase) {
-    if (!model_ || find.empty()) return false;
-    const std::string_view cur = model_->cellText(row, col);
-    std::size_t pos = findText(cur, find, matchCase, false);
-    if (pos == std::string_view::npos) return false;
-
-    std::string out;
-    out.reserve(cur.size());
-    std::size_t scanned = 0;
-    while (pos != std::string_view::npos) {
-        out.append(cur.substr(scanned, pos - scanned));
-        out.append(with);
-        scanned = pos + find.size();
-        pos = findText(cur.substr(scanned), find, matchCase, false);
-        if (pos != std::string_view::npos) pos += scanned;   // 换算回原串下标
-    }
-    out.append(cur.substr(scanned));
-    return model_->setCellText(row, col, std::move(out));
-}
-
-int TableView::replaceAll(const std::string& find, const std::string& with, bool matchCase, int column, int limit) {
-    if (!model_ || find.empty()) return 0;
-    const int rows = model_->rowCount();
-    const int cols = columnCount();
-    int done = 0;
-    for (int r = 0; r < rows; ++r) {
-        for (int c = 0; c < cols; ++c) {
-            if (column >= 0 && column < cols && c != column) continue;
-            if (!replaceAt(r, c, find, with, matchCase)) continue;
-            if (++done == limit && limit > 0) return done;
-        }
-    }
-    return done;
-}
-
 bool TableView::mouseDoubleClickEvent(MouseEvent& e) {
     if (!model_ || e.button() != MouseButton::Left) return false;
 
@@ -2467,7 +2450,7 @@ bool TableView::mouseDoubleClickEvent(MouseEvent& e) {
         }
         const int edge = columnEdgeAt(e.pos().x);
         if (edge < 0) return false;
-        resizeCol_ = -1;                 // 双击前那次按下可能挂了个拖拽，收掉它
+        cancelHeaderDrag();
         setCursor(CursorShape::Arrow);
         autoFitColumn(edge);
         e.accept();
@@ -2500,17 +2483,19 @@ Widget* TableView::hitTestContent(const Point& contentPos) const {
     return nullptr;
 }
 
-// 滚动条边缘带默认接管命中（显形后要能拖条），但表头里那段要还给"拖列宽"：
-// 表头右端就是末列的右边界，被条子抢走就再也拖不动最后一列了。
+// 表头固定在视口顶部，编辑框和滚动条只能在表体接收事件。
 Widget* TableView::childAt(const Point& localPos) const {
-    const int hh = headerHeight();
-    if (hh > 0 && localPos.y >= 0 && localPos.y < hh && columnEdgeAt(localPos.x) >= 0) {
-        return hitTestContent(Point(localPos.x + scrollX(), localPos.y + scrollY()));
-    }
+    if (localPos.y >= 0 && localPos.y < headerHeight()) return nullptr;
     return ScrollView::childAt(localPos);
 }
 
 bool TableView::keyPressEvent(KeyEvent& e) {
+    if (findReplaceEnabled_ && handleFindKey(e)) return true;
+    if (e.key() == Key_Escape && headerPressCol_ >= 0) {
+        cancelHeaderDrag();
+        e.accept();
+        return true;
+    }
     const int rows = model_ ? model_->rowCount() : 0;
     if (rows <= 0) return ScrollView::keyPressEvent(e);
 
@@ -2570,7 +2555,7 @@ bool TableView::keyPressEvent(KeyEvent& e) {
     // 框选模式：方向键移动活动格，按住 Shift 从锚点拉出一片
     if (selectionMode_ == SelectionMode::Range) {
         int r = activeRow_ >= 0 ? activeRow_ : firstVisibleRow();
-        int c2 = activeCol_ >= 0 ? activeCol_ : std::max(0, firstVisibleColumn());
+        int c2 = visualColumnIndex(activeCol_ >= 0 ? activeCol_ : firstVisibleColumn());
         const int cols = columnCount();
         switch (e.key()) {
         case Key_Up:    r -= 1; break;
@@ -2588,7 +2573,7 @@ bool TableView::keyPressEvent(KeyEvent& e) {
                           key == Key_Home || key == Key_End || key == Key_PageUp || key == Key_PageDown);
         if (nav) {
             r = std::clamp(r, 0, rows - 1);
-            c2 = std::clamp(c2, 0, std::max(0, cols - 1));
+            c2 = logicalColumnIndex(std::clamp(c2, 0, std::max(0, cols - 1)));
             const bool extend = (e.modifiers() & ShiftModifier) != 0;
             if (extend && anchorRow_ >= 0) setRangeFrom(anchorRow_, anchorCol_, r, c2);
             else setRangeFrom(r, c2, r, c2);

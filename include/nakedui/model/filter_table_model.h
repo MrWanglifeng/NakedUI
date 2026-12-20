@@ -89,12 +89,14 @@ public:
     std::string_view headerText(int col) const override;
     void cellPaint(int row, int col, Canvas& c, const Rect& cell, const CellState& st) override;
     bool setCellText(int row, int col, std::string text) override;
+    void beginBatchEdit() override;
+    void endBatchEdit() override;
     // 格内部件协议也要转：代理是 View 眼里的 Model，漏转一个虚函数，
     // 上层看到的就是"部件列在筛选后就消失了"。
     void cellLayout(int row, int col, const CellMetrics& m, CellLayout& out) const override;
     bool cellPartActivated(int row, int col, std::uint16_t id) override;
 
-    int liveConnections() const { return changedConn_ != 0 ? 2 : 0; }
+    int liveConnections() const { return changedConn_ != 0 ? 3 : 0; }
 
 private:
     void rescan();
@@ -103,6 +105,7 @@ private:
     void disconnectSource();
     void onSourceChanged();
     void onSourceCellChanged(int row, int col);
+    void onSourceDataChanged(int firstRow, int lastRow, int firstCol, int lastCol);
 
     TableModel* src_ = nullptr;
     TableFilter filter_;
@@ -111,6 +114,9 @@ private:
 
     int changedConn_ = 0;
     int cellConn_ = 0;
+    int dataConn_ = 0;
+    int batchDepth_ = 0;
+    bool batchChanged_ = false;
 
     // 值集合索引：建好常驻，排序/改筛选都不丢；行数变化自动作废。
     // 按列懒建而不是一次性建全表：点开「规格」只扫规格这一列，别为它顺带把 8 列都哈希一遍。

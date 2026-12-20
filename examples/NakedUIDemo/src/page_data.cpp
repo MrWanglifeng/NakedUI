@@ -1,5 +1,6 @@
 // 独立示例：数据视图 · TreeView / TableView / VirtualList / Splitter
 #include "ui_helpers.h"
+#include "nakedui/model/filter_table_model.h"
 
 #include <memory>
 #include <string>
@@ -123,7 +124,7 @@ Widget* makeDataPage(Window* win) {
     // 1. TreeView + TableView + Splitter
     {
         Panel* card = addCard(root, lay, "树 + 表 + 分隔器 · TreeView / TableView / Splitter",
-                              "左树右表共享一个 Splitter；列宽可拖动，表格支持交替行色、文本对齐与表头排序。");
+                              "拖动分隔器调整左右区域。拖动表头分隔线调整列宽，拖动标题换列，单击标题排序。");
         auto* splitter = new Splitter(Splitter::Orientation::Horizontal, card);
         splitter->setMinimumSize(Size(0, card->dp(240)));
 
@@ -134,8 +135,10 @@ Widget* makeDataPage(Window* win) {
 
         auto* table = new TableView(splitter);
         table->setModel(makeWeldTable());
+        table->setFindReplaceEnabled(true);
         table->setRowHeight(card->dp(28));
         table->setColumnWidths({130, 80, 80, 100, 80});
+        table->setColumnsMovable(true);
         table->setAlternatingRowColors(true);
         table->setStretchLastSection(true);
         splitter->addWidget(table);
@@ -207,12 +210,19 @@ Widget* makeDataPage(Window* win) {
     // 3. TableView 密集行与自定义行高
     {
         Panel* card = addCard(root, lay, "表格 · 密集行与弹性列",
-                              "行高、列宽、交替行色和空文本都可控；横向滚动条在浮层内绘制，不挤压列宽。");
+                              "拖动标题调整列顺序。点漏斗筛选后，按 Ctrl+F 查找和替换当前结果，F3 查找下一个。");
         auto* table = new TableView(card);
         table->setMinimumSize(Size(0, card->dp(180)));
-        table->setModel(makeMaterialTable());
+        auto* source = makeMaterialTable();
+        static std::vector<std::unique_ptr<FilterTableModel>> filters;
+        auto& filtered = filters.emplace_back(std::make_unique<FilterTableModel>());
+        filtered->setSource(source);
+        table->setModel(filtered.get());
+        table->setFilterEnabled(true);
+        table->setFindReplaceEnabled(true);
         table->setRowHeight(card->dp(34));
-        table->setColumnWidths({60, 180, 110, 90, 120});
+        table->setColumnWidths({92, 180, 110, 100, 120});
+        table->setColumnsMovable(true);
         table->setStretchLastSection(true);
         table->setAlternatingRowColors(true);
         card->layout()->addWidget(table);

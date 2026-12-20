@@ -405,6 +405,10 @@ void Window::paintPopupSurface(Canvas& canvas, const Size& clientSize) {
     canvas.restore();
 }
 
+void Window::setDialogOwner(Window& owner) {
+    if (impl_ && owner.impl_) impl_->setModalOwner(owner.impl_.get());
+}
+
 void Window::attachModalOwner(Window& owner) {
     modalOwner_ = &owner;
     owner.modalChild_ = this;
@@ -412,7 +416,7 @@ void Window::attachModalOwner(Window& owner) {
     owner.clearHover();
     owner.mouseGrab_ = nullptr;
     if (impl_ && owner.impl_) {
-        impl_->setModalOwner(owner.impl_.get());
+        setDialogOwner(owner);
         owner.impl_->setInputEnabled(false);
     }
     owner.overlaysChanged.emit();

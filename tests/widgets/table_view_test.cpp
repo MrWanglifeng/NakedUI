@@ -1,10 +1,13 @@
 // NakedUI - TableView 单测：可见区间 O(1)、虚拟化指令数、选择、键盘、换模型
 // 期望输出末行 fails=0。
 #include "nakedui/anim/anim.h"
+#include "nakedui/core/window.h"
 #include "nakedui/graphics/display_list.h"
 #include "nakedui/model/filter_table_model.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/model/vector_table_model.h"
+#include "nakedui/widgets/button.h"
+#include "nakedui/widgets/checkbox.h"
 #include "nakedui/widgets/filterpanel.h"
 #include "nakedui/widgets/lineedit.h"
 #include "nakedui/widgets/tableview.h"
@@ -61,6 +64,7 @@ public:
     using TableView::mouseMoveEvent;
     using TableView::mouseDoubleClickEvent;
     using TableView::hitTestContent;
+    using TableView::childAt;
     using ScrollView::horizontalBar;
     using ScrollView::verticalBar;
     using ScrollView::setScrollBarOverlay;
@@ -395,6 +399,187 @@ void testColumnResize() {
     check(v.horizontalBarShown(), "横向滚动条自动出现", "on");
     v.setColumnWidth(0, 100);
     check(!v.horizontalBarShown(), "收窄后自动收起", "off");
+}
+
+void headerMouse(TestTable& v, MouseAction action, int x, int buttons = LeftButton) {
+    MouseEvent e(action, Point(x, v.headerHeight() / 2), Point(),
+                 action == MouseMove ? MouseButton::None : MouseButton::Left,
+                 action == MouseRelease ? 0 : buttons, 0, NoModifier);
+    v.sendEvent(e);
+}
+
+void testHeaderResizeDrag() {
+    VectorTableModel m;
+    m.setHeaders({"A", "B", "C"});
+    TestTable v;
+    v.setGeometry(Rect(0, 0, 240, 200));
+    v.setModel(&m);
+    v.setColumnWidths({120, 120, 120});
+    v.setScrollOffset(v.maximumScrollX(), 0);
+    const int edge = 240 - v.scrollX();
+    headerMouse(v, MousePress, edge);
+    headerMouse(v, MouseMove, edge - 20);
+    expectInt("最右端缩窄后滚动范围收缩", v.scrollX(), 100);
+    headerMouse(v, MouseMove, edge - 20);
+    expectInt("鼠标没动，不能因滚动量变化继续缩窄", v.columnWidth(1), 100);
+    headerMouse(v, MouseRelease, edge - 15);
+    expectInt("松手使用最终位置", v.columnWidth(1), 105);
+
+    v.setScrollOffset(0, 0);
+    v.setColumnWidths({100, 32, 100});
+    v.setFilterEnabled(true);
+    int filters = 0;
+    v.filterClicked.connect([&](int) { ++filters; });
+    headerMouse(v, MousePress, 100);
+    headerMouse(v, MouseMove, 110);
+    headerMouse(v, MouseRelease, 110);
+    expectInt("窄列漏斗不抢前列分隔线", filters, 0);
+    expectInt("开启筛选仍能拖动前列", v.columnWidth(0), 110);
+    headerMouse(v, MousePress, 110);
+    headerMouse(v, MouseMove, 130, 0);
+    expectInt("丢失左键后移动不再调整列宽", v.columnWidth(0), 110);
+
+    struct ScaledTable : TestTable {
+        float scaleFactor() const override { return 1.5f; }
+    } scaled;
+    scaled.setGeometry(Rect(0, 0, 600, 300));
+    scaled.setModel(&m);
+    scaled.setColumnWidths({100, 100, 100});
+    headerMouse(scaled, MousePress, 150);
+    headerMouse(scaled, MouseMove, 151);
+    expectInt("150% 缩放下拖动 1 个设备像素", scaled.columnWidth(0), 151);
+    headerMouse(scaled, MouseRelease, 151);
+    scaled.resizeSections();
+    expectInt("重新布局后保留拖动精度", scaled.columnWidth(0), 151);
+}
+
+void testColumnMove() {
+    struct TrackingModel : VectorTableModel {
+        std::vector<int> painted;
+        void cellPaint(int row, int col, Canvas&, const Rect&, const CellState&) override {
+            if (row == 0) painted.push_back(col);
+        }
+    } m;
+    m.setHeaders({"A", "B", "C"});
+    m.setRowCount(2);
+    m.setRow(0, {"2", "b", "x"});
+    m.setRow(1, {"1", "a", "y"});
+    TestTable v;
+    v.setGeometry(Rect(0, 0, 400, 200));
+    v.setModel(&m);
+    v.setColumnWidths({100, 80, 120});
+    int moves = 0, moved = -1, from = -1, to = -1, clicks = 0, resized = -1, filter = -1;
+    v.columnMoved.connect([&](int col, int oldIndex, int newIndex) {
+        ++moves;
+        moved = col;
+        from = oldIndex;
+        to = newIndex;
+    });
+    v.headerClicked.connect([&](int) { ++clicks; });
+    v.columnResized.connect([&](int col, int) { resized = col; });
+    v.filterClicked.connect([&](int col) { filter = col; });
+    auto drag = [&](int x, int end) {
+        headerMouse(v, MousePress, x);
+        headerMouse(v, MouseMove, end);
+        headerMouse(v, MouseRelease, end);
+    };
+    check(!v.columnsMovable(), "默认禁止换序", "off");
+    v.setColumnsMovable(true);
+    headerMouse(v, MousePress, 20);
+    headerMouse(v, MouseMove, 235);
+    expectInt("拖动途中不排序", clicks, 0);
+    expectInt("松手前不改变顺序", v.logicalColumnIndex(0), 0);
+    DisplayList cmds;
+    DisplayListCanvas canvas(cmds, v.rect(), 1.0f);
+    v.paintTree(canvas);
+    headerMouse(v, MouseRelease, 235);
+    expectInt("换序不触发点击", clicks, 0);
+    expectInt("换序不触发排序", v.sortColumn(), -1);
+    check(moves == 1 && moved == 0 && from == 0 && to == 2, "换序只发一次正确的列号和位置", "0 -> 2");
+    check(v.logicalColumnIndex(0) == 1 && v.logicalColumnIndex(1) == 2 && v.visualColumnIndex(0) == 2,
+          "显示顺序 B C A", "1 2 0");
+    expectInt("重排后 A 的位置", v.cellRect(0, 0).x, 200);
+    expectInt("重排后 C 的命中", v.columnIndexAt(80), 2);
+    expectInt("重排后 A 的命中", v.columnIndexAt(200), 0);
+    check(m.cellText(0, 0) == "2", "模型数据未交换", "A");
+    m.painted.clear();
+    v.paintTree(canvas);
+    check(m.painted == std::vector<int>{1, 2, 0}, "表体按显示顺序绘制", "B C A");
+
+    drag(220, 222);
+    expectInt("轻微抖动仍是单击", clicks, 1);
+    expectInt("点击末列按模型 A 排序", v.sortColumn(), 0);
+    expectInt("排序不重置顺序", v.logicalColumnIndex(2), 0);
+    v.setFilterEnabled(true);
+    drag(80 - 33, 80 - 33);
+    expectInt("漏斗命中模型 B", filter, 1);
+    drag(80, 90);
+    expectInt("移动后的分隔线调整 B", resized, 1);
+    expectInt("B 的新宽度", v.columnWidth(1), 90);
+    expectInt("拖宽不换序", moves, 1);
+    expectInt("拖宽不排序", clicks, 1);
+
+    v.setSelectionMode(TableView::SelectionMode::Range);
+    v.selectRange({0, 1, 0, 1});
+    KeyEvent right(Key_Right, ShiftModifier, "");
+    v.keyPressEvent(right);
+    check(v.isCellSelected(0, 2) && v.isCellSelected(0, 0) && !v.isCellSelected(0, 1),
+          "向右扩选相邻的显示列", "C A");
+    v.setGeometry(Rect(0, 0, 150, 200));
+    v.setScrollOffset(140, 0);
+    expectInt("横滚后首列", v.firstVisibleColumn(), 2);
+    expectInt("横滚后末列", v.lastVisibleColumn(), 0);
+    m.painted.clear();
+    v.paintTree(canvas);
+    check(m.painted == std::vector<int>{2, 0}, "横滚后只画可见列", "C A");
+    drag(90, 10);
+    check(moves == 2 && moved == 0 && from == 2 && to == 1, "横滚后从右向左换序", "B A C");
+
+    v.setGeometry(Rect(0, 0, 400, 200));
+    v.setStretchLastSection(true);
+    v.setEditable(true);
+    check(v.beginEdit(0, 1), "换序前开始编辑 B", "ok");
+    drag(15, 260);
+    expectInt("铺满跟随显示末列 B", v.columnWidth(1), v.viewport().w - 220);
+    expectInt("原末列 C 恢复设计宽度", v.columnWidth(2), 120);
+    check(v.editColumn() == 1 && v.hitTestContent(Point(230, v.headerHeight() + 5)),
+          "编辑框跟随 B 到新位置", "ok");
+    v.cancelEdit();
+    headerMouse(v, MousePress, 15);
+    headerMouse(v, MouseMove, 260);
+    KeyEvent esc(Key_Escape, NoModifier, "");
+    v.keyPressEvent(esc);
+    headerMouse(v, MouseRelease, 260);
+    expectInt("Esc 取消换序", moves, 3);
+    v.setColumnsMovable(false);
+    v.setClickSortEnabled(false);
+    drag(15, 260);
+    expectInt("禁用后不再拖动换序", moves, 3);
+    expectInt("禁用后保留顺序", v.logicalColumnIndex(2), 1);
+    m.setColumnCount(2);
+    expectInt("列数变化后恢复模型顺序", v.logicalColumnIndex(1), 1);
+    expectInt("非法显示序号", v.logicalColumnIndex(2), -1);
+    expectInt("非法模型列号", v.visualColumnIndex(-1), -1);
+
+    v.setColumnsMovable(true);
+    v.setFilterEnabled(false);
+    v.setStretchLastSection(false);
+    m.setRowCount(20);
+    v.beginEdit(0, 0);
+    v.setScrollOffset(0, v.headerHeight());
+    check(!v.childAt(Point(20, 10)), "滚到表头下方的编辑框不拦截拖动", "ok");
+    drag(20, 150);
+    expectInt("换模型前拖动 A", v.logicalColumnIndex(0), 1);
+    headerMouse(v, MousePress, 20);
+    headerMouse(v, MouseMove, 150);
+    v.setColumnsMovable(false);
+    headerMouse(v, MouseRelease, 150);
+    expectInt("拖动中禁用取消本次操作", v.logicalColumnIndex(0), 1);
+    VectorTableModel replacement;
+    replacement.setHeaders({"X", "Y"});
+    v.setModel(&replacement);
+    expectInt("相同列数的新模型也使用初始顺序", v.logicalColumnIndex(0), 0);
+    v.setModel(nullptr);
 }
 
 // ---- 10b. 列宽模式：对齐 QHeaderView::ResizeMode ----
@@ -860,6 +1045,158 @@ void testFindReplace() {
 
     // 上限
     expectInt("limit=1 只换一格", v.replaceAll("入库", "已入库", false, 1, 1), 1);
+}
+
+void testFindReplaceCost() {
+    struct CountingModel : TableModel {
+        mutable int reads = 0;
+        int rowCount() const override { return 100000; }
+        int columnCount() const override { return 8; }
+        std::string_view cellText(int row, int col) const override {
+            ++reads;
+            return row == 0 && col == 2 ? "target" : "other";
+        }
+    } m;
+    TestTable v;
+    v.setGeometry(Rect(0, 0, 180, 120));
+    v.setModel(&m);
+    TableView::FindSpec spec;
+    spec.text = "TARGET";
+    expectInt("十万行表查到即停", v.findNext(spec, 0), 0);
+    expectInt("第三格命中只读三格", m.reads, 3);
+    check(v.scrollX() > 0, "滚动到视口外的命中列", "ok");
+    m.reads = 0;
+    spec.column = 5;
+    expectInt("限定列无命中", v.findNext(spec, 0), -1);
+    expectInt("指定列一次绕回每行只读一格", m.reads, m.rowCount());
+
+    VectorTableModel source;
+    source.setColumnCount(2);
+    source.setRowCount(10000);
+    for (int row = 0; row < source.rowCount(); ++row) source.setRow(row, {row % 2 ? "B" : "A", "A-A"});
+    FilterTableModel proxy;
+    proxy.setSource(&source);
+    proxy.setColumnFilter(0, {"A"});
+    proxy.buildValueIndex(0);
+    v.setModel(&proxy);
+    int ranges = 0, cells = 0;
+    source.dataChanged.connect([&](int, int, int, int) { ++ranges; });
+    source.cellChanged.connect([&](int, int) { ++cells; });
+    const int resets = v.modelResets();
+    expectInt("全部替换覆盖筛选结果的每格", v.replaceAll("A", "C", true), 10000);
+    expectInt("源数据只发一次区间通知", ranges, 1);
+    expectInt("批量写入不逐格刷新", cells, 0);
+    expectInt("筛选结果只重建一次", v.modelResets() - resets, 1);
+    expectInt("替换后没有剩余匹配行", proxy.rowCount(), 0);
+    check(!proxy.hasValueIndex(0), "刷新筛选候选值", "ok");
+    bool ok = true;
+    for (int row = 0; row < source.rowCount(); ++row) {
+        if (row % 2) ok &= source.cell(row, 0) == "B" && source.cell(row, 1) == "A-A";
+        else ok &= source.cell(row, 0) == "C" && source.cell(row, 1) == "C-C";
+    }
+    check(ok, "筛选列变化不漏改同一行后面的格子，隐藏行不变", "ok");
+    v.setModel(nullptr);
+}
+
+void testFindReplaceWindow() {
+    VectorTableModel m;
+    m.setHeaders({"A", "B", "C"});
+    m.setRowCount(3);
+    m.setRow(0, {"alpha", "ALPHA", "alpha dog"});
+    m.setRow(1, {"dog", "alpha", "alpha alpha"});
+    m.setRow(2, {"z", "x", "y"});
+    Window owner;
+    auto* v = new TableView(&owner);
+    v->setGeometry(Rect(0, 0, owner.dp(440), owner.dp(180)));
+    v->setModel(&m);
+    v->setColumnWidths({100, 100, 100});
+    v->setFocus();
+    owner.frameKeyPress('F', ControlModifier);
+    owner.frameKeyPress(Key_F3, NoModifier);
+    v->openFindReplace();
+    check(!v->findReplaceEnabled() && !v->findReplaceWindow(), "默认关闭，快捷键和直接打开均无效", "ok");
+    v->setFindReplaceEnabled(true);
+    auto click = [](Window& window, Point p) {
+        window.framePointer(PointerAction::Press, p, MouseButton::Left, LeftButton, 0, 0);
+        window.framePointer(PointerAction::Release, p, MouseButton::Left, 0, 0, 0);
+    };
+    click(owner, Point(owner.dp(120), v->headerHeight() + 5));
+    owner.frameKeyPress('F', ControlModifier);
+    Window* w = v->findReplaceWindow();
+    check(w && v->findReplaceOpen() && !owner.isBlockedByModalWindow(), "Ctrl+F 打开非模态窗口", "ok");
+    if (!w) return;
+    std::vector<LineEdit*> edits;
+    std::vector<CheckBox*> options;
+    std::vector<Button*> buttons;
+    for (Widget* c : w->children()) {
+        if (auto* e = dynamic_cast<LineEdit*>(c)) edits.push_back(e);
+        if (auto* b = dynamic_cast<CheckBox*>(c)) options.push_back(b);
+        if (auto* b = dynamic_cast<Button*>(c)) buttons.push_back(b);
+    }
+    const bool complete = edits.size() == 2 && options.size() == 2 && buttons.size() == 5;
+    check(complete, "两行输入、两个匹配选项、五个操作按钮", "ok");
+    if (!complete) return;
+    check(edits[0]->hasFocus() && edits[0]->selectedText() == "ALPHA", "预填并全选点击格内容", "ok");
+    check(edits[0]->x() == edits[1]->x() && buttons[1]->isPrimary() &&
+              buttons[3]->geometry().right() < buttons[4]->x(), "输入框对齐、下一个为主按钮、关闭靠右", "ok");
+    auto press = [&](Button* button) {
+        const Rect r = button->geometry();
+        click(*w, Point(r.x + r.w / 2, r.y + r.h / 2));
+    };
+    w->frameKeyPress(Key_Return, NoModifier);
+    check(v->selection().top == 0 && v->selection().left == 2, "回车找到同行下一格", "ok");
+    w->frameKeyPress(Key_F3, NoModifier);
+    check(v->selection().top == 1 && v->selection().left == 1, "F3 跨行", "ok");
+    w->frameKeyPress(Key_F3, ShiftModifier);
+    check(v->selection().top == 0 && v->selection().left == 2, "Shift+F3 反向查找", "ok");
+    owner.frameKeyPress(Key_F3, NoModifier);
+    check(v->selection().top == 1 && v->selection().left == 1, "从表格按 F3 继续定位", "ok");
+    press(buttons[0]);
+    check(v->selection().top == 0 && v->selection().left == 2, "上一个逆向跨行", "ok");
+    options[0]->setChecked(true);
+    options[1]->setChecked(true);
+    press(buttons[1]);
+    check(v->selection().top == 0 && v->selection().left == 1, "区分大小写并循环回到首个匹配项", "ok");
+    edits[1]->setText("X");
+    press(buttons[2]);
+    check(m.cell(0, 1) == "X", "替换当前单元格", "ok");
+    options[0]->setChecked(false);
+    press(buttons[3]);
+    check(m.cell(0, 0) == "X" && m.cell(1, 1) == "X" && m.cell(0, 2) == "alpha dog" &&
+              m.cell(1, 2) == "alpha alpha", "全部替换也遵循整格匹配", "ok");
+    options[1]->setChecked(false);
+    edits[1]->setText("");
+    press(buttons[3]);
+    check(m.cell(0, 2) == " dog" && m.cell(1, 2) == " ", "空替换串删除全部命中片段", "ok");
+    w->setFocusWidget(nullptr);
+    w->frameKeyPress(Key_Escape, NoModifier);
+    check(!v->findReplaceOpen(), "Esc 关闭", "ok");
+    owner.frameKeyPress(Key_F3, NoModifier);
+    check(v->findReplaceOpen() && v->findReplaceWindow() == w && edits[0]->text() == "ALPHA",
+          "F3 重新打开保留关键字", "ok");
+    press(buttons[4]);
+    check(!v->findReplaceOpen(), "关闭按钮", "ok");
+    v->setEditable(true);
+    v->beginEdit(0, 0);
+    owner.frameKeyPress('F', ControlModifier);
+    check(!v->isEditing() && v->findReplaceOpen(), "编辑框内 Ctrl+F 提交并打开", "ok");
+    FilterTableModel proxy;
+    proxy.setSource(&m);
+    proxy.setColumnFilter(1, {"X"});
+    v->setModel(&proxy);
+    check(!v->findReplaceOpen(), "切换模型收起旧窗口", "ok");
+    v->openFindReplace();
+    edits[0]->setText("X");
+    edits[1]->setText("Y");
+    w->frameKeyPress(Key_Return, NoModifier);
+    w->frameKeyPress(Key_Return, NoModifier);
+    press(buttons[2]);
+    check(proxy.rowCount() == 1 && proxy.sourceRow(0) == 1 &&
+              v->selection().top == 0 && v->selection().left == 1,
+          "单次替换后原行退出筛选，继续命中下一行", "ok");
+    v->setFindReplaceEnabled(false);
+    check(!v->findReplaceOpen(), "禁用立即收起", "ok");
+    v->setModel(nullptr);
 }
 
 // ---- 16. 自动换行：flags 里带 TextWordWrap，单行时是 TextEllipsis ----
@@ -1784,6 +2121,8 @@ int main() {
     testCellChanged();
     testHeader();
     testColumnResize();
+    testHeaderResizeDrag();
+    testColumnMove();
     testResizeModes();
     testHorizontalScroll();
     testRangeSelection();
@@ -1791,6 +2130,8 @@ int main() {
     testEditFollowsCell();
     testFilterProxy();
     testFindReplace();
+    testFindReplaceCost();
+    testFindReplaceWindow();
     testWrap();
     testCellParts();
     testFilterIcon();

@@ -110,6 +110,7 @@ enum Key {
     Key_Down = 0x28,
     Key_Delete = 0x2E,
     Key_F2 = 0x71,       // 表格里"编辑当前格"的通用键（Windows 下与 VK_F2 同值）
+    Key_F3 = 0x72,
 };
 
 enum MouseAction {

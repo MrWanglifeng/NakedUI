@@ -368,6 +368,8 @@ public:
     void finishAnimations();
 
 protected:
+    // 只绑定原生窗口归属，不阻塞主窗口输入。非模态工具窗口由调用方管理生命周期。
+    void setDialogOwner(Window& owner);
     virtual bool closeRequested() { return true; }
     // 顶层弹窗跟随的锚点发生变化时由 owner 调用；只有 PopupWindow 实现了具体重定位。
     virtual void refreshPopupAnchor() {}

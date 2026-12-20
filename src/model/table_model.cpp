@@ -73,8 +73,20 @@ bool VectorTableModel::setCell(int row, int col, std::string text) {
     std::string& slot = rows_[static_cast<size_t>(phys(row))][static_cast<size_t>(col)];
     if (slot == text) return true;  // 值没变就不发信号，别白脏一格
     slot = std::move(text);
-    cellChanged.emit(row, col);
+    if (batchDepth_ > 0) {
+        const Rect cell(col, row, 1, 1);
+        dirtyCells_ = dirtyCells_.isEmpty() ? cell : dirtyCells_.united(cell);
+    } else {
+        cellChanged.emit(row, col);
+    }
     return true;
+}
+
+void VectorTableModel::endBatchEdit() {
+    if (batchDepth_ == 0 || --batchDepth_ != 0 || dirtyCells_.isEmpty()) return;
+    const Rect dirty = dirtyCells_;
+    dirtyCells_ = {};
+    notifyDataChanged(dirty.y, dirty.bottom() - 1, dirty.x, dirty.right() - 1);
 }
 
 void VectorTableModel::setRow(int row, std::vector<std::string> texts) {

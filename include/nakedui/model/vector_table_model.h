@@ -42,6 +42,8 @@ public:
 
     // TableModel 的可编辑入口：等价于 setCell
     bool setCellText(int row, int col, std::string text) override { return setCell(row, col, std::move(text)); }
+    void beginBatchEdit() override { ++batchDepth_; }
+    void endBatchEdit() override;
 
     // 每列的对齐（AlignLeft / AlignHCenter / AlignRight | AlignVCenter），越界忽略
     void setColumnAlign(int col, int align);
@@ -63,6 +65,8 @@ private:
     std::vector<int> aligns_;
     std::vector<int> order_;   // 显示行 -> 物理行；空 = 未排序（原始顺序）
     int columns_ = 0;
+    int batchDepth_ = 0;
+    Rect dirtyCells_;    // x/y 分别为列号、行号
 };
 
 } // namespace nui

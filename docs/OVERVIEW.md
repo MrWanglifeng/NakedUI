@@ -63,6 +63,10 @@
 关键部件的档位：
 
 - **TableView**：纯虚拟化（固定行高 O(1) / 自动行高前缀和二分）、表头三件套（文字/排序箭头/筛选漏斗）、三态排序、`ResizeMode` 四态 + `stretchLastSection`、单元格编辑、自动换行、查找替换、列级对齐、`FilterTableModel` 值索引与级联、框选。104 万行现算 Model 单帧 0.015–0.023 ms。
+  - 拖动分隔线调整列宽，双击分隔线按内容适配。调用 `setColumnsMovable(true)` 可开启拖动标题换序，`columnsMovable()` 查询当前开关。拖动时按 Esc 取消，松手完成换序后发出 `columnMoved(模型列号, 原显示序号, 新显示序号)`。默认关闭，关闭时保留当前顺序，换模型或列数变化时恢复模型顺序。
+  - 列宽、排序、筛选、编辑和命中测试均使用模型列号。框选矩形的左右边界按显示序号计算。用 `logicalColumnIndex(显示序号)` 查询模型列号，用 `visualColumnIndex(模型列号)` 查询显示位置。
+  - `setFindReplaceEnabled(true)` 开启非模态查找替换窗口，默认关闭。表格获得焦点后按 Ctrl+F 打开，Enter / F3 查找下一个，Shift+F3 查找上一个，Esc 关闭。重复打开保留输入。代码也可调用 `openFindReplace()`、`closeFindReplace()`，用 `findReplaceEnabled()` 和 `findReplaceOpen()` 分别查询开关与窗口状态。
+  - 查找按列的显示顺序循环，命中后居中定位。“全字匹配”要求整格内容相等，查找和两种替换共用同一规则。使用 `FilterTableModel` 时仅操作筛选结果，写入由模型的 `setCellText` 决定。内置模型合并批量写入的通知。窗口开关不影响已有的 `findNext`、`replaceAt`、`replaceAll` 程序化接口。
 - **Ribbon**：页签四档样式、拖拽换序、右键菜单、溢出翻页、双击折叠；密度三档、组标题开关、两种溢出策略、折叠组真面板；`RibbonCommandRegistry`（category / kind / shortcut / keyTip / roles）+ 四路加权搜索 + NFKC 归一 + 命令面板（真 `LineEdit`）；KeyTip（Alt 150ms 延迟、前缀收窄、中文输入）；项级键盘光标导航；`RibbonQuickAccessBar` + 共享 `RibbonQuickAccessModel`；`RibbonLayout` 覆盖模型（文本/JSON 双向、`applyLayout`、版本迁移、`reset*`）；自定义模式视觉层与自定义对话框（树 + 复选框 + 组/项差量 + 新建页/新建组 + 布局树拖拽换序）；画廊绑表；UIA provider（页签 / 组 / 命令，与 TreeView 共用一套）。
 - **RibbonForm**：标题带与页签行同高、底色同取、底边线透明，视觉上一条连续 chrome；工作区槽位；QAT 可在标题栏 / 页签行两侧切换。
 - **TreeView**：`TreeModel` 抽象 + `VectorTreeModel` 内置实现，视图只认模型，中间叠一层 `SortTreeModel` 做排序投影；`tree_proxy_model.h` 提供 `FilterTreeModel` / `SortTreeModel` 代理（保留命中路径、同层稳定排序、id 原样透传）。惰性加载（`hasChildren` / `isLazy` / `fetchChildren`，默认实现走 `childCount`，老模型不改）；细粒度结构通知（`nodeInserted` / `nodeRemoved`）只替换受影响的可见行，不再整表重建；多列 + 表头（标题、点击排序、拖拽调宽、双击量宽、右键显隐列）；单/多/扩展三档选择（Ctrl 点选、Shift 连选、Ctrl+A、Alt 框选）；三态勾选（聚合在 Model）；行内编辑（Enter 提交 / Esc 取消 / 失焦提交）；单元格内嵌真控件（工厂 + 复用池 + binder，可见区外实例归零）与伪控件装饰器 `setCellDecorator`；拖拽换序与改父（`setDropValidator`、`nodeMoved`）；固定行高按除法、可变行高走前缀和 + 二分；type-ahead、`*` / `+` / `-`、F2；右键菜单、截断 tooltip、层级引导线、交替底色、网格线；`saveState` / `restoreState` 含 JSON 往返；另带 Win32 UI Automation provider（与 Ribbon 共用 `win32_uia.cpp`）。
@@ -176,7 +180,7 @@
 ### 4.4 Table 债务
 
 - 框选拖出视口不自动滚动（夹到首/末可见行；全库无 `autoScroll` 一类的拖拽滚屏）。
-- 查找 `findNext` 仍是逐行比串、O(行数)（104 万行 36–43 ms）；缺列索引/位图倒排（低基数列可压到 1 ms 级）。
+- 查找命中即停，最坏情况读取筛选结果的全部单元格。指定列时每行只读一格。英文大小写按 ASCII 折叠。
 - 自动行高在超 `autoRowHeightLimit`（默认 5000）行时是"量到才准"。
 - 编辑只支持 `LineEdit`（表里只有一个 `editor_` 实例），无编辑器工厂。
 - 自动列宽只量可见 200 行（`kAutoFitRows = 200`），分布不均时可能偏窄。

@@ -205,6 +205,7 @@ set(NUI_SOURCES_WIDGETS
     src/widgets/statusbar.cpp
     src/widgets/switch.cpp
     src/widgets/table/tableview.cpp
+    src/widgets/table/table_find.cpp
     src/widgets/tabwidget.cpp
     src/widgets/text/lineedit.cpp
     src/widgets/text/plaintextedit.cpp

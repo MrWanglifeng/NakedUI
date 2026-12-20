@@ -39,7 +39,7 @@ public:
         MultiRow,
     };
 
-    // 选中的格子矩形（内容坐标的行列号，闭区间）。top/left 为 -1 表示没选
+    // 选中矩形（闭区间），left/right 为显示列序号。top/left 为 -1 表示没选
     struct CellRange {
         int top = -1;
         int left = -1;
@@ -129,6 +129,13 @@ public:
     bool headerVisible() const { return headerVisible_; }
     void setHeaderHeight(int logicalPx);
     int headerHeight() const;                      // 生效高度（设备像素，隐藏时为 0）
+
+    // 拖动标题调整显示顺序，默认关闭。关闭保留当前顺序，换模型或列数变化时重置。
+    // 除 CellRange / rangeChanged 的矩形边界外，列参数、命中和信号仍用模型列号。
+    void setColumnsMovable(bool on);
+    bool columnsMovable() const { return columnsMovable_; }
+    int logicalColumnIndex(int visualIndex) const;   // 显示序号 -> 模型列号，越界返回 -1
+    int visualColumnIndex(int col) const;            // 模型列号 -> 显示序号，越界返回 -1
 
     // ---- 外观（L5）----
     void setStyle(const TableViewStyle& s);
@@ -237,6 +244,14 @@ public:
     int editColumn() const { return editCol_; }
 
     // ---- 查找 / 替换 ----
+    // 默认关闭用户入口（Ctrl+F / F3 及非模态窗口）。下方的程序化查找、替换接口独立可用。
+    void setFindReplaceEnabled(bool on);
+    bool findReplaceEnabled() const { return findReplaceEnabled_; }
+    void openFindReplace();
+    void closeFindReplace();
+    bool findReplaceOpen() const;
+    Window* findReplaceWindow() const { return findWindow_.get(); }
+
     // 行号一律是 View 看到的行号（套了筛选代理就是筛完之后的号）。
     struct FindSpec {
         std::string text;
@@ -244,6 +259,7 @@ public:
         bool matchCase = false;
         bool wholeWord = false;
         bool backwards = false;
+        bool wholeCell = false;  // 窗口的“全字匹配”：内容必须整格相等
     };
     int findNext(const FindSpec& spec, int fromRow);   // 命中行号（会自动滚动并选中该格），-1 = 没找到
     bool replaceAt(int row, int col, const std::string& find, const std::string& with, bool matchCase);
@@ -278,6 +294,7 @@ public:
     Signal<int> headerClicked;    // 点表头某一列（排序请 Model 自己换顺序后发 changed）
     Signal<int, SortOrder> sortChanged;   // 点表头完成了一次排序（列号 / 新方向）
     Signal<int, int> columnResized;   // (列号, 新宽度/设备像素)，拖完松手才发
+    Signal<int, int, int> columnMoved;   // (模型列号, 原显示序号, 新显示序号)
     Signal<int, int, int, int> rangeChanged;   // (top, left, bottom, right)
     Signal<int, int> editStarted;    // (行, 列)
     Signal<int, int, const std::string&> editCommitted;   // (行, 列, 新文本)
@@ -303,7 +320,7 @@ protected:
     int shadowExtent() const override { return dp(10); }
     // 编辑态的 LineEdit 是 ScrollView 里唯一的真子控件，命中要能落到它身上
     Widget* hitTestContent(const Point& contentPos) const override;
-    // 滚动条边缘带在表头那一段要让位给"拖列宽"：表头的列边界优先
+    // 固定表头独占命中，滚到表头下方的编辑框不能截走拖动
     Widget* childAt(const Point& localPos) const override;
     void leaveEvent() override;
     bool keyPressEvent(KeyEvent& e) override;
@@ -331,6 +348,13 @@ private:
     int visibleRowCount() const;
     // 表头里命中列边界则返回列号（用于拖列宽），否则 -1
     int columnEdgeAt(int localX) const;
+    int visualIndexAt(int contentX) const;
+    int lastVisibleVisualIndex() const;
+    int columnX(int col) const;
+    void cancelHeaderDrag();
+    void updateHeaderDrag(int localX);
+    void moveColumn(int from, int to);
+    void clickHeader(int col);
     void applyDeviceWidth(int col, int deviceWidth);
     int rowAtLocal(int localY) const;          // 局部 y -> 行号（含表头偏移），越界 -1
     int rowAtLocalClamped(int localY) const;   // 拖框选时越界就夹到首/末可见行
@@ -338,6 +362,14 @@ private:
     void positionEditor();       // 编辑框贴在格子上（内容坐标，滚动由 childOffset 负责）
     void destroyEditor();
     int activeColumnForEdit() const;
+
+    class FindWindow;
+    bool handleFindKey(KeyEvent& e);
+    int findFrom(const FindSpec& spec, int row, int visual);
+    int replaceMatches(const FindSpec& spec, const std::string& with, int row, int limit);
+    bool findReplaceEnabled_ = false;
+    std::unique_ptr<Window> findWindow_;
+    int currentCol_ = -1;   // 整行选择模式也保留点击的模型列，供查找窗口定位
 
     // ---- 表头右端的两枚图标（漏斗 + 排序箭头）：位置定死，永不因列窄而隐藏 ----
     Rect funnelRect(const Rect& headerCell) const;    // 单元格坐标
@@ -373,8 +405,11 @@ private:
     int rowHeightLogical_ = 26;
     int defaultColumnLogical_ = 120;
     int minColumnLogical_ = 24;   // 列宽下限（逻辑像素）
-    std::vector<int> columnLogical_;
+    std::vector<float> columnLogical_;   // 拖动 1 个设备像素可能不足 1 个逻辑像素
     std::vector<int> widths_;   // 设备像素，长度 = columnCount
+    std::vector<int> columnOrder_;     // 显示序号 -> 模型列号
+    std::vector<int> visualIndices_;   // 模型列号 -> 显示序号
+    std::vector<int> columnEdges_;     // 按显示顺序累加的右边界（内容坐标）
     int rowH_ = 26;             // 设备像素
 
     // 自动行高：rowTops_ 是前缀和（长度 = 行数 + 1，设备像素），空 = 走固定行高。
@@ -434,8 +469,11 @@ private:
 
     // 拖列宽（Qt 语义）：只改被拖的那一列，右边的列跟着平移，总宽会变（超了出横条）
     int resizeCol_ = -1;
-    int resizeStartX_ = 0;
     int resizeStartW_ = 0;
+    int headerStartX_ = 0;         // 局部坐标，缩窄时滚动范围可能跟着变
+    bool columnsMovable_ = false;
+    int headerPressCol_ = -1;      // 标题按下，尚未确定是点击还是拖动
+    int moveTarget_ = -1;          // 达到拖动阈值后记录目标显示序号
 
     int paintedRows_ = 0;
     int paintedCells_ = 0;
@@ -454,7 +492,6 @@ private:
     bool stretchLast_ = false;        // 末列铺满（覆盖末列自己的模式）
     int maxColumnLogical_ = -1;       // 段宽上限（逻辑像素），-1 = 不设
     int resizePrecision_ = 200;       // ResizeToContents 量多少行
-    int metricsCols_ = 0;             // syncMetrics() 上次按几列建的度量
 
     // 部件悬停/按下：只记一格一节点的 id（不是每格一份状态，虚拟化不破）
     int hoverPartRow_ = -1;

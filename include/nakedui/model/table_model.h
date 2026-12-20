@@ -320,6 +320,10 @@ public:
         return false;
     }
 
+    // 批量写入期间保持行映射稳定，结束时可合并变更通知。默认仍逐格写入。
+    virtual void beginBatchEdit() {}
+    virtual void endBatchEdit() {}
+
     // 一行是否通过筛选（FilterTableModel 逐行问它）。
     // 默认实现：把被筛的列挨个取 cellText 比对。
     // 数据是现算的 Model（1000 万行程序生成的那种）覆写它是为了"不去拼没被筛的列"，

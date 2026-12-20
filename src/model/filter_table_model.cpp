@@ -12,8 +12,10 @@ void FilterTableModel::disconnectSource() {
     if (!src_) return;
     if (changedConn_) src_->changed.disconnect(changedConn_);
     if (cellConn_) src_->cellChanged.disconnect(cellConn_);
+    if (dataConn_) src_->dataChanged.disconnect(dataConn_);
     changedConn_ = 0;
     cellConn_ = 0;
+    dataConn_ = 0;
 }
 
 void FilterTableModel::setSource(TableModel* src) {
@@ -24,6 +26,8 @@ void FilterTableModel::setSource(TableModel* src) {
     if (src_) {
         changedConn_ = src_->changed.connect([this] { onSourceChanged(); });
         cellConn_ = src_->cellChanged.connect([this](int row, int col) { onSourceCellChanged(row, col); });
+        dataConn_ = src_->dataChanged.connect(
+            [this](int r0, int r1, int c0, int c1) { onSourceDataChanged(r0, r1, c0, c1); });
     }
     rescan();
 }
@@ -292,11 +296,53 @@ bool FilterTableModel::sortByColumn(int col, SortOrder order, const CellComparat
     return sortable->sortByColumn(col, order, cmp);
 }
 
-void FilterTableModel::onSourceChanged() { rescan(); }
+void FilterTableModel::beginBatchEdit() {
+    if (++batchDepth_ == 1 && src_) src_->beginBatchEdit();
+}
+
+void FilterTableModel::endBatchEdit() {
+    if (batchDepth_ == 0 || --batchDepth_ != 0) return;
+    // 内置源模型会在这里发一次 dataChanged。逐格通知的自定义源则在下面统一刷新。
+    if (src_) src_->endBatchEdit();
+    if (batchChanged_) {
+        batchChanged_ = false;
+        if (filter_.empty()) notifyAllChanged();
+        else rescan();
+    }
+}
+
+void FilterTableModel::onSourceChanged() {
+    if (batchDepth_ > 0) {
+        batchChanged_ = true;
+        invalidateValueIndex();
+        return;
+    }
+    rescan();
+}
+
+void FilterTableModel::onSourceDataChanged(int r0, int r1, int c0, int c1) {
+    for (int col = c0; col <= c1 && col < static_cast<int>(valueCacheBuilt_.size()); ++col)
+        invalidateValueIndex(col);
+    if (batchDepth_ > 0) {
+        batchChanged_ = true;
+        return;
+    }
+    if (filter_.empty()) {
+        notifyDataChanged(r0, r1, c0, c1);
+        return;
+    }
+    // 源模型的区间可能包含原先被过滤掉的行。重建映射后再通知视图。
+    rescan();
+}
+
 void FilterTableModel::onSourceCellChanged(int row, int col) {
     // 这一列的值集合可能少了旧值/多了新值：只作废这一列，下次开面板重建它
     if (col >= 0 && col < static_cast<int>(valueCacheBuilt_.size()))
         valueCacheBuilt_[static_cast<std::size_t>(col)] = 0;
+    if (batchDepth_ > 0) {
+        batchChanged_ = true;
+        return;
+    }
     // 源行号 → 显示行号；这一行可能刚变得不再匹配，也可能本来不在结果里
     const int d = displayRowOf(row);
     const bool stillMatches = src_ && src_->rowMatches(row, filter_);
