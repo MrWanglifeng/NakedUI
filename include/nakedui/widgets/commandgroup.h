@@ -152,8 +152,11 @@ public:
     // 排三枚就成了三颗药丸。宿主报出自己那一档的方格尺寸即可，不必改绘制代码。
     // DPI 变化后按 dp 重算（和 setIconSize 同一条路径），不会换屏缩水。
     void setItemMetrics(CommandButtonSize sz, int iconDp, int padXDp, int minWidthDp,
-                        int heightDp);
+                        int heightDp, int fontPt = -1);
     void clearItemMetrics();
+    // 按钮内容（图标 + 文字）在按钮内左对齐；默认居中（功能区/侧栏保持原样）。
+    void setItemAlignLeft(bool on);
+    bool isItemAlignLeft() const { return alignLeft_; }
     bool isScrollable() const { return scrollable_; }
     void setScrollable(bool on);
 
@@ -253,6 +256,7 @@ private:
     bool exclusive_ = true;
     bool scrollable_ = true;
     bool autoSize_ = true;
+    bool alignLeft_ = false;
     CommandButtonSize itemSize_ = CommandButtonSize::Medium;
     CommandButtonSize resolvedSize_ = CommandButtonSize::Medium;
 
@@ -272,8 +276,9 @@ private:
         int padX = -1;
         int minWidth = -1;
         int height = -1;
+        int fontPt = -1;
         bool any() const {
-            return icon >= 0 || padX >= 0 || minWidth >= 0 || height >= 0;
+            return icon >= 0 || padX >= 0 || minWidth >= 0 || height >= 0 || fontPt >= 0;
         }
     };
     MetricsPatch metricsPatch_[3];

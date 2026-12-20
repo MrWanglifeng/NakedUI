@@ -39,6 +39,18 @@ public:
     void setShowText(bool on);
     bool showText() const { return showText_; }
 
+    // 图标 + 文字这一整块在按钮内的水平对齐：
+    //   Center（默认）—— 整体居中，保持功能区/侧栏原有观感；
+    //   Left          —— 从左侧内边距起排，竖向命令列表（过滤项、菜单项）常用。
+    // 图标在文字上方的 Large 档始终居中，不受此项影响。
+    enum class ContentAlign { Center, Left };
+    void setContentAlign(ContentAlign a) {
+        if (contentAlign_ == a) return;
+        contentAlign_ = a;
+        update();
+    }
+    ContentAlign contentAlign() const { return contentAlign_; }
+
     // ---- 档位 ----
     void setSize(CommandButtonSize sz);
     CommandButtonSize size() const { return size_; }
@@ -118,6 +130,7 @@ private:
     bool pillSuppressed_ = false;
     bool hovered_ = false;
     bool pressed_ = false;
+    ContentAlign contentAlign_ = ContentAlign::Center;
 
     bool hasMetrics_ = false;
     CommandButtonMetrics metrics_;
