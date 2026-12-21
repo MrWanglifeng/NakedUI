@@ -89,6 +89,8 @@ public:
     void scrollToBottom();
 
     bool acceptsFocus() const override { return true; }
+    bool isTextInput() const override { return true; }
+    bool isComposing() const override { return !composition_.empty(); }
     int shadowExtent() const override { return dp(10); }
     bool focusGlow(FocusGlowSpec& out) const override;
     Size sizeHint() const override;
@@ -274,6 +276,7 @@ private:
     bool dragHBar_ = false;
     int dragGrab_ = 0;
     bool barHover_ = false;
+    float barHoverLevel_ = 0.f;
     Bar vBar_;
     Bar hBar_;
 

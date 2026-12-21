@@ -26,6 +26,7 @@ public:
     void show();
 
     Widget* content() const { return content_; }
+    void refitContent() { lastTrackedAnchorGlobal_ = Rect(); refreshPopupAnchor(); }
     void setContent(Widget* content);
 
     // 卡片（不含透明阴影留白）在弹窗客户区内的矩形（物理像素）

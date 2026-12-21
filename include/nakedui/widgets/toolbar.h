@@ -46,6 +46,8 @@ public:
     // 真控件：接管所有权（setParent），工具条负责摆几何；sizeHint 变化要自己调 updateGeometry
     int addWidget(Widget* w);
     void clear();
+    // 替换为指定命令列表并保持同步。0 表示分隔线。
+    void setCommands(CommandRegistry& registry, std::vector<int> ids);
     int count() const { return static_cast<int>(items_.size()); }
 
     // ---- 条目属性（按 id 找；找不到就静默忽略）----
@@ -163,6 +165,8 @@ private:
     void moveCurrent(int dir);
 
     std::vector<Item> items_;
+    Connection actionsChanged_, actionTriggered_, actionsClosing_;
+    bool commandsBound_ = false;
     Orientation orientation_ = Orientation::Horizontal;
     ButtonStyle buttonStyle_ = ButtonStyle::IconOnly;
     bool overflowEnabled_ = true;

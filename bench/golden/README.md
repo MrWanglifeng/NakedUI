@@ -80,3 +80,23 @@ build\nakedui_golden.exe --bench
 
 回归锁在 `tests/raster/text_tile_invariance_test.cpp`（1×/2×/3× × 5 种文本形态 × 4 种 tile）。
 `scene@2x.hash` 因这次修复重建过一版（旧指纹记的是"丢掉下伸部"的错图）。
+
+## Windows 控件场景
+
+`widget_visual_test` 走真实控件的布局、命中、事件、窗口绘制和光栅入口。固定 Microsoft YaHei UI、关闭动画，分别使用 lightCloud 与 darkModern。在 100%、125%、150%、200% 下各画工作区、筛选面板、查找窗口、数据控件、输入对话框和向导，共 48 张。
+
+- 工作区为 1040 × 680 逻辑像素，包含表格、Ribbon、Dock、LineEdit、CommandGroup 和 Splitter。查找窗口为 496 × 206。
+- 数据控件为 1072 × 700，包含小数、日期和日期时间输入，选中闰日的日历、属性表、虚拟图标列表、加载动画首帧、三种图表和图元视图。属性列宽只在布局时换算一次，检查实际列宽和日历、列表边界。
+- 输入对话框和向导使用 620 × 400 的宿主，分别固定在校验失败和第二页。检查输入框、页、按钮的范围与间距。
+
+```powershell
+$build = 'build/windows-Release'
+cmake --build $build --target widget_visual_test
+if ($LASTEXITCODE) { throw 'Cannot build widget_visual_test' }
+& "$build/ut/widget_visual_test.exe" --check bench/golden/widgets.hash --output "$build/visual" --live-glass
+if ($LASTEXITCODE) { throw 'Windows visual regression' }
+```
+
+默认 CTest 桌面用例核对每个场景单、多线程逐像素一致，并检查表头与单元格边界、编辑框、弹层锚点、搜索框、图文间距、输入光标、清空通知和分割条命中。指定 `--live-glass` 还会在真实窗体打开和关闭原生 Acrylic，要求系统报告的实际状态与请求一致。原生效果需要合适的 Windows 版本及窗口合成环境。
+
+`--output` 保存 PNG，`--check` 另行比对同机字体指纹。每行包含场景名、像素尺寸以及按行排列的 256 × 256 分块指纹，与基础场景共用 `fingerprint.h`。仅在设计或字体有意变化时，把旧图与新图保存在不同目录，记录差异原因。先用 `--store build/widgets-candidate.hash` 生成候选指纹，经过人工核对后才更新版本库中的基线。此选项不能与 `--check` 同时使用。

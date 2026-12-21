@@ -67,7 +67,8 @@ bool platformScreenColorAt(int x, int y, int* r, int* g, int* b);
 
 // 剪贴板（UTF-8 文本）：内核的文本编辑不知道系统剪贴板长什么样，只调这两个
 std::string platformClipboardText();
-void platformClipboardSetText(const std::string& text);
+bool platformReadClipboardText(std::string& text);
+bool platformClipboardSetText(const std::string& text, void* owner = nullptr);
 
 std::vector<std::string> platformDriveRoots();
 bool platformRecyclePath(const std::string& path);

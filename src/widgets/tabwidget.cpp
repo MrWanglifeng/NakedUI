@@ -622,7 +622,7 @@ void TabWidget::paint(Canvas& c) {
         // 关闭按钮（常显：隐藏到 hover 才出会让命中区不可预期）
         const Rect cr = closeRect(i);
         if (!cr.isEmpty()) {
-            if (closeHover_ && hovered_ == i) {
+            if (lastCloseTab_ == i && close01_ > 0.f) {
                 const Color& cb = s.closeBgHover;
                 // 关闭按钮 hover 圆底与 focusGlow 的 radius = 3 保持同一逻辑 dp，不能先 dp 再交给画布换算
                 c.fillRoundRect(cr, 3, detail::mix01(Color(cb.r, cb.g, cb.b, 0), cb, close01_));
@@ -630,7 +630,7 @@ void TabWidget::paint(Canvas& c) {
             const int cp = dp(std::max(1, s.closePx));
             if (const PathRef x = iconGeometry(IconId::Close, cp, std::max(1.5f, cp * 0.09f))) {
                 const Color g = !tabEn ? s.textDisabled
-                                       : (closeHover_ && hovered_ == i
+                                       : (lastCloseTab_ == i && close01_ > 0.f
                                               ? detail::mix01(s.closeGlyph, s.closeGlyphHover, close01_)
                                               : s.closeGlyph);
                 c.fillPath(x, Point(static_cast<float>(cr.x), static_cast<float>(cr.y)), g);
@@ -705,7 +705,7 @@ bool TabWidget::mouseMoveEvent(MouseEvent& e) {
                      closeRect(idx).contains(e.pos());
     if (idx != hovered_ || hot != closeHover_) {
         hovered_ = idx;
-        if (hot != closeHover_) {
+        if (hot != closeHover_ || (hot && lastCloseTab_ != idx)) {
             closeHover_ = hot;
             if (hot) {
                 lastCloseTab_ = idx;

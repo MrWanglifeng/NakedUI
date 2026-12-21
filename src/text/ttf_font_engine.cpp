@@ -1523,6 +1523,9 @@ std::vector<ColorLayer> TtfFontEngine::colorLayers(FontId id, GlyphId glyphId) {
         base.c = 0.f;
         base.d = -scale;
         appendPaint(*face, tree, pal, fg, scale, base, base, 1.f, 0, 0, out);
+        // COLR 图层号属于回退字体。outline() 也需要原字形的字体槽位。
+        for (auto& layer : out)
+            layer.glyph = encodeGlyph(glyphSlot(glyphId), glyphIndexInSlot(layer.glyph));
         if (!out.empty()) return out;
     }
 
@@ -1532,7 +1535,7 @@ std::vector<ColorLayer> TtfFontEngine::colorLayers(FontId id, GlyphId glyphId) {
         out.reserve(v0.size());
         for (const nfont::ColorLayer& layer : v0) {
             ColorLayer cl;
-            cl.glyph = layer.gid;
+            cl.glyph = encodeGlyph(glyphSlot(glyphId), layer.gid);
             cl.brush = Brush::solid(paletteColor(pal, layer.paletteIndex, fg));
             cl.alpha = 1.f;
             out.push_back(std::move(cl));

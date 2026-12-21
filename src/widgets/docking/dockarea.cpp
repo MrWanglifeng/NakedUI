@@ -635,7 +635,7 @@ void DockTitleBar::paint(Canvas& c) {
         const auto drawTabItem = [&](int i, const Rect& r, bool isSlot, bool drawLeftDivider) {
             if (r.isEmpty()) return;
             const bool active = !isSlot && (i == area_->currentIndex());
-            const bool hover = !isSlot && (i == hoverTab_);
+            const float hover = !isSlot && isEnabled() ? tabFade_.level(i + 1) : 0.f;
             if (isSlot) {
                 // 占位拖动：铺一层很淡的落点填充；工作区精简样式不画边框。
                 c.fillRoundRect(r, kFrameRadius, ds.dropSlotFill);
@@ -653,7 +653,7 @@ void DockTitleBar::paint(Canvas& c) {
                         Color bc = ds.tabIndicator;
                         if (!active) {
                             const Color& th = ds.tabHover;
-                            bc = detail::mix01(Color(th.r, th.g, th.b, 0), th, tabHover01_);
+                            bc = detail::mix01(Color(th.r, th.g, th.b, 0), th, hover);
                         }
                         c.fillRoundRect(Rect(barR.x + inset, barR.y + barR.h - ih - dp(2), bw, ih), 1, bc);
                     }
@@ -671,7 +671,7 @@ void DockTitleBar::paint(Canvas& c) {
                 const SurfaceGeometry g = makeSurfaceGeometry(r, kFrameRadius, 0, false, c.scaleFactor());
                 const Color& th = ds.tabHover;
                 c.fillRoundRect(g.fill, g.fillRadius,
-                                detail::mix01(Color(th.r, th.g, th.b, 0), th, tabHover01_));
+                                detail::mix01(Color(th.r, th.g, th.b, 0), th, hover));
             }
             if (drawLeftDivider && !barOnly && !isSlot)
                 c.fillRect(Rect(r.x, r.y + dp(8), 1, r.h - dp(16)), ds.titleDivider);
@@ -698,10 +698,9 @@ void DockTitleBar::paint(Canvas& c) {
             if (barOnly && !isSlot && d && reflow01_ >= 0.999f) {
                 const Rect cr = tabCloseRect(i);
                 if (!cr.isEmpty()) {
-                    const bool closeHover = isEnabled() && hoverTabClose_ == i;
-                    if (closeHover) c.fillRoundRect(cr, 4, ds.buttonCloseHover);
-                    const Color cc = closeHover ? ds.buttonGlyphOnClose
-                                                : (active ? ds.tabTextActive : ds.tabText);
+                    const float closeHover = isEnabled() ? closeFade_.level(i + 1) : 0.f;
+                    if (closeHover) c.fillRoundRect(cr, 4, ds.buttonCloseHover.withAlpha(int(closeHover * ds.buttonCloseHover.a)));
+                    const Color cc = detail::mix01(active ? ds.tabTextActive : ds.tabText, ds.buttonGlyphOnClose, closeHover);
                     detail::paintDockButtonIcon(c, IconId::Close, cr, cc);
                 }
             }
@@ -745,12 +744,12 @@ void DockTitleBar::paint(Canvas& c) {
                 const Rect ar = scrollRect(right);
                 if (ar.isEmpty()) continue;
                 const bool enabled = right ? canScrollRight() : (scroll_ > 0);
-                if (isEnabled() && (right ? 1 : -1) == hoverArrow_ && enabled) {
+                if (const float fade = arrowFade_.level(right ? 1 : -1); isEnabled() && enabled && fade > 0) {
                     const Rect arBase(ar.x + dp(2), ar.y + dp(4), std::max(1, ar.w - dp(4)),
                                       std::max(1, ar.h - dp(8)));
                     const SurfaceGeometry g =
                         makeSurfaceGeometry(arBase, theme().radiusSmall, 0, false, c.scaleFactor());
-                    c.fillRoundRect(g.fill, g.fillRadius, ds.scrollArrowHover);
+                    c.fillRoundRect(g.fill, g.fillRadius, ds.scrollArrowHover.withAlpha(int(ds.scrollArrowHover.a * fade)));
                 }
                 const Color fg = enabled ? ds.scrollArrow : ds.scrollArrowDisabled;
                 const Point ctr(ar.x + ar.w / 2, ar.y + ar.h / 2);
@@ -773,15 +772,15 @@ void DockTitleBar::paint(Canvas& c) {
         const DockTitleButton b = order[i];
         const Rect r = buttonRect(b);
         if (r.isEmpty()) continue;
-        const bool hovered = isEnabled() && (b == hoverButton_);
+        const float hovered = isEnabled() ? buttonFade_.level(int(b)) : 0.f;
         if (hovered) {
             // 与 focusGlow 共用 SurfaceGeometry：底色 / 边框 / 光晕同一矩形与圆角。
             const SurfaceGeometry g = makeSurfaceGeometry(r, ds.frameRadius, 0, false, c.scaleFactor());
             const Color full = b == DockTitleButton::Close ? ds.buttonCloseHover : ds.buttonHover;
             c.fillRoundRect(g.fill, g.fillRadius,
-                            detail::mix01(Color(full.r, full.g, full.b, 0), full, buttonHover01_));
+                            detail::mix01(Color(full.r, full.g, full.b, 0), full, hovered));
         }
-        const Color fg = (hovered && b == DockTitleButton::Close) ? ds.buttonGlyphOnClose : ds.buttonGlyph;
+        const Color fg = b == DockTitleButton::Close ? detail::mix01(ds.buttonGlyph, ds.buttonGlyphOnClose, hovered) : ds.buttonGlyph;
         drawTitleGlyph(c, b, r, fg);
     }
 
@@ -804,7 +803,7 @@ bool DockTitleBar::focusGlow(FocusGlowSpec& out) const {
             const SurfaceGeometry g = makeSurfaceGeometry(r, ds.frameRadius, 0, false, scaleFactor());
             target = g.outer;
             radius = g.glowRadius;
-            strength = std::max(buttonHover01_, 0.f) * 0.45f;
+            strength = buttonFade_.level(int(hoverButton_)) * 0.45f;
         }
     }
     if (target.isEmpty() && hoverArrow_ != 0 && area_) {
@@ -835,7 +834,7 @@ bool DockTitleBar::focusGlow(FocusGlowSpec& out) const {
                 target = g.outer;
                 radius = g.glowRadius;
             }
-            strength = std::max(tabHover01_, 0.f) * 0.45f;
+            strength = tabFade_.level(hoverTab_ + 1) * 0.45f;
         }
     }
     if (target.isEmpty() || strength <= 0.001f) return false;
@@ -973,6 +972,8 @@ bool DockTitleBar::mouseMoveEvent(MouseEvent& e) {
 
     // 悬停反馈
     const int closeTab = tabCloseAt(e.pos());
+    const auto& motion = detail::dockStyleOf(*this);
+    closeFade_.move(this, closeTab + 1, motion.hover);
     const int prevCloseTab = hoverTabClose_;
     if (closeTab != hoverTabClose_) {
         hoverTabClose_ = closeTab;
@@ -991,12 +992,12 @@ bool DockTitleBar::mouseMoveEvent(MouseEvent& e) {
     }
     if (arrow != hoverArrow_) {
         hoverArrow_ = arrow;
+        arrowFade_.move(this, arrow, motion.hover);
         update();
     }
     if (b != hoverButton_) {
         hoverButton_ = b;
-        if (b != DockTitleButton::None) detail::fadeIn01(this, buttonHover01_, detail::dockStyleOf(*this).hover);
-        else detail::animate01(this, buttonHover01_, false, detail::dockStyleOf(*this).hover);
+        buttonFade_.move(this, int(b), motion.hover);
         // 工具提示与 PipeUI 一致：自动隐藏 / 浮动 / 关闭 / 停靠回主窗
         switch (b) {
         case DockTitleButton::AutoHide: setToolTip("自动隐藏"); break;
@@ -1017,8 +1018,7 @@ bool DockTitleBar::mouseMoveEvent(MouseEvent& e) {
     }
     if (tab != hoverTab_) {
         hoverTab_ = tab;
-        if (tab >= 0) detail::fadeIn01(this, tabHover01_, detail::dockStyleOf(*this).tab);
-        else detail::animate01(this, tabHover01_, false, detail::dockStyleOf(*this).tab);
+        tabFade_.move(this, tab + 1, motion.tab);
         // 和 PipeUI 一样：悬停页签就把全名交给 tooltip（被省略号截断时全靠它）
         if (tab >= 0) {
             if (DockWidget* d = area_->dockAt(tab)) setToolTip(d->title());
@@ -1072,13 +1072,16 @@ bool DockTitleBar::mouseDoubleClickEvent(MouseEvent& e) {
 
 void DockTitleBar::leaveEvent() {
     bool dirty = false;
+    const auto& motion = detail::dockStyleOf(*this);
+    arrowFade_.move(this, 0, motion.hover);
+    closeFade_.move(this, 0, motion.hover);
     if (hoverTab_ != -1) {
-        detail::animate01(this, tabHover01_, false, detail::dockStyleOf(*this).tab);
+        tabFade_.move(this, 0, motion.tab);
         hoverTab_ = -1;
         dirty = true;
     }
     if (hoverButton_ != DockTitleButton::None) {
-        detail::animate01(this, buttonHover01_, false, detail::dockStyleOf(*this).hover);
+        buttonFade_.move(this, 0, motion.hover);
         hoverButton_ = DockTitleButton::None;
         dirty = true;
     }

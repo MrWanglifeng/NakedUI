@@ -4,7 +4,7 @@
 > 本文是唯一的总览文档，回答三件事：**已具备什么能力 / 还欠什么 / 已完成的部件有哪些已知缺陷**。
 > 下一步做什么、每个部件的功能规格，见 `docs/HANDOFF.md`。
 >
-> 基线：2026-12-13，`master` 分支（提交 `7115804`）；2026-12-20 增补手风琴窗体、原生 Acrylic、NakedUIDemo 与 NakedZip 应用展示。
+> 历史记录从 `7115804` 开始。Windows 桌面扩展基于 `efa0206`，分阶段测试、兼容边界和回退方法见 [实施记录](WINDOWS-IMPLEMENTATION.md)。
 
 ## 一、规模与形态
 
@@ -12,8 +12,8 @@
 |---|---|
 | 自有代码 | 约 5.21 万行 / 181 个文件（`src` + `include`，早期基线） |
 | 字体子模块 `nkfont` | 约 1.53 万行 / 69 个文件（自研 TTF/TTC 解析，唯一真源） |
-| 控件 | 52 个控件公共头（含 Dock 六件；`docktypes.h` 只放类型） |
-| 测试 | 单测源码 107 个文件（按 core / raster / text / widgets 分目录）+ 渲染基线 `bench` + 三个示例（`examples/NakedUIDemo`） |
+| 控件 | `include/nakedui/widgets` 下 65 个公共头，含控件与配套类型 |
+| 测试 | Windows 下 128 个 `*_test.cpp`、128 个 CTest 注册项。必测执行 127 项（113 个自动、14 个桌面），另单跑 1 个挂起用例。性能基准和示例单列 |
 | 依赖 | **零第三方**：JSON、SVG、PNG 解码、字体解析、排序算法全部自研 |
 | 产物 | 全静态 exe，`exe + assets\` 拷走即跑，无运行时 DLL |
 
@@ -56,9 +56,9 @@
 | 文件与配置 | `file.h`（整文件读写/原子写/列目录/已知目录/时间戳）、`settings.h`（JSON 落地，`/` 分段 key）、`file_watcher.h`（轮询式改动监视） |
 | 拖放 | `DropEvent` + `Widget::dropEvent` + `Window::dropFiles`，平台侧 `WM_DROPFILES`（从资源管理器拖文件进窗口） |
 
-### 3.2 控件（公共头 52 个）
+### 3.2 控件（公共头 65 个）
 
-`Panel` `Label` `Button`（含 `ButtonVariant`）`CheckBox` / `RadioButton` `ComboBox` `Slider` `LineEdit`（IME/选区/撤销/复制粘贴）`PlainTextEdit`（多行/行号/软换行/撤销/IME）`SpinBox` `Switch` `ProgressBar` `Splitter` `Toolbar` `Menu` `Popover` `GroupBox` / `CardGroupBox` `Expander` / `AccordionMenu` `ContentPanel` `SegmentedControl` `BreadcrumbBar` `StatusBar` `ScrollArea` `ScrollView` `VirtualList` `TableView` `TabWidget` `TitleBar` `Image` `Toast` `Dialog` `FilterPanel` `TreeView` `RibbonBar` / `RibbonPage` / `RibbonForm`，取色四件 `ColorButton` / `ColorEditor` / `ColorPickerPanel` / `ColorPickerPopup`，以及 Dock 六件 `DockTypes` `DockWidget` `DockArea` `DockContainer` `DockManager` `DockAutoHide`。
+`Panel` `Label` `Button`（含 `ButtonVariant`）`CheckBox` / `RadioButton` `ComboBox` `Slider` `LineEdit`（IME/选区/撤销/复制粘贴）`PlainTextEdit`（多行/行号/软换行/撤销/IME）`SpinBox` `DoubleSpinBox` `Calendar` `DateEdit` `DateTimeEdit` `Switch` `ProgressBar` `Splitter` `Toolbar` `Menu` `Popover` `GroupBox` / `CardGroupBox` `Expander` / `AccordionMenu` `ContentPanel` `SegmentedControl` `BreadcrumbBar` `StatusBar` `ScrollArea` `ScrollView` `VirtualList` `ListView` `TableView` `PropertyGrid` `Chart` `GraphicsView` `TabWidget` `TitleBar` `Image` `Toast` `Dialog` `InputDialog` `Wizard` `LoadingSpinner` `FilterPanel` `TreeView` `RibbonBar` / `RibbonPage` / `RibbonForm`，取色四件 `ColorButton` / `ColorEditor` / `ColorPickerPanel` / `ColorPickerPopup`，以及 Dock 六件 `DockTypes` `DockWidget` `DockArea` `DockContainer` `DockManager` `DockAutoHide`。
 
 关键部件的档位：
 
@@ -82,7 +82,7 @@
 - **原生 Acrylic 与派生表面透明度（2026-12 新增）**：`Window::setAcrylicBackdrop(true, opacity)` 在 Win11 走 DWM 材质 + DirectComposition 透明合成，旧系统回退背景抓取模糊；透明窗体子树内的控件按窗口强度派生表面透明度，只作用于表面底色填充，边框、文字、图标与强交互指示控件（`RadioButton` / `CheckBox` / `Switch` / `Slider` / `ProgressBar` / `SegmentedControl`）保持不透明；`Popover` / `Menu` / `ComboBox` 下拉等顶层弹层自动判断父部件透明状态并沿嵌套层级继承。
 - **取色系**：`ColorPickerPanel`（饱和度/明度板 + 色相条 + 透明度条 + 16 格预设）、`ColorEditor`（RGB / HSV / Hex / Alpha 四种输入互相同步）、`ColorPickerPopup`（Panel + Editor 装进 Popover）、`ColorButton`（色块 + Hex + 下拉箭头）。HSV↔RGB 全网格往返最大通道误差 0；拖动时只脏色板/色相条/透明度条；出口永远是一个 `Color`（直通 alpha，不做预乘）；色相在灰阶/纯黑上保留上一次的值，不会拖回明度时跳回红。取色板边框绘制在板外紧贴边缘。
 - **Dialog**：卡片式布局，`OverlayPolicy::Modal`，`setCardWidth` / `setCardMaxHeight` / `setBodyMinHeight` / `setBodyScrollable` / `buttonAt` / `setButtonEnabled` / `cardSize`。
-- **Dock**：分割树、四步落点（容器四边条 + 区域十字 + 页签插入光标）、页签拖拽浮出与拖回、整组浮出（拖标题带 / 拖页签组）、浮窗停回原位（记父分割器路径 + 索引 + 比例）、跟手窗透明度（拖动 0.88 / 收进自动隐藏边 0.66）、拖拽中抑制 tooltip、Esc 取消、Flyout 四边自动隐藏、页签溢出改滚动键、JSON v2 快照、命名视角（perspective）、真中央块、Toast 抬到模态之上、F6 区域轮换与 Ctrl+Tab 面板轮换、跨窗口（主窗 ↔ 浮窗）拖拽。
+- **Dock**：分割树、四步落点（容器四边条 + 区域十字 + 页签插入光标）、页签拖拽浮出与拖回、整组浮出（拖标题带 / 拖页签组）、浮窗停回原位（记父分割器路径 + 索引 + 比例）、跟手窗透明度（拖动 0.88 / 收进自动隐藏边 0.66）、拖拽中抑制 tooltip、Esc 取消、Flyout 四边自动隐藏、页签溢出改滚动键、JSON v4 快照（兼容 v2 和 v3）、命名视角（perspective）、真中央块、Toast 抬到模态之上、F6 区域轮换与 Ctrl+Tab 面板轮换、跨窗口（主窗 ↔ 浮窗）拖拽。
 - **字体**：双路径可切换——GDI `GetGlyphOutlineW` 与自研 `TtfFontEngine`（`nkfont`：GPOS、CFF、可变字体、彩色字形、子集化、回退链），默认走自研路径。
 
 ### 3.3 基于 NakedUI 的应用与界面展示（2026-12-20 更新）
@@ -101,17 +101,17 @@
 
 ## 四、尾项清单
 
-### 4.1 Ribbon 残留
+### 4.1 Ribbon 接入与尾项
 
 | # | 项 | 说明 |
 |---|---|---|
-| R-1 | 无障碍 UIA | provider 已落地（`win32_uia.cpp`，`role` / `name` / `state` / 焦点矩形 / `Invoke` / `Toggle` / `ExpandCollapse` / `Selection` 都在），Ribbon 页签、组、命令可被 `Inspect.exe` 查到；差的是回归：`treeview_uia_test` 本机红。**按用户决定挂起，最后处理** |
-| R-2 | i18n | 文案硬编码，`ribbon.cpp` 约 196 处中文字面量；无字符串表、无 `tr()`、无语言切换信号 |
+| R-1 | 无障碍 UIA | 已提供 Ribbon、TreeView 等控件的 UIA 接口。`treeview_uia_test` 保留历史挂起分类，在 Windows 上单独复测 |
+| R-2 | 国际化 | 内置命令面板、搜索和自定义窗口接入 `tr()`。应用自己提供的标题和命令可按资源键绑定 |
 | R-3 | `effects` 开关 | `ribbon.h:573` 只有声明，全库无消费方，设了不生效 |
-| R-4 | `setRole` 不发信号 | 改角色后需手动 `refreshCommands()` |
-| R-5 | 批量灌命令无静默入口 | 每条 `add` 都整刷所有页；缺 `beginUpdate/endUpdate` 或 `setCommands(vector)` |
+| R-4 | `setRole` 在角色发生变化时发出 `changed` | 绑定的 Ribbon 自动刷新 |
+| R-5 | 批量添加命令 | 用 `auto update = ribbon.commands().batch()` 包围更新，最外层作用域结束后统一刷新 |
 | R-6 | 页签 hover 预览 | 折叠态悬停 300ms 弹整页缩略图，未做 |
-| R-7 | gallery 未接 `RibbonForm` | 示例仍用裸 `RibbonBar`，整壳没有可视回归 |
+| R-7 | `RibbonForm` | 独立的 Ribbon 与 Dock 示例使用 `RibbonBar`，尚未把整个外壳纳入截图回归 |
 | — | 动画、就地拖拽 | 已明确排除，不再列 |
 
 ### 4.2 Dock 待办（2026-12-13 复核）
@@ -162,7 +162,7 @@
 4. 跨窗口拖拽只认"主窗 ↔ 浮窗"，第三个不相干窗口不认（PipeUI 也不认，可以留）。
 5. `layers` 场景 `--verify` 有 9939px 的 ±1~2 通道差（图层/平面两条路径的舍入差，非回归项）。
 6. 原浮窗正文按设计仍是"拖出去另开窗"——但只在"松手落在所有停靠容器之外"时成立；压在自己这扇窗的正文中央现在是**并组**（与主窗一致），`dock_test` 有守护用例。
-7. 浮窗内拆分后的多区域树还没进快照：`saveState/restoreState` 仍是"一浮窗 = 一组 docks"。`DockContainer::saveLayout/restoreLayout` 已能存 `area`/`split` 两种节点，接上即可。
+7. `DockManager::saveState` 的 v4 快照保存各浮窗完整容器树、页序、分割比例、最大化和停靠来源。恢复前校验整份布局。
 8. 浮窗里切出来的**副格只有一页时，页签拖不动**：`beginDockTabDrag` 见"浮动态 + 只有一页"就走 `beginFloatingWindowMove`，而副格不在 `floatWindows_` 里（窗口只认主格），于是整趟拖拽直接被拒。现在副格会显示页签带（多格窗口），所以"显示但抓不动"很显眼——要修得让 `detachDragWindow` 支持从浮窗容器里摘一格，属于单独一条。
 
 ### 4.3 库级缺口
@@ -171,22 +171,22 @@
 |---|---|---|
 | P2 | `CommandLinkButton` / `CommandGroup` | 向导、引导卡 |
 | P3 | `Sidebar` / `NavigationBar` / `DockSidebar` / `DocumentTabs` | 与 Dock 标签化打通 |
-| P3 | `LoadingSpinner` / `StatusBadge` / `NotificationBadge` / `IconWidget` / `ResizeGrip` / `RoundedFocusFrame` | 零碎但便宜，可打包一个版本 |
+| P3 | `StatusBadge` / `NotificationBadge` / `IconWidget` / `ResizeGrip` / `RoundedFocusFrame` | 零碎但便宜，可打包一个版本 |
 
 模块层的整块缺口：`effects`（Glow/WidgetEffects 等，0 实现）、控件级动画编排（`WidgetAnimator` 一类，只有 tween 内核）、多色/分层图标、绘图基元复用层（虚线圆角框、箭头、对勾已有重复实现）、`AutoIconColor` / `BadgeUtils` / `BlurUtils`、`ThemeEditor`、资源打包初始化。
 
-平台与工程层：Android 后端、i18n、光标形状表（I 型/手型）、`TableDelegate` 抽象。UIA provider 已写完（TreeView + Ribbon），差回归测试，按挂起处理。
+Windows 分支仍待完善光标形状表和 `TableDelegate` 抽象。中英文切换已接入表格、筛选、查找、菜单、对话框与 Ribbon。Android 后端在独立分支维护。
 
-### 4.4 Table 债务
+### 4.4 表格行为与限制
 
-- 框选拖出视口不自动滚动（夹到首/末可见行；全库无 `autoScroll` 一类的拖拽滚屏）。
+- 框选越过视口时按距离连续滚动。松手、失去捕获或更换模型会停止。冻结区只滚动可滚动的内容。
 - 查找命中即停，最坏情况读取筛选结果的全部单元格。指定列时每行只读一格。英文大小写按 ASCII 折叠。
 - 自动行高在超 `autoRowHeightLimit`（默认 5000）行时是"量到才准"。
-- 编辑只支持 `LineEdit`（表里只有一个 `editor_` 实例），无编辑器工厂。
+- 默认编辑器为 `LineEdit`。可通过 `setColumnEditor` 或 `setCellEditorProvider` 接入选项、整数、小数、日期与时间等编辑器，表内同时只创建一个。
 - 自动列宽只量可见 200 行（`kAutoFitRows = 200`），分布不均时可能偏窄。
 - 布局动画未接（tween 已有）。
 
-关于 `replaceAll`：代码已写成 `if (column >= 0 && column < cols && c != column) continue;`，**越界列号等同"不限定列"是显式守卫、不是缺陷**，旧清单里那条可以划掉。
+`replaceAll` 指定的非负列号越界时返回 0，不写入任何数据。负列号表示不限定列。
 
 ### 4.5 窗口与系统集成
 
@@ -198,7 +198,7 @@
 
 主线（原 A1–A4、B1–B10、C1–C6、D1–D2、E1 共 23 条）已全部落地，只剩三条收尾：
 
-1. UIA 集成测试（`treeview_uia_test`）——按用户决定**挂起，最后再处理**。
+1. `treeview_uia_test` 历史上有同进程取根失败的记录。保留 `deferred` 标签，每次单独运行并记录结果。
 2. `setAllExpanded` 在惰性模型下只展开已加载分支（见缺陷表）。
 3. `treeview_demo` 还没挂进 `gallery`，日常回归只能单独跑这个例子。
 
@@ -207,17 +207,12 @@
 | 部件 | 现象 | 影响 / 规避 |
 |---|---|---|
 | Ribbon | `effects` 开关无消费方 | 设了没反应，别当功能存在 |
-| Ribbon | `setRole` 静默赋值 | 换角色后必须手动 `refreshCommands()` |
-| Ribbon | 批量 `add` 命令每条整刷 | 灌几十条命令会明显卡；分批或等 `beginUpdate` |
 | Ribbon | `applyLayout` 是"布局即权威" | 传片段会删掉未列出的页/组；宿主必须传完整布局 |
 | Ribbon | 标题带与页签行只是"视觉一体化" | 窗口按钮不在页签行里；彻底合并要改栏高与 `NCHITTEST` 模型 |
 | Ribbon | 页签行搜索是文字按钮 | `Button` 没有图标 API，只能用文字 |
-| Ribbon | 文案硬编码 | 无法切换语言（约 196 处） |
-| TreeView | UIA 集成测试本机不过 | `treeview_uia_test` 第一条断言（`ElementFromHandle` 取根片段）失败，后续断言未执行；外部 UIA 客户端访问 `gallery` 正常，判断是测试场景的时序/同进程 COM 问题，**按挂起处理，最后再收** |
+| TreeView | 同进程 UIA 曾经取根失败 | `treeview_uia_test` 在本轮 Windows 环境复测通过，继续单列，避免与常规必测重复计数 |
 | TreeView | `setAllExpanded` 只展开已加载分支 | 惰性模型下要逐层 `fetchChildren`，一次性全展开拿不到未加载的子孙 |
-| TableView | 框选拖出视口不滚动 | 只能选到可见范围 |
 | Window | ~~无 Snap Layouts~~ 已修 | 最大化按钮改报 `HTMAXBUTTON`（Snap 浮窗的唯一开关），按下自己 `toggleMaximize` 避免系统重复最大化；悬停转发 `WM_NCMOUSEMOVE` + `WM_NCMOUSELEAVE` 保住自绘高亮。最小化/关闭仍是 `HTCLIENT` |
-| Dock | 浮窗内拆分没进快照 | 一扇浮窗里切出来的多格树只在内存里；`saveState` 仍按"一浮窗 = 一组 docks"落盘，重启回到单格 |
 | Dock | 浮窗置顶是硬 TOPMOST | 压住所有其它应用窗口（PipeUI 同款取舍）；如果要做"跟着主窗的层级"，得改成 owner + 手动跟随最小化 |
 | Window | 菜单/浮层无真投影 | `Menu::shadowExtent()` 返回 0（"控件矩形即脏区"，不越界绘制），是设计取舍 |
 | 文字 | gamma 校正默认关闭 | 已实现（`EngineOptions::gammaCorrectBlend`，rasterizer 有 gamma 表），默认 `false`；深底浅字是否默认开启待定 |
@@ -238,23 +233,28 @@
 - 2026-12-13 补 `Expander` / `AccordionMenu` 后：36 套里 35 套绿，仍只有 `treeview_uia_test` 红；`--verify` 仍 0 px differ。
 - 2026-12-13 补 `ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` 后：40 套里 39 套绿，仍只有 `treeview_uia_test` 红（挂起项）；`--verify` 仍 0 px differ。
 - 旧清单里 Dock 的 7 条（透明度、Esc、浮窗原位、整组浮动、拖拽 tooltip、键盘轮换、页签溢出）已在代码里实现，本次从尾项清单移除，改列在 §4.2 的"已解决"里。
-- `replaceAll` 的"列号越界"是显式守卫，从缺陷表移除。
+- `replaceAll` 拒绝越界的非负列号，回归测试核对返回值和原始数据。
 - gamma 校正早已实现（默认关闭），旧说法"未定档"不准确，已改写。
 - 文档层小问题已清：`include/nakedui/graphics/canvas.h` 的注释原先指向已删除的 `docs/DEVELOPMENT.md §3`，现已改为 `docs/OVERVIEW.md` 第二节。
 
-## 六、质量基线（每次改动都要跑）
+## 六、质量基线
+
+从配置好编译器的 PowerShell 在仓库根执行。在不具备交互桌面的节点用 `-Suite auto`，随后在桌面节点另跑 `-Suite desktop`。下列 `required` 会同时执行这两组。
 
 ```powershell
-cd D:\QtProject\NakedUI
-& "D:\CppToolchain\Ninja_V1.13.2\ninja.exe" -C build      # 零告警：-Wall -Wextra
-.\build\nakedui_bench.exe --verify                        # 期望 0 / 8294400 px differ, max delta = 0
-Get-ChildItem .\build\ut\*_test.exe | & { process { & $_ } }  # 52 套单测，全部 fails=0
+$buildDir = 'build/windows-Release'
+.\build.ps1 -BuildDir $buildDir -Config Release -Generator Ninja --parallel
+if ($LASTEXITCODE) { throw 'Build failed' }
+.\tools\verify_windows.ps1 -BuildDir $buildDir -Config Release -Suite required
+.\tools\verify_windows.ps1 -BuildDir $buildDir -Config Release -Suite deferred
+& "$buildDir/nakedui_bench.exe" --verify
+if ($LASTEXITCODE) { throw 'Pixel verification failed' }
 ```
 
-- 单测 52 套，按目录分：`tests/core` 9 套（`dispatch` `event` `json` `layout` `screen_event` `table_model` `table_range` `task_queue` `treeview_uia`）；`tests/raster` 6 套（`canvas_xform` `clip_path` `image` `subpixel` `text_render_demo` `text_tuning`）；`tests/text` 14 套（`bidi_text` `color_glyph` `font_*` ×6 `gdi_nfont_compare` `text_*` ×5 `variable_axis` `vertical_text`）；`tests/widgets` 23 套（`breadcrumb` `colorpicker` `contentpanel` `dock` `dock_bench` `expander` `groupbox` `lineedit` `plaintext_edit` `progressbar` `ribbon` `scroll` `scrollbar` `scrollbar_hover` `segmented` `sidebar` `spinbox` `splitter` `switch` `table_view` `tabwidget` `toolbar` `treeview`）。`tests/data/sbix.ttf` 是字体测试素材。
-- `statusbar_test` 已按用户决定删除（唯一断言 sizeGrip 右槽按 `dp(14)` 算，与现行布局口径不符，且 StatusBar 不参与 PDFWidget）。现在断言型用例 **49 个全绿**。
-- `treeview_uia_test` 偶发非零（COM/UIA 敏感，连跑 3 次全绿），不作为每次验收的硬门槛。
-- 跑全量时会撞上三个"开窗的测试"（`gdi_nfont_compare` `text_render_demo` `dock_bench`），批跑时跳过它们。
+- Windows 测试源按目录统计为 core 16、image 1、model 1、platform 2、raster 47、text 14、widgets 47。新用例用 `nui_unit_test` 注册。配置时核对目标与源码，验证脚本再比对 CTest 清单和 JUnit 结果，拒绝空集合、漏跑、重复、跳过和禁用。JUnit 输出需要 CTest 3.21 及以上。
+- `treeview_uia_test` 涉及 COM/UIA，保留 `deferred` 标签，单独记录执行结果。`dock_bench`、`text_render_demo` 和 `gdi_nfont_compare` 不在用例清单内。
+- `nakedui_bench --verify` 在主场景或视觉原料场景出现单线程与多线程像素差异时返回 1。核对两项差异像素数与最大通道差均为 0。另按 [渲染基线说明](../bench/golden/README.md) 复查 1×、2×、gamma 和 48 张固定控件场景。
+- 在启用 AddressSanitizer 的独立构建目录执行 `./tools/verify_windows.ps1 -BuildDir build/windows-asan -Config RelWithDebInfo -Suite asan`，一次运行 32 项专项用例。若检测时需隔离第三方输入法，只在该目录配置 `-DNAKEDUI_TEST_ISOLATE_IME=ON`，普通桌面测试保留系统输入法。
 - **两侧工具链不同**：NakedUI 自己是 MinGW g++，OnePDF 通过 `add_subdirectory` 用 clang-cl 重编库源码。`-Wunused-private-field` 这类只有 clang 报，所以"零告警"必须两边都编。
 - `--verify` 里 `pixel diff vs flat : 9939 / 8294400 (max delta 2)` 是图层/平面两条路径的已知舍入差，**不是验收项**；只看 `单线程/多线程 0 px differ`。
 - 视觉类改动必须截图比对，且要声明 DPI 感知、等 ≥1s、放大 8–12 倍看细节、用 `GetPixel` 读具体 RGB——只看放大图会被抗锯齿骗过去。
@@ -268,19 +268,19 @@ Get-ChildItem .\build\ut\*_test.exe | & { process { & $_ } }  # 52 套单测，�
 | `include/nakedui/core/` | 应用/窗口/控件树/事件/信号/布局/脏区/计时/绘制指令/颜色 |
 | `include/nakedui/anim|theme|data|model|concurrency/` | 补间、主题、数据、模型、任务队列 |
 | `include/nakedui/graphics/` | 几何、变换、路径、描边、画布、位图、字体、字形、图标、SVG |
-| `include/nakedui/widgets/` | 44 个控件头（单层） |
+| `include/nakedui/widgets/` | 65 个公共头，含控件与配套类型 |
 | `src/core/` | 控件树、窗口、应用、事件分派、布局、浮层、引擎、脏区 |
 | `src/anim|theme|data|model|concurrency/` | 从 core 拆出的独立关注点 |
 | `src/graphics/` | 路径、形状、描边（纯几何，不碰像素） |
 | `src/raster/` | 光栅器、Surface、tile 调度、图层缓存、显示列表录制、字形图集 |
 | `src/text/` | 排版、字形缓存、TTF 引擎适配、双向/竖排、字体目录扫描 |
 | `src/image/` | PNG/BMP 解码、缩放、九宫格、SVG 路径解析 |
-| `src/widgets/` | 控件实现（`ribbon.cpp` 8,979 行最大；`tableview.cpp` 2,093、`dockmanager.cpp` 1,962；TreeView 拆成 `treeview.cpp` + `treeview_paint/cells/interaction/state.cpp`）；成组的进 `docking/ ribbon/ tree/ table/ scroll/ text/ color/` |
+| `src/widgets/` | 控件实现。表格按列布局、编辑、剪贴板、查找、历史、查询和合并分文件，其他分组见 `docking/ ribbon/ tree/ scroll/ text/ color/` |
 | `src/platform/win32/` | 窗口过程、消息循环、DPI、DWM、上屏、字体轮廓、`win32_uia.cpp`（UI Automation provider） |
 | `nkfont/` | 自研 TTF/TTC 解析子模块 |
-| `tests/` | 52 套单测（按 `core / raster / text / widgets` 分目录） |
+| `tests/` | 128 个 Windows 测试源，另含素材和仓库外消费样例 |
 | `bench/` | 渲染演示与像素基线 |
-| `examples/` | `gallery`（全控件巡航）、`treeview_demo`（统一工作台：标题栏 + 功能区 + 侧栏 + 停靠区 + 状态条） |
+| `examples/NakedUIDemo/` | 通用控件、Ribbon 与 Dock、手风琴三套示例 |
 | `assets/` | 图标、字体、图片资源 |
 
 ## 八、硬约定（破一条就会出连锁问题）
@@ -308,5 +308,49 @@ git show 7e48f88:docs/DEVELOPMENT.md
 git show 7e48f88:docs/DOCK_REVIEW.md
 ```
 
-`docs/` 现在只剩 `OVERVIEW.md`、`HANDOFF.md` 和 `images/`。此前散落在 `docs/` 下的 7 个 Dock 调试脚本（`dbgdrag.ps1`、`dragshot.ps1`、`dropoutside.ps1`、`droprepro.ps1`、`dropsequence.ps1`、`floatback.ps1`、`shot.ps1`）已删除，需要时同样从 `git show 7e48f88:docs/<name>` 取回。
+此前散落在 `docs/` 下的 7 个 Dock 调试脚本（`dbgdrag.ps1`、`dragshot.ps1`、`dropoutside.ps1`、`droprepro.ps1`、`dropsequence.ps1`、`floatback.ps1`、`shot.ps1`）已删除，需要时同样从 `git show 7e48f88:docs/<name>` 取回。
 
+## Windows 桌面扩展
+
+- 表格列号按模型解释，`CellRange` 左右边界按显示顺序解释。按列 ID 保存和还原布局。未指定 ID 时要求列结构与保存时一致。筛选、冻结、隐藏、组合排序、自动扩选、按列编辑器、TSV 和撤销可独立启用。
+- `TableView::mergeCells` 只改视图。命中与视图读取归到左上格，被覆盖的数据保留在模型里。同一主格接收不同粘贴值时，返回 `PasteError::MergeConflict` 且整批零写入。合并区域不可跨冻结边界。切换源、删除记录或更换列 ID 后不按旧下标套用合并。共享同一内置模型的其他视图粘贴时也会先检查筛选合并区。
+- 需要跨排序和筛选撤销时，模型须提供稳定的记录 ID、反查和唯一列 ID。撤销会预检整批内容，外部改动发生冲突时通过 `UndoResult` 报告记录和列。当前编辑器先处理自身的撤销与复制。
+- `VectorTableModel` 提供分块只读快照，`FilterTableModel` 提供映射快照。表格调用 `setAsyncQueriesEnabled(true)` 后，查找窗口与筛选面板优先使用后台任务。没有快照的模型仍走同步入口，旧任务不覆盖新结果。
+- 通用示例的数据视图演示表格、属性编辑、列表和图形场景。数值与颜色、浮层页面可体验十进制步进、日历和时间编辑、输入框、向导等。公共命令、快捷键、撤销栈和语言资源位于 `include/nakedui/core`。各项限制与实测见 [桌面验收记录](WINDOWS-IMPLEMENTATION.md)。
+
+## Windows 构建、测试和安装
+
+从 VS Developer PowerShell 执行。配置和编译需要 CMake 3.20 以上和 Ninja。把变量 `$repo` 设为仓库绝对路径，也可以在仓库根目录执行下面的命令。可通过 `-Toolchain` 传入工具链文件，或在 `-ConfigureArgs` 中增加 CMake 选项。
+
+```powershell
+$repo = (Get-Location).Path
+foreach ($cfg in 'Debug','Release') {
+    $buildDir = Join-Path $repo "build/windows-$cfg"
+    & "$repo/build.ps1" -BuildDir $buildDir -Config $cfg -Generator Ninja --parallel
+    if ($LASTEXITCODE) { throw "build $cfg failed" }
+    ctest --test-dir $buildDir -N
+    ctest --test-dir $buildDir -L '^auto$' --output-on-failure --no-tests=error
+    if ($LASTEXITCODE) { throw "tests $cfg failed" }
+    cmake --install $buildDir --prefix "$repo/build/installed" --config $cfg
+    if ($LASTEXITCODE) { throw "install $cfg failed" }
+}
+```
+
+有交互桌面时另运行 `ctest --test-dir $buildDir -L '^desktop$' --output-on-failure --no-tests=error`。挂起的 `treeview_uia_test` 单独使用 `-L '^deferred$'`。关闭测试用 `-ConfigureArgs '-DBUILD_TESTING=OFF'`。各次执行的测试数量和异常记录见 [桌面验收记录](WINDOWS-IMPLEMENTATION.md)。
+
+安装后可将整个前缀移到任意位置，保留 `include` 和 `lib` 相对布局。在仓库外复制 `tests/consumer`，指定移动后的前缀即可，无需填写其他依赖。
+
+```powershell
+$sdk = Join-Path $env:TEMP "NakedUI SDK $([guid]::NewGuid())"
+Move-Item -LiteralPath "$repo/build/installed" -Destination $sdk
+$sample = Join-Path $env:TEMP "NakedUI sample $([guid]::NewGuid())"
+Copy-Item -LiteralPath "$repo/tests/consumer" -Destination $sample -Recurse
+foreach ($cfg in 'Debug','Release') {
+    cmake -S $sample -B "$sample/$cfg" -G Ninja "-DCMAKE_PREFIX_PATH=$sdk" "-DCMAKE_BUILD_TYPE=$cfg"
+    if ($LASTEXITCODE) { throw "consumer configuration failed" }
+    cmake --build "$sample/$cfg"
+    if ($LASTEXITCODE) { throw "consumer build failed" }
+    & "$sample/$cfg/consumer.exe"
+    if ($LASTEXITCODE) { throw "consumer did not run correctly" }
+}
+```

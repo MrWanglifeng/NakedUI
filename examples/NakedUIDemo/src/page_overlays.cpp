@@ -1,5 +1,8 @@
 // 独立示例：浮层与反馈 · Menu / Popover / Toast / Dialog / FileDialog
 #include "ui_helpers.h"
+#include "nakedui/widgets/loadingspinner.h"
+#include "nakedui/widgets/inputdialog.h"
+#include "nakedui/widgets/wizard.h"
 
 #include <memory>
 #include <string>
@@ -322,6 +325,59 @@ Widget* makeOverlaysPage(Window* win) {
             dialog->open();
         });
         rl->addStretch(1);
+    }
+
+    {
+        auto* card = addCard(root, lay, "加载状态与表单",
+                             "输入框会检查管道编号。向导支持返回修改，只有点击完成才更新下方记录。");
+        auto* row = addRow(card, card->layout());
+        auto* spinner = new LoadingSpinner(row);
+        spinner->setFixedSize({card->dp(26), card->dp(26)});
+        auto* toggle = new Button("开始加载", row);
+        auto* edit = new Button("输入编号", row);
+        auto* create = new Button("新建管道", row);
+        row->layout()->addWidget(spinner);
+        row->layout()->addWidget(toggle);
+        row->layout()->addWidget(edit);
+        row->layout()->addWidget(create);
+        row->layout()->addStretch(1);
+        auto* result = new Label("尚未创建管道", card);
+        result->setMuted(true);
+        card->layout()->addWidget(result);
+        toggle->clicked.connect([toggle, spinner] {
+            if (spinner->isRunning()) spinner->stop();
+            else spinner->start();
+            toggle->setText(spinner->isRunning() ? "停止加载" : "开始加载");
+        });
+        const auto validate = [](const std::string& id) {
+            return id.size() > 2 && id.starts_with("P-") && id.find_first_not_of("0123456789", 2) == std::string::npos
+                ? "" : "请输入 P- 和数字，例如 P-101";
+        };
+        edit->clicked.connect([win, result, validate] {
+            auto* dialog = new InputDialog(win, "管道编号", "输入编号", "P-101");
+            dialog->setValidator(validate);
+            dialog->accepted.connect(result->guard(), [result](std::string id) { result->setText("管道编号 " + id); });
+            dialog->open();
+        });
+        create->clicked.connect([win, result, validate] {
+            auto* wizard = new Wizard(win, "新建管道");
+            auto* id = new LineEdit;
+            id->setText("P-101");
+            auto* material = new ComboBox;
+            for (const auto* text : {"碳钢", "不锈钢", "合金钢"}) material->addItem(text);
+            material->setCurrentIndex(0);
+            auto* summary = new Label;
+            wizard->addPage("填写管道编号", id, [id, validate] { return validate(id->text()); });
+            wizard->addPage("选择管材", material);
+            wizard->addPage("核对管道信息", summary);
+            wizard->currentChanged.connect([id, material, summary](int index) {
+                if (index == 2) summary->setText(id->text() + " · " + material->currentText());
+            });
+            wizard->committed.connect(result->guard(), [result, summary] {
+                result->setText("已创建 " + summary->text());
+            });
+            wizard->open();
+        });
     }
 
     // 3. FileDialog 各模式

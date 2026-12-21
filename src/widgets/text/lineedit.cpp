@@ -91,6 +91,8 @@ void LineEdit::setText(const std::string& text) {
     scrollY_ = 0;
     if (text_.empty()) {
         clearHover_ = false;
+        anim::stopTransition(this, &clearLevel_);
+        clearLevel_ = 0.f;
         setCursor(CursorShape::IBeam);
     }
     ensureCaretVisible();
@@ -432,6 +434,8 @@ void LineEdit::setClearButtonEnabled(bool on) {
     clearButton_ = on;
     if (!on) {
         clearHover_ = false;
+        anim::stopTransition(this, &clearLevel_);
+        clearLevel_ = 0.f;
         setCursor(CursorShape::IBeam);
     }
     metricsDirty_ = true;
@@ -826,13 +830,14 @@ void LineEdit::paint(Canvas& c) {
     // 右侧清空按钮：有文本时出现，悬停时手型 + 圆形浅底
     if (clearButtonVisible()) {
         const Rect cr = clearButtonRect();
-        if (clearHover_) {
-            c.fillRoundRect(cr, 9, theme().controlHover);   // 圆形浅底（逻辑半径 9dp = 18dp 边长的一半）
+        if (clearLevel_ > 0.f) {
+            const auto bg = theme().controlHover;
+            c.fillRoundRect(cr, 9, bg.withAlpha(int(bg.a * clearLevel_)));   // 圆形浅底（逻辑半径 9dp = 18dp 边长的一半）
         }
         const int closeSize = std::max(1, std::min(dp(11), cr.h - dp(6)));
         paintIcon(c, IconId::Close,
                   Point(cr.x + (cr.w - closeSize) / 2, cr.y + (cr.h - closeSize) / 2), closeSize,
-                  clearHover_ ? s.text : s.placeholder);
+                  detail::mix01(s.placeholder, s.text, clearLevel_));
     }
 
     c.setFont(editFontSpec());
@@ -942,6 +947,8 @@ bool LineEdit::mousePressEvent(MouseEvent& e) {
     // 点中清空按钮：清空文本（走 setText，textChanged 照常发），不移动光标/不起选区
     if (clearButtonVisible() && clearButtonRect().contains(e.pos())) {
         clearHover_ = false;
+        anim::stopTransition(this, &clearLevel_);
+        clearLevel_ = 0.f;
         setCursor(CursorShape::IBeam);
         setText("");
         e.accept();
@@ -979,6 +986,7 @@ bool LineEdit::mouseMoveEvent(MouseEvent& e) {
     const bool over = clearButtonVisible() && clearButtonRect().contains(e.pos());
     if (over != clearHover_) {
         clearHover_ = over;
+        detail::animate01(this, clearLevel_, over, style().focus);
         setCursor(over ? CursorShape::Hand : CursorShape::IBeam);
         update();
     }
@@ -1149,6 +1157,7 @@ void LineEdit::enterEvent() {
 void LineEdit::leaveEvent() {
     if (clearHover_) {
         clearHover_ = false;
+        detail::animate01(this, clearLevel_, false, style().focus);
         setCursor(CursorShape::IBeam);
     }
     detail::animate01(this, hover01_, false, style().focus);

@@ -118,9 +118,8 @@ void CheckBox::ensureStyle() const {
 }
 
 void CheckBox::animateHoverTo(float target) {
-    if (hover01_ == target) return;
     const CheckStyle& s = style();
-    anim::tween(&hover01_, hover01_, target, s.hover.ms, s.hover.ease)->attach(this)->start();
+    anim::transition(this, hover01_, target, s.hover.ms, s.hover.ease);
 }
 
 void CheckBox::animateCheckTo(float target) {

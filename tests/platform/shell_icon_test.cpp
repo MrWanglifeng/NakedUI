@@ -61,13 +61,13 @@ int main() {
 
     // ---- 1. 三档尺寸：Small/32/48 是列表和工具栏最常用的 ----
     {
-        const ImageRef small = shellIconFile(ShellIconSize::Small);
-        if (!small) {
+        const ImageRef smallIcon = shellIconFile(ShellIconSize::Small);
+        if (!smallIcon) {
             std::printf("SKIP 取不到系统文件图标（Shell 图像列表不可用）\n");
             return 0;
         }
-        check(small->width == 16 && small->height == 16, "file icon small = 16x16", sizeText(*small));
-        check(hasVisiblePixel(*small), "file icon small has visible pixels");
+        check(smallIcon->width == 16 && smallIcon->height == 16, "file icon small = 16x16", sizeText(*smallIcon));
+        check(hasVisiblePixel(*smallIcon), "file icon small has visible pixels");
 
         const ImageRef large = shellIconFile(ShellIconSize::Large);
         check(large != nullptr, "file icon large not null");

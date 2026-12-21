@@ -3,6 +3,8 @@
 
 #include "nakedui/widgets/lineedit.h"
 
+#include "nakedui/core/window.h"
+#include <cmath>
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -27,7 +29,8 @@ TreeView::TreeView(Widget* parent)
 TreeView::~TreeView() = default;
 
 void TreeView::setModel(TreeModel* model) {
-    if (model == model_) return;
+    if (model == model_ || (model && model == this->model())) return;
+    history_.clear();
     cancelEdit();
     resetDrag();
     clearFactoryWidgets();
@@ -151,9 +154,54 @@ bool TreeView::isExpanded(int id) const {
     return contains(id) && model_->hasChildren(id) && isOpen(id);
 }
 
+void TreeView::stopBranch() {
+    if (!branch_.id) return;
+    anim::stopTransition(this, &reveal_);
+    branch_ = {};
+}
+
+int TreeView::revealedHeight() const {
+    return static_cast<int>(std::lround(branch_.extent * static_cast<double>(std::clamp(reveal_, 0.f, 1.f))));
+}
+
+Point TreeView::treePoint(Point local) const {
+    auto p = toContent(local);
+    if (branch_.id && p.y >= branch_.top) {
+        const int h = revealedHeight();
+        if (p.y < branch_.top + h) {
+            if (!branch_.opening) p.y = -1;  // 退场的子行已不参与交互
+        } else p.y += (branch_.opening ? branch_.height : 0) - h;
+    }
+    return p;
+}
+
 void TreeView::setExpanded(int id, bool on) {
-    if (!contains(id) || (!on && model_->wantsExpanded(id))) return;
-    if (on == isOpen(id)) return;
+    if (!contains(id) || (!on && model_->wantsExpanded(id)) || on == isOpen(id)) return;
+    const float from = branch_.id == id ? reveal_ : (on ? 0.f : 1.f);
+    stopBranch();
+    const auto motion = style().expand;
+    const auto view = contentViewport();
+    const bool animate = motion.ms > 0 && motionEnabled() && window() && window()->isShown() &&
+        !widgetFactory_ && explicitWidgets_.empty() && !editor_ && !rowRect(id).intersected(view).isEmpty();
+    Branch next;
+    auto snapshot = [&] {
+        const int row = rowOfId(id);
+        if (row < 0) return;
+        const int end = subtreeEnd(row);
+        next.top = rowTop(row + 1);
+        next.height = rowTop(end) - next.top;
+        if (next.height <= 0 || next.top >= view.bottom()) return;
+        next.extent = std::min(next.height, view.bottom() - next.top);
+        next.id = id;
+        next.parent = row;
+        next.opening = on;
+        next.tail = on ? end : row + 1;
+        if (!on) {
+            const auto widths = columnWidths();
+            for (int i = row + 1; i < end && rowTop(i) < view.bottom(); ++i)
+                next.children.emplace_back(idAtRow(i), geomOfRow(i, widths, viewport().w));
+        }
+    };
     if (on) {
         collapsed_.erase(id);
         if (model_->isLazy(id)) {
@@ -161,11 +209,19 @@ void TreeView::setExpanded(int id, bool on) {
             model_->fetchChildren(id);
         }
     } else {
+        if (animate) snapshot();
         collapsed_.insert(id);
         openedLazy_.erase(id);
     }
     if (contains(id)) {
         reflowBranch(id);
+        if (animate && on) snapshot();
+        if (next.id && view.y == scrollY() && rowOfId(id) == next.parent && isOpen(id) == on) {
+            branch_ = std::move(next);
+            reveal_ = from;
+            anim::tween(&reveal_, from, on ? 1.f : 0.f, motion.ms, motion.ease)
+                ->attach(this)->onFinished([this] { branch_ = {}; })->start();
+        }
         expandedChanged.emit(id, on);
     }
 }
@@ -238,6 +294,7 @@ void TreeView::appendChildren(int parent, int depth, std::vector<Row>& into) con
 }
 
 void TreeView::rebuild() {
+    stopBranch();
     rows_.clear();
     rows_.reserve(static_cast<size_t>(model_->rootCount()));
     appendChildren(0, 0, rows_);
@@ -247,6 +304,7 @@ void TreeView::rebuild() {
 }
 
 void TreeView::replaceRows(int first, int end, const std::vector<Row>& replacement) {
+    stopBranch();
     for (int i = first; i < end; ++i) rowIndex_.erase(idAtRow(i));
     rows_.erase(rows_.begin() + first, rows_.begin() + end);
     rows_.insert(rows_.begin() + first, replacement.begin(), replacement.end());
@@ -272,6 +330,12 @@ int TreeView::insertionRow(int parentRow, int previousSibling) const {
 }
 
 void TreeView::onStructureChanged() {
+    auto* root = model();
+    while (auto* proxy = dynamic_cast<TreeProxyModel*>(root)) root = proxy->sourceModel();
+    if (root != historyRoot_) {
+        historyRoot_ = root;
+        history_.clear();
+    }
     const ViewAnchor anchor = viewAnchor();
     if (columnCount() > 0) {
         bool allHidden = true;
@@ -283,6 +347,7 @@ void TreeView::onStructureChanged() {
 }
 
 void TreeView::onChildInserted(int parent, int index) {
+    stopBranch();
     const int parentRow = rowOfId(parent);
     if (parent != 0 && (parentRow < 0 || !isOpen(parent))) {
         update();  // 被折叠的父节点可能需要显示箭头
@@ -304,6 +369,7 @@ void TreeView::onChildInserted(int parent, int index) {
 }
 
 void TreeView::onChildRemoved(int parent, int index) {
+    stopBranch();
     const ViewAnchor anchor = viewAnchor();
     const int parentRow = rowOfId(parent);
     const bool hadVisibleChildren = parentRow >= 0 && parentRow + 1 < visibleRowCount() &&
@@ -327,6 +393,7 @@ void TreeView::onNodeChanged(int id) {
         const int height = logicalHeightFor(id);
         if (height != item.heightLogical) {
             const ViewAnchor anchor = viewAnchor();
+            stopBranch();
             item.heightLogical = height;
             updateRowTops(row);
             restoreAnchor(anchor);
@@ -378,6 +445,7 @@ void TreeView::finishStructure(const ViewAnchor& anchor, bool prune) {
             selectionDidChange = true;
         }
     }
+    rowHover_.clear(this);
     hoverRow_ = -1;
     dropTarget_.reset();
     clearCellToolTip();
@@ -408,7 +476,7 @@ Rect TreeView::rowRect(int id) const {
 }
 
 int TreeView::idAt(const Point& localPos) const {
-    return viewport().contains(localPos) ? idAtRow(rowAtContentY(toContent(localPos).y)) : 0;
+    return viewport().contains(localPos) ? idAtRow(rowAtContentY(treePoint(localPos).y)) : 0;
 }
 
 int TreeView::rowTop(int row) const {
@@ -522,6 +590,7 @@ Size TreeView::contentSize() const {
 }
 
 void TreeView::refreshLayout() {
+    stopBranch();
     setScrollOffset(scrollX(), scrollY());
     layoutCellWidgets();
     update();
@@ -533,8 +602,8 @@ void TreeView::notifyStyleChanged() {
     refreshLayout();
 }
 
-void TreeView::onViewportResized() { layoutCellWidgets(); }
-void TreeView::onScrollChanged() { layoutCellWidgets(); }
+void TreeView::onViewportResized() { stopBranch(); layoutCellWidgets(); }
+void TreeView::onScrollChanged() { stopBranch(); layoutCellWidgets(); }
 
 void TreeView::setSelection(int current, std::set<int> ids, bool scroll) {
     const bool currentDidChange = current_ != current;

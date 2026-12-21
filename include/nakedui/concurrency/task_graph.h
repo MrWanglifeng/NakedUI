@@ -28,7 +28,7 @@
 //   6. 句柄持有的是图的共享状态，图对象析构后句柄仍然安全（done() 为 true），
 //      不会悬空。析构时会取消所有未开始的节点，并等已开始的跑完。
 //
-// 性能口径：一次 add = 一次互斥量 + 一次 deque 尾插；一次完成 = 一次互斥量 + 递减
+// 性能口径：一次 add = 一次互斥量 + 一次就绪队列尾插；一次完成 = 一次互斥量 + 递减
 // 子节点计数。空闲时 worker 全部睡在条件变量上，没有轮询。等待者数量为 0 时完成
 // 路径不唤醒任何人（notify 有谓词）。
 #pragma once
@@ -70,8 +70,8 @@ public:
 
 private:
     friend class TaskGraph;
-    TaskHandle(std::shared_ptr<TaskGraphImpl> impl, std::uint32_t index)
-        : impl_(std::move(impl)), index_(index) {}
+    TaskHandle(const std::shared_ptr<TaskGraphImpl>& impl, std::uint32_t index)
+        : impl_(impl), index_(index) {}
 
     std::shared_ptr<TaskGraphImpl> impl_;
     std::uint32_t index_ = 0;
@@ -105,6 +105,7 @@ public:
     static void waitAll(const std::vector<TaskHandle>& handles);
 
 private:
+    TaskHandle append(std::function<void()>&& fn, const TaskHandle* deps, std::size_t count, TaskPriority prio);
     std::shared_ptr<TaskGraphImpl> impl_;
 };
 

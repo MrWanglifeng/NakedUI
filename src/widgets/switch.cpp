@@ -87,8 +87,7 @@ void Switch::ensureStyle() const {
 }
 
 void Switch::animateHoverTo(float target) {
-    if (hover01_ == target) return;
-    anim::tween(&hover01_, hover01_, target, style().hover.ms, style().hover.ease)->attach(this)->start();
+    anim::transition(this, hover01_, target, style().hover.ms, style().hover.ease);
 }
 
 void Switch::animateKnobTo(float target) {

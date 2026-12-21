@@ -106,6 +106,7 @@ public:
     DialogPresentation presentation() const { return presentation_; }
     Window* nativeDialogWindow() const { return nativeHost_; }
     void close(int result = -1);
+    bool isClosing() const { return closing_; }
 
     Signal<int> finished;  // 关闭后发一次（含结果码）
 
@@ -117,6 +118,7 @@ public:
     void notifyStyleChanged() override;
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseMoveEvent(MouseEvent& e) override;
+    void leaveEvent() override;
     bool wheelEvent(MouseEvent& e) override;
     bool keyPressEvent(KeyEvent& e) override;
     bool animate(double dtMs) override;
@@ -165,6 +167,7 @@ private:
     bool resizable_ = false;
     bool reverseButtons_ = false;
     bool hoverClose_ = false;
+    float closeHoverLevel_ = 0.f;
     int messageScroll_ = 0;
 
     OverlayStyle style_;

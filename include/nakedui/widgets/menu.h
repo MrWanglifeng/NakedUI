@@ -2,6 +2,7 @@
 // 菜单本身是个浮层控件：调用 Menu::popup(anchor, items) 就会在锚点旁翻转型展开；
 // 悬停到带 submenu 的项上会在右侧（放不下则左侧）再开一层，形成级联链。
 #pragma once
+#include "nakedui/anim/hover.h"
 
 #include "nakedui/core/placement.h"
 #include "nakedui/graphics/canvas.h"
@@ -15,6 +16,7 @@
 
 namespace nui {
 
+class CommandRegistry;
 class PopupWindow;
 
 struct MenuItem {
@@ -23,7 +25,7 @@ struct MenuItem {
     bool enabled = true;
     bool separator = false;
     bool checked = false;
-    std::vector<MenuItem> submenu;  // 非空 = 有子菜单
+    std::vector<MenuItem> submenu{};  // 非空 = 有子菜单
     // 这一行画不画勾选框：自定义面板最底下那条"清空快速访问栏"是动作不是开关。
     // 放在最后：MenuItem 到处用聚合初始化，插在中间会把后面那个 submenu 顶错位。
     bool showCheck = true;
@@ -31,6 +33,8 @@ struct MenuItem {
     // 一行里只要有任意一条带图标，整个菜单就统一让出一格图标列；
     // 没有图标的行留空位占着，文字才不会一高一低地错开（宿主不用自己补占位图标）。
     IconId icon = IconId::None;
+    std::string labelKey{};
+    std::vector<std::string> labelArgs{};
 };
 
 struct MenuQuickAction {
@@ -44,6 +48,10 @@ struct MenuQuickAction {
 class Menu : public Widget {
 public:
     explicit Menu(std::vector<MenuItem> items, Widget* parent = nullptr);
+    // 用命令表替换当前菜单项，列表中的 0 表示分隔线。
+    void setCommands(CommandRegistry& registry, std::vector<int> ids);
+    static Menu* popupCommandsAt(Widget* owner, const Rect& anchor, CommandRegistry& registry,
+                                 std::vector<int> ids, Placement pref = Placement::Auto);
 
     // 在 anchor 旁边弹出；返回新菜单指针（所有权归窗口，关闭时自动释放）
     static Menu* popup(Widget* anchor, std::vector<MenuItem> items, Placement pref = Placement::Auto,
@@ -158,6 +166,11 @@ private:
     std::vector<MenuQuickAction> quickActions_;
     std::vector<QuickButton*> quickButtons_;
     std::vector<MenuItem> items_;
+    Connection actionsChanged_, actionTriggered_, actionsClosing_;
+    void resetCommands(std::vector<MenuItem> items);
+    void refitMenu();
+    detail::ItemHover<int> rowFade_, arrowFade_;
+    bool pointerSelection_ = false;
     int selected_ = -1;
     int hovered_ = -1;
     int lastHovered_ = -1;  // 淡出期间保留最后一个发光项

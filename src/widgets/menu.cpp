@@ -1,4 +1,6 @@
+#include "nakedui/core/language.h"
 #include "nakedui/widgets/menu.h"
+#include "nakedui/core/command.h"
 #include "nakedui/widgets/popup_window.h"
 #include "nakedui/core/color_util.h"
 #include "nakedui/core/visual.h"
@@ -167,9 +169,85 @@ ImageRef Menu::textImage(size_t index, const std::string& label, const Color& co
     return e.image;
 }
 
+namespace {
+std::vector<MenuItem> commandMenuItems(const CommandRegistry& registry, const std::vector<int>& ids) {
+    std::vector<MenuItem> items;
+    for (int id : ids) {
+        MenuItem entry;
+        if (!id) {
+            if (items.empty() || items.back().separator) continue;
+            entry.separator = true;
+        } else {
+            const auto* action = registry.find(id);
+            if (!action || !registry.visibleForRole(*action)) continue;
+            entry.id = id;
+            entry.label = action->text;
+            entry.icon = action->icon;
+            entry.enabled = action->enabled;
+            entry.checked = action->checked;
+            entry.showCheck = action->kind == ActionKind::Toggle;
+        }
+        items.push_back(std::move(entry));
+    }
+    if (!items.empty() && items.back().separator) items.pop_back();
+    return items;
+}
+} // namespace
+
+void Menu::refitMenu() {
+    updateGeometry();
+    update();
+    if (popupHost_) popupHost_->refitContent();
+    else if (anchor_ && window()) window()->refreshTrackedPopups(this);
+}
+
+void Menu::resetCommands(std::vector<MenuItem> items) {
+    const int selected = itemEnabled(selected_) ? items_[selected_].id : 0;
+    closeSubmenu();
+    items_ = std::move(items);
+    rowFade_.clear(this);
+    arrowFade_.clear(this);
+    pointerSelection_ = false;
+    selected_ = hovered_ = lastHovered_ = pressedItem_ = -1;
+    scrollY_ = 0;
+    textCache_.clear();
+    checkable_ = false;
+    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+        if (!items_[i].separator && items_[i].showCheck) checkable_ = true;
+        if (itemEnabled(i) && (selected_ < 0 || items_[i].id == selected)) selected_ = i;
+    }
+    refitMenu();
+}
+
+void Menu::setCommands(CommandRegistry& registry, std::vector<int> ids) {
+    auto refresh = [this, &registry, ids = std::move(ids)] { resetCommands(commandMenuItems(registry, ids)); };
+    actionsChanged_ = registry.changed.scopedConnect(guard(), refresh);
+    actionTriggered_ = triggered.scopedConnect(registry.guard(), [&registry](int id) { registry.trigger(id); });
+    actionsClosing_ = registry.closing.scopedConnect(guard(), [this] { resetCommands({}); });
+    refresh();
+}
+
+Menu* Menu::popupCommandsAt(Widget* owner, const Rect& anchor, CommandRegistry& registry,
+                            std::vector<int> ids, Placement pref) {
+    auto items = commandMenuItems(registry, ids);
+    if (items.empty()) return nullptr;
+    auto* menu = popupAt(owner, anchor, std::move(items), pref);
+    if (menu) menu->setCommands(registry, std::move(ids));
+    return menu;
+}
+
 Menu::Menu(std::vector<MenuItem> items, Widget* parent) : Widget(parent), items_(std::move(items)) {
+    if (std::any_of(items_.begin(), items_.end(), [](const auto& i) { return !i.labelKey.empty(); })) {
+        bindLanguage(*this, [this] {
+            for (auto& item : items_)
+                if (!item.labelKey.empty()) item.label = tr(item.labelKey, item.labelArgs, item.label);
+            textCache_.clear();
+            refitMenu();
+        });
+    }
     for (size_t i = 0; i < items_.size(); ++i) {
         if (itemEnabled(static_cast<int>(i))) {
+            pointerSelection_ = false;
             selected_ = static_cast<int>(i);
             break;
         }
@@ -234,6 +312,7 @@ void Menu::setQuickActions(std::vector<MenuQuickAction> actions) {
             // 鼠标进入快捷操作条时清掉菜单行残留的悬停/子菜单。
             if (hovered_ >= 0 || hover01_ > 0.001f) {
                 hovered_ = -1;
+                rowFade_.move(this, 0, style().hover);
                 closeSubmenu();
                 detail::animate01(this, hover01_, false, style().hover);
                 update();
@@ -656,9 +735,11 @@ bool Menu::mouseMoveEvent(MouseEvent& e) {
     }
     if (arrow != hoverArrow_) {
         hoverArrow_ = arrow;
+        arrowFade_.move(this, arrow + 1, style().hover);
         update();
     }
     if (arrow >= 0) {
+        rowFade_.move(this, 0, style().hover);
         if (hovered_ >= 0) {
             hovered_ = -1;
             detail::animate01(this, hover01_, false, style().hover);
@@ -667,6 +748,7 @@ bool Menu::mouseMoveEvent(MouseEvent& e) {
         return true;
     }
     const int i = indexAt(e.pos());
+    rowFade_.move(this, i + 1, style().hover);
     if (i != hovered_) {
         hovered_ = i;
         if (i >= 0) {
@@ -678,6 +760,7 @@ bool Menu::mouseMoveEvent(MouseEvent& e) {
         update();
     }
     if (itemEnabled(i)) {
+        pointerSelection_ = true;
         if (i != selected_) {
             selected_ = i;
             update();
@@ -750,6 +833,8 @@ bool Menu::mouseReleaseEvent(MouseEvent& e) {
 }
 
 void Menu::leaveEvent() {
+    rowFade_.move(this, 0, style().hover);
+    arrowFade_.move(this, 0, style().hover);
     if (hovered_ >= 0) detail::animate01(this, hover01_, false, style().hover);
     hovered_ = -1;
     hoverArrow_ = -1;
@@ -757,6 +842,7 @@ void Menu::leaveEvent() {
 }
 
 void Menu::reachable(int dir) {
+    pointerSelection_ = false;
     int n = static_cast<int>(items_.size());
     if (n == 0) return;
     int i = selected_;
@@ -938,15 +1024,12 @@ void Menu::paint(Canvas& c) {
         }
 
         const bool en = it.enabled;
-        const bool hi = static_cast<int>(i) == selected_ || static_cast<int>(i) == hovered_;
-
-        if (hi && en) {
-            const bool isHover = static_cast<int>(i) == hovered_;
-            const bool isSel = static_cast<int>(i) == selected_;
-            const Color bg = isHover && !isSel
-                                 ? detail::mix01(Color(st.itemHover.r, st.itemHover.g, st.itemHover.b, 0),
-                                                 st.itemHover, hover01_)
-                                 : (isHover ? detail::mix01(st.itemHover, st.itemHover, hover01_) : st.itemHover);
+        // 键盘当前项和展开的子菜单保持可见，鼠标经过的行按独立进度过渡。
+        const bool pinned = int(i) == openSub_ || (!pointerSelection_ && int(i) == selected_);
+        const bool hi = pinned || int(i) == hovered_;
+        const float strength = pinned ? 1.f : rowFade_.level(int(i) + 1);
+        if (strength > 0.f && en) {
+            const Color bg = st.itemHover.withAlpha(int(st.itemHover.a * strength));
             const Rect rowBg = Rect(dp(4), row.y + 1, std::max(0, r.w - dp(8)), row.h - 2);
             const SurfaceGeometry g = makeSurfaceGeometry(rowBg, 5, 0, false, c.scaleFactor());
             paintSurfaceFill(c, g, bg);
@@ -964,7 +1047,7 @@ void Menu::paint(Canvas& c) {
             VisualState vs;
             vs.enabled = en;
             vs.hovered = hi && en;
-            vs.hover01 = (hi && en) ? 1.f : 0.f;
+            vs.hover01 = en ? strength : 0.f;
             paintCheckVisual(c, Rect(bx, by, bs, bs), t, cs, vs, it.checked ? 1.f : 0.f, false,
                              CheckShape::Box, std::string(), Rect(), 0);
         }
@@ -1028,8 +1111,8 @@ void Menu::paint(Canvas& c) {
             // 不整条盖背景：菜单卡片底色/外边框已在上面画好，内容区也已在滚动视口内裁掉，
             // 这里只需要在箭头悬停时画一块内缩的圆角底片，避免把弹出面板边框盖住。
             const bool can = up ? scrollY_ > 0 : scrollY_ < maxScroll();
-            if (hoverArrow_ == side && can) {
-                c.fillRoundRect(band.adjusted(dp(8), dp(4), dp(8), dp(4)), 4, st.itemHover);
+            if (const float fade = arrowFade_.level(side + 1); fade > 0.f && can) {
+                c.fillRoundRect(band.adjusted(dp(8), dp(4), dp(8), dp(4)), 4, st.itemHover.withAlpha(int(st.itemHover.a * fade)));
             }
             const Color fg = can ? st.arrow : st.textDisabled;
             const PathRef glyph = iconGeometry(up ? IconId::ChevronUp : IconId::ChevronDown, glyphPx, 1.8f);

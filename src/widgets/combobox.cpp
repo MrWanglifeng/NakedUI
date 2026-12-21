@@ -10,6 +10,7 @@
 #include "nakedui/widgets/lineedit.h"
 #include "nakedui/widgets/popup_window.h"
 #include "motion_util.h"
+#include "nakedui/anim/hover.h"
 
 #include <algorithm>
 #include <cctype>
@@ -63,6 +64,7 @@ public:
           maxRows_(maxRows) {
         setCursor(CursorShape::Hand);
         hovered_ = current >= 0 ? current : 0;
+        rowFade_.move(this, hovered_ + 1, style_.itemHoverMotion);
         ensureVisible(hovered_);
     }
 
@@ -89,7 +91,7 @@ public:
     bool focusGlow(FocusGlowSpec& out) const override {
         if (!isVisible() || !isEnabled()) return false;
         if (hovered_ < 0 || hovered_ >= static_cast<int>(items_.size())) return false;
-        const float strength = std::max(hover01_ * 0.45f, pressed_ ? 0.85f : 0.f);
+        const float strength = std::max(rowFade_.level(hovered_ + 1) * 0.45f, pressed_ ? 0.85f : 0.f);
         if (strength <= 0.001f) return false;
         const Color glow = style_.focusRing.a > 0 ? style_.focusRing : theme().focusRing;
         if (glow.a <= 0) return false;
@@ -127,12 +129,12 @@ public:
             const Rect row(r.x, r.y + padY + i * rowH_ - offsetY_, r.w, rowH_);
             if (row.bottom() < r.y || row.y > r.bottom()) continue;
             // adjusted() 的右/下是“从右/下边往里收”的正数，左右各收 2、上下各收 1 都写正数。
-            if (i == hovered_) {
+            if (const float fade = rowFade_.level(i + 1); fade > 0) {
                 const Color& hb = style_.itemHover;
                 const SurfaceGeometry g = makeSurfaceGeometry(
                     row.adjusted(dp(2), dp(1), dp(2), dp(1)), 3, 0, false, c.scaleFactor());
                 paintSurfaceFill(c, g,
-                                 detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_));
+                                 detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, fade));
             }
             const bool cur = (i == current_);
             const Color fg = cur ? style_.itemTextCurrent : style_.itemText;
@@ -164,14 +166,13 @@ public:
 
     bool mouseMoveEvent(MouseEvent& e) override {
         const int i = indexAt(e.pos());
-        if (i >= 0 && i != hovered_) {
-            hovered_ = i;
-            detail::fadeIn01(this, hover01_, style_.itemHoverMotion);
-            update();
-        }
+        if (i >= 0) hovered_ = i;
+        rowFade_.move(this, i + 1, style_.itemHoverMotion);
         e.accept();
         return true;
     }
+
+    void leaveEvent() override { rowFade_.move(this, 0, style_.itemHoverMotion); }
 
     bool mousePressEvent(MouseEvent& e) override {
         if (e.button() == MouseButton::Left) {
@@ -215,24 +216,28 @@ public:
         switch (e.key()) {
         case Key_Down:
             hovered_ = std::min(n - 1, hovered_ + 1);
+            rowFade_.move(this, hovered_ + 1, style_.itemHoverMotion);
             ensureVisible(hovered_);
             update();
             e.accept();
             return true;
         case Key_Up:
             hovered_ = std::max(0, hovered_ - 1);
+            rowFade_.move(this, hovered_ + 1, style_.itemHoverMotion);
             ensureVisible(hovered_);
             update();
             e.accept();
             return true;
         case Key_Home:
             hovered_ = 0;
+            rowFade_.move(this, hovered_ + 1, style_.itemHoverMotion);
             ensureVisible(hovered_);
             update();
             e.accept();
             return true;
         case Key_End:
             hovered_ = n - 1;
+            rowFade_.move(this, hovered_ + 1, style_.itemHoverMotion);
             ensureVisible(hovered_);
             update();
             e.accept();
@@ -262,6 +267,7 @@ public:
         const int n = static_cast<int>(items_.size());
         if (n == 0) return;
         hovered_ = std::max(0, std::min(n - 1, hovered_ + delta));
+        rowFade_.move(this, hovered_ + 1, style_.itemHoverMotion);
         ensureVisible(hovered_);
         update();
     }
@@ -276,6 +282,7 @@ public:
         current_ = current;
         hovered_ = current >= 0 ? current : 0;
         offsetY_ = 0;
+        rowFade_.move(this, hovered_ + 1, style_.itemHoverMotion);
         ensureVisible(hovered_);
         update();
     }
@@ -318,7 +325,7 @@ private:
     int fontPt_ = 10;
     int maxRows_ = 0;
     int hovered_ = 0;
-    float hover01_ = 1.f;   // 列表项 hover 渐入系数（ComboStyle.itemHoverMotion）
+    detail::ItemHover<int> rowFade_;
     int offsetY_ = 0;
     bool pressed_ = false;
 };

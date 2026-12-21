@@ -246,6 +246,19 @@ struct PointD {
     bool isNull() const { return x == 0.0 && y == 0.0; }
 };
 
+struct RectD {
+    double x = 0, y = 0, w = 0, h = 0;
+    double left() const { return x; }
+    double top() const { return y; }
+    double right() const { return x + w; }
+    double bottom() const { return y + h; }
+    bool isEmpty() const { return w <= 0 || h <= 0; }
+    static RectD fromPoints(PointD a, PointD b) {
+        return {std::min(a.x, b.x), std::min(a.y, b.y), std::abs(b.x - a.x), std::abs(b.y - a.y)};
+    }
+    RectD translated(PointD d) const { return {x + d.x, y + d.y, w, h}; }
+    bool operator==(const RectD&) const = default;
+};
 struct SizeD {
     double w = 0.0;
     double h = 0.0;

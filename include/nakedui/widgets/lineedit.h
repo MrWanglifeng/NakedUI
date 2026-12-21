@@ -91,6 +91,7 @@ public:
     // 组合串内的光标（UTF-16 码元，相对 preedit 起点）。平台层收到 GCS_CURSORPOS 后调它。
     void setCompositionCursor(size_t utf16Offset);
     size_t compositionCursor() const { return compositionCursor_; }
+    bool isComposing() const override { return !composition_.empty(); }
     bool hasSelection() const { return selBegin_ != selEnd_; }
     std::string selectedText() const;
     void selectAll();
@@ -101,6 +102,7 @@ public:
     int lineCount() const;
 
     bool acceptsFocus() const override { return true; }
+    bool isTextInput() const override { return true; }
     Size sizeHint() const override;
     Size minimumSizeHint() const override;
     void paint(Canvas& c) override;
@@ -236,6 +238,7 @@ private:
     IconId leadingIcon_ = IconId::None;
     bool clearButton_ = false;
     bool clearHover_ = false;
+    float clearLevel_ = 0.f;
     size_t readOnlyPrefix_ = 0;
     size_t readOnlySuffix_ = 0;
     int radiusOverride_ = -1;   // <0 = 跟随样式

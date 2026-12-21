@@ -93,7 +93,7 @@ bool Expander::animate(double dtMs) {
 }
 
 void Expander::animateHoverTo(float target) {
-    if (hover01_ == target) return;
+    anim::stopTransition(this, &hover01_);
     // PipeUI MenuRow：hover 层 140ms OutCubic 淡入淡出；不在屏上 / 关了动效就直接到位。
     if (!window() || !window()->isShown() || !motionEnabled()) {
         hover01_ = target;
@@ -213,7 +213,7 @@ float Expander::headerHighlight01() const {
     // Flat 走 PipeUI 的动画进度 0..1（整行实色淡入）；Card / Frame 维持原来的 0.55 / 1 两档混色。
     if (look() == GroupBoxLook::Flat) return std::clamp(hover01_, 0.f, 1.f);
     if (pressed_) return 1.f;
-    return hovered_ ? 0.55f : 0.f;
+    return 0.55f * std::clamp(hover01_, 0.f, 1.f);
 }
 
 bool Expander::headerHighlightPressed() const {

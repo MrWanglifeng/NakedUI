@@ -15,6 +15,7 @@ using Contours = std::vector<std::vector<PointF>>;
 
 // 全局（进程内）文字栅格化调参。只影响字形覆盖率，不影响图形/图片。
 struct TextTuning {
+    bool operator==(const TextTuning&) const = default;
     // 覆盖率 gamma：<1 让笔画更实（半覆盖像素更黑），>1 更细。1.0 = 关闭。
     float coverageGamma = 0.85f;
     // 竖笔对齐：把接近整数像素的细竖笔整体吸附到像素网格

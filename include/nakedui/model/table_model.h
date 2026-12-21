@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -191,6 +193,33 @@ struct TableFilter {
         // setColumn 保证了有序；std::string 与 string_view 可直接比较
         return std::binary_search(vals.begin(), vals.end(), text);
     }
+
+    template<class Rows> bool matches(const Rows& data, int row) const {
+        const int cols = std::min(static_cast<int>(columns.size()), data.columnCount());
+        for (int c = 0; c < cols; ++c) {
+            // 空集合表示不限；显式全不选优先，不能把零命中误当成清空筛选。
+            if (columnBlocked(c)) return false;
+            if (columns[c].empty()) continue;
+            if (!accepts(data.cellText(row, c), c)) return false;
+        }
+        return true;
+    }
+};
+
+// 仅在 UI 线程创建。实现须持有不可变数据，返回的视图保持有效直至快照析构。
+// 过期只禁止发布结果，后台仍可以安全读取旧数据，不能引用控件或活动模型。
+class TableReadSnapshot {
+public:
+    explicit TableReadSnapshot(Guard version) : version_(std::move(version)) {}
+    virtual ~TableReadSnapshot() = default;
+    virtual int rowCount() const = 0;
+    virtual int columnCount() const = 0;
+    virtual std::string_view cellText(int row, int column) const = 0;
+    virtual std::uint64_t recordId(int row) const = 0;
+    virtual bool rowMatches(int row, const TableFilter& f) const { return f.matches(*this, row); }
+    virtual bool current() const { return version_.alive(); }
+private:
+    Guard version_;
 };
 
 // 表头漏斗弹层（FilterPanel）需要的三件事：这一列有哪些候选值、现在筛的是哪些、
@@ -206,8 +235,9 @@ public:
     // 也就是 PipeUI 的级联语义：A 列筛完，B 列的可选值跟着缩。
     // 这是全表扫，只在打开面板时调，别放进帧循环。
     virtual std::vector<std::string> filterValues(int col, bool cascade = true) const = 0;
-    // 这一列当前生效的筛选值；空 = 没筛
+    // 空值列表通常表示清除筛选，支持全不选的模型另答 columnFilterNone。
     virtual std::vector<std::string> columnFilter(int col) const = 0;
+    virtual bool columnFilterNone(int /*col*/) const { return false; }
     // 应用（空 = 清除该列筛选），实现方负责重扫并发 changed
     virtual void applyColumnFilter(int col, std::vector<std::string> values) = 0;
     // 这一列"一个值都不允许"（面板里勾选全空）。空 values 已经用来表示"清除筛选"了，
@@ -218,23 +248,45 @@ public:
 // 可排序模型。排序是数据层的事（内存表要真的搬行，数据库表要改 ORDER BY），
 // 所以 View 只负责"表头点击 → 切换方向 → 把意图交给模型"，不直接动数据。
 // 不实现这个接口的模型，点表头仍然只发 headerClicked，由调用方自己处理。
+struct TableSortKey {
+    int column = -1;
+    SortOrder order = SortOrder::Ascending;
+    bool operator==(const TableSortKey&) const = default;
+};
+
 class SortableTableModel {
 public:
     virtual ~SortableTableModel() = default;
     // cmp 为空时用 SmartComparator（能当数字按数值，否则按文本）。
     // 返回 false = 这一列不支持排序，View 不该改排序指示。
     virtual bool sortByColumn(int col, SortOrder order, const CellComparator* cmp = nullptr) = 0;
+    // 老模型可继续只实现单列排序。拒绝附加键时视图保留上一次排序状态。
+    virtual bool sortByColumns(const std::vector<TableSortKey>& keys, const CellComparator* cmp = nullptr) {
+        return keys.size() == 1 && sortByColumn(keys.front().column, keys.front().order, cmp);
+    }
 };
 
 class TableModel {
 public:
-    virtual ~TableModel() = default;
+    virtual ~TableModel() { invalidateSnapshots(); auto life = modelGuard(); life.reset(); destroying.emit(); }
+    Signal<> destroying;
 
     TableModel(const TableModel&) = delete;
     TableModel& operator=(const TableModel&) = delete;
 
     virtual int rowCount() const = 0;
     virtual int columnCount() const = 0;
+    // 非空 ID 应在同一数据结构内唯一且跨重建稳定，缺省只允许相同结构恢复布局。
+    virtual std::string_view columnId(int) const { return {}; }
+    // 0 表示没有可跨排序、筛选识别的记录 ID。代理应把数据身份转交给原始模型。
+    virtual std::uint64_t recordId(int) const { return 0; }
+    virtual int rowForRecord(std::uint64_t) const { return -1; }
+    virtual TableModel* recordSource() { return this; }
+    // 不能提供线程安全快照时返回空，仍可使用所有同步接口。
+    virtual std::shared_ptr<const TableReadSnapshot> readSnapshot() const { return {}; }
+    const Guard& modelGuard() const { return lifetime_.guard(); }
+    // 旧模型继续由 setCellText 最终决定是否接受写入。
+    virtual bool isCellEditable(int, int) const { return true; }
 
     // 返回 view 而非 string：10 万格每帧各拷一次就是 10 万次堆分配。
     // 代价是 Model 必须持有真实存储，且改数据前先发通知（view 只在这一帧内有效）。
@@ -329,18 +381,7 @@ public:
     // 数据是现算的 Model（1000 万行程序生成的那种）覆写它是为了"不去拼没被筛的列"，
     // 实测收益只有 7% 左右——决定成本的是一行判定的次数，不是字符串怎么来。
     // 真要把 1000 万行的筛选压下去，得上索引/倒排，改这里的函数体没用。
-    virtual bool rowMatches(int row, const TableFilter& f) const {
-        if (f.empty()) return true;
-        const int cols = columnCount();
-        for (int c = 0; c < static_cast<int>(f.columns.size()) && c < cols; ++c) {
-            // 「一个值都不允许」必须排在"空 = 不筛"前面判：两者都是空 columns[c]，
-            // 顺序反了就变成"全不选 = 全表"，筛选面板里把勾全取消掉会毫无反应。
-            if (f.columnBlocked(c)) return false;
-            if (f.columns[static_cast<std::size_t>(c)].empty()) continue;
-            if (!f.accepts(cellText(row, c), c)) return false;
-        }
-        return true;
-    }
+    virtual bool rowMatches(int row, const TableFilter& f) const { return f.matches(*this, row); }
 
     // 整表失效（行数/列数变了、排序/筛选换了顺序）
     Signal<> changed;
@@ -378,6 +419,36 @@ public:
 
 protected:
     TableModel() = default;
+
+    // 排序、筛选先给视图检查候选行序，整组通过后才能发布，期间不发模型变更通知。
+    using RowLocator = std::function<int(std::uint64_t)>;
+    bool hasOrderChecks() const { return !orderChecks_.empty(); }
+    bool acceptsOrder(const RowLocator& locate) {
+        bool allowed = true;
+        orderChecks_.emit(locate, &allowed);
+        return allowed;
+    }
+    bool acceptsEdit(std::uint64_t record, int col, std::string_view value) {
+        if (editChecks_.empty()) return true;
+        bool allowed = true;
+        editChecks_.emit(record, col, value, &allowed);
+        return allowed;
+    }
+    // 支持快照的模型在内容或映射变化时调用，包括正在批量编辑、尚未发通知的写入。
+    Guard snapshotVersion() const {
+        if (!version_) version_ = Guard::make();
+        return version_;
+    }
+    void invalidateSnapshots() {
+        if (version_) { version_.reset(); version_ = {}; }
+    }
+
+private:
+    friend class TableView;
+    Signal<const RowLocator&, bool*> orderChecks_;
+    Signal<std::uint64_t, int, std::string_view, bool*> editChecks_;
+    mutable Guard version_;
+    Trackable lifetime_;
 };
 
 } // namespace nui

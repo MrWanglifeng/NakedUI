@@ -3,6 +3,8 @@
 
 #include "nakedui/graphics/geometry.h"
 #include "signal.h"
+#include "shortcut.h"
+#include "language.h"
 #include "nakedui/theme/theme.h"
 
 #include <functional>
@@ -15,6 +17,8 @@ class Window;
 class Application {
 public:
     static Application& instance();
+    bool setLanguage(const std::string& locale) { return nui::setLanguage(locale); }
+    const std::string& language() const { return nui::language(); }
 
     // 初始化进程级环境（DPI 感知、消息窗口等）。同时把当前线程登记为 UI 线程
     // （nui::isUiThread / post / invokeSync 的判定基准）。
@@ -32,6 +36,7 @@ public:
 
     // exec() 返回前触发一次
     Signal<> aboutToQuit;
+    ShortcutRegistry& shortcuts() { return shortcuts_; }
 
     // 定时器（毫秒）。**一次性**：回调触发后条目即被摘除；
     // 需要周期触发就在回调里再次 startTimer（不要忘记旧 id 已失效）。
@@ -85,6 +90,7 @@ private:
     ~Application() = default;
 
     Theme theme_;
+    ShortcutRegistry shortcuts_;
     bool initialized_ = false;
     bool animationsEnabled_ = true;
     bool reducedMotion_ = false;

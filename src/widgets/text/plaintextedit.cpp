@@ -1252,16 +1252,16 @@ void PlainTextEdit::layoutBars() {
 }
 
 void PlainTextEdit::paintBars(Canvas& c) {
-    auto drawBar = [&c](const Bar& b, bool active, const Theme& t) {
+    auto drawBar = [&c](const Bar& b, float active, const Theme& t) {
         if (!b.visible || b.thumb.isEmpty()) return;
         // 细滚动条是胶囊：物理半径 = 短边一半，再经统一函数换回逻辑圆角给画布。
         const int radiusPx = std::max(1, std::min(b.thumb.w, b.thumb.h) / 2);
         const int radius = std::max(1, visualLogicalRadiusForPx(radiusPx, c.scaleFactor()));
         c.fillRoundRect(b.track, radius, t.track.withAlpha(120));
-        c.fillRoundRect(b.thumb, radius, t.textSecondary.withAlpha(active ? 210 : 150));
+        c.fillRoundRect(b.thumb, radius, t.textSecondary.withAlpha(int(150.f + 60.f * active)));
     };
-    drawBar(vBar_, barHover_ || dragVBar_, theme());
-    drawBar(hBar_, barHover_ || dragHBar_, theme());
+    drawBar(vBar_, dragVBar_ ? 1.f : barHoverLevel_, theme());
+    drawBar(hBar_, dragHBar_ ? 1.f : barHoverLevel_, theme());
 }
 
 bool PlainTextEdit::onBarPress(const Point& p) {

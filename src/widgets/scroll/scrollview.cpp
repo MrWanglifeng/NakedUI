@@ -165,12 +165,17 @@ void ScrollView::setScrollBarOverlay(bool on) {
 }
 
 void ScrollView::setScrollOffset(int x, int y) {
-    const int nx = clampI(x, 0, maximumScrollX());
-    const int ny = clampI(y, 0, maximumScrollY());
+    const Size extent = contentSize();
+    const Rect vp = viewport();
+    const int nx = clampI(x, 0, std::max(0, extent.w - vp.w));
+    const int ny = clampI(y, 0, std::max(0, extent.h - vp.h));
     if (nx == scrollX_ && ny == scrollY_) return;
     scrollX_ = nx;
     scrollY_ = ny;
-    // 条子的 value 跟着走（同步内部滑块位置，不重发 valueChanged：值一样）
+    // 重新排版到下次绘制之间，条子可能还记着上一帧的范围。
+    // 先更新范围，避免 setValue 按旧上限夹值后通过 valueChanged 把视口拉回去。
+    v_.setRange(extent.h, vp.h);
+    h_.setRange(extent.w, vp.w);
     v_.setValue(scrollY_);
     h_.setValue(scrollX_);
     onScrollChanged();  // 虚拟列表在这里重绑可见行（必须在绘制前完成）

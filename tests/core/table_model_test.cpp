@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <chrono>
 #include <numeric>
+#include <algorithm>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -394,6 +396,116 @@ void testHugeNumericSort() {
     check(ms < 4000, "大表排序耗时可接受", std::to_string(ms) + " ms");
 }
 
+// 只发增删区间，整批结束时允许另发一次汇总通知。
+class RowSource : public TableModel {
+public:
+    std::vector<std::string> data;
+    bool summarize = false;
+    int rowCount() const override { return static_cast<int>(data.size()); }
+    int columnCount() const override { return 1; }
+    std::string_view cellText(int row, int col) const override {
+        return col == 0 && row >= 0 && row < rowCount() ? std::string_view(data[row]) : std::string_view{};
+    }
+    void insert(int at, std::string value) {
+        data.insert(data.begin() + at, std::move(value));
+        rowsInserted.emit(at, at);
+    }
+    void remove(int at) {
+        data.erase(data.begin() + at);
+        rowsRemoved.emit(at, at);
+    }
+    void endBatchEdit() override {
+        if (summarize) changed.emit();
+    }
+};
+
+bool sameAsScan(FilterTableModel& proxy, RowSource& rows) {
+    std::vector<std::string> distinct = rows.data;
+    std::sort(distinct.begin(), distinct.end());
+    distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+    if (proxy.filterValues(0, false) != distinct || proxy.filterValues(0, true) != distinct)
+        return false;
+    int d = 0;
+    for (int s = 0; s < rows.rowCount(); ++s) {
+        if (!proxy.filter().accepts(rows.data[s], 0)) {
+            if (proxy.displayRowOf(s) != -1) return false;
+            continue;
+        }
+        if (proxy.displayRowOf(s) != d || proxy.sourceRow(d) != s || proxy.cellText(d, 0) != rows.data[s])
+            return false;
+        ++d;
+    }
+    return d == proxy.rowCount() && proxy.sourceRow(-1) == -1 && proxy.sourceRow(d) == -1 &&
+           proxy.displayRowOf(-1) == -1 && proxy.displayRowOf(rows.rowCount()) == -1;
+}
+
+void testStructuralSignals() {
+    RowSource a, b;
+    FilterTableModel proxy;
+    proxy.setSource(&a);
+    proxy.setColumnFilter(0, {"A", "C"});
+    expectInt("源信号全部连接（含模型销毁）", proxy.liveConnections(), 6);
+    int updates = 0;
+    proxy.changed.connect([&] { ++updates; });
+    a.insert(0, "A");
+    a.insert(1, "B");
+    a.insert(1, "C");
+    a.insert(0, "D");
+    check(sameAsScan(proxy, a), "首中尾插入后映射和候选正确", "");
+    a.remove(0);
+    a.remove(1);
+    a.remove(a.rowCount() - 1);
+    check(sameAsScan(proxy, a), "首中尾删除后映射和候选正确", "");
+    a.data[0] = "F";
+    a.changed.emit();
+    check(sameAsScan(proxy, a), "行数不变时重置值索引", "");
+    for (bool summary : {false, true}) {
+        a.summarize = summary;
+        updates = 0;
+        proxy.beginBatchEdit();
+        proxy.beginBatchEdit();
+        a.remove(0);
+        a.insert(0, summary ? "C" : "A");
+        proxy.endBatchEdit();
+        expectInt("嵌套批处理未提前广播", updates, 0);
+        proxy.endBatchEdit();
+        expectInt("同数量增删仅重建一次", updates, 1);
+        check(sameAsScan(proxy, a), "同数量替换刷新候选", "");
+    }
+    proxy.setSource(&b);
+    updates = 0;
+    a.remove(0);
+    a.insert(0, "C");
+    a.changed.emit();
+    expectInt("旧源不再通知", updates, 0);
+    std::mt19937 rng(0x4e554931u);
+    int step = 0;
+    for (; step < 1000; ++step) {
+        if (step % 41 == 0) proxy.clearFilters();
+        if (step % 41 == 1) proxy.setColumnFilter(0, {"B", "D"});
+        if (step % 41 == 23) proxy.applyColumnNone(0);
+        if (b.data.empty() || rng() % 2) {
+            const int at = static_cast<int>(rng() % (b.data.size() + 1));
+            b.insert(at, std::string(1, static_cast<char>('A' + rng() % 6)));
+        } else {
+            b.remove(static_cast<int>(rng() % b.data.size()));
+        }
+        if (!sameAsScan(proxy, b)) break;
+    }
+    expectInt("固定种子增删逐步对照", step, 1000);
+    proxy.clearFilters();
+    updates = 0;
+    proxy.beginBatchEdit();
+    while (!b.data.empty()) b.remove(b.rowCount() - 1);
+    b.insert(0, "A");
+    b.remove(0);
+    proxy.endBatchEdit();
+    expectInt("无筛选批量清空也要通知一次", updates, 1);
+    check(sameAsScan(proxy, b), "空表映射无越界", "");
+    proxy.setSource(nullptr);
+    expectInt("断开全部源信号", proxy.liveConnections(), 0);
+}
+
 } // namespace
 
 int main() {
@@ -407,6 +519,7 @@ int main() {
     testPolymorphism();
     testFilterNone();
     testCascadeValues();
+    testStructuralSignals();
     testHugeLongTextIndex();
     testHugeNumericSort();
     std::printf("\nfails=%d\n", g_fails);

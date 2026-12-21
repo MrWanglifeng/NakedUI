@@ -14,7 +14,7 @@
 #include "nakedui/graphics/surface.h"
 #include "raster/display_list_canvas.h"
 #include "raster/renderer.h"
-#include "raster/simd.h"  // 见 CMakeLists：测试目标带 src/ 为 include 目录
+#include "simd_expectation.h"
 
 #include <cmath>
 #include <cstdio>
@@ -36,7 +36,6 @@ void check(bool ok, const char* what, const std::string& detail = {}) {
 const simd::Level kLevels[] = {simd::Level::Scalar, simd::Level::Sse2, simd::Level::Avx2, simd::Level::Avx512};
 
 bool supported(simd::Level lv) { return static_cast<int>(lv) <= static_cast<int>(simd::cpuLevel()); }
-bool levelTook(simd::Level lv) { return simd::activeLevel() == lv; }
 
 // ---------------------------------------------------------------- 测试侧参考实现
 
@@ -115,7 +114,7 @@ void testRowKernel() {
             continue;
         }
         simd::setLevelOverride(lv);
-        check(levelTook(lv), (std::string("生效档位 = ") + simd::levelName(lv)).c_str(),
+        check(test::dispatchMatches(lv), (std::string("核对请求与分发 ") + simd::levelName(lv)).c_str(),
               simd::levelName(simd::activeLevel()));
         bool ok = true;
         std::string where;
@@ -287,7 +286,7 @@ void testEndToEnd(int w, int h) {
     for (simd::Level lv : kLevels) {
         if (lv == simd::Level::Scalar || !supported(lv)) continue;
         simd::setLevelOverride(lv);
-        check(levelTook(lv), (std::string("生效档位 = ") + simd::levelName(lv)).c_str(),
+        check(test::dispatchMatches(lv), (std::string("核对请求与分发 ") + simd::levelName(lv)).c_str(),
               simd::levelName(simd::activeLevel()));
         Offscreen o(w, h);
         {

@@ -6,9 +6,9 @@
 //   * 覆盖率 0/1/254/255 与 dst 四通道的极值交错出现；
 //   * 行尾（n 不是 8/16 的整数倍）单独压 —— SIMD 剩下的尾巴必须逐像素标量补齐。
 // 档位用 setLevelOverride 逐档跑，并用 activeLevel() 断言"真的在那一档"，
-// 否则逐位全过也可能一行 SIMD 都没执行（踩过一次）。
+// 纯标量构建核对回退。
 #include "nakedui/graphics/surface.h"
-#include "raster/simd.h"
+#include "simd_expectation.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -68,7 +68,7 @@ const int kLens[7] = {1, 3, 7, 8, 9, 16, 37};
 void runLevel(simd::Level lv, const char* tag) {
     simd::setLevelOverride(lv);
     const simd::Level active = simd::activeLevel();
-    check(active == lv, std::string(tag) + " 实际在跑该档位", simd::levelName(active));
+    check(test::dispatchMatches(lv), std::string(tag) + " 核对请求与分发", simd::levelName(active));
 
     // 颜色：sa==255 / sa<255 / sa==0 / 各通道极值 / 非法预乘（通道 > alpha）
     const uint32_t colors[14] = {0xFF000000u, 0x5A000000u, 0x5A0000FFu, 0x5AFF0000u, 0x5A00FF00u, 0xFFFF0000u,

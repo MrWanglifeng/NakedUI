@@ -25,7 +25,7 @@ public:
     explicit VirtualList(Widget* parent = nullptr);
 
     void setItemCount(int count);
-    int itemCount() const { return itemCount_; }
+    virtual int itemCount() const { return itemCount_; }
 
     // 统一行高：定位 O(1)，100 万行也不建任何表（默认路径）
     void setRowHeight(int h);
@@ -59,7 +59,13 @@ public:
     // 上一帧真正录制的行数
     int paintedRows() const { return paintedRows_; }
 
-    void ensureVisible(int index);
+    virtual void ensureVisible(int index);
+    // 默认一行一项。多列排列时交互和辅助功能都通过下面的内容坐标接口定位。
+    virtual Rect itemRect(int index) const { return rowRectOf(index); }
+    virtual int itemAt(Point content) const {
+        const int row = rowIndexAt(content.y);
+        return row >= 0 && rowRectOf(row).contains(content) ? row : -1;
+    }
 
     // 局部刷新：只重绑并重画 [first, last] 这一段（闭区间）。
     // 缩略图栏"第 3 页渲染好了"就走这条：不要去动 itemCount，也不要整表 update ——
@@ -68,8 +74,8 @@ public:
     void refreshRow(int index) { refreshRows(index, index); }
 
     // 当前行：键盘上下、点击都会改它，paint 里可以用 currentIndex() 画选中态
-    int currentIndex() const { return current_; }
-    void setCurrentIndex(int index, bool ensureScroll = true);
+    virtual int currentIndex() const { return current_; }
+    virtual void setCurrentIndex(int index, bool ensureScroll = true);
     void setAccessibleRows(std::function<std::string(int)> names);
     bool hasAccessibleRows() const { return static_cast<bool>(accessibleRows_); }
     std::string accessibleRowName(int row) const;
@@ -81,6 +87,8 @@ public:
     Signal<int> currentChanged;
 
 protected:
+    void trimUnusedRows();
+    Widget* rowWidgetOf(int index) const;
     void paintContent(Canvas& c, const Rect& view) override;
     Widget* hitTestContent(const Point& contentPos) const override;
     void onScrollChanged() override;
@@ -99,7 +107,7 @@ private:
     void rebuildMetrics();
     void clearPool();
     void updateRows();
-    Widget* rowWidgetOf(int index) const;
+
 
     int itemCount_ = 0;
     int rowH_ = 28;

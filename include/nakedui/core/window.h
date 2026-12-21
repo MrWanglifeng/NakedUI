@@ -50,7 +50,8 @@ public:
     void setPopupBlocksOwnerInput(bool on) { popupBlocksOwnerInput_ = on; }
     bool popupBlocksOwnerInput() const { return popupBlocksOwnerInput_; }
     // 滚动等使锚点控件位置变化后，通知所有顶层弹窗与窗口内浮层按新锚点重新贴合。
-    void refreshTrackedPopups();
+    // resized 非空时即使锚点没移动，也为该浮层重算尺寸。
+    void refreshTrackedPopups(Widget* resized = nullptr);
     // 窗口内浮层（overlay）跟随锚点控件：anchorLocal 是锚点控件本地坐标中的锚点矩形，
     // 滚动/布局使锚点在窗口客户区中的位置变化时，用新的客户区矩形调用 reposition。
     void trackOverlayAnchor(Widget* overlay, Widget* anchor, const Rect& anchorLocal,
@@ -192,8 +193,15 @@ public:
 
     // 焦点 / 鼠标捕获（框架内部）
     void setFocusWidget(Widget* w);
+    // 焦点目标已更新，旧控件尚未做失焦归一化，复合编辑器可在此校验原始输入。
+    Signal<Widget*> focusChanging;
     Widget* focusWidget() const { return focus_; }
-    void setMouseGrab(Widget* w) { mouseGrab_ = w; }
+    void setMouseGrab(Widget* w) {
+        if (w == mouseGrab_) return;
+        Widget* previous = mouseGrab_;
+        mouseGrab_ = w;
+        if (previous) previous->mouseCaptureLostEvent();
+    }
     Widget* mouseGrab() const { return mouseGrab_; }
     // 控件析构时调：把指向它（含后代）的裸指针一律摘掉。
     // 不摘就是下一帧的 UAF —— 删掉一个有焦点/有鼠标抓取的控件（表格编辑框正是）
@@ -342,6 +350,8 @@ public:
     void framePointer(PointerAction action, const Point& pos, MouseButton button, int buttons, int wheelDelta,
                       int modifiers);
     void framePointerLeave();
+    void frameActivation(bool active) { keyboardActive_ = active; }
+    bool keyboardActive() const { return keyboardActive_; }
     void frameKeyPress(int key, int modifiers);
     void frameCharInput(const std::string& text);
     // 输入法：preedit 是组合串（空串=清空），commit 是已确认文本。
@@ -429,6 +439,7 @@ private:
     float scale_ = 1.0f;
     Widget* focus_ = nullptr;
     Widget* mouseGrab_ = nullptr;
+    bool keyboardActive_ = true;
     Widget* hover_ = nullptr;
     std::vector<std::pair<int, std::function<void(const Point&)>>> pressListeners_;
     std::vector<std::pair<int, std::function<bool(int, int)>>> keyListeners_;

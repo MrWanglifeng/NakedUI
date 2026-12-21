@@ -251,7 +251,7 @@ void Splitter::paint(Canvas& c) {
             VisualState vs;
             vs.enabled = isEnabled();
             vs.hovered = hot;
-            vs.hover01 = hot ? hover01_ : 0.f;
+            vs.hover01 = handles_.level(i + 1);
             s.shape.call(c, r, vs);
         } else if (handleBg_) {
             const Color leftBg = i < count() ? panes_[size_t(i)]->backgroundColor() : Color();
@@ -274,7 +274,7 @@ void Splitter::paint(Canvas& c) {
                     if (r.bottom() > mid) c.fillRect(Rect(r.x, mid, r.w, r.bottom() - mid), rgt);
                 }
             } else {
-                const Color bg = detail::mix01(s.handleIdle, s.handleHover, hot ? hover01_ : 0.f);
+                const Color bg = detail::mix01(s.handleIdle, s.handleHover, handles_.level(i + 1));
                 if (bg.a > 0) c.fillRect(r, bg);
             }
         }
@@ -283,7 +283,7 @@ void Splitter::paint(Canvas& c) {
             const int dot = dp(std::max(1, s.dotSize));
             const int gap = dp(std::max(1, s.dotGap));
             const int n = std::max(1, std::min(5, s.dotCount));
-            const float ht = hot ? hover01_ : 0.f;
+            const float ht = handles_.level(i + 1);
             const Color col = detail::mix01(s.gripIdle, s.gripHover, ht);
             // 中心用 2 倍坐标算：把手宽/高为奇数时真实中心落在半像素上，
             // 画出来的点、胶囊、拉线按把手同奇偶对齐宽度，才不会被整除截断整体偏半个像素。
@@ -353,7 +353,7 @@ void Splitter::paint(Canvas& c) {
             VisualState vs;
             vs.enabled = isEnabled();
             vs.hovered = hot;
-            vs.hover01 = hot ? hover01_ : 0.f;
+            vs.hover01 = handles_.level(i + 1);
             s.decor.call(c, r, vs);
         }
     }
@@ -365,7 +365,8 @@ bool Splitter::mousePressEvent(MouseEvent& e) {
     if (h < 0) return false;
     e.accept();
     dragHandle_ = h;
-    detail::fadeIn01(this, hover01_, style().hover);
+    hoverHandle_ = h;
+    handles_.move(this, h + 1, style().hover);
     dragStart_ = orientation_ == Orientation::Horizontal ? e.pos().x : e.pos().y;
     dragBase_ = sizes_;
     update();
@@ -377,8 +378,7 @@ bool Splitter::mouseMoveEvent(MouseEvent& e) {
         const int h = handleAt(e.pos());
         if (h != hoverHandle_) {
             hoverHandle_ = h;
-            if (h >= 0) detail::fadeIn01(this, hover01_, style().hover);
-            else detail::animate01(this, hover01_, false, style().hover);
+            handles_.move(this, h + 1, style().hover);
             setCursor(h >= 0 ? (orientation_ == Orientation::Horizontal ? CursorShape::SizeWE
                                                                        : CursorShape::SizeNS)
                              : CursorShape::Arrow);
@@ -420,8 +420,7 @@ bool Splitter::mouseReleaseEvent(MouseEvent& e) {
     const int h = handleAt(e.pos());
     if (h != hoverHandle_) {
         hoverHandle_ = h;
-        if (h >= 0) detail::fadeIn01(this, hover01_, style().hover);
-        else detail::animate01(this, hover01_, false, style().hover);
+        handles_.move(this, h + 1, style().hover);
         setCursor(h >= 0 ? (orientation_ == Orientation::Horizontal ? CursorShape::SizeWE
                                                                    : CursorShape::SizeNS)
                          : CursorShape::Arrow);
@@ -435,7 +434,7 @@ void Splitter::leaveEvent() {
     // 拖动中不移入：抓着把手拖到面板上时高亮本来就该留着
     if (dragHandle_ >= 0 || hoverHandle_ < 0) return;
     hoverHandle_ = -1;
-    detail::animate01(this, hover01_, false, style().hover);
+    handles_.move(this, 0, style().hover);
     setCursor(CursorShape::Arrow);
     update();
 }

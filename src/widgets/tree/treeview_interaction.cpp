@@ -83,7 +83,7 @@ bool TreeView::mousePressEvent(MouseEvent& e) {
     const bool header = headerContains(local);
     if (!header && !viewport().contains(local)) return false;
     const auto widths = columnWidths();
-    const Point content = toContent(local);
+    const Point content = treePoint(local);
     const int col = columnAtX(content.x, widths);
     const int row = header ? -1 : rowAtContentY(content.y);
     const int id = idAtRow(row);
@@ -171,7 +171,7 @@ bool TreeView::mouseDoubleClickEvent(MouseEvent& e) {
     if (!viewport().contains(local)) return false;
 
     const auto widths = columnWidths();
-    const Point content = toContent(local);
+    const Point content = treePoint(local);
     const int row = rowAtContentY(content.y);
     const int col = columnAtX(content.x, widths);
     const int id = idAtRow(row);
@@ -276,12 +276,11 @@ void TreeView::observePointerMove(const Point& local) {
 
 void TreeView::updatePointer(const Point& local) {
     if (resizedColumn_ >= 0 || draggingNode_ || rubberBandActive_) return;
-    const Point content = toContent(local);
+    const Point content = treePoint(local);
     const int row = viewport().contains(local) ? rowAtContentY(content.y) : -1;
     if (row != hoverRow_) {
         hoverRow_ = row;
-        if (row >= 0) detail::fadeIn01(this, hover01_, style().hover);
-        else detail::animate01(this, hover01_, false, style().hover);
+        rowHover_.move(this, idAtRow(row), style().hover);
         update();
     }
     auto setPartHover = [this](int id, int kind) {
@@ -359,7 +358,7 @@ void TreeView::leaveEvent() {
     if (resizedColumn_ < 0 && !draggingNode_) setCursor(CursorShape::Arrow);
     if (hoverRow_ != -1) {
         hoverRow_ = -1;
-        detail::animate01(this, hover01_, false, style().hover);
+        rowHover_.move(this, 0, style().hover);
         update();
     }
     if (hoverPartId_ != 0 || hoverPart01_ > 0.001f) {
@@ -459,6 +458,13 @@ bool TreeView::keyPressEvent(KeyEvent& e) {
         return true;
     }
     if (rows_.empty() || hasDescendantFocus(this)) return false;
+    if (undoEnabled_ && isEnabled() && e.modifiers() == ControlModifier &&
+        ((e.key() == 'Z' && history_.canUndo()) || (e.key() == 'Y' && history_.canRedo()))) {
+        e.accept();
+        if (e.key() == 'Z') history_.undo();
+        else history_.redo();
+        return true;
+    }
     const int id = current_;
     const int modifiers = e.modifiers();
     switch (e.key()) {
@@ -581,15 +587,41 @@ bool TreeView::canDrop(int id, int parent, int index) const {
     return model_->canMoveNode(id, parent, index) && (!dropValidator_ || dropValidator_(id, parent, index));
 }
 
+void TreeView::setUndoEnabled(bool on) {
+    if (undoEnabled_ == on) return;
+    undoEnabled_ = on;
+    history_.clear();
+}
+
 bool TreeView::moveNode(int id, int parentId, int index) {
-    if (!canDrop(id, parentId, index) || !model_->moveNode(id, parentId, index)) return false;
-    nodeMoved.emit(id, parentId, index);
+    if (!canDrop(id, parentId, index) || history_.isBusy()) return false;
+    const int oldParent = parentOf(id), oldIndex = model_->indexOf(id);
+    const auto life = guard();
+    const auto* root = historyRoot_;
+    if (!model_->moveNode(id, parentId, index)) return false;
+    if (life.expired() || root != historyRoot_) return true;
+    if (undoEnabled_ && (oldParent != parentId || oldIndex != index)) {
+        history_.pushExecuted({"move-node", [this, life, root, id, oldParent, oldIndex, parentId, index](bool redo) -> UndoResult {
+            const int expected = redo ? oldParent : parentId, target = redo ? parentId : oldParent;
+            const int from = redo ? oldIndex : index, to = redo ? index : oldIndex;
+            const auto record = static_cast<std::uint64_t>(id);
+            if (life.expired() || root != historyRoot_ || !model_->retainsId(id) ||
+                (target && !model_->retainsId(target))) return {UndoError::MissingTarget, record};
+            if (!contains(id) || parentOf(id) != expected || model_->indexOf(id) != from)
+                return {UndoError::Conflict, record};
+            if (!canDrop(id, target, to) || !model_->moveNode(id, target, to))
+                return {UndoError::Rejected, record};
+            if (life.alive()) nodeMoved.emit(id, target, to);
+            return {};
+        }});
+    }
+    if (life.alive()) nodeMoved.emit(id, parentId, index);
     return true;
 }
 
 std::optional<TreeView::DropTarget> TreeView::dropTargetAt(const Point& local, int id) const {
     if (!viewport().contains(local) || !contains(id)) return {};
-    const int y = toContent(local).y;
+    const int y = treePoint(local).y;
     const int row = rowAtContentY(y);
     DropTarget target;
     target.row = row;
@@ -647,7 +679,7 @@ void TreeView::setRubberBandSelectionEnabled(bool on) {
 
 void TreeView::beginRubberBand(const Point& local, bool additive) {
     rubberBandActive_ = true;
-    rubberStart_ = toContent(local);
+    rubberStart_ = treePoint(local);
     rubberRect_ = {};
     rubberBaseSelection_ = additive ? selected_ : std::set<int>{};
     clearCellToolTip();
@@ -657,7 +689,7 @@ void TreeView::updateRubberBand(const Point& local) {
     const Rect vp = viewport();
     if (local.y < vp.y) scrollBy(0, -dp(12));
     else if (local.y >= vp.bottom()) scrollBy(0, dp(12));
-    const Point point = toContent(local);
+    const Point point = treePoint(local);
     const Rect region = Rect::fromLTRB(std::min(point.x, rubberStart_.x), std::min(point.y, rubberStart_.y),
                                        std::max(point.x, rubberStart_.x) + 1, std::max(point.y, rubberStart_.y) + 1);
     rubberRect_ = region.intersected(Rect(0, 0, std::max(vp.w, contentSize().w), contentSize().h));
