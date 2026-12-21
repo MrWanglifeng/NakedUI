@@ -67,6 +67,16 @@ public:
     // 生效度量：注入了用注入的，否则取样式里对应档
     const CommandButtonMetrics& metrics() const;
 
+    // 组灌进来的圆角（**逻辑 dp**，与 CommandButtonStyle::radius 同一口径，不再做 dp 换算）。
+    // 为什么需要它：命令组的"选中底片"是组统一画的一块药丸，圆角取组的 itemStyle().radius；
+    // 按钮自己的 hover / 按下 / 焦点光晕底取自己解析出来的 radius。宿主一旦
+    // setItemCornerRadius()（Sidebar 就是 6），药丸是 6、按钮 hover 还是主题的 5 ——
+    // 光标划过时能直接看出"hover 的角比选中底小一档"。
+    // 与 setMetrics() 一样由组在每次重排时灌一次，且只在本按钮没有显式 setStyle() 时生效
+    // （显式样式优先，L4 覆盖不被组改写）。
+    void setCornerRadius(int dpRadius);
+    int cornerRadius() const;   // 生效圆角（逻辑 dp）
+
     // ---- 样式 ----
     void setStyle(const CommandButtonStyle& s);
     void clearStyle();
@@ -118,6 +128,7 @@ private:
     void animatePressTo(float target);
     void ensureStyle() const;
     void applyMetricsOverride() const;
+    void applyRadiusOverride() const;
     int textWidthPx() const;
     int lineHeightPx() const;
 
@@ -134,6 +145,7 @@ private:
 
     bool hasMetrics_ = false;
     CommandButtonMetrics metrics_;
+    int radiusOverride_ = -1;   // 组灌进来的圆角（逻辑 dp），-1 = 用样式解析值
 
     mutable CommandButtonStyle style_;
     mutable bool styleDirty_ = true;

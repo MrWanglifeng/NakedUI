@@ -193,6 +193,70 @@ void testSelection() {
     expectInt("None 模式下 selectRow 仍可编程设置", v.selectedRow(), 3);
 }
 
+// ---- 4b. 选中行指示条：最左可视列左缘 2dp 主题色竖条 ----
+void testSelectedIndicator() {
+    std::printf("\n[4b] 选中行指示条\n");
+    VectorTableModel m;
+    TestTable v;
+    setupBig(v, m, 1000);
+
+    const auto findBar = [&](const DisplayList& list, int y, int x, int w) {
+        for (const auto& cmd : list.cmds) {
+            if (cmd.type != CmdType::FillRect) continue;
+            if (cmd.rect.x != x || cmd.rect.y != y || cmd.rect.w != w) continue;
+            if (cmd.color.r == v.theme().accent.r && cmd.color.g == v.theme().accent.g &&
+                cmd.color.b == v.theme().accent.b)
+                return true;
+        }
+        return false;
+    };
+
+    // 没选中的时候不该有竖条
+    DisplayList none;
+    {
+        DisplayListCanvas c(none, v.rect(), 1.0f);
+        v.paintTree(c);
+    }
+    const Rect row10 = v.rowRect(10);
+    check(!findBar(none, row10.y + 1, v.scrollX(), v.dp(2)), "未选中时没有指示条", "");
+
+    v.selectRow(10);
+    DisplayList sel;
+    {
+        DisplayListCanvas c(sel, v.rect(), 1.0f);
+        v.paintTree(c);
+    }
+    check(findBar(sel, row10.y + 1, v.scrollX(), v.dp(2)), "选中行左缘有 2dp 竖条",
+          "x=" + std::to_string(v.scrollX()) + " w=" + std::to_string(v.dp(2)));
+    // 竖条高度 = 行高 - 2（上下各内收 1px），不顶到网格线上
+    bool heightOk = false;
+    for (const auto& cmd : sel.cmds) {
+        if (cmd.type != CmdType::FillRect || cmd.rect.x != v.scrollX() || cmd.rect.y != row10.y + 1) continue;
+        if (cmd.color.r == v.theme().accent.r && cmd.rect.h == row10.h - 2) heightOk = true;
+    }
+    check(heightOk, "竖条上下各内收 1px", "h=" + std::to_string(row10.h - 2));
+
+    // 横向滚动后仍贴在最左可视列左缘（= 视口左边界 scrollX）
+    v.setScrollOffset(300, v.scrollY());
+    DisplayList scrolled;
+    {
+        DisplayListCanvas c(scrolled, v.rect(), 1.0f);
+        v.paintTree(c);
+    }
+    check(findBar(scrolled, row10.y + 1, v.scrollX(), v.dp(2)), "横向滚动后仍贴左缘",
+          "x=" + std::to_string(v.scrollX()));
+    v.setScrollOffset(0, v.scrollY());
+
+    // 取消选择后消失
+    v.selectRow(-1);
+    DisplayList cleared;
+    {
+        DisplayListCanvas c(cleared, v.rect(), 1.0f);
+        v.paintTree(c);
+    }
+    check(!findBar(cleared, row10.y + 1, v.scrollX(), v.dp(2)), "取消选中后指示条消失", "");
+}
+
 // ---- 5. 键盘：从无选择开始，End 滚到底 ----
 void testKeyboard() {
     std::printf("\n[5] 键盘\n");
@@ -2258,6 +2322,7 @@ int main() {
     testMetrics();
     testScrollMid();
     testSelection();
+    testSelectedIndicator();
     testKeyboard();
     testMouse();
     testModelSwitch();

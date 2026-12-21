@@ -292,6 +292,34 @@ int main() {
         check(le.selectedText() == "abc中文", "切回 Normal 后选区仍正确");
     }
 
+    // ---- 密码圆点的几何（第 2 项：点更大、间距更疏）----
+    // 圆点不是字形，点径/点距由 maskDots() 单独给；这里用 textPositionRect 反查节拍，
+    // 并要求光标、命中与节拍同源，避免"点画在一处、光标停在另一处"。
+    {
+        LineEdit le;
+        le.resize(260, 30);
+        le.setText("abcdefghij");
+        const int pitchNormalStar = [&] {
+            LineEdit star;
+            star.resize(260, 30);
+            star.setText("**********");
+            return star.textPositionRect(1).x - star.textPositionRect(0).x;
+        }();
+        le.setEchoMode(LineEdit::EchoMode::Password);
+        const int pitch = le.textPositionRect(1).x - le.textPositionRect(0).x;
+        check(pitch > pitchNormalStar, "Password：圆点间距比星号字宽更疏");
+        check(pitch >= 9, "Password：圆点间距至少要容下一点径加一道缝");
+        // 节拍要线性：第 i 个光标 = origin + pitch * i，否则一串点会越走越偏
+        check(le.textPositionRect(5).x - le.textPositionRect(4).x == pitch, "Password：节拍线性");
+        // 点串不能画出输入区右侧
+        check(le.textPositionRect(10).x <= le.width(), "Password：末位光标仍在输入区内");
+        // 命中按节拍反算：点在第二个圆点中心，光标应落到 1 字节处
+        const Rect second = le.textPositionRect(1);
+        const Rect first = le.textPositionRect(0);
+        check(le.textOffsetAt(Point(first.x + pitch + pitch / 2, second.y + 2)) == 1,
+              "Password：点中第二个圆点，光标落在第 1 字节");
+    }
+
     std::printf("\npass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

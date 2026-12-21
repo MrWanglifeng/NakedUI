@@ -1409,6 +1409,16 @@ void TableView::paintRow(Canvas& c, int row, const Rect& rr, int firstCol, int l
         tint(hoverCol_, fade);
     }
 
+    // 选中行指示条：在最左可视列的左缘画一条 2dp 主题色竖条（上下各内收 1px）。
+    // 行底色一层"选中"、一层"hover"，差一档亮度，扫一屏几十行时抓不住当前行；
+    // 这条竖条给一个稳定的左锚点，滚到哪里都在同一列边上。
+    // 只在包含第 0 列的那一带画（左侧带/frozen 带都从第 0 列起），避免两带各画一条。
+    if (rowSel && firstCol == 0 && rr.h > 2) {
+        const Rect bar(scrollX(), rr.y + 1, std::max(1, dp(2)), rr.h - 2);
+        const Rect vis = bar.intersected(viewport());
+        if (vis.w > 0 && vis.h > 0) c.fillRect(bar, theme().accent);
+    }
+
     CellState st;
     st.selected = rowSel;
     st.hovered = false;      // 逐格判定，见下面的 cellState

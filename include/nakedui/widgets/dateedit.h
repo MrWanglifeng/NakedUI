@@ -43,6 +43,7 @@ private:
     LineEdit* input_ = nullptr;
     Widget* button_ = nullptr;
     Calendar* calendar_ = nullptr;
+    Widget* popupContent_ = nullptr;   // 浮层真正的内容（带时间时是"日历 + 时分秒"复合面板）
     PopupWindow* popupHost_ = nullptr;
     Guard calendarLife_, hostLife_, ownerLife_;
     Window* popupOwner_ = nullptr;

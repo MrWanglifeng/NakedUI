@@ -287,6 +287,10 @@ RibbonStyle resolveRibbon(const Theme& t, RibbonDensity density, float scale, in
     s.splitSeparatorDisabled = withAlpha(s.textDisabled, 46);
     s.scrollArrowHot = withAlpha(s.groupTitle, 230);
     s.scrollArrowIdle = withAlpha(s.groupTitle, 158);
+    // 翻页按钮的 hover / 按下底色：直接取主题色。常态不铺，鼠标进来才渐显 —— 反馈靠
+    // "下面多了一块主题色"而不是单纯把 chevron 提亮（后者太弱，像没反应）。
+    s.scrollArrowBgHover = withAlpha(t.accent, 84);
+    s.scrollArrowBgPressed = withAlpha(t.accent, 140);
     s.tabCloseIdle = withAlpha(s.tabText, 200);
     s.placeholder = withAlpha(s.text, 110);
     s.searchIcon = withAlpha(s.text, 185);
@@ -438,7 +442,11 @@ CommandButtonStyle resolveCommandButton(const Theme& t, float scale, const Ribbo
     s.iconChecked = t.accent;
     s.iconDisabled = t.textDisabled;
     s.focusRing = t.focusRing;
-    s.radius = t.radiusSmall + 1;   // 逻辑像素；绘制时由控件按 DPI 换算
+    // 逻辑像素；绘制时由控件按 DPI 换算。
+    // 取主题的"控件级圆角"（默认主题 6 / 工业 4），而不是 radiusSmall + 1：
+    // 命令组里选中底片（滑块）与按钮的 hover / 按下 / 光晕必须同值，
+    // 且要和同屏其它控件（输入框、卡片）同一档，角才不会忽大忽小。
+    s.radius = t.radius;
     s.borderWidth = t.borderWidth;
     s.hover = hoverMotion(t);
     s.press = Motion{std::max(40, t.motionFastMs * 2 / 3), t.motionStandard};
@@ -517,9 +525,11 @@ CommandGroupStyle resolveCommandGroup(const Theme& t, float scale) {
     s.arrow = t.textSecondary;
     s.arrowDisabled = t.textDisabled;
     s.arrowHover = t.textPrimary;
-    s.arrowBgHover = t.controlHover;
-    s.arrowBgPressed = t.controlPressed;
-    s.radius = t.radiusSmall + 1;
+    // 箭头 hover / 按下底色改成主题色：以前是 controlHover/controlPressed 的灰片，
+    // 跟按钮区隔不开、也看不出"点了没有"；现在常态不铺，hover 渐显主题色、按下更深。
+    s.arrowBgHover = withAlpha(t.accent, 84);
+    s.arrowBgPressed = withAlpha(t.accent, 140);
+    s.radius = t.radius;   // 与 resolveCommandButton 同源：组级装饰（滑块/游标环）不再比按钮小一档
     s.spacing = D(6);
     s.separatorInset = D(6);
     s.separatorWidth = std::max(1, D(1));

@@ -214,6 +214,7 @@ set(NUI_SOURCES_WIDGETS
     src/widgets/doublespinbox.cpp
     src/widgets/calendar.cpp
     src/widgets/dateedit.cpp
+    src/widgets/timefield.cpp
     src/widgets/graphicsview.cpp
     src/widgets/chart.cpp
     src/widgets/wizard.cpp
@@ -552,6 +553,7 @@ nui_unit_test(gradient_stops_test    tests/raster/gradient_stops_test.cpp)
 nui_unit_test(image_id_test          tests/raster/image_id_test.cpp)
 nui_unit_test(aniso_test             tests/raster/aniso_test.cpp)
 nui_unit_test(glyph_prewarm_test     tests/raster/glyph_prewarm_test.cpp)
+nui_unit_test(atlas_generation_test  tests/raster/atlas_generation_test.cpp)
 nui_unit_test(rotated_text_test      tests/raster/rotated_text_test.cpp)
 nui_unit_test(async_render_test      tests/raster/async_render_test.cpp)
 nui_unit_test(masked_blend_test      tests/raster/masked_blend_test.cpp)
@@ -592,6 +594,7 @@ nui_unit_test(spinbox_test          tests/widgets/spinbox_test.cpp)
 nui_unit_test(doublespinbox_test    tests/widgets/doublespinbox_test.cpp)
 nui_unit_test(widget_motion_test    tests/widgets/widget_motion_test.cpp desktop)
 nui_unit_test(calendar_test         tests/widgets/calendar_test.cpp desktop)
+nui_unit_test(timefield_test         tests/widgets/timefield_test.cpp)
 nui_unit_test(graphics_scene_test   tests/widgets/graphics_scene_test.cpp)
 nui_unit_test(chart_test            tests/widgets/chart_test.cpp)
 nui_unit_test(wizard_test           tests/widgets/wizard_test.cpp desktop)
@@ -616,6 +619,9 @@ nui_unit_test(file_picker_test      tests/widgets/file_picker_test.cpp desktop)
 target_sources(file_picker_test PRIVATE tests/widgets/file_picker_showcase.cpp)
 nui_unit_test(commandgroup_test     tests/widgets/commandgroup_test.cpp)
 nui_unit_test(surface_geometry_test tests/widgets/surface_geometry_test.cpp desktop)
+nui_unit_test(overlay_reveal_test tests/widgets/overlay_reveal_test.cpp desktop)
+nui_unit_test(theme_fade_test tests/widgets/theme_fade_test.cpp desktop)
+nui_unit_test(scroll_inertia_test tests/widgets/scroll_inertia_test.cpp desktop)
 nui_unit_test(toast_test            tests/widgets/toast_test.cpp desktop)
 nui_unit_test(notification_test     tests/widgets/notification_test.cpp desktop)
 nui_unit_test(popup_window_test     tests/widgets/popup_window_test.cpp desktop)

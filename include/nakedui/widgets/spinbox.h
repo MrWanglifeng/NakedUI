@@ -67,6 +67,9 @@ public:
 
     bool mousePressEvent(MouseEvent& e) override;
     bool mouseReleaseEvent(MouseEvent& e) override;
+    // 连点箭头时，系统的第二次按下是以"双击"发过来的（WM_LBUTTONDBLCLK）。
+    // 不接这一下就等于丢一次点击：用户会觉得"点了没反应、要等一下再点"。
+    bool mouseDoubleClickEvent(MouseEvent& e) override { return mousePressEvent(e); }
     bool mouseMoveEvent(MouseEvent& e) override;
     bool wheelEvent(MouseEvent& e) override;
     void leaveEvent() override;

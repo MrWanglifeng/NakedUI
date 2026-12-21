@@ -901,11 +901,17 @@ void Win32WindowImpl::updateShadowLayer() {
     owner_->framePaintPopupShadow(shadowCanvas, Size(sw, sh));
     Surface shadowSurface = shadowTarget_.surface();
     renderer_.render(shadowSurface, shadowList_);
-    const float revealScale = 0.90f + 0.10f * reveal;
+    // 与卡片层同一口径：缩放分级 + 上浮都取自 detail::revealTransform，
+    // 这里只把 dp 换成设备像素（阴影层 canvas 就是像素坐标）。
     const Point origin = owner_->popupRevealOrigin();
+    const float sc = static_cast<float>(scale_);
+    const detail::RevealTransform rt = detail::revealTransform(
+        reveal, static_cast<int>(static_cast<float>(std::max(frame.w, frame.h)) / std::max(0.01f, sc)),
+        Rect(0, 0, frame.w, frame.h), origin);
     clearRoundedCardArea(shadowTarget_.bits(), sw, sh, pad, pad, frame.w, frame.h,
-                         static_cast<float>(popupShadowRadiusDp_) * static_cast<float>(scale_), revealScale,
-                         static_cast<float>(pad + origin.x), static_cast<float>(pad + origin.y));
+                         static_cast<float>(popupShadowRadiusDp_) * sc, rt.scale,
+                         static_cast<float>(pad + origin.x) + rt.liftX * sc,
+                         static_cast<float>(pad + origin.y) + rt.liftY * sc);
 
     HDC mem = shadowTarget_.memoryDc();
     HDC screen = GetDC(nullptr);
@@ -1130,9 +1136,11 @@ void Win32WindowImpl::setFrameless(bool on) {
         style |= WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     }
     // 原生 Acrylic 期间保留 WS_CAPTION（DWM 靠它识别标准窗口框架并播放最小化/最大化动画），
-    // 去掉触发系统自绘标题栏按钮的 WS_SYSMENU / WS_MINIMIZEBOX；WS_MAXIMIZEBOX 单独保留不会画出
-    // 系统按钮，却能让 WM_NCHITTEST 返回 HTMAXBUTTON 的按钮正常唤起 Win11 Snap Layouts 浮层。
-    if (acrylicNative_) style &= ~static_cast<LONG_PTR>(WS_SYSMENU | WS_MINIMIZEBOX);
+    // 只去掉触发系统自绘标题栏按钮的 WS_SYSMENU；WS_MINIMIZEBOX 必须保留，Windows 任务栏
+    // “再次点击活动窗口按钮最小化”依赖它，单独保留不会画出系统按钮。
+    // WS_MAXIMIZEBOX 单独保留同样不会画出系统按钮，却能让 WM_NCHITTEST 返回 HTMAXBUTTON
+    // 的按钮正常唤起 Win11 Snap Layouts 浮层。
+    if (acrylicNative_) style &= ~static_cast<LONG_PTR>(WS_SYSMENU);
     // 固定窗口：去掉可拖拽边框与最大化盒；setFrameless 在 show() 会重新执行，所以每次都要按当前能力裁剪
     if (!resizable_) style &= ~WS_THICKFRAME;
     if (!resizable_ || !maximizable_) style &= ~WS_MAXIMIZEBOX;
@@ -1181,9 +1189,10 @@ void Win32WindowImpl::applyWindowCapabilities() {
     else style &= ~WS_THICKFRAME;
     if (resizable_ && maximizable_) style |= WS_MAXIMIZEBOX;
     else style &= ~WS_MAXIMIZEBOX;
-    // 原生 Acrylic 窗口保留 WS_CAPTION，仅隐藏触发系统标题栏按钮的 WS_SYSMENU / WS_MINIMIZEBOX；
+    // 原生 Acrylic 窗口保留 WS_CAPTION 与 WS_MINIMIZEBOX，仅隐藏触发系统标题栏按钮的 WS_SYSMENU；
+    // WS_MINIMIZEBOX 不能去掉，否则任务栏再次点击当前窗口按钮不会最小化。
     // 可最大化时保留 WS_MAXIMIZEBOX，以便自绘最大化按钮仍能唤起系统 Snap Layouts 浮层。
-    if (acrylicNative_) style &= ~static_cast<LONG_PTR>(WS_SYSMENU | WS_MINIMIZEBOX);
+    if (acrylicNative_) style &= ~static_cast<LONG_PTR>(WS_SYSMENU);
     SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -1230,11 +1239,14 @@ bool Win32WindowImpl::recreateWindowForAcrylic(bool noRedirection) {
     if (noRedirection) {
         ex |= static_cast<LONG_PTR>(WS_EX_NOREDIRECTIONBITMAP);
         // DirectComposition 透明表面会让系统非客户区的标题栏按钮透过半透明自绘标题栏露出“重影”。
-        // 保留 WS_CAPTION 以维持标准窗口框架和最小化/最大化系统动画；WS_SYSMENU / WS_MINIMIZEBOX
-        // 会触发系统自绘标题栏按钮必须去掉，WS_MAXIMIZEBOX 单独保留不会重影且能保留 Win11 Snap Layouts。
+        // 保留 WS_CAPTION 与 WS_MINIMIZEBOX 以维持标准窗口框架、最小化/最大化系统动画及
+        // 任务栏“再次点击活动窗口按钮最小化”；只去掉 WS_SYSMENU，避免系统自绘标题栏按钮重影。
+        // WS_MAXIMIZEBOX 单独保留不会重影且能保留 Win11 Snap Layouts。
         // 自绘标题栏按钮仍然通过 ShowWindow(SW_MINIMIZE / SW_MAXIMIZE) 驱动窗口。
         style |= static_cast<DWORD>(WS_CAPTION);
-        style &= ~static_cast<DWORD>(WS_SYSMENU | WS_MINIMIZEBOX);
+        style &= ~static_cast<DWORD>(WS_SYSMENU);
+        if (!nativeModalOwned_) style |= static_cast<DWORD>(WS_MINIMIZEBOX);
+        else style &= ~static_cast<DWORD>(WS_MINIMIZEBOX);
         if (resizable_ && maximizable_) style |= static_cast<DWORD>(WS_MAXIMIZEBOX);
         else style &= ~static_cast<DWORD>(WS_MAXIMIZEBOX);
     } else {

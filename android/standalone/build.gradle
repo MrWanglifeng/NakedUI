@@ -3,13 +3,28 @@ plugins { id 'com.android.application' }
 android {
     namespace 'org.nakedui.standalone'
     compileSdk 36
-    ndkVersion '27.3.13750724'
+    ndkVersion '29.0.14206865'
     defaultConfig {
         applicationId 'org.nakedui.standalone'
         minSdk 26
         targetSdk 36
         versionCode 1
         versionName '1.0'
+    }
+    signingConfigs {
+        // 用调试密钥给 release 变体签名，方便直接装机；与 debug APK 同签名，可覆盖安装。
+        releaseDebug {
+            storeFile file("${System.getProperty('user.home')}/.android/debug.keystore")
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig signingConfigs.releaseDebug
+            minifyEnabled false
+        }
     }
 }
 dependencies { implementation project(':sample-pages') }

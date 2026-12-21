@@ -84,7 +84,17 @@ bool platformLeftButtonDown() { return false; }
 bool platformPickScreenColor(int*, int*, int*) { return false; }
 bool platformScreenColorAt(int, int, int*, int*, int*) { return false; }
 std::string platformClipboardText() { return android::readClipboard(); }
-void platformClipboardSetText(const std::string& text) { android::writeClipboard(text); }
+// Java 侧 readClipboard 拿不到"剪贴板里是否真有文本"，只能按内容是否为空近似。
+bool platformReadClipboardText(std::string& text) {
+    text = android::readClipboard();
+    return !text.empty();
+}
+// Java 侧 writeClipboard 是 void：这里只能表示"已提交给宿主"，写失败无法感知。
+// owner 是 Windows 用来指定剪贴板属主窗口的，Android 没有对应概念。
+bool platformClipboardSetText(const std::string& text, void* /*owner*/) {
+    android::writeClipboard(text);
+    return true;
+}
 std::vector<std::string> platformDriveRoots() {
     return filesDir.empty() ? std::vector<std::string>{} : std::vector<std::string>{filesDir};
 }

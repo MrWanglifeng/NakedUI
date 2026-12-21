@@ -25,4 +25,13 @@ struct DateTime {
     std::string toString() const;
     static bool parse(std::string_view iso, DateTime& result);
 };
+
+// 一天内的时刻。TimeField 的取值类型，也让"只有时分秒"的场合不必造一个假 Date。
+struct Time {
+    int hour = 0, minute = 0, second = 0;
+    auto operator<=>(const Time&) const = default;
+    bool isValid() const;
+    std::string toString() const; // hh:mm:ss
+    static bool parse(std::string_view text, Time& result);
+};
 } // namespace nui

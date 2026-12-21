@@ -172,6 +172,17 @@ private:
     size_t cpOfByte(size_t byte) const;      // 显示串字节 → 码点下标（夹到边界）
     size_t byteOfCp(size_t cp) const;        // 码点下标 → 显示串字节
     size_t displayCaretCp() const;
+    // 密码掩码的圆点几何：圆点不是字形，是自己画的，所以"点径/中心间距"要单独给一份
+    // 权威口径，绘制、光标、命中测试、横向滚动全部读它，避免各算一套后互相对不上。
+    struct MaskDots {
+        bool active = false;   // 只有 Password 且没有正在组合的输入法串时才算
+        int count = 0;         // 码点数
+        int origin = 0;        // 第 0 个圆点左边界（排版坐标）
+        int pitch = 0;         // 相邻圆点中心间距
+        int diameter = 0;      // 圆点直径
+    };
+    MaskDots maskDots() const;
+    int dotCenterX(const MaskDots& dots, int cp) const;
     int caretX() const;
     int xAtByte(size_t byte) const;
     int lineOf(size_t byte) const;

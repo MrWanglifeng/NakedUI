@@ -71,6 +71,8 @@ void Application::setTheme(const Theme& t) {
         for (Widget* o : w->overlays()) {
             if (o) o->notifyStyleChanged();      // 浮层不进 children_，要单独通知
         }
+        // 主题换完再起淡入：膜色每帧现取新 token，"穿过底色"那一瞬才是纯新色。
+        w->beginThemeFade();
     }
 }
 
@@ -89,6 +91,7 @@ void Application::setThemeDensity(Density d) {
         for (Widget* o : w->overlays()) {
             if (o) o->notifyStyleChanged();
         }
+        w->beginThemeFade();   // 密度切换同样会整窗换观感，走同一条淡入
     }
 }
 
@@ -103,6 +106,8 @@ void Application::setAnimationsEnabled(bool on) {
         if (w) w->finishAnimations();
     }
 }
+
+void Application::setScrollInertia(bool on) { scrollInertia_ = on; }
 
 void Application::setReducedMotion(bool on) {
     if (reducedMotion_ == on) return;

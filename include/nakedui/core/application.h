@@ -63,6 +63,15 @@ public:
     void setReducedMotion(bool on);
     bool reducedMotion() const { return reducedMotion_; }
 
+    // ---------------- 滚动惯性总开关（默认关闭）----------------
+    // 关闭时滚轮行为与"一格一跳到目标"逐字节一致（工业用户要的是精确手感，
+    // 所以这是库默认值）；打开后滚轮先记目标，再由 160ms outCubic 滑过去，
+    // 连续拨轮是"不断改目的地"而不是叠加。拖条 / ensureVisible / 键盘滚动
+    // 一律立刻停滑并到位，不许和手感抢。
+    // setAnimationsEnabled(false) 或 setReducedMotion(true) 期间，即使开关打开也立即到位。
+    void setScrollInertia(bool on);
+    bool scrollInertia() const { return scrollInertia_; }
+
     // 主显示器缩放（96 DPI = 1.0）
     double scaleFactor() const;
 
@@ -94,6 +103,7 @@ private:
     bool initialized_ = false;
     bool animationsEnabled_ = true;
     bool reducedMotion_ = false;
+    bool scrollInertia_ = false;   // 滚动惯性：库默认关，示例程序自己打开
     std::string appName_;
 };
 

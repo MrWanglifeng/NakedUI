@@ -259,6 +259,21 @@ bool TableView::beginEdit(int row, int col) {
         field->setReadOnlySuffix(model_->cellTextReadOnlySuffix(row, col));
         field->selectAll();
     }
+    // 单元格本身是直角的：内嵌编辑器一律压成直角。圆角编辑器塞进直角单元格，
+    // 四个角会同时出现"圆角外弧"和"单元格直角"，看起来像被切掉一刀；
+    // 直角编辑器四边与单元格边缘齐平，缝隙只剩单元格自己的网格线。
+    if (auto* combo = dynamic_cast<ComboBox*>(editor_)) {
+        ComboStyle cs = combo->style();
+        cs.radius = 0;
+        combo->setStyle(cs);
+    } else if (auto* spin = dynamic_cast<AbstractSpinBox*>(editor_)) {
+        SpinBoxStyle ss = spin->style();
+        ss.radiusLog = 0;
+        spin->setStyle(ss);
+        if (LineEdit* inner = spin->editor()) inner->setCornerRadius(0);
+    } else if (auto* date = dynamic_cast<DateEdit*>(editor_)) {
+        if (LineEdit* inner = date->editor()) inner->setCornerRadius(0);
+    }
     editor_->setVisible(true);
     positionEditor();
     bindEditor(editor_);

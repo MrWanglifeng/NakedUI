@@ -296,6 +296,11 @@ void LineEdit::setCompositionCursor(size_t utf16Offset) {
 }
 
 int LineEdit::xAtByte(size_t byte) const {
+    const MaskDots dots = maskDots();
+    if (dots.active) {
+        const int cp = std::clamp(static_cast<int>(cpOfByte(byte)), 0, dots.count);
+        return dots.origin + dots.pitch * cp;
+    }
     refreshMetrics();
     return static_cast<int>(std::lround(nui::caretX(metrics_.layout, static_cast<int>(cpOfByte(byte)))));
 }
@@ -364,11 +369,48 @@ size_t LineEdit::byteAtPoint(int x, int y) const {
     if (!composition_.empty()) return caret_;   // 组合期间不允许鼠标改光标
     const TextLayout& l = metrics_.layout;
     if (!metrics_.valid || l.lines.empty()) return 0;
+    const MaskDots dots = maskDots();
+    if (dots.active) return byteAtX(x);
     const int cp = hitTestText(l, static_cast<float>(std::max(0, x)), static_cast<float>(std::max(0, y)));
     return std::min(byteOfCp(static_cast<size_t>(cp)), text_.size());
 }
 
+LineEdit::MaskDots LineEdit::maskDots() const {
+    MaskDots dots;
+    if (echo_ != EchoMode::Password || !composition_.empty()) return dots;
+    refreshMetrics();
+    const TextLayout& l = metrics_.layout;
+    if (!metrics_.valid || l.lines.empty() || metrics_.cpByte.size() < 2) return dots;
+    const int count = static_cast<int>(metrics_.cpByte.size()) - 1;
+    if (count <= 0) return dots;
+    const int lh = std::max(1, lineHeight());
+    // 直径 ≈ 0.18 行高：比原来的 0.13 明显更粗，在 13~14px 字号下约 3px，看起来是"实心点"
+    // 而不是像素噪点；上限不超过行高的一半，避免糊成一片。
+    dots.diameter = std::min(std::max(dp(5), lh * 18 / 100), std::max(dp(5), lh / 2));
+    dots.count = count;
+    dots.origin = static_cast<int>(std::lround(nui::caretX(l, 0)));
+    // 基线 = "一个掩码格的推进宽度"。掩码字符是 * / · / •，在多数西文字体里只有 0.3~0.4 em，
+    // 点一大就挤在一起，所以中心间距取"格宽"和"点径 + 缝"的较大者。
+    const double cell = (nui::caretX(l, count) - nui::caretX(l, 0)) / count;
+    int pitch = std::max(static_cast<int>(std::lround(cell)), dots.diameter + dp(4));
+    // 太窄的输入框里按可见宽度收敛，宁可点挨得近一点，也不能把后半串画到框外。
+    const int room = textArea().w - dots.origin - dp(2);
+    if (room > 0 && pitch * count > room) pitch = std::max(dots.diameter + dp(1), room / count);
+    dots.pitch = std::max(1, pitch);
+    dots.active = true;
+    return dots;
+}
+
+int LineEdit::dotCenterX(const MaskDots& dots, int cp) const {
+    return dots.origin + dots.pitch * cp + dots.pitch / 2;
+}
+
 int LineEdit::caretX() const {
+    const MaskDots dots = maskDots();
+    if (dots.active) {
+        const int cp = std::clamp(static_cast<int>(displayCaretCp()), 0, dots.count);
+        return dots.origin + dots.pitch * cp;
+    }
     refreshMetrics();
     return static_cast<int>(std::lround(nui::caretX(metrics_.layout, static_cast<int>(displayCaretCp()))));
 }
@@ -392,6 +434,14 @@ size_t LineEdit::byteAtX(int px) const {
     refreshMetrics();
     if (!metrics_.valid || metrics_.layout.lines.empty()) return 0;
     if (!composition_.empty()) return caret_;
+    const MaskDots dots = maskDots();
+    if (dots.active) {
+        // 圆点有自己的节拍：命中要按节拍反算，否则点击落在点上、光标却跑到点左边。
+        const double rel = static_cast<double>(std::max(0, px) - dots.origin) / std::max(1, dots.pitch) - 0.5;
+        int cp = static_cast<int>(std::floor(rel)) + 1;
+        cp = std::clamp(cp, 0, dots.count);
+        return std::min(byteOfCp(static_cast<size_t>(cp)), text_.size());
+    }
     const int cp = hitTestText(metrics_.layout, static_cast<float>(std::max(0, px)), 0.f);
     return std::min(byteOfCp(static_cast<size_t>(cp)), text_.size());
 }
@@ -517,7 +567,7 @@ void LineEdit::ensureCaretVisible() {
         }
     }
 
-    const int cx = cr.x;
+    const int cx = xAtByte(displayCaret());
     if (cx - scrollX_ > area.w - dp(2)) {
         scrollX_ = cx - area.w + dp(2);
     } else if (cx - scrollX_ < 0) {
@@ -859,23 +909,48 @@ void LineEdit::paint(Canvas& c) {
         c.drawText(Rect(area.x, r.y, area.w, r.h), placeholder_, s.placeholder, AlignLeft | AlignVCenter);
     } else {
         // 选区：直接用排版的逐行矩形，跨行/Wrap 都成立（不再自己按字节表拼）
+        const MaskDots dots = maskDots();
         if (hasSelection() && !composing) {
             const int cpB = static_cast<int>(cpOfByte(selBegin_));
             const int cpE = static_cast<int>(cpOfByte(selEnd_));
-            for (const Rect& sr : selectionRects(lay, cpB, cpE)) {
-                // 选区高度只认一个口径：行盒高度（= caretRect 返回的高度，也是 sr.h）。
-                // 不按控件高度铺，也不做上下内缩——单行、Wrap 多行、单元格内联编辑
-                // 因此与插入光标严格等高，多行之间也没有缝隙。
-                c.fillRect(Rect(area.x + sr.x, top + sr.y, std::max(1, sr.w), std::max(1, sr.h)), s.selection);
+            if (dots.active) {
+                // 圆点模式的选区按同一个节拍铺格子，宽度与点距一致，不会出现
+                // "蓝色块比圆点窄一截"的错位；高度仍只认一个口径：行盒高度。
+                const Rect cr = caretRect(lay, 0);
+                const int h = std::max(1, cr.h > 0 ? cr.h : lh);
+                for (int cp = cpB; cp < cpE && cp < dots.count; ++cp) {
+                    const int x = dots.origin + dots.pitch * cp;
+                    c.fillRect(Rect(area.x + x, top + cr.y, std::max(1, dots.pitch), h), s.selection);
+                }
+            } else {
+                for (const Rect& sr : selectionRects(lay, cpB, cpE)) {
+                    // 选区高度只认一个口径：行盒高度（= caretRect 返回的高度，也是 sr.h）。
+                    // 不按控件高度铺，也不做上下内缩——单行、Wrap 多行、单元格内联编辑
+                    // 因此与插入光标严格等高，多行之间也没有缝隙。
+                    c.fillRect(Rect(area.x + sr.x, top + sr.y, std::max(1, sr.w), std::max(1, sr.h)), s.selection);
+                }
             }
         }
 
         // 文本：一次交给渲染端排（同一个 layoutText，和上面的度量表口径完全一致）
         if (!lay.lines.empty()) {
-            int flags = AlignLeft | AlignTop;
-            if (wrap_) flags |= TextWordWrap;
-            const int drawH = std::max(lay.height, lh);
-            c.drawText(Rect(area.x, top, area.w, drawH), displayText(), s.text, flags);
+            // 密码模式画实心圆点，而不是让字体去渲染 "*"：星号在多数字体里偏高、
+            // 也不是圆的，观感很差。点径与点距来自 maskDots()，和光标、选区、命中同一口径。
+            // 组合串（输入法）是明文插在掩码串中间的，此时回退到按掩码字符绘制。
+            if (!dots.active) {
+                int flags = AlignLeft | AlignTop;
+                if (wrap_) flags |= TextWordWrap;
+                const int drawH = std::max(lay.height, lh);
+                c.drawText(Rect(area.x, top, area.w, drawH), displayText(), s.text, flags);
+            } else {
+                const Rect cr = caretRect(lay, 0);
+                const int cy = top + cr.y + std::max(cr.h, lh) / 2;
+                for (int cp = 0; cp < dots.count; ++cp) {
+                    const int cx = area.x + dotCenterX(dots, cp);
+                    c.fillEllipse(Rect(cx - dots.diameter / 2, cy - dots.diameter / 2, dots.diameter,
+                                       dots.diameter), s.text);
+                }
+            }
         }
 
         // 输入法组合串：下划线只画在它自己那一行
@@ -894,7 +969,8 @@ void LineEdit::paint(Canvas& c) {
     if (focused && (blink_ || composing)) {
         const Rect cr = caretRect(lay, static_cast<int>(displayCaretCp()));
         const int caretH = std::max(dp(10), cr.h > 0 ? cr.h : lh);
-        c.fillRect(Rect(area.x + cr.x, top + cr.y, std::max(1, cr.w), caretH), s.caret);
+        // 横坐标认 xAtByte（圆点模式按节拍、正常模式按排版），与文本/选区/命中同源。
+        c.fillRect(Rect(area.x + xAtByte(displayCaret()), top + cr.y, std::max(1, cr.w), caretH), s.caret);
     }
     c.restore();
 }
@@ -909,8 +985,10 @@ size_t LineEdit::textOffsetAt(Point point) {
 Rect LineEdit::textPositionRect(size_t byte) const {
     const Rect wr = windowRect(), area = textArea();
     refreshMetrics();
-    const Rect cr = caretRect(metrics_.layout, static_cast<int>(cpOfByte(clampEditable(byte))));
-    return Rect(wr.x + area.x + cr.x - scrollX_, wr.y + textTop(area) + cr.y - (wrap_ ? scrollY_ : 0),
+    const size_t clamped = clampEditable(byte);
+    const Rect cr = caretRect(metrics_.layout, static_cast<int>(cpOfByte(clamped)));
+    // 横坐标和绘制/光标同源（圆点模式按节拍），高度仍取行盒。
+    return Rect(wr.x + area.x + xAtByte(clamped) - scrollX_, wr.y + textTop(area) + cr.y - (wrap_ ? scrollY_ : 0),
                 std::max(1, dp(1)), std::max(dp(10), cr.h > 0 ? cr.h : lineHeight()));
 }
 

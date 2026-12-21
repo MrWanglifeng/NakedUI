@@ -17,7 +17,35 @@ namespace nui {
 namespace detail {
 class WindowImpl;
 enum class WindowFrameBorder { Client, Native, None };
-}
+
+// ---- 弹层出场口径（窗内浮层 / 顶层弹窗 / Win32 伴生阴影层共用这一份实现）----
+// 为什么分级而不是一个全局 0.85：缩放产生的是"位移"，边缘相对锚点的位移 ≈ (1-scale)×尺寸。
+// 240dp 菜单缩到 0.85 是 36dp，600dp 的 Ribbon 溢出面板就是 90dp——那不是浮现，是从远处飞过来；
+// 而且我们的管线按 scale 变换几何后光栅化，字形要重采样，缩得越小文字越糊。
+// 所以按尺寸分级，以"边缘位移 ≤ 25dp"为准：
+
+// 一次算出场的缩放 + 上浮，全部是逻辑 dp（DPI 换算留给调用方：窗口用 dp()，Win32 阴影层用像素比）。
+// scale：< 260dp → 0.90（菜单/下拉，位移 24dp）；260–420dp → 0.94（日期面板，≤ 25dp）；
+//        > 420dp → 0.97（大面板，≤ 18dp）；reveal = 1 时恒为 1。
+// liftX/liftY：方向 = 从 origin 指向卡片中心，长度 = kRevealLiftDp × (1 - reveal)。
+// 真要回到全局 0.85，只改这一个函数（所有弹层与阴影层同步生效）。
+struct RevealTransform {
+    float scale = 1.f;
+    float liftX = 0.f;
+    float liftY = 0.f;
+};
+RevealTransform revealTransform(float reveal, int sizeDp, const Rect& card, const Point& origin);
+
+constexpr int kRevealLiftDp = 8;
+
+// ---- 弹层进出场时长（window.cpp 里统一取这两档）----
+// 浮层的"由小变大 + 上浮"需要一段时间才看得出来：180ms 在大面板上等于一闪。
+// 进场 300、退场 220；theme().motionEnterMs / motionExitMs 只能把它调得更慢，不会更快。
+constexpr int kOverlayOpenMs = 300;
+constexpr int kOverlayCloseMs = 220;
+int overlayOpenMs(int themeMs);
+int overlayCloseMs(int themeMs);
+}  // namespace detail
 
 enum class PointerAction {
     Press,
@@ -227,6 +255,15 @@ public:
     bool hasItemViewStyle() const { return hasItemViewStyle_; }
     const ItemViewStyle& itemViewStyle() const;  // 未设过 → 按主题算一份并缓存
     void notifyStyleChanged() override;        // 主题一换就把上面的缓存作废
+
+    // ---- 主题切换的"穿过底色"淡入 ----
+    // 0–90ms 把整窗蒙到当前主题底色，90–180ms 再撤掉。膜色每帧现取 theme().windowBackground，
+    // 所以"中点整窗一片新底色"——换色的断点被藏在一块纯色里，视觉上就是
+    // "内容淡出到底色、再从新底色里淡回来"。不持有旧帧位图，也不逐字段 tween 主题 token
+    // （样式解析只在创建控件/换主题时发生，绝不进帧循环）。
+    // Application::setTheme / setThemeDensity 会对所有窗口调用；动画总闸门关着时直接不播。
+    void beginThemeFade();
+    bool themeFading() const { return themeFade01_ > 0.f && themeFade01_ < 0.999f; }
 
     // ---- 弹出面板承载形态 ----
     // Overlay：沿用窗口内浮层链（默认，坐标限定在 owner 客户区内）。
@@ -494,6 +531,8 @@ private:
     int popupRadiusDp_ = 8;
     float popupReveal_ = 1.f;
     Point popupRevealOrigin_;
+    // 主题切换淡入进度（0 = 不蒙、1 = 走完）；蒙皮 alpha 由它取三角波。
+    float themeFade01_ = 0.f;
     Window* popupOwner_ = nullptr;
     Window* popupParent_ = nullptr;
     Widget* popupContent_ = nullptr;

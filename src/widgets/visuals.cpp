@@ -79,6 +79,7 @@ void paintButtonVisual(Canvas& c, const Rect& r, const Theme& t, const ButtonSty
             // 只有按钮底板表面填充参与派生透明度；边框、文字、图标保持原样。
             c.fillRoundRect(g.fill, g.fillRadius, c.deriveSurfaceFill(bg));
         }
+        // 顶边受光边已按用户反馈撤掉（观感不好）：底板之上直接画边框。
         // 边框恢复绘制：外沿就是 outer（与光晕同矩形/同圆角），底色四边各收 1px，
         // 因此边框始终比 hover 底色每边大 1px，不再出现"边框比底色小一圈"。
         paintSurfaceBorder(c, g, border);
@@ -571,6 +572,40 @@ void paintSwitchVisual(Canvas& c, const Rect& trackRect, const Theme& t, const S
         setFontOf(c, t, fontPtOverride > 0 ? fontPtOverride : s.fontPt, false);
         c.drawText(labelRect, label, en ? s.text : s.textDisabled, AlignLeft | AlignVCenter);
     }
+}
+
+void paintSurfaceGlow(Canvas& c, const Rect& rect, int radiusDp, Color color, float strength) {
+    if (rect.isEmpty() || strength <= 0.001f) return;
+    if (!c.caps().shadow) return;   // 没有模糊阴影能力就不画，避免退化成实边方块
+    const int baseA = std::clamp(static_cast<int>(color.a), 0, 255);
+    const int a = std::clamp(static_cast<int>(std::lround(static_cast<float>(baseA) * strength * 0.90f)), 0, 255);
+    if (a <= 0) return;
+
+    // 外框：轮廓外扩 12dp 就是柔光能铺到的极限；把轮廓本身按 even-odd 从路径里挖掉，
+    // 于是柔光只落在圆角之外，底色内部一个像素都不叠（不二次染色，圆角边也不留缝）。
+    const int pad = visualDp(c, 12);
+    const Rect outer = rect.adjusted(-pad, -pad, -pad, -pad);
+    PathData outside;
+    outside.beginContour();
+    outside.addPoint(static_cast<float>(outer.x), static_cast<float>(outer.y));
+    outside.addPoint(static_cast<float>(outer.right()), static_cast<float>(outer.y));
+    outside.addPoint(static_cast<float>(outer.right()), static_cast<float>(outer.bottom()));
+    outside.addPoint(static_cast<float>(outer.x), static_cast<float>(outer.bottom()));
+    // Path 坐标已经是设备像素：圆角也要按画布 DPI 换算，才能和 fillRoundRect 的圆角严格重合。
+    fillRoundRectPath(rect, static_cast<float>(visualDp(c, std::max(0, radiusDp))), outside);
+    outside.computeBounds(1);
+
+    c.save();
+    c.setFillRule(FillRule::EvenOdd);
+    c.clipPath(PathRef(new PathData(outside)), Point(0, 0));
+    Canvas::ShadowSpec glow;
+    glow.dx = 0.f;
+    glow.dy = 0.f;
+    glow.blur = static_cast<float>(visualDp(c, 3));
+    glow.spread = 0.f;
+    glow.color = color.withAlpha(a);
+    c.drawShadow(rect, std::max(0, radiusDp), glow);
+    c.restore();
 }
 
 }  // namespace nui

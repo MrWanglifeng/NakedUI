@@ -120,6 +120,55 @@ void objects() {
     CHECK(!grid.editProperty("metal") && !grid.resetProperty("dn"));
 }
 
+// 第 7 项：单元格里的 SpinBox，用鼠标点上下箭头必须能连续调，不能一点就退出编辑。
+void spinStepClick() {
+    PropertyObject object;
+    pipe(object, "80");
+    Window host("spin step");
+    host.resize(520, 400);
+    auto& grid = *new PropertyGrid(&host);
+    grid.setGeometry({0, 0, 520, 380});
+    grid.setObject(&object);
+    auto& table = grid.table();
+    int writes = 0;
+    object.valueChanged.connect([&](auto, auto) { ++writes; });
+    CHECK(grid.editProperty("dn"));
+    auto* spin = dynamic_cast<DoubleSpinBox*>(table.activeEditor());
+    if (!spin) { CHECK(false); return; }
+    const Rect up = spin->upButtonRect();
+    const Rect wr = spin->windowRect();
+    const Point p(wr.x + up.x + up.w / 2, wr.y + up.y + up.h / 2);
+    const auto clickUp = [&](int times) {
+        for (int i = 0; i < times; ++i) {
+            host.framePointer(PointerAction::Press, p, MouseButton::Left, LeftButton, 0, NoModifier);
+            host.framePointer(PointerAction::Release, p, MouseButton::Left, 0, 0, NoModifier);
+        }
+    };
+    clickUp(1);
+    CHECK(table.isEditing() && table.activeEditor() == spin);
+    CHECK(host.focusWidget() == spin->editor());   // 焦点留在单元格里的编辑框，没被表格抢走
+    // 真实平台上连点的第二下是"双击"消息（WM_LBUTTONDBLCLK）。这一下必须同样跳一格，
+    // 否则连点会有一次点击被表格的双击处理吞掉，手感就是"点了没反应，得等一下再点"。
+    host.framePointer(PointerAction::DoubleClick, p, MouseButton::Left, LeftButton, 0, NoModifier);
+    CHECK(spin->value() == 90);                    // 双击那一下也算一次调整
+    CHECK(table.isEditing() && table.activeEditor() == spin);
+    clickUp(2);
+    CHECK(table.isEditing() && table.activeEditor() == spin && spin->value() == 100);
+    CHECK(writes == 0);                            // 连续调整期间不提交，属性值不动
+    CHECK(object.property("dn")->value == "80");
+    // 仍然要能正常收尾：按回车提交后属性值才落地。
+    host.frameKeyPress(Key_Return, NoModifier);
+    CHECK(!table.isEditing() && writes == 1 && object.property("dn")->value == "100");
+    // 下箭头同样连续可用，并且点外部仍会提交（不能因为保住焦点就不再失焦提交）。
+    CHECK(grid.editProperty("dn"));
+    spin = dynamic_cast<DoubleSpinBox*>(table.activeEditor());
+    if (!spin) { CHECK(false); return; }
+    clickUp(1);
+    CHECK(table.isEditing() && spin->value() == 105);
+    grid.table().setFocus();
+    CHECK(!table.isEditing() && writes == 2 && object.property("dn")->value == "105");
+}
+
 void dpi() {
     PropertyObject object;
     pipe(object, "80");
@@ -166,6 +215,7 @@ void scale() {
 int main() {
     if (!Application::instance().init()) return 2;
     objects();
+    spinStepClick();
     dpi();
     scale();
     std::printf("property grid failures=%d\n", failures);

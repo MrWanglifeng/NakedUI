@@ -505,6 +505,13 @@ void TreeView::paintContent(Canvas& c, const Rect& view) {
                     paintCell(c, geom, id, static_cast<int>(col), selected, hovered, font);
                 }
             }
+            // 选中行指示条：与 TableView 同一口径（最左列左缘 2dp 主题色竖条，上下各内收 1px）。
+            // 树的缩进/展开箭头已经把左边搞得很热闹，但"哪一行是当前行"仍需要一条稳定的竖直锚点。
+            if (selected && geom.row.h > 2) {
+                const Rect bar(geom.row.x, geom.row.y + 1, std::max(1, dp(2)), geom.row.h - 2);
+                const Rect vis = bar.intersected(clip);
+                if (vis.w > 0 && vis.h > 0) c.fillRect(bar, theme().accent);
+            }
             if (horizontalGrid_) c.fillRect(Rect(0, geom.row.bottom() - 1, geom.row.w, 1), s.gridLine);
         };
         auto drawRange = [&](int start, int limit, Rect clip) {

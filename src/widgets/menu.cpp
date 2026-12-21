@@ -47,8 +47,8 @@ Renderer& menuTextRenderer() {
 // 作为 Menu 的普通子控件存在，Window 的命中、悬停和 tooltip 会自然落在它上面。
 class Menu::QuickButton final : public Widget {
 public:
-    QuickButton(Menu* menu, int index, IconId icon, float rotationDeg, std::string tip)
-        : Widget(menu), menu_(menu), index_(index), icon_(icon), rotation_(rotationDeg) {
+    QuickButton(Menu* menu, int index, IconId icon, float rotationDeg, Color iconColor, std::string tip)
+        : Widget(menu), menu_(menu), index_(index), icon_(icon), rotation_(rotationDeg), iconColor_(iconColor) {
         setToolTip(std::move(tip));
         setAccessibleLabel(toolTip());
         setCursor(CursorShape::Hand);
@@ -73,7 +73,7 @@ public:
         const Rect ib = g->bounds;
         const Point origin(static_cast<int>(std::lround((width() - ib.w) * 0.5f - ib.x)),
                            static_cast<int>(std::lround((height() - ib.h) * 0.5f - ib.y)));
-        const Color fg = en ? st.text : st.textDisabled;
+        const Color fg = en ? (iconColor_.a > 0 ? iconColor_ : st.text) : st.textDisabled;
         c.save();
         if (std::fabs(rotation_) > 0.001f) {
             c.translate(width() * 0.5f, height() * 0.5f);
@@ -132,6 +132,7 @@ private:
     Menu* menu_ = nullptr;
     int index_ = -1;
     IconId icon_ = IconId::None;
+    Color iconColor_{0, 0, 0, 0};
     float rotation_ = 0.f;
     float hover01_ = 0.f;
     bool pressed_ = false;
@@ -306,7 +307,7 @@ void Menu::setQuickActions(std::vector<MenuQuickAction> actions) {
     quickActions_ = std::move(actions);
     for (int i = 0; i < static_cast<int>(quickActions_.size()); ++i) {
         const MenuQuickAction& a = quickActions_[static_cast<size_t>(i)];
-        auto* b = new QuickButton(this, i, a.icon, a.iconRotationDeg, a.tooltip);
+        auto* b = new QuickButton(this, i, a.icon, a.iconRotationDeg, a.iconColor, a.tooltip);
         b->setActionEnabled(a.enabled);
         b->onHover = [this]() {
             // 鼠标进入快捷操作条时清掉菜单行残留的悬停/子菜单。

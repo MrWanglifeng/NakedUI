@@ -124,10 +124,31 @@ void CommandButton::ensureStyle() const {
     styleDirty_ = false;
     if (!hasStyle_) style_ = resolveCommandButton(theme(), scaleFactor(), nullptr);
     applyMetricsOverride();
+    applyRadiusOverride();
 }
 
 void CommandButton::applyMetricsOverride() const {
     if (hasMetrics_) style_.metricsFor(size_) = metrics_;
+}
+
+void CommandButton::applyRadiusOverride() const {
+    if (radiusOverride_ >= 0 && !hasStyle_) style_.radius = radiusOverride_;
+}
+
+void CommandButton::setCornerRadius(int dpRadius) {
+    const int v = std::max(0, dpRadius);
+    if (radiusOverride_ == v) return;
+    radiusOverride_ = v;
+    // 显式 setStyle() 过的按钮不被组改写（L4 覆盖优先）
+    if (!hasStyle_) {
+        style_.radius = v;
+        update();
+    }
+}
+
+int CommandButton::cornerRadius() const {
+    ensureStyle();
+    return style_.radius;
 }
 
 const CommandButtonMetrics& CommandButton::metrics() const {

@@ -69,45 +69,24 @@ constexpr int kGalleryGap = 3;
 // 画廊首屏固定两列（展开网格的默认列数，见 Item::columns）
 constexpr int kGalleryCols = 2;
 
-// 滚动箭头那块"贴边挡片"的几何：外侧两个角跟着功能区的圆角走，靠内容那一侧直角 ——
-// 它就是从卡片边上长出来的一条，和功能区融为一体（渲染成整块圆角小方块会像浮在卡片上的按钮）。
-PathRef edgePlatePath(const Rect& r, int radius, bool roundRight) {
-    if (r.w <= 0 || r.h <= 0) return PathRef();
-    const int rr = std::max(0, std::min(radius, std::min(r.w, r.h) / 2));
-    auto p = std::make_shared<PathData>();
-    p->beginContour();
-    const float x0 = static_cast<float>(r.x);
-    const float y0 = static_cast<float>(r.y);
-    const float x1 = static_cast<float>(r.right());
-    const float y1 = static_cast<float>(r.bottom());
-    const float R = static_cast<float>(rr);
-    // 四分之一圆弧拆成若干段折线（R 只有几个像素，6 段就看不出来）
-    auto arc = [&](float cx, float cy, float a0, float a1) {
-        const int n = std::max(2, rr / 2 + 2);
-        for (int i = 0; i <= n; ++i) {
-            const float t = static_cast<float>(i) / static_cast<float>(n);
-            const float a = a0 + (a1 - a0) * t;
-            p->addPoint(cx + R * std::cos(a), cy + R * std::sin(a));
-        }
-    };
-    constexpr float kPi = 3.14159265358979323846f;
-    if (roundRight) {
-        p->addPoint(x0, y0);
-        p->addPoint(x1 - R, y0);
-        arc(x1 - R, y0 + R, -kPi / 2.f, 0.f);
-        p->addPoint(x1, y1 - R);
-        arc(x1 - R, y1 - R, 0.f, kPi / 2.f);
-        p->addPoint(x0, y1);
-    } else {
-        p->addPoint(x0, y0 + R);
-        arc(x0 + R, y0 + R, kPi, kPi * 1.5f);
-        p->addPoint(x1, y0);
-        p->addPoint(x1, y1);
-        p->addPoint(x0 + R, y1);
-        arc(x0 + R, y1 - R, kPi / 2.f, kPi);
-    }
-    p->computeBounds(1);
-    return p;
+// 翻页箭头的**命中区**必须跟"看得见的那块"一致：箭头块贴满页高、外侧两个角落在
+// 功能区卡片上，而卡片是圆角的 —— 圆角切掉的那两个小三角里其实什么都没有，鼠标飘
+// 过去却会点亮箭头（用户反馈"圆角之外不显示但能 hover"就是这个）。这里按卡片圆角
+// 把外侧两个角抠掉，绘制和命中共用同一份圆角口径。
+bool scrollBandContains(const Rect& r, int radiusPx, bool roundRight, const Point& p) {
+    if (!r.contains(p)) return false;
+    const int rr = std::max(0, std::min(radiusPx, std::min(r.w, r.h) / 2));
+    if (rr <= 0) return true;
+    const int cx = roundRight ? r.right() - rr : r.x + rr;   // 圆角圆心 x
+    const bool inCornerColumn = roundRight ? p.x > cx : p.x < cx;
+    if (!inCornerColumn) return true;
+    const int cyTop = r.y + rr;
+    const int cyBot = r.bottom() - rr;
+    const int cy = p.y < cyTop ? cyTop : (p.y > cyBot ? cyBot : -1);
+    if (cy < 0) return true;
+    const double dx = static_cast<double>(p.x - cx);
+    const double dy = static_cast<double>(p.y - cy);
+    return dx * dx + dy * dy <= static_cast<double>(rr) * static_cast<double>(rr);
 }
 
 } // namespace
@@ -3401,6 +3380,12 @@ Rect RibbonPage::galleryExpandRect(int itemIndex) const {
 
 int RibbonPage::itemAt(const Point& local) const {
     ensureLayout();
+    // 滚动档下内容**画**在可视区里，命中也要照同一条边界来：卡片两侧的留白带（sideMargin）
+    // 以及已经翻出去的项，都不该再有 hover 响应 —— 以前只裁了绘制，鼠标走到留白上还能
+    // 命中看不见的按钮，冒出 hover 光晕。
+    if (compactRow() && viewportWidth_ > 0 &&
+        !Rect(viewportLeft_, 0, viewportWidth_, height()).contains(local))
+        return -1;
     for (int i = 0; i < itemCount(); ++i) {
         const size_t ii = static_cast<size_t>(i);
         const Rect r = rects_[ii];
@@ -3413,6 +3398,10 @@ int RibbonPage::itemAt(const Point& local) const {
 
 int RibbonPage::groupAt(const Point& local) const {
     ensureLayout();
+    // 同 itemAt：留白带不属于任何组
+    if (compactRow() && viewportWidth_ > 0 &&
+        !Rect(viewportLeft_, 0, viewportWidth_, height()).contains(local))
+        return -1;
     for (int g = 0; g < groupCount(); ++g) {
         const Rect r = groupRects_[static_cast<size_t>(g)];
         if (!r.isEmpty() && r.contains(local)) return g;
@@ -3424,6 +3413,9 @@ int RibbonPage::groupTitleAt(const Point& local) const {
     const int titleH = titleHeightPx();
     if (titleH <= 0) return -1;
     ensureLayout();
+    if (compactRow() && viewportWidth_ > 0 &&
+        !Rect(viewportLeft_, 0, viewportWidth_, height()).contains(local))
+        return -1;
     for (int g = 0; g < groupCount(); ++g) {
         const Rect r = groupRects_[static_cast<size_t>(g)];
         if (r.isEmpty()) continue;
@@ -4384,17 +4376,27 @@ void RibbonPage::paint(Canvas& c) {
     }
 
     // 4) 滚动档两侧箭头（压在内容之上，命中优先）
-    //    底色只用功能区自己的纯色（pageSurface/pageBg），不铺 hover 底片 —— 箭头是"翻页的
-    //    遮挡块"，一上色就成了按钮，跟 PipeUI 的观感差得远；悬停只把 chevron 提亮。
-    //    挡片跟卡片同高、外侧圆角照搬卡片圆角、内侧直角（edgePlatePath），看着就是卡片
-    //    边上一段翻页带，而不是浮在卡片里的一个小方块。
+    //    常态**不铺底**（一块方色块压在卡片边上太丑），鼠标进来/按下才渐显一块主题色底
+    //    —— 这次反馈靠"多了一块 accent 底色"，而不是只把 chevron 提亮（太弱，像没反应）。
+    //    底色的外侧两个角照抄卡片圆角（Corners 只给外角），所以贴边也不会溢出圆角。
     auto paintArrow = [&](const Rect& r, bool left) {
         if (r.isEmpty()) return;
         const float hov = pageFade_.level(left ? -3 : -4);
-        const Color plate = s.pageSurface.a > 0 ? s.pageSurface : s.pageBg;
-        if (plate.a > 0) {
-            const PathRef pp = edgePlatePath(r, dp(std::max(0, s.contentRadius)), !left);
-            if (pp) c.fillPath(pp, Point(0, 0), plate);
+        const int dir = left ? -1 : 1;
+        const bool pressed = pressedArrow_ == dir;
+        const float idleOp = std::clamp(s.scrollArrowIdleOpacity, 0.f, 1.f);
+        const float hotOp = std::clamp(s.scrollArrowHotOpacity, 0.f, 1.f);
+        const float op = idleOp + (hotOp - idleOp) * hov;
+        // 底色：hover 按进度 hov 渐显（0→1），按下直接满档
+        const Color bg = pressed ? s.scrollArrowBgPressed : s.scrollArrowBgHover;
+        const float bgT = pressed ? 1.f : hov;
+        if (bg.a > 0 && bgT > 0.004f) {
+            // 外侧两个角用**卡片实际用的那个圆角**（含外观覆盖），内侧直角：之前一律按
+            // contentRadius 取，页面被外观改成别的圆角时，角上就会露出一小块方角。
+            const float rr = static_cast<float>(std::max(0, cardRadius));
+            const Corners cn = left ? Corners(rr, 0.f, 0.f, rr) : Corners(0.f, rr, rr, 0.f);
+            c.fillRoundRect(r, cn, bg.withAlpha(static_cast<int>(std::lround(
+                                         static_cast<float>(bg.a) * bgT))));
         }
         // PipeUI RibbonPage::scrollArrow 的绘制口径：整块按钮里画一个"盒内缩 3px"的
         // chevron（paintChevron：halfW = min(w*0.42, h*0.62)、halfH = min(h*0.34, halfW*0.55)，
@@ -4407,7 +4409,8 @@ void RibbonPage::paint(Canvas& c) {
         const float halfW = std::max(2.5f, std::min(static_cast<float>(gb.w) * 0.42f,
                                                     static_cast<float>(gb.h) * 0.62f));
         const float halfH = std::max(1.8f, std::min(static_cast<float>(gb.h) * 0.34f, halfW * 0.55f));
-        const Color fg = detail::mix01(s.scrollArrowIdle, s.scrollArrowHot, hov);   // secondaryColor 0.9 / 0.62
+        const Color fg0 = detail::mix01(s.scrollArrowIdle, s.scrollArrowHot, hov);   // secondaryColor 0.9 / 0.62
+        const Color fg = fg0.withAlpha(static_cast<int>(std::lround(static_cast<float>(fg0.a) * op)));
         const int aw = std::max(1, static_cast<int>(std::lround(1.2 * static_cast<double>(scaleFactor()))));
         if (left) {
             c.drawLine(Point(cx + halfH, cy - halfW), Point(cx - halfH, cy), fg, aw);
@@ -4494,9 +4497,10 @@ bool RibbonPage::mouseMoveEvent(MouseEvent& e) {
     int idx = -1;
     int lg = -1;
 
-    if (scrollLeftShown() && leftArrowRect_.contains(p)) {
+    if (scrollLeftShown() && scrollBandContains(leftArrowRect_, dp(std::max(0, style().contentRadius)), false, p)) {
         idx = -3;
-    } else if (scrollRightShown() && rightArrowRect_.contains(p)) {
+    } else if (scrollRightShown() &&
+               scrollBandContains(rightArrowRect_, dp(std::max(0, style().contentRadius)), true, p)) {
         idx = -4;
     } else if (!overflowRect_.isEmpty() && overflowRect_.contains(p)) {
         idx = -2;
@@ -4628,14 +4632,14 @@ bool RibbonPage::mousePressEvent(MouseEvent& e) {
         return true;
     }
     // 翻页箭头按下就翻（PipeUI 也是按下即滚，不等松手）：一按半屏，长按可连点
-    if (scrollLeftShown() && leftArrowRect_.contains(p)) {
+    if (scrollLeftShown() && scrollBandContains(leftArrowRect_, dp(std::max(0, style().contentRadius)), false, p)) {
         pressedArrow_ = -1;
         scrollBy(-scrollStep());
         update();
         e.accept();
         return true;
     }
-    if (scrollRightShown() && rightArrowRect_.contains(p)) {
+    if (scrollRightShown() && scrollBandContains(rightArrowRect_, dp(std::max(0, style().contentRadius)), true, p)) {
         pressedArrow_ = 1;
         scrollBy(scrollStep());
         update();
@@ -4743,7 +4747,8 @@ bool RibbonPage::mouseReleaseEvent(MouseEvent& e) {
 
     if (wasArrow != 0) {
         const Rect& r = wasArrow < 0 ? leftArrowRect_ : rightArrowRect_;
-        if (!r.isEmpty() && r.contains(p)) {
+        if (!r.isEmpty() &&
+            scrollBandContains(r, dp(std::max(0, style().contentRadius)), wasArrow > 0, p)) {
             e.accept();   // 页面已经在按下时翻过去了，松手只清按下态
             return true;
         }
@@ -5263,17 +5268,17 @@ public:
             const Rect card(cardX_, 0, cardW_, std::max(1, curH_));
             Canvas::ShadowSpec ambient;
             ambient.dx = 0.f;
-            ambient.dy = static_cast<float>(dp(4));
-            ambient.blur = static_cast<float>(dp(12));
-            ambient.spread = static_cast<float>(dp(-2));
-            ambient.color = Color(0, 0, 0, 46);
+            ambient.dy = static_cast<float>(dp(8));
+            ambient.blur = static_cast<float>(dp(24));
+            ambient.spread = 0.f;
+            ambient.color = Color(0, 0, 0, 34);
             c.drawShadow(card, radius_, ambient);
             Canvas::ShadowSpec key;
             key.dx = 0.f;
-            key.dy = static_cast<float>(dp(1));
-            key.blur = static_cast<float>(dp(4));
+            key.dy = static_cast<float>(dp(2));
+            key.blur = static_cast<float>(dp(6));
             key.spread = 0.f;
-            key.color = Color(0, 0, 0, 52);
+            key.color = Color(0, 0, 0, 40);
             c.drawShadow(card, radius_, key);
         }
     }

@@ -204,4 +204,11 @@ void paintSwitchVisual(Canvas& c, const Rect& trackRect, const Theme& t, const S
                        const VisualState& st, float knob01, const std::string& label, const Rect& labelRect,
                        int fontPtOverride = 0);
 
+// 圆角外发光（hover / pressed / focus 的"柔光"）。
+// 只在 rect 的圆角轮廓外侧铺柔光，轮廓内一个像素都不叠 ——
+// 所以它画在半透明底、渐变底、纯色底上都不会二次染色，也不会在圆角边留下缝。
+// strength 是 0..1 的渐入系数（淡入用），color 的 alpha 是满档时的强度。
+// 整个库只此一份实现：控件整体走 Widget::paintOwnGlow，自绘子部件
+// （日历翻页按钮、页签这类不是独立控件的热区）直接调它，外观不会再各画一套。
+void paintSurfaceGlow(Canvas& c, const Rect& rect, int radiusDp, Color color, float strength);
 }  // namespace nui

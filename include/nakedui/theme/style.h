@@ -323,6 +323,14 @@ struct RibbonStyle {
     Color splitSeparatorDisabled;   // 同上，禁用态：textDisabled @46
     Color scrollArrowHot;      // 滚动档左右箭头 悬停：groupTitle @230
     Color scrollArrowIdle;     // 滚动档左右箭头 常态：groupTitle @158
+    // 翻页按钮的 hover / 按下底色：主题色（accent）半透明。常态**不铺底**，鼠标进来才
+    // 渐显成一块"看得出的按钮" —— 只靠 chevron 提亮，反馈太弱（用户反馈"交互反馈比较差"）。
+    Color scrollArrowBgHover;  // accent @150
+    Color scrollArrowBgPressed;// accent @225
+    // 翻页器（只剩 chevron，不铺常态挡片）的两档透明度：常态很淡，hover / 按下按
+    // 悬停进度派生到 hot 档，乘在箭头颜色上。
+    float scrollArrowIdleOpacity = 0.4f;
+    float scrollArrowHotOpacity = 1.f;
     Color tabCloseIdle;        // 页签关闭 × 常态：tabText @200
     Color placeholder;         // 弹层输入框占位字：text @110
     Color searchIcon;          // 页签条搜索图标：text @185
@@ -376,6 +384,9 @@ struct RibbonStyle {
                splitSeparator == o.splitSeparator &&
                splitSeparatorDisabled == o.splitSeparatorDisabled &&
                scrollArrowHot == o.scrollArrowHot && scrollArrowIdle == o.scrollArrowIdle &&
+               scrollArrowBgHover == o.scrollArrowBgHover && scrollArrowBgPressed == o.scrollArrowBgPressed &&
+               scrollArrowIdleOpacity == o.scrollArrowIdleOpacity &&
+               scrollArrowHotOpacity == o.scrollArrowHotOpacity &&
                tabCloseIdle == o.tabCloseIdle && placeholder == o.placeholder &&
                searchIcon == o.searchIcon && hover == o.hover && tabHover == o.tabHover &&
                tabIndicatorMotion == o.tabIndicatorMotion && pageScroll == o.pageScroll &&
@@ -529,15 +540,20 @@ struct CommandGroupStyle {
     Color arrow;                   // 溢出一端的箭头
     Color arrowDisabled;           // 滚到头那一端
     Color arrowHover;              // 箭头悬停（原硬编码 theme().textPrimary，换肤改不动）
-    Color arrowBgHover;            // 箭头悬停底片
-    Color arrowBgPressed;          // 箭头按下底片
+    Color arrowBgHover;            // 箭头底片（已停用：默认绘制不再铺底片，字段仅为兼容保留）
+    Color arrowBgPressed;          // 箭头上底片（同上，兼容保留）
     int radius = 5;
     int spacing = 6;
     int separatorInset = 6;        // 分割线两端内缩
     int separatorWidth = 1;        // 分割线粗细（横排是竖线，竖排是横线）
     int arrowIconPx = 14;
     int arrowExtent = 0;           // 箭头区沿轴宽/高；0 = 自动（按图标算）
-    int arrowRadius = 4;           // 箭头底片圆角
+    int arrowRadius = 4;           // 箭头底片圆角（底片已不绘制，字段仅为兼容保留）
+    // 溢出箭头透明度两档：翻页器不铺底片，只把这两档乘在**箭头颜色**上。
+    // 常态压得很淡（只有一个 chevron 浮在内容边上，不该抢注意力），hover / 按下按
+    // 悬停进度派生到 hot 档 —— 落差要大，才看得出来"这一块能翻"。
+    float arrowIdleOpacity = 0.4f;
+    float arrowHotOpacity = 1.f;
     Motion hover{90, Easing{}};    // 箭头悬停/底片渐显（和 CommandButton.hover 同口径）
     Motion scroll{160, Easing{}};  // 翻页滑动：ms = 0 时直接落位（不滑）
     Motion pillMotion{220, ease::inOutCubic()};  // 选中滑块在按钮间滑动
@@ -550,6 +566,7 @@ struct CommandGroupStyle {
                arrowHover == o.arrowHover && arrowBgHover == o.arrowBgHover &&
                arrowBgPressed == o.arrowBgPressed && separatorWidth == o.separatorWidth &&
                arrowExtent == o.arrowExtent && arrowRadius == o.arrowRadius && hover == o.hover && scroll == o.scroll &&
+               arrowIdleOpacity == o.arrowIdleOpacity && arrowHotOpacity == o.arrowHotOpacity &&
                pillMotion == o.pillMotion &&
                radius == o.radius && spacing == o.spacing && separatorInset == o.separatorInset &&
                arrowIconPx == o.arrowIconPx && shape == o.shape && decor == o.decor;

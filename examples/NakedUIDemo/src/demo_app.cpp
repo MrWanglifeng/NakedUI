@@ -146,6 +146,13 @@ void attachChromeWidgets(TitleBar* bar) {
     glowSwitch->setToolTip("主题级总开关：控制按钮 / 输入框 / 滑块等全部顶层光晕");
     bar->addTrailingWidget(glowSwitch);
 
+    // 滚动惯性：库默认关，示例默认开，方便随手对比"一拨一跳"与"滑过去"。
+    auto* inertiaSwitch = new Switch("滚动惯性", bar);
+    inertiaSwitch->setChecked(Application::instance().scrollInertia());
+    inertiaSwitch->setToolTip("滚轮惯性总开关：关掉即回到一格一跳到目标的精确手感");
+    inertiaSwitch->toggled.connect([](bool on) { Application::instance().setScrollInertia(on); });
+    bar->addTrailingWidget(inertiaSwitch);
+
     g_fps = new Label("165 Hz / 165 FPS", bar);
     g_fps->setFontSize(9);
     g_fps->setMuted(true);
@@ -184,6 +191,8 @@ int runStandalone(const std::string& id, const std::string& /*title*/, PageBuild
 
     app.setAnimationsEnabled(true);
     app.setReducedMotion(false);
+    // 示例默认打开滚动惯性（库默认关）；标题栏上有开关可随时对比。
+    app.setScrollInertia(true);
     app.setTheme(Theme::darkModern());
 
     const std::string fullTitle = "NakedUI 组件示例 · " + pageTitle(id);

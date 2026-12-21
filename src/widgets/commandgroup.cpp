@@ -592,12 +592,25 @@ bool CommandGroup::hasOverflow() const {
     return totalExtentPx(resolvedSize_) > full;
 }
 
-int CommandGroup::contentStart() const { return hasOverflow() ? arrowExtentPx() : 0; }
+// 组内容区四周留出的"光晕空间"：按钮的 hover / 按下光晕是往轮廓**外侧**铺的
+// （paintSurfaceGlow 最多铺 12dp，看得见的部分大约 4dp），按钮一旦贴到组边上，
+// 光晕就被组的矩形裁掉，只剩一条硬边。沿轴两端（横排的左右 / 竖排的上下）没有箭头时
+// 由 contentStart()/contentEnd() 各让出这么多；横排看竖直方向本来就有居中余量，
+// 竖排的左右（交叉方向）则靠 itemRect 内缩同样一档。
+static constexpr int kGlowPadDp = 4;
+
+int CommandGroup::glowPadPx() const { return dp(kGlowPadDp); }
+
+int CommandGroup::contentStart() const {
+    // 有箭头时箭头带（14dp）本来就比光晕更宽，不用再叠一档，否则两头的项会被推得太靠里
+    return hasOverflow() ? arrowExtentPx() : glowPadPx();
+}
 
 int CommandGroup::contentEnd() const {
     const Rect r = rect();
     const int full = orientation_ == Orientation::Horizontal ? r.w : r.h;
-    return hasOverflow() ? std::max(contentStart(), full - arrowExtentPx()) : full;
+    return hasOverflow() ? std::max(contentStart(), full - arrowExtentPx())
+                         : std::max(contentStart(), full - glowPadPx());
 }
 
 int CommandGroup::maxScrollPx() const {
@@ -622,14 +635,17 @@ Rect CommandGroup::itemRectAt(int itemIndex) const {
     for (int i = 0; i < itemIndex && i < itemCount(); ++i)
         if (!items_[i].hiddenByRole) at += itemExtentPx(i, resolvedSize_) + gap;
     const int extent = itemExtentPx(itemIndex, resolvedSize_);
+    const int pad = glowPadPx();
     if (orientation_ == Orientation::Horizontal) {
         // 与 relayout 同口径：按钮高是"这一档的行高"，不是组高；比组矮就垂直居中
+        // （竖直方向的余量本来就够光晕铺开，所以横排只在两端让位）
         const Item& it = items_[static_cast<size_t>(itemIndex)];
         int bh = cross;
         if (it.button) bh = std::min(cross, std::max(1, it.button->sizeForMetrics(metricsOf(resolvedSize_)).h));
         return Rect(at, (cross - bh) / 2, extent, bh);
     }
-    return Rect(0, at, cross, extent);
+    // 竖排：左右两侧各内缩一档，按钮的光晕才不会被组矩形切掉
+    return Rect(pad, at, std::max(1, cross - pad * 2), extent);
 }
 
 Rect CommandGroup::buttonRect(int index) const {
@@ -811,6 +827,9 @@ void CommandGroup::relayout() {
 
     resolvedSize_ = layoutSize(std::max(1, avail));
     const CommandButtonMetrics& m = metricsOf(resolvedSize_);
+    // 选中药丸的圆角由组画（itemStyle().radius），组内按钮的 hover / 按下 / 焦点光晕
+    // 必须用同一份，否则宿主 setItemCornerRadius() 之后两者差一档，角对不上。
+    const int itemRadius = itemStyle().radius;
     const int gap = dp(spacing_);
     const int start = contentStart();
     const int end = contentEnd();
@@ -828,6 +847,7 @@ void CommandGroup::relayout() {
         if (it.button) {
             it.button->setSize(resolvedSize_);
             it.button->setMetrics(m);
+            it.button->setCornerRadius(itemRadius);
             it.button->setContentAlign(alignLeft_ ? CommandButton::ContentAlign::Left
                                                   : CommandButton::ContentAlign::Center);
             // 按钮底板就是"这一档的行高"，不是宿主给的整块高：
@@ -838,7 +858,9 @@ void CommandGroup::relayout() {
                 const int bh = std::min(r.h, std::max(1, it.button->sizeForMetrics(m).h));
                 cell = Rect(at, (r.h - bh) / 2, extent, bh);
             } else {
-                cell = Rect(0, at, r.w, extent);
+                // 竖排：左右内缩一档光晕余量（与 itemRectAt 同口径）
+                const int pad = glowPadPx();
+                cell = Rect(pad, at, std::max(1, r.w - pad * 2), extent);
             }
             // 子控件不参与父的裁剪：靠 childrenClip 把内容裁到两头箭头之间，
             // 半露的那一枚只显示露出来的部分（滑动时才有东西可看），也不会接住视口外的鼠标。
@@ -882,6 +904,10 @@ Size CommandGroup::sizeHint() const {
             h += itemExtentPx(i, sz);
             if (i + 1 < itemCount()) h += gap;
         }
+        // 上下各留一档光晕余量，hint 必须把它算进来，否则放进布局后最后一枚按钮
+        // 会顶到组底边上（光晕照样被切）
+        h += glowPadPx() * 2;
+        w += glowPadPx() * 2;
         return Size(std::max(1, w), std::max(1, h));
     }
     // 横排：Auto 的 hint 用**最大档**（Large）。
@@ -889,7 +915,8 @@ Size CommandGroup::sizeHint() const {
     // 组只拿到 43dp 高，再按"高度装不下 Large"降档 —— 自己把自己锁死在 Medium，
     // 永远吃不到大按钮阵列（这就是"怎么改都是中按钮"的来路）。
     const CommandButtonSize sz = autoSize_ ? CommandButtonSize::Large : itemSize_;
-    int w = totalExtentPx(sz);
+    // 两端各让出光晕余量（同 contentStart/contentEnd 的口径）
+    int w = totalExtentPx(sz) + glowPadPx() * 2;
     if (items_.empty()) w = std::max(dp(60), w);
     return Size(std::max(1, w), std::max(1, metricsOf(sz).height));
 }
@@ -985,7 +1012,13 @@ void CommandGroup::paint(Canvas& c) {
             const bool showBorder = bs.borderWidth > 0 && bs.border.a > 0;
             const SurfaceGeometry g = makeSurfaceGeometry(pill, bs.radius, bs.borderWidth, showBorder,
                                                           c.scaleFactor());
+            // 药丸的位置来自 itemRectAt()，窗口窄/组高度不足时那一格可能在组外（被上/下
+            // 箭头压住、或整体滑出了组），不裁就会有一块选中色挂到组外面去。
+            // 按组自己的矩形（含圆角）裁一次，组内看得到多少就画多少。
+            c.save();
+            c.clipRoundRect(r, std::max(0, s.radius));
             c.fillRoundRect(g.fill, g.fillRadius, bs.bgChecked);
+            c.restore();
         }
     }
 
@@ -1006,21 +1039,39 @@ void CommandGroup::paint(Canvas& c) {
     if (hasOverflow()) {
         const int a = arrowExtentPx();
         const int g = std::max(dp(8), metricsOf(resolvedSize_).iconPx / 2);
-        const int ar = std::max(0, s.arrowRadius);  // Canvas 圆角是逻辑 dp，由画布统一换算
         for (int dir = -1; dir <= 1; dir += 2) {
             const bool canScroll = dir < 0 ? scrollOffset_ > 0 : scrollOffset_ < maxScrollPx();
-            // 悬停/按下底片：以前什么都不画，箭头孤零零浮着，看不出这一块能点
+            // 溢出箭头常态只留一个淡 chevron（以前常态挂一块实心灰底，跟组边圆角对不齐，
+            // 像"挂在外面的小药丸"）；hover / 按下才铺主题色底，反馈才看得出来。
             const float ft = arrowFade_[static_cast<size_t>(dir + 1)];
             const bool pressed = pressedArrow_ == dir;
-            const Rect box = orientation_ == Orientation::Horizontal
-                                 ? Rect(dir < 0 ? 0 : r.w - a, 0, a, cross)
-                                 : Rect(0, dir < 0 ? 0 : r.h - a, cross, a);
-            const Color bg = pressed ? s.arrowBgPressed
-                                     : s.arrowBgHover.withAlpha(static_cast<int>(
-                                           static_cast<float>(s.arrowBgHover.a) * ft));
-            if (canScroll && bg.a > 0) c.fillRoundRect(box, ar, bg);
-            const Color col = !canScroll ? s.arrowDisabled
-                                         : Color::lerp(s.arrow, s.arrowHover, ft);
+            const float idleOp = std::clamp(s.arrowIdleOpacity, 0.f, 1.f);
+            const float hotOp = std::clamp(s.arrowHotOpacity, 0.f, 1.f);
+            const float op = pressed ? hotOp : idleOp + (hotOp - idleOp) * ft;
+            // 底片只在 hover / 按下时铺，颜色是主题色：常态保持干净（以前常态就挂一块
+            // 灰底，跟组边对不齐，很难看），鼠标进来渐显一块 accent、按下更深 —— 这才是
+            // 能看得出的交互反馈，只把 chevron 提亮根本不够。
+            const Color bg = pressed ? s.arrowBgPressed : s.arrowBgHover;
+            const float bgT = pressed ? 1.f : ft;
+            if (canScroll && bg.a > 0 && bgT > 0.004f) {
+                const Rect box = orientation_ == Orientation::Horizontal
+                                     ? Rect(dir < 0 ? 0 : r.w - a, 0, a, cross)
+                                     : Rect(0, dir < 0 ? 0 : r.h - a, cross, a);
+                // 底片的**外侧两个角**照抄组自己的圆角（内侧直角）：箭头区贴着组边，
+                // 四角都按 arrowRadius 画会是一块方角矩形，在组/卡片的圆角处直接顶出去，
+                // 看起来就是"按钮超出组范围"。
+                const float rr = static_cast<float>(std::max(0, s.radius));
+                const Corners cn = orientation_ == Orientation::Horizontal
+                                       ? (dir < 0 ? Corners(rr, 0.f, 0.f, rr) : Corners(0.f, rr, rr, 0.f))
+                                       : (dir < 0 ? Corners(rr, rr, 0.f, 0.f) : Corners(0.f, 0.f, rr, rr));
+                c.fillRoundRect(box, cn, bg.withAlpha(static_cast<int>(std::lround(
+                                                  static_cast<float>(bg.a) * bgT))));
+            }
+            const Color base = !canScroll ? s.arrowDisabled
+                                          : (pressed ? s.arrowHover : Color::lerp(s.arrow, s.arrowHover, ft));
+            const Color col = !canScroll ? base
+                                         : base.withAlpha(static_cast<int>(std::lround(
+                                               static_cast<float>(base.a) * op)));
             const IconId arrow = orientation_ == Orientation::Horizontal
                                      ? (dir < 0 ? IconId::ChevronLeft : IconId::ChevronRight)
                                      : (dir < 0 ? IconId::ChevronUp : IconId::ChevronDown);

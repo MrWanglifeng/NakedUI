@@ -302,6 +302,19 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
     // T2：先把本帧要重建的文字字形并行栅格化进图集，下面这个循环里就是纯命中查表。
     prewarmGlyphs(list);
 
+    // 图集坐标代际：clear() / 重打包 / 淘汰都会搬动或作废字形坐标，而 Prim 里烘的是
+    // "源矩形"（图集内的绝对坐标）。跨帧复用只比对指令哈希，不比图集布局，所以代际一变
+    // 就必须把上一帧攒下的 Prim 全部作废重建 —— 否则会把邻字的覆盖率当本字画出来，
+    // 显示上就是整片文字"花屏"（GraphicsView 缩放到新字号时最容易踩到）。
+    //
+    // 只清 prevHashes_ + 标未就绪，**不能动 hashes_**：本帧的哈希还要逐条写进去，
+    // 清空后再按下标写就是越界。
+    if (atlas_.generation() != atlasGeneration_) {
+        atlasGeneration_ = atlas_.generation();
+        prevHashes_.clear();
+        for (Prim& p : prims_) p.ready = false;
+    }
+
     // 组透明的配对：Push/Pop 在指令流里是成对的，这里一次扫描把配对写进 Prim
     std::vector<size_t> openGroups;
 
@@ -390,6 +403,14 @@ void Renderer::prepare(const DisplayList& list, PixelFormat format, bool gamma) 
     // 没有它就得以"每个 tile 都派发一次组"的方式工作 —— 2000 个 2x2 的小组要派发 40 遍，
     // 每遍都要 makeBrush / 裁剪求交，即使那一块根本没有这组的像素。
     computeGroupBounds();
+    if (atlas_.generation() != atlasGeneration_) {
+        // 兜底：本帧 build 过程中又装进新字形（预热没覆盖到的路径），前面重建过的 Prim
+        // 源矩形已经旧了。全部标记未就绪，下一帧重建；哪怕多算一帧，也不能把错位的像素画上去。
+        // 同样只清 prevHashes_（本帧哈希已经写完，留着供下一帧比对）。
+        atlasGeneration_ = atlas_.generation();
+        prevHashes_.clear();
+        for (Prim& p : prims_) p.ready = false;
+    }
 
     pruneMasks();
     pruneLayers();

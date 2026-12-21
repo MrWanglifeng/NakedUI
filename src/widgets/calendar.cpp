@@ -1,5 +1,6 @@
 #include "nakedui/widgets/calendar.h"
 #include "nakedui/core/language.h"
+#include "nakedui/core/visual.h"
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/graphics/icon.h"
 #include "motion_util.h"
@@ -12,6 +13,11 @@
 namespace nui {
 namespace {
 constexpr int navigationSteps[] = {-12, -1, 1, 12};
+
+// 日历里"悬停"这类很淡的一层底色，主题的快档 motionFastMs(90) 在 32ms 内就到半亮，
+// 肉眼读起来等于瞬间变色。这里单独给一档 180ms：看得出渐显，又不会显得拖沓。
+constexpr int kHoverFadeMs = 180;
+Motion hoverFadeMotion() { return Motion{kHoverFadeMs, ease::outCubic()}; }
 
 int dayKey(Date d) { return d.isValid() ? d.year * 10000 + d.month * 100 + d.day : 0; }
 
@@ -111,6 +117,28 @@ bool DateTime::parse(std::string_view iso, DateTime& result) {
     return true;
 }
 
+bool Time::isValid() const {
+    return hour >= 0 && hour < 24 && minute >= 0 && minute < 60 && second >= 0 && second < 60;
+}
+
+std::string Time::toString() const {
+    if (!isValid()) return {};
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "%02d:%02d:%02d", hour, minute, second);
+    return buf;
+}
+
+bool Time::parse(std::string_view text, Time& result) {
+    Time parsed;
+    if (text.size() != 8 || text[2] != ':' || text[5] != ':') return false;
+    parsed.hour = digits(text.substr(0, 2));
+    parsed.minute = digits(text.substr(3, 2));
+    parsed.second = digits(text.substr(6, 2));
+    if (!parsed.isValid()) return false;
+    result = parsed;
+    return true;
+}
+
 Calendar::Calendar(Widget* parent) : Widget(parent) {
     cursor_ = Date::today();
     if (!cursor_.isValid()) cursor_ = {2000, 1, 1};
@@ -179,7 +207,81 @@ void Calendar::page(int months) {
     const Date target = pageTarget(months);
     if (!target.isValid()) return;
     hover_ = {};
+    // 翻页动画：旧月份整页淡出、朝翻页方向滑走，新月份从另一侧滑入。
+    // 用 pageFrom_ 记住旧页内容，动画期间两页同时参与绘制，所以不会出现空帧。
+    pageFrom_ = cursor_;
+    pageDir_ = months > 0 ? 1 : -1;
+    anim::stopTransition(this, &page01_);
+    page01_ = 0.f;
     setCursorDate(target);
+    anim::transition(this, page01_, 1.f, theme().motionNormalMs, ease::outCubic());
+}
+
+// 浮层外框圆角跟主题走，并且比内部高亮块/翻页按钮大两档：
+// 之前写死 dp(8)，亮色主题默认圆角是 6，面板反而比里面的小块"更圆"，看着不成套。
+int Calendar::overlayCornerRadius() const { return theme().radius + dp(2); }
+
+Rect Calendar::titleRect() const {
+    const Rect first = arrow(-1), last = arrow(1);
+    return {first.right(), first.y, std::max(0, last.x - first.right()), first.h};
+}
+
+void Calendar::setYearView(bool on) {
+    if (yearView_ == on) return;
+    yearView_ = on;
+    hover_ = {};
+    hoverFade_.clear(this);
+    if (on) yearBase_ = (std::max(1, cursor_.year) / 12) * 12;
+    anim::transition(this, view01_, on ? 1.f : 0.f, theme().motionNormalMs, ease::outCubic());
+    update();
+}
+
+void Calendar::chooseYear(int year) {
+    if (year < min_.year || year > max_.year) return;
+    Date d{year, cursor_.month, 1};
+    if (!d.isValid()) return;
+    d.day = std::min(cursor_.day, d.daysInMonth());
+    cursor_ = std::clamp(d, min_, max_);
+    setYearView(false);
+    update();
+}
+
+int Calendar::yearPageBase() const {
+    return yearBase_ > 0 ? yearBase_ : (std::max(1, cursor_.year) / 12) * 12;
+}
+
+Rect Calendar::yearCell(int index) const {
+    const int pad = dp(8), top = dp(66);
+    const int w = std::max(0, width() - 2 * pad), h = std::max(0, height() - top - pad);
+    const int cols = 4, rows = 3;
+    const int row = index / cols, col = index % cols;
+    const int x = pad + col * w / cols, y = top + row * h / rows;
+    return {x, y, pad + (col + 1) * w / cols - x, top + (row + 1) * h / rows - y};
+}
+
+int Calendar::yearAt(Point p) const {
+    for (int i = 0; i < 12; ++i)
+        if (yearCell(i).contains(p)) return yearPageBase() + i;
+    return 0;
+}
+
+void Calendar::pageYears(int pages) {
+    if (!pages) return;
+    const int base = std::clamp(yearPageBase() + pages * 12, 0, 9999);
+    if (base == yearPageBase()) return;
+    yearBase_ = base;
+    hoverFade_.clear(this);
+    update();
+}
+
+void Calendar::setCursorYear(int year) {
+    const int clamped = std::clamp(year, 1, 9999);
+    Date d{clamped, cursor_.month, 1};
+    if (!d.isValid()) return;
+    d.day = std::min(cursor_.day, d.daysInMonth());
+    cursor_ = std::clamp(d, min_, max_);
+    if (cursor_.year < yearPageBase() || cursor_.year > yearPageBase() + 11) yearBase_ = (cursor_.year / 12) * 12;
+    update();
 }
 
 Size Calendar::sizeHint() const { return {dp(292), dp(270)}; }
@@ -231,10 +333,27 @@ bool Calendar::mousePressEvent(MouseEvent& e) {
         pressedMonths_ = months;
         press01_ = 1.f;
         hoverFade_.move(this, months, {theme().motionFastMs, ease::outCubic()});
+        if (!yearView_) {
+            page(months);
+        } else if (std::abs(months) == 12) {
+            pageYears(months > 0 ? 1 : -1);              // 双箭头 = 翻一页（12 年）
+        } else {
+            setCursorYear(cursor_.year + (months > 0 ? 1 : -1));   // 单箭头 = 挪一年
+        }
         update();
-        page(months);
+        return true;
     }
-    else choose(dateAt(e.pos()));
+    // 点标题：日视图 ⇄ 年视图，转换有动画（旧页滑出淡出、新页滑入淡入）。
+    if (titleRect().contains(e.pos())) {
+        detail::fadeIn01(this, titlePress_, {theme().motionFastMs, ease::outCubic()});
+        setYearView(!yearView_);
+        return true;
+    }
+    if (yearView_) {
+        if (const int year = yearAt(e.pos()); year > 0) chooseYear(year);
+        return true;
+    }
+    choose(dateAt(e.pos()));
     return true;
 }
 
@@ -247,26 +366,45 @@ bool Calendar::mouseReleaseEvent(MouseEvent& e) {
 
 bool Calendar::mouseMoveEvent(MouseEvent& e) {
     if (!isEnabled()) return false;
+    // 悬停淡入走 180ms（见 hoverFadeMotion）；按下/松开这类即时反馈仍走主题快档。
+    const auto motion = hoverFadeMotion();
+    const bool overTitle = titleRect().contains(e.pos());
+    detail::animate01(this, title01_, overTitle && !yearView_, motion);
     const int months = navigationAt(e.pos());
-    const auto d = months ? Date{} : dateAt(e.pos());
+    const int year = yearView_ && !months && !overTitle ? yearAt(e.pos()) : 0;
+    const auto d = (months || overTitle || yearView_) ? Date{} : dateAt(e.pos());
     if (d != hover_) { hover_ = d; update(); }
-    hoverFade_.move(this, months ? months : dayKey(d), {theme().motionFastMs, ease::outCubic()});
+    // 年视图复用同一份 hover 淡入，用负年份做 key，和日期的 yyyymmdd 不会撞。
+    hoverFade_.move(this, months ? months : overTitle ? 0 : yearView_ ? -year : dayKey(d), motion);
     return true;
 }
 
 void Calendar::mouseCaptureLostEvent() {
     detail::animate01(this, press01_, false, {theme().motionFastMs, ease::outCubic()});
+    detail::animate01(this, titlePress_, false, {theme().motionFastMs, ease::outCubic()});
     update();
 }
 
 void Calendar::leaveEvent() {
     hover_ = {};
-    hoverFade_.move(this, 0, {theme().motionFastMs, ease::outCubic()});
+    const auto motion = hoverFadeMotion();
+    detail::animate01(this, title01_, false, motion);
+    hoverFade_.move(this, 0, motion);
     mouseCaptureLostEvent();
 }
 
 bool Calendar::keyPressEvent(KeyEvent& e) {
     if (!isEnabled()) return false;
+    if (yearView_) {
+        switch (e.key()) {
+        case Key_Left: case Key_Up: setCursorYear(cursor_.year - 1); e.accept(); return true;
+        case Key_Right: case Key_Down: setCursorYear(cursor_.year + 1); e.accept(); return true;
+        case Key_PageUp: pageYears(-1); e.accept(); return true;
+        case Key_PageDown: pageYears(1); e.accept(); return true;
+        case Key_Return: case Key_Space: setYearView(false); e.accept(); return true;
+        default: break;
+        }
+    }
     Date next = cursor_;
     switch (e.key()) {
     case Key_Left: next = cursor_.addDays(-1); break;
@@ -298,58 +436,179 @@ void Calendar::overlayClosing() { dismissed.emit(); }
 
 void Calendar::paint(Canvas& c) {
     const auto& t = theme();
-    const int radius = dp(7);
-    c.fillRoundRect(rect(), radius, c.deriveSurfaceFill(t.surface));
-    c.strokeRoundRect(rect(), radius, t.border);
+    // 圆角必须与浮层卡片同口径（PopupWindow 默认 8dp）。以前这里写死 7dp，
+    // 卡片 8dp、面板 7dp，亮色主题下卡片白底会在四角露出一圈直角。
+    const int radius = overlayCornerRadius();
+    c.save();
+    if (surface_) {
+        c.clipRoundRect(rect(), radius);
+        c.fillRoundRect(rect(), radius, c.deriveSurfaceFill(t.surface));
+    } else {
+        // 作为复合面板（日期 + 时分秒）的一部分时不画自己的底板和边框，
+        // 只裁到自己的矩形，避免翻页滑动的格子溢到下面的时间行里。
+        c.clipRect(rect());
+    }
+
+    const float v = std::clamp(view01_, 0.f, 1.f);
+    const int slide = dp(16);
+    const bool paging = page01_ < 0.999f && pageFrom_.isValid();
+    if (v < 0.999f) {
+        // 翻页：旧页朝翻页方向淡出，新页从反方向滑入；两页同时画，不会闪空。
+        if (paging) paintDays(c, pageFrom_, 1.f - page01_, -pageDir_ * static_cast<int>(slide * page01_), false);
+        paintDays(c, cursor_, paging ? page01_ : 1.f,
+                  paging ? pageDir_ * static_cast<int>(slide * (1.f - page01_)) : 0, !paging);
+    }
+    if (v > 0.001f) paintYears(c, v, static_cast<int>(slide * (1.f - v)));
+    c.restore();
+
+    paintHeader(c);
+    if (surface_) c.strokeRoundRect(rect(), radius, t.border);
+}
+
+void Calendar::setSurfaceVisible(bool on) {
+    if (surface_ == on) return;
+    surface_ = on;
+    update();
+}
+
+void Calendar::paintHeader(Canvas& c) {
+    const auto& t = theme();
     const bool enabled = isEnabled();
     const auto ink = enabled ? t.textPrimary : t.textDisabled;
-    const auto first = arrow(-1), last = arrow(1);
-    const auto month = cursor_.month < 10 ? "0" + std::to_string(cursor_.month) : std::to_string(cursor_.month);
+    const Rect title = titleRect();
+    const float v = std::clamp(view01_, 0.f, 1.f);
+    const int slide = dp(16);
+
+    // 标题不再铺 hover 底板：一块比文字宽很多的胶囊压在标题栏上，两侧留白一大一小，
+    // 怎么调都显歪。改成"文字自己变色"——hover / 按下时过渡到强调色，位置一个像素都不动。
+    const float titleLevel = std::clamp(std::max(title01_, titlePress_), 0.f, 1.f);
+    const Color titleInk = enabled ? detail::mix01(ink, t.accent, titleLevel) : ink;
+
     c.setFont(FontSpec{t.fontFamily, t.fontNormal, true, false});
-    c.drawText(Rect(first.right(), first.y, std::max(0, last.x - first.right()), first.h),
-               tr("calendar.title", {std::to_string(cursor_.year), month}), ink, AlignHCenter | AlignVCenter);
+    if (v < 0.999f) {
+        const auto month = cursor_.month < 10 ? "0" + std::to_string(cursor_.month) : std::to_string(cursor_.month);
+        const Color col = enabled ? titleInk.withAlpha(static_cast<int>(titleInk.a * (1.f - v))) : titleInk;
+        c.drawText(Rect(title.x - static_cast<int>(slide * v), title.y, title.w, title.h),
+                   tr("calendar.title", {std::to_string(cursor_.year), month}), col, AlignHCenter | AlignVCenter);
+    }
+    if (v > 0.001f) {
+        const int base = yearPageBase();
+        const std::string range = std::to_string(base) + " - " + std::to_string(base + 11);
+        const Color col = enabled ? titleInk.withAlpha(static_cast<int>(titleInk.a * v)) : titleInk;
+        c.drawText(Rect(title.x + static_cast<int>(slide * (1.f - v)), title.y, title.w, title.h), range, col,
+                   AlignHCenter | AlignVCenter);
+    }
+
     for (int months : navigationSteps) {
         const auto button = arrow(months);
         const int x = button.x + button.w / 2, y = button.y + button.h / 2;
-        const bool canPage = enabled && pageTarget(months).isValid();
+        const bool canPage = enabled && (yearView_ || pageTarget(months).isValid());
         const float hover = hoverFade_.level(months);
         const float press = pressedMonths_ == months ? press01_ : 0.f;
-        if (canPage && (hover > 0 || press > 0))
-            c.fillRoundRect(button, dp(5), t.accent.withAlpha(static_cast<int>(44 * hover + 78 * press)));
+        const float level = std::clamp(hover + press * 0.5f, 0.f, 1.f);
+        // 圆角跟主题走：以前这里写死 dp(5)，主题换成工业方角也还是圆的，
+        // 而且和光晕的圆角不是一个数，视觉上就是"底色一个小圆角、外面套一个大方角"。
+        const int buttonRadius = std::min(t.radius, std::min(button.w, button.h) / 2);
+        if (canPage && level > 0.001f) {
+            // 光晕复用全库统一实现（visual.h 的 paintSurfaceGlow）：只在圆角轮廓外侧铺柔光，
+            // 轮廓内不叠色。以前是三层同心圆角矩形手搓，形状/圆角/同心度都和控件对不上。
+            if (t.glowEnabled) paintSurfaceGlow(c, button, buttonRadius, t.accent, level);
+            c.fillRoundRect(button, buttonRadius, t.accent.withAlpha(static_cast<int>(44 * hover + 78 * press)));
+        }
         const auto icon = months < 0 ? IconId::ChevronLeft : IconId::ChevronRight;
         const int size = dp(14), offset = std::abs(months) == 12 ? dp(3) : 0;
         if (const PathRef glyph = iconGeometry(icon, size, 2.f)) {
-            const auto color = canPage ? detail::mix01(ink, t.accent, hover) : t.textDisabled;
+            // 箭头本身也做淡入：静息略淡，hover 拉到满色
+            const Color base = canPage ? detail::mix01(ink, t.accent, hover) : t.textDisabled;
+            const auto color = canPage ? base.withAlpha(static_cast<int>(base.a * (0.7f + 0.3f * level))) : base;
             c.fillPath(glyph, Point(x - size / 2 - offset, y - size / 2), color);
             if (offset) c.fillPath(glyph, Point(x - size / 2 + offset, y - size / 2), color);
         }
     }
+}
+
+void Calendar::paintDays(Canvas& c, Date pageDate, float alpha, int dx, bool interactive) {
+    if (alpha <= 0.001f || !pageDate.isValid()) return;
+    const auto& t = theme();
+    const bool enabled = isEnabled();
+    const auto fade = [alpha](Color col) { return col.withAlpha(static_cast<int>(col.a * alpha)); };
+    const auto otherMonth = [](Date d, Date page) { return d.year != page.year || d.month != page.month; };
+
     c.setFont(FontSpec{t.fontFamily, t.fontSmall, false, false});
     for (int i = 0; i < 7; ++i) {
         const auto day = cell(i);
-        c.drawText(Rect(day.x, dp(40), day.w, dp(24)), tr("calendar.week" + std::to_string(i)),
-                   t.textSecondary, AlignHCenter | AlignVCenter);
+        c.drawText(Rect(day.x + dx, dp(40), day.w, dp(24)), tr("calendar.week" + std::to_string(i)),
+                   fade(t.textSecondary), AlignHCenter | AlignVCenter);
     }
+
     c.setFont(FontSpec{t.fontFamily, t.fontNormal, false, false});
     const auto today = Date::today();
+    const Date first{pageDate.year, pageDate.month, 1};
     const Date preview = allowed(hover_) ? hover_ : cursor_;
     const Date from = awaitingEnd() ? std::min(anchor_, preview) : start_;
     const Date to = awaitingEnd() ? std::max(anchor_, preview) : end_;
     for (int i = 0; i < 42; ++i) {
-        const auto d = dayAtSlot(i);
+        const auto d = first.addDays(i - first.weekday());
         if (!d.isValid()) continue;
-        const auto r = cell(i).adjusted(1, 1, -1, -1);
-        if (r.isEmpty()) continue;
+        const auto cr = cell(i);
+        const Rect r(cr.x + dx, cr.y, cr.w, cr.h);
+        const Rect chip = r.adjusted(1, 1, -1, -1);
+        if (chip.isEmpty()) continue;
+        const bool outside = otherMonth(d, pageDate);
         const bool endpoint = enabled && (d == from || d == to);
         const bool available = enabled && allowed(d);
-        if (endpoint) c.fillRoundRect(r, dp(5), t.accent);
-        else if (available && d > from && d < to) c.fillRect(r, t.accent.withAlpha(40));
-        else if (const float h = hoverFade_.level(dayKey(d)); available && h > 0)
-            c.fillRoundRect(r, dp(5), t.controlHover.withAlpha(static_cast<int>(t.controlHover.a * h)));
-        if (available && cursor_ == d && hasFocus()) c.strokeRoundRect(r, dp(5), t.accent, dp(2));
-        const auto color = !available ? t.textDisabled : endpoint ? t.textOnAccent :
-                           d == today ? t.accent : d.month != cursor_.month ? t.textSecondary : ink;
-        c.drawText(r, std::to_string(d.day), color, AlignHCenter | AlignVCenter);
+        // 圆角跟主题走，且不超过格子半径的一半——高亮块和圆角是同一个数，
+        // 才不会出现"圆角底色里套一个更方的整块"。
+        const int chipRadius = std::min(t.radius, chip.h / 2);
+        // hover 淡入只作用在当前月份的格子上，别的月份那几格不抢注意力
+        const float h = interactive && !outside ? hoverFade_.level(dayKey(d)) : 0.f;
+        if (endpoint) c.fillRoundRect(chip, chipRadius, fade(t.accent));
+        else if (interactive && available && d > from && d < to) c.fillRect(chip, fade(t.accent.withAlpha(40)));
+        else if (available && h > 0) {
+            // hover 光晕：和翻页按钮同一份实现，只在圆角外侧铺一层很淡的强调色柔光，
+            // 让"鼠标停在这一格"有边界感，而不是只有一块浅浅的底色。
+            if (t.glowEnabled) paintSurfaceGlow(c, chip, chipRadius, t.accent, h * 0.55f);
+            c.fillRoundRect(chip, chipRadius, fade(t.controlHover.withAlpha(static_cast<int>(t.controlHover.a * h))));
+        }
+        if (interactive && available && cursor_ == d && hasFocus()) c.strokeRoundRect(chip, chipRadius, fade(t.accent), dp(2));
+        auto color = !available ? t.textDisabled : endpoint ? t.textOnAccent
+                     : d == today ? t.accent
+                     : outside   ? t.textSecondary
+                                 : (enabled ? t.textPrimary : t.textDisabled);
+        // 数字本身也跟着 hover 淡入（偏一点点强调色），不是整块底色突变
+        if (available && !endpoint && h > 0) color = detail::mix01(color, t.accent, 0.55f * h);
+        // 文字画在 chip 上而不是 r 上：高亮块和数字用同一个矩形居中，
+        // 位置计算只有一份，hover 时也不会出现"块和字差半个像素"的错位感。
+        c.drawText(chip, std::to_string(d.day), fade(color), AlignHCenter | AlignVCenter);
+    }
+}
+
+void Calendar::paintYears(Canvas& c, float alpha, int dx) {
+    if (alpha <= 0.001f) return;
+    const auto& t = theme();
+    const bool enabled = isEnabled();
+    const auto fade = [alpha](Color col) { return col.withAlpha(static_cast<int>(col.a * alpha)); };
+    c.setFont(FontSpec{t.fontFamily, t.fontNormal, false, false});
+    const int base = yearPageBase();
+    for (int i = 0; i < 12; ++i) {
+        const int year = base + i;
+        const auto cr = yearCell(i);
+        const Rect r(cr.x + dx, cr.y, cr.w, cr.h);
+        const Rect chip = r.adjusted(dp(4), dp(4), -dp(4), -dp(4));
+        if (chip.isEmpty()) continue;
+        const int chipRadius = std::min(t.radius, chip.h / 2);
+        const bool current = year == cursor_.year;
+        const bool available = enabled && year >= min_.year && year <= max_.year;
+        const float h = hoverFade_.level(-year);
+        if (current) c.fillRoundRect(chip, chipRadius, fade(t.accent));
+        else if (available && h > 0) {
+            if (t.glowEnabled) paintSurfaceGlow(c, chip, chipRadius, t.accent, h * 0.55f);
+            c.fillRoundRect(chip, chipRadius, fade(t.controlHover.withAlpha(static_cast<int>(t.controlHover.a * h))));
+        }
+        auto color = !available ? t.textDisabled : current ? t.textOnAccent : (enabled ? t.textPrimary : t.textDisabled);
+        if (available && !current && h > 0) color = detail::mix01(color, t.accent, 0.55f * h);
+        // 年份文字画在 chip 上：和选中/悬停块严格同心，四个字的年份也不会偏
+        c.drawText(chip, std::to_string(year), fade(color), AlignHCenter | AlignVCenter);
     }
 }
 } // namespace nui

@@ -114,8 +114,10 @@ Theme Theme::darkIndustrial() {
     t.knob = Color::fromHex(0xDCE0E6);
     t.setAccent(Color::fromHex(0x2E9E8F));  // 青灰
     t.setDensity(Density::Compact);
-    t.radiusSmall = 0;
-    t.radius = 2;
+    // 方角但不再是硬直角：三档统一 4，命令组/输入框/卡片都是同一个角，
+    // 与"现代主题 6"只差一档，两套主题切换时不会一个 0 一个 6 那样突兀。
+    t.radiusSmall = 4;
+    t.radius = 4;
     t.radiusLarge = 4;
     t.borderWidth = 1;
     t.fontNormal = 9;

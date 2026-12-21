@@ -3,6 +3,7 @@
 
 #include "nakedui/anim/anim.h"
 #include "nakedui/core/application.h"
+#include "nakedui/core/color_util.h"
 #include "nakedui/core/engine.h"
 #include "nakedui/core/layout.h"
 #include "nakedui/core/placement.h"
@@ -29,11 +30,16 @@ bool isSelfOrDescendant(const Widget* w, const Widget* root) {
 
 // 弹出面板的默认投影（逻辑 dp）：两层叠出类似系统窗口的细软阴影——
 // 一圈大模糊环境影 + 一圈贴近边缘的小模糊键影，比单层重阴影更细腻。
-constexpr int kPopupShadowBlur = 12;
-constexpr int kPopupShadowDy = 4;
-constexpr int kPopupShadowSpread = -2;
-constexpr int kPopupKeyBlur = 4;
-constexpr int kPopupKeyDy = 1;
+// 环境影刻意放得大而淡（24dp 模糊、0 收缩），让面板像"浮"起来；
+// 键影只负责压住贴着桌面的那条接触线，模糊小、透明度低。
+constexpr int kPopupShadowBlur = 24;
+constexpr int kPopupShadowDy = 8;
+constexpr int kPopupShadowSpread = 0;
+constexpr int kPopupKeyBlur = 6;
+constexpr int kPopupKeyDy = 2;
+// 透明度随模糊半径加大而调低：模糊越大能量越散，同等 alpha 会显得发灰。
+constexpr int kPopupShadowAlpha = 34;
+constexpr int kPopupKeyAlpha = 40;
 
 // 与 raster/shadow.cpp 的 shadowPadFor 同口径：3 * round(blur) + 1，再加偏移量。
 int popupShadowExtentFor(int blurPx, int dyPx) {
@@ -165,16 +171,62 @@ void Window::setPopupShadowEnabled(bool on) {
     syncPopupShadowLayer();
 }
 
+void Window::beginThemeFade() {
+    // 只有真在屏上、且动效没被关掉时才播；否则保持 0（= 不蒙），行为与加这个功能之前一致。
+    const int ms = theme().motionEnterMs > 0 ? theme().motionEnterMs : 180;
+    anim::stopTransition(this, &themeFade01_);
+    themeFade01_ = 0.f;
+    if (ms <= 0 || !isShown() || !anim::allowsMotion(this)) return;
+    // 线性推进即可：蒙皮 alpha 用的是三角波，缓动叠上去会让"到底色"那一瞬间对不准 50%。
+    anim::tween(&themeFade01_, 0.f, 1.f, ms)->attach(this)->start();
+    invalidateAll();
+}
+
 void Window::syncPopupShadowLayer() {
     if (!impl_ || !popupMode_) return;
     impl_->configurePopupShadow(popupShadow_, popupShadowPadding(), popupRadiusDp_);
 }
 
+namespace detail {
+
+// 浮层/弹窗的进出场时长。原先直接吃 theme().motionEnterMs(180)/motionExitMs(140)，
+// 大面板上"由小变大 + 上浮 8dp"在 180ms 内一闪而过，看不出位移过程。
+// 这里给浮层单独定档（进场 300 / 退场 220），并且**取与主题值的较大者**：
+// 主题想更慢仍然生效，想更快不会把浮层拖回"看不清"的区间。
+int overlayOpenMs(int themeMs) { return std::max(kOverlayOpenMs, themeMs); }
+int overlayCloseMs(int themeMs) { return std::max(kOverlayCloseMs, themeMs); }
+
+RevealTransform revealTransform(float reveal, int sizeDp, const Rect& card, const Point& origin) {
+    RevealTransform out;
+    const float r = std::clamp(reveal, 0.f, 1.f);
+    // 起始档：尺寸越大越接近 1（判据见 window.h：边缘位移 ≤ 25dp）。
+    const float from = sizeDp < 260 ? 0.90f : (sizeDp <= 420 ? 0.94f : 0.97f);
+    out.scale = from + (1.f - from) * r;
+    const float len = static_cast<float>(kRevealLiftDp) * (1.f - r);
+    if (len <= 0.001f) return out;
+    // 方向：从出场原点指向卡片中心 —— 面板看起来是从锚点那块"长出来、往外走一步"。
+    const float cx = static_cast<float>(card.x) + static_cast<float>(card.w) * 0.5f;
+    const float cy = static_cast<float>(card.y) + static_cast<float>(card.h) * 0.5f;
+    float dx = cx - static_cast<float>(origin.x);
+    float dy = cy - static_cast<float>(origin.y);
+    const float dist = std::sqrt(dx * dx + dy * dy);
+    if (dist < 0.001f) {
+        // 原点正好在中心（居中弹出）：统一向上浮，视觉上仍是"冒出"。
+        out.liftY = -len;
+        return out;
+    }
+    out.liftX = dx / dist * len;
+    out.liftY = dy / dist * len;
+    return out;
+}
+
+}  // namespace detail
+
 void Window::startPopupReveal() {
     if (!popupMode_) return;
     popupReveal_ = 1.f;
     if (!anim::allowsMotion(this)) return;
-    const int ms = theme().motionEnterMs > 0 ? theme().motionEnterMs : 180;
+    const int ms = detail::overlayOpenMs(theme().motionEnterMs);
     anim::stopTransition(this, &popupReveal_);
     popupReveal_ = 0.f;
     anim::tween(&popupReveal_, 0.f, 1.f, ms, ease::outCubic())->attach(this)->start();
@@ -185,7 +237,7 @@ void Window::startPopupHide(std::function<void()> onFinished) {
         if (onFinished) onFinished();
         return;
     }
-    const int ms = theme().motionExitMs > 0 ? theme().motionExitMs : 140;
+    const int ms = detail::overlayCloseMs(theme().motionExitMs);
     if (!anim::allowsMotion(this) || !isShown() || popupReveal_ <= 0.001f || ms <= 0) {
         popupReveal_ = 0.f;
         if (onFinished) onFinished();
@@ -293,14 +345,19 @@ void Window::framePaintPopupShadow(Canvas& canvas, const Size& clientSize) const
     if (card.isEmpty()) return;
     const int radius = std::max(0, popupRadiusDp_);
     const float reveal = std::clamp(popupReveal_, 0.f, 1.f);
-    if (reveal < 0.999f) {
-        // 与卡片层同一原点/系数缩放，阴影跟着面板一起由小变大。
-        const float s = 0.90f + 0.10f * reveal;
+    const bool animating = reveal < 0.999f;
+    if (animating) {
+        // 与卡片层同一口径（分级缩放 + 上浮，见 detail::revealTransform），阴影跟着面板一起由小变大。
+        const int sizeDp = static_cast<int>(static_cast<float>(std::max(card.w, card.h)) /
+                                            std::max(0.01f, scaleFactor()));
+        const detail::RevealTransform rt = detail::revealTransform(reveal, sizeDp, card, popupRevealOrigin_);
         const float ox = static_cast<float>(pad + popupRevealOrigin_.x);
         const float oy = static_cast<float>(pad + popupRevealOrigin_.y);
+        const float sc = std::max(0.01f, scaleFactor());
         canvas.save();
-        canvas.translate(ox, oy);
-        canvas.scale(s, s);
+        canvas.beginOpacity(reveal);   // 影子也跟着淡入，否则面板还没显形，底下一块深影先出现
+        canvas.translate(ox + rt.liftX * sc, oy + rt.liftY * sc);
+        canvas.scale(rt.scale, rt.scale);
         canvas.translate(-ox, -oy);
     }
     Canvas::ShadowSpec ambient;
@@ -308,16 +365,19 @@ void Window::framePaintPopupShadow(Canvas& canvas, const Size& clientSize) const
     ambient.dy = static_cast<float>(dp(kPopupShadowDy));
     ambient.blur = static_cast<float>(dp(kPopupShadowBlur));
     ambient.spread = static_cast<float>(dp(kPopupShadowSpread));
-    ambient.color = Color(0, 0, 0, 46);
+    ambient.color = Color(0, 0, 0, kPopupShadowAlpha);
     canvas.drawShadow(card, radius, ambient);
     Canvas::ShadowSpec key;
     key.dx = 0.f;
     key.dy = static_cast<float>(dp(kPopupKeyDy));
     key.blur = static_cast<float>(dp(kPopupKeyBlur));
     key.spread = 0.f;
-    key.color = Color(0, 0, 0, 52);
+    key.color = Color(0, 0, 0, kPopupKeyAlpha);
     canvas.drawShadow(card, radius, key);
-    if (reveal < 0.999f) canvas.restore();
+    if (animating) {
+        canvas.endOpacity();
+        canvas.restore();
+    }
 }
 
 void Window::paintPopupSurface(Canvas& canvas, const Size& clientSize) {
@@ -327,13 +387,19 @@ void Window::paintPopupSurface(Canvas& canvas, const Size& clientSize) {
     canvas.save();
     canvas.clipRect(full);
 
-    // 打开动画：与窗口内浮层同口径（0.90 → 1，围绕触发边展开），
-    // 卡片/毛玻璃/内容一起缩放，伴生投影层用同一变换同步。
+    // 打开动画：与窗口内浮层同口径（分级缩放 + 上浮 + 整块淡入，见 detail::revealTransform），
+    // 卡片/毛玻璃/内容一起动，伴生投影层用同一变换同步。
     const float reveal = std::clamp(popupReveal_, 0.f, 1.f);
-    if (reveal < 0.999f) {
-        const float s = 0.90f + 0.10f * reveal;
-        canvas.translate(popupRevealOrigin_.x, popupRevealOrigin_.y);
-        canvas.scale(s, s);
+    const bool animating = reveal < 0.999f;
+    if (animating) {
+        const float sc = std::max(0.01f, scaleFactor());
+        const int sizeDp = static_cast<int>(static_cast<float>(std::max(card.w, card.h)) / sc);
+        const detail::RevealTransform rt =
+            detail::revealTransform(reveal, sizeDp, card, popupRevealOrigin_);
+        canvas.beginOpacity(reveal);
+        canvas.translate(static_cast<float>(popupRevealOrigin_.x) + rt.liftX * sc,
+                         static_cast<float>(popupRevealOrigin_.y) + rt.liftY * sc);
+        canvas.scale(rt.scale, rt.scale);
         canvas.translate(-popupRevealOrigin_.x, -popupRevealOrigin_.y);
     }
     // 外投影不在这张画布上画：它由独立的伴生层绘制在卡片后面，
@@ -406,6 +472,7 @@ void Window::paintPopupSurface(Canvas& canvas, const Size& clientSize) {
         popupContent_->paintOwnGlow(canvas);
         canvas.restore();
     }
+    if (animating) canvas.endOpacity();
     canvas.restore();
 }
 
@@ -817,7 +884,7 @@ void Window::addOverlay(Widget* overlay, OverlayPolicy policy) {
                            overlay->geometry().y + overlay->geometry().h / 2);
         }
         overlay->setOverlayOrigin(origin);
-        const int ms = theme().motionEnterMs > 0 ? theme().motionEnterMs : 180;
+        const int ms = detail::overlayOpenMs(theme().motionEnterMs);
         overlay->setOverlayReveal(0.f);
         anim::tween(&overlay->overlayRevealRef(), 0.f, 1.f, ms, ease::outCubic())->attach(overlay)->start();
     }
@@ -905,7 +972,7 @@ void Window::closeOverlay(Widget* overlay) {
                               overlay->overlayReveal() > 0.001f && theme().motionExitMs > 0;
     if (animateClose) {
         const float from = std::clamp(overlay->overlayReveal(), 0.f, 1.f);
-        const int ms = std::max(1, theme().motionExitMs);
+        const int ms = std::max(1, detail::overlayCloseMs(theme().motionExitMs));
         closingOverlays_.push_back(overlay);
         const Guard life = guard();
         anim::stopTransition(overlay, &overlay->overlayRevealRef());
@@ -1106,12 +1173,18 @@ void Window::paintOverlays(Canvas& canvas) {
         // 不能退回直角整块铺底——否则圆角面板外会露出四个方形黑角。
         if (overlayRadius <= 0 && o->usesBackdropBlur()) overlayRadius = 8;
         const float reveal = std::clamp(o->overlayReveal(), 0.f, 1.f);
+        const bool animating = reveal < 0.999f;
         canvas.save();
-        if (reveal < 0.999f) {
+        if (animating) {
             const Point org = o->overlayOrigin();
-            const float s = 0.90f + 0.10f * reveal;
-            canvas.translate(org.x, org.y);
-            canvas.scale(s, s);
+            const float sc = std::max(0.01f, scaleFactor());
+            // 几何是设备像素，分级阈值用逻辑 dp：先折算回 dp 再选档。
+            const int sizeDp = static_cast<int>(static_cast<float>(std::max(r.w, r.h)) / sc);
+            const detail::RevealTransform rt = detail::revealTransform(reveal, sizeDp, r, org);
+            canvas.beginOpacity(reveal);
+            canvas.translate(static_cast<float>(org.x) + rt.liftX * sc,
+                             static_cast<float>(org.y) + rt.liftY * sc);
+            canvas.scale(rt.scale, rt.scale);
             canvas.translate(-org.x, -org.y);
         }
         // 弹出面板默认投影：在浮层底板下面先铺两层柔和外阴影（随打开缩放一起动），
@@ -1123,14 +1196,14 @@ void Window::paintOverlays(Canvas& canvas) {
             ambient.dy = static_cast<float>(dp(kPopupShadowDy));
             ambient.blur = static_cast<float>(dp(kPopupShadowBlur));
             ambient.spread = static_cast<float>(dp(kPopupShadowSpread));
-            ambient.color = Color(0, 0, 0, 46);
+            ambient.color = Color(0, 0, 0, kPopupShadowAlpha);
             canvas.drawShadow(r, sr, ambient);
             Canvas::ShadowSpec key;
             key.dx = 0.f;
             key.dy = static_cast<float>(dp(kPopupKeyDy));
             key.blur = static_cast<float>(dp(kPopupKeyBlur));
             key.spread = 0.f;
-            key.color = Color(0, 0, 0, 52);
+            key.color = Color(0, 0, 0, kPopupKeyAlpha);
             canvas.drawShadow(r, sr, key);
         }
         canvas.save();
@@ -1179,6 +1252,7 @@ void Window::paintOverlays(Canvas& canvas) {
         o->paintTree(canvas);
         o->paintOwnGlow(canvas);
         canvas.restore();
+        if (animating) canvas.endOpacity();   // 与出场的 beginOpacity 成对，必须在最外层 restore 之前
         canvas.restore();
     }
 }
@@ -1270,6 +1344,24 @@ void Window::framePaint(Canvas& canvas, const Size& clientSize) {
     paintTree(canvas);
     paintOverlays(canvas);
     canvas.restore();
+
+    // 主题切换的"穿过底色"淡入：0–90ms 蒙到当前主题底色、90–180ms 再撤掉。
+    // 膜色每帧现取 theme().windowBackground —— 换主题那一刻它已经是新色，
+    // 所以 50% 处整窗是一片纯新底色，深↔浅切换不会出现半新半旧的杂色。
+    if (themeFade01_ > 0.f && themeFade01_ < 0.999f) {
+        const float p = std::clamp(themeFade01_, 0.f, 1.f);
+        const float wave = p < 0.5f ? p * 2.f : (1.f - p) * 2.f;
+        const int a = std::clamp(static_cast<int>(wave * 255.f + 0.5f), 0, 255);
+        if (a > 0) {
+            // Acrylic 窗口用着色后的底色，免得整窗闪成一块死黑。
+            const Color veil = acrylic ? acrylicTint(theme().windowBackground, 0.32f)
+                                       : theme().windowBackground;
+            canvas.save();
+            canvas.clipRect(full);
+            canvas.fillRect(full, withAlpha(veil, a));
+            canvas.restore();
+        }
+    }
 
     // 窗口描边。这一段必须自己 save/clip：控件树里的 clipRoundRect 会改当前裁剪区
     // （靠调用方 restore 收回），树画完之后 clip 已经不一定是整窗，直接在树后面画
@@ -1572,6 +1664,13 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
         if (topOverlay() != previousOverlay || (focus_ && focus_ != previous)) return;
         Widget* f = accepted;
         while (f && f != this && !f->acceptsFocus()) f = f->parent();
+        // 落点是"当前焦点所在作用域里的某个不接管焦点的子控件"时不动焦点：复合控件里那些
+        // 只触发动作的小部件（SpinBox 的上下箭头、输入框旁的装饰件）按下不是为了换输入目标。
+        // 此前一律把焦点搬到最近的可聚焦祖先（比如表格），编辑器当场被判失焦、提交并销毁，
+        // 表现为"点一下箭头就退出编辑"。与 Qt 一致：不接管焦点的部件不搬焦点。
+        // 界限要卡准：只有"按到的是一颗子控件、不是容器空白"才跳过；点容器空白（工具栏空地、
+        // 对话框背景）仍然照常接管焦点，否则输入框在该失焦时反而赖着不放。
+        if (f && accepted && accepted != f && focus_ && isSelfOrDescendant(focus_, f)) return;
         if (!f || f == this || !f->isEnabled() || !f->isVisible()) {
             const int modal = topModalIndex();
             f = modal >= 0 ? overlayWidgets_[modal] : nullptr;

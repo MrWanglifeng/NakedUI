@@ -378,6 +378,8 @@ private:
     std::vector<size_t> taskOrder_;
     Rect focus_{};
     RasterAlgorithm lastAA_ = RasterAlgorithm::NativeScanline;
+    // 上一帧烘焙 Prim 时用的图集代际：不一致说明字形坐标被搬过，跨帧复用必须作废。
+    std::uint64_t atlasGeneration_ = ~std::uint64_t{0};
     bool pathBinningEnabled_ = false;
     size_t pathCandidates_ = 0;
     size_t binnedPrimCount_ = 0;

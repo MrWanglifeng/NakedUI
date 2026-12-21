@@ -1118,8 +1118,9 @@ void PlainTextEdit::paint(Canvas& c) {
     // 只有编辑区表面底色参与派生透明度；边框、行号栏文字、选区、光标保持原样。
     c.fillRoundRect(r, radius, c.deriveSurfaceFill(s.bg));
     const float emphasis = isEnabled() ? std::max(focus01_, hover01_ * .36f) : 0.f;
-    c.strokeRoundRect(Rect::fromLTRB(0, 0, r.w - 1, r.h - 1), radius, detail::mix01(s.border, s.borderFocus, emphasis),
-                      visualStroke(c, s.borderWidth));
+    // Canvas 的整数 strokeRoundRect 是内描边：直接传 r 才能让四边都贴着实心底色外沿，
+    // 左/上与右/下保持对称，边框外不会再露出 1px 底色（与 LineEdit 保持一致）。
+    c.strokeRoundRect(r, radius, detail::mix01(s.border, s.borderFocus, emphasis), visualStroke(c, s.borderWidth));
 
     const Rect area = areaRect();
     if (area.w <= 0 || area.h <= 0) return;

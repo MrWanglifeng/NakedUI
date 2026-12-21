@@ -21,6 +21,7 @@ GlyphAtlas::GlyphAtlas(int size, std::size_t maxGlyphs) : maxGlyphs_(maxGlyphs) 
 }
 
 void GlyphAtlas::clear() {
+    ++generation_;   // 坐标全部作废
     data_.assign(static_cast<size_t>(w_) * static_cast<size_t>(h_), 0);
     shelves_.clear();
     slots_.clear();
@@ -56,6 +57,7 @@ bool GlyphAtlas::place(int gw, int gh, int& outX, int& outY) {
 }
 
 void GlyphAtlas::rebuild() {
+    ++generation_;   // 重打包会搬动所有存活字形，旧坐标全部作废
     ++repacks_;
     data_.assign(static_cast<size_t>(w_) * static_cast<size_t>(h_), 0);
     shelves_.clear();
@@ -89,6 +91,8 @@ void GlyphAtlas::rebuild() {
 }
 
 void GlyphAtlas::evictOne() {
+    // 淘汰后这块坐标会被后续字形复用，旧坐标同样不能再用
+    ++generation_;
     while (!lru_.empty()) {
         const uint64_t key = lru_.back();
         lru_.pop_back();

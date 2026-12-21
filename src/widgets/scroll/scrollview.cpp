@@ -1,5 +1,8 @@
 #include "nakedui/widgets/scrollview.h"
 
+#include "nakedui/anim/anim.h"
+#include "nakedui/anim/easing.h"
+#include "nakedui/core/application.h"
 #include "nakedui/core/layout.h"
 #include "nakedui/core/window.h"
 
@@ -32,9 +35,17 @@ ScrollView::ScrollView(Widget* parent) : Widget(parent) {
     // 默认浮层模式：滚动条不占视口，内部条子必须同步为 overlay 状态。
     v_.setOverlay(placement_ == BarPlacement::Overlay);
     h_.setOverlay(placement_ == BarPlacement::Overlay);
-    // 条子自己算出"该滚到哪"，容器只负责把它变成滚动偏移（夹范围、通知派生类）
-    v_.valueChanged.connect([this](int value) { setScrollOffset(scrollX_, value); });
-    h_.valueChanged.connect([this](int value) { setScrollOffset(value, scrollY_); });
+    // 条子自己算出"该滚到哪"，容器只负责把它变成滚动偏移（夹范围、通知派生类）。
+    // 值没变就不往下走：setScrollOffsetInternal 会把当前值回写进条子，条子再发一次
+    // valueChanged 就会把"惯性滑行"当成用户拖条而当场停掉（滑一帧就停的死循环）。
+    v_.valueChanged.connect([this](int value) {
+        if (value == scrollY_) return;
+        setScrollOffset(scrollX_, value);
+    });
+    h_.valueChanged.connect([this](int value) {
+        if (value == scrollX_) return;
+        setScrollOffset(value, scrollY_);
+    });
 }
 
 int ScrollView::barMargin() const { return dpOf(*this, 3); }
@@ -165,6 +176,13 @@ void ScrollView::setScrollBarOverlay(bool on) {
 }
 
 void ScrollView::setScrollOffset(int x, int y) {
+    // 任何"明确要去哪"的入口（拖条、ensureVisible、键盘、代码）都先停滑：
+    // 手指已经把滑块按住了，底下的滑行还在动，就是两份输入抢同一个偏移。
+    stopGlide();
+    setScrollOffsetInternal(x, y);
+}
+
+void ScrollView::setScrollOffsetInternal(int x, int y) {
     const Size extent = contentSize();
     const Rect vp = viewport();
     const int nx = clampI(x, 0, std::max(0, extent.w - vp.w));
@@ -194,6 +212,54 @@ void ScrollView::setScrollOffset(int x, int y) {
 }
 
 void ScrollView::scrollBy(int dx, int dy) { setScrollOffset(scrollX_ + dx, scrollY_ + dy); }
+
+// ------------------------------------------------------------------ 滚动惯性
+
+namespace {
+// 滑行时长：160ms 是"跟手但不飘"的区间。真机上一格滚轮 60dp，160ms 走完
+// 观感接近 Windows 11 的列表；再长就开始拖泥带水。
+constexpr int kGlideMs = 160;
+} // namespace
+
+void ScrollView::stopGlide() {
+    if (!gliding_) return;
+    gliding_ = false;
+    anim::stopTransition(this, &glide01_);
+}
+
+void ScrollView::startGlide(int targetX, int targetY) {
+    glideToX_ = targetX;
+    glideToY_ = targetY;
+    if (glideToX_ == scrollX_ && glideToY_ == scrollY_) {
+        stopGlide();
+        return;
+    }
+    glideFromX_ = scrollX_;
+    glideFromY_ = scrollY_;
+    gliding_ = true;
+    glide01_ = 0.f;
+    anim::stopTransition(this, &glide01_);
+    // 进度线性推进，缓动在 stepGlide 里取：这样"打断后重新起一段"不会出现
+    // ease 套 ease 的起步迟滞（第二段一开始就得有速度感）。
+    anim::tween(&glide01_, 0.f, 1.f, kGlideMs)
+        ->attach(this)
+        ->onFinished([this] {
+            if (!gliding_) return;
+            gliding_ = false;
+            setScrollOffsetInternal(glideToX_, glideToY_);   // 收尾精确落点
+        })
+        ->start();
+}
+
+void ScrollView::stepGlide() {
+    if (!gliding_) return;
+    const float t = std::clamp(glide01_, 0.f, 1.f);
+    const float e = ease::outCubic()(t);
+    // gliding_ 的收尾交给 tween 的 onFinished：那里会精确落到目标值，
+    // 不靠"进度到 1 时的浮点结果"，否则最后一像素可能差一格。
+    setScrollOffsetInternal(anim::lerp(glideFromX_, glideToX_, e), anim::lerp(glideFromY_, glideToY_, e));
+}
+
 
 void ScrollView::ensureVisible(const Rect& contentRect) {
     if (contentRect.isEmpty()) return;
@@ -329,6 +395,10 @@ void ScrollView::paintTreeCulled(Canvas& c, const Rect& cull) {
     if (!isVisible()) return;
     if (!cull.isEmpty() && rect().intersected(cull).isEmpty()) return;
 
+    // 惯性滑行在"这一帧要画之前"落地：本帧的内容、滚动条、hover 都按新偏移走，
+    // 不会出现"内容先动、条子下一帧才跟上"的错拍。
+    stepGlide();
+
     if (layoutDirty_) {
         layoutDirty_ = false;
         if (layout_) layout_->apply(rect());
@@ -372,8 +442,19 @@ bool ScrollView::wheelEvent(MouseEvent& e) {
     int px = static_cast<int>(wheelAccumPx_);
     if (px != 0) {
         wheelAccumPx_ -= static_cast<float>(px);
-        if (shiftX) scrollBy(px, 0);
-        else scrollBy(0, px);
+        // 惯性打开：只改"目的地"，位置由滑行逐帧逼近；
+        // 关闭（默认）：与历史行为逐字节一致，一拨就到。
+        if (Application::instance().scrollInertia() && anim::allowsMotion(this)) {
+            int tx = gliding_ ? glideToX_ : scrollX_;
+            int ty = gliding_ ? glideToY_ : scrollY_;
+            if (shiftX) tx = clampI(tx + px, 0, maximumScrollX());
+            else ty = clampI(ty + px, 0, maximumScrollY());
+            startGlide(tx, ty);
+        } else if (shiftX) {
+            scrollBy(px, 0);
+        } else {
+            scrollBy(0, px);
+        }
     }
     e.accept();
     return true;

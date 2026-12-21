@@ -161,6 +161,21 @@ private:
     void syncBarReveal();                  // 悬停/拖动变了：两条一起推进显形动画
     bool hitBarZone(const Point& p) const;
 
+    // ---- 滚动惯性 ----
+    // 只有 Application::scrollInertia() 打开、且动效没被关掉时才走滑行；
+    // 关闭时 wheelEvent 直接调 setScrollOffset，与加这套东西之前完全一致。
+    void setScrollOffsetInternal(int x, int y);   // 不打断滑行的落点
+    void stopGlide();                              // 停滑（不动当前位置）
+    void startGlide(int targetX, int targetY);     // 从当前位置起一段 160ms 滑行
+    void stepGlide();                              // 每帧把 tween 进度换算成整数偏移
+
+    int glideFromX_ = 0;
+    int glideFromY_ = 0;
+    int glideToX_ = 0;
+    int glideToY_ = 0;
+    float glide01_ = 1.f;   // 0..1 线性进度（缓动在 stepGlide 里取）
+    bool gliding_ = false;
+
     int scrollX_ = 0;
     int scrollY_ = 0;
     // 滚轮小数像素累积：高精度触控板/小 delta 也能连续滚动，不再被整数 notch 截断

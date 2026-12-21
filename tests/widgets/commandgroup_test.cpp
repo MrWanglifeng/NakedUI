@@ -8,7 +8,9 @@
 //     Home/End 到两端，PageUp/PageDown 翻页；游标移出视口时自动滚回来。
 #include "platform/win32/win32_font_catalog.h"
 #include "nakedui/core/application.h"
+#include "nakedui/core/visual.h"
 #include "nakedui/core/window.h"
+#include "nakedui/anim/anim.h"
 #include "nakedui/graphics/display_list.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/theme/theme.h"
@@ -225,6 +227,181 @@ void testPaint() {
     delete host;
 }
 
+// ---------------------------------------------------------------- 5. 圆角一致性
+
+// 药丸（组画）与按钮 hover 底（按钮自己画）必须用同一个圆角。
+// 历史缺陷：组只把 setItemCornerRadius() 的覆盖值留在自己的 itemStyle_ 里，
+// 从不往组内按钮下发，于是 Sidebar 那种"药丸 6、hover 5"的角对不上。
+void testPillRadiusMatchesButton() {
+    std::printf("\n[5] 选中药丸与按钮 hover 底同圆角\n");
+
+    // (a) 功能区宿主：不设覆盖，两边都取主题解析值
+    {
+        auto* host = new Widget();
+        auto* g = makeStrip(host, 4);
+        g->setHost(CommandGroup::Host::Ribbon);
+        g->setGeometry(Rect(0, 0, 900, 92));
+        g->setCurrentIndex(0);
+        const int pill = g->itemStyle().radius;
+        for (int i = 0; i < g->count(); ++i) {
+            CommandButton* b = g->button(i);
+            if (b->cornerRadius() != pill) {
+                std::printf("  ribbon: 药丸 %d / 按钮 %d\n", pill, b->cornerRadius());
+                check(false, "功能区：药丸与按钮圆角一致");
+                break;
+            }
+        }
+        check(g->button(0)->cornerRadius() == pill, "功能区：药丸与按钮圆角一致");
+        delete host;
+    }
+
+    // (b) 侧栏宿主 + setItemCornerRadius(6)（Sidebar 的真实参数）
+    {
+        auto* host = new Widget();
+        auto* g = makeStrip(host, 4);
+        g->setHost(CommandGroup::Host::Sidebar);
+        g->setItemCornerRadius(6);
+        g->setGeometry(Rect(0, 0, 64, 320));
+        g->setCurrentIndex(0);
+        checkInt("侧栏：药丸圆角", static_cast<int>(g->itemStyle().radius), 6);
+        checkInt("侧栏：按钮 hover 圆角", g->button(0)->cornerRadius(), 6);
+
+        // 画出来的药丸圆角也要真是 6（不是只在字段上相等）
+        DisplayList list;
+        DisplayListCanvas canvas(list, Rect(0, 0, g->width(), g->height()), 1.f);
+        g->paint(canvas);
+        int pillRadius = -1;
+        for (const DrawCmd& cmd : list.cmds) {
+            if (cmd.type != CmdType::FillRoundRect) continue;
+            if (cmd.color.r == 0 && cmd.color.g == 0 && cmd.color.b == 0) continue;
+            pillRadius = static_cast<int>(cmd.effectiveCorners().tl + 0.5f);
+            break;
+        }
+        checkInt("侧栏：药丸实际绘制圆角", pillRadius, 6);
+
+        // 光晕（focusGlow）取的就是按钮样式半径 → SurfaceGeometry::glowRadius，
+        // 与药丸同源，才不会再出现"滑块圆角 6、光晕圆角 5"。
+        const SurfaceGeometry glowGeo =
+            makeSurfaceGeometry(g->button(0)->rect(), g->button(0)->cornerRadius(), 0, false, 1.f);
+        checkInt("侧栏：光晕圆角", glowGeo.glowRadius, 6);
+        delete host;
+    }
+
+    // (c) 运行中改圆角：已在组里的按钮要跟着变（无需重建）
+    {
+        auto* host = new Widget();
+        auto* g = makeStrip(host, 3);
+        g->setHost(CommandGroup::Host::Sidebar);
+        g->setGeometry(Rect(0, 0, 64, 260));
+        g->setItemCornerRadius(9);
+        checkInt("改圆角后按钮跟着变", g->button(1)->cornerRadius(), 9);
+        delete host;
+    }
+}
+
+// (d) 显式 setStyle() 的按钮不被组改写
+void testExplicitStyleKeepsRadius() {
+    auto* host = new Widget();
+    auto* g = makeStrip(host, 2);
+    g->setHost(CommandGroup::Host::Sidebar);
+    g->setGeometry(Rect(0, 0, 64, 200));
+    CommandButton* b = g->button(0);
+    CommandButtonStyle own = b->style();
+    own.radius = 3;
+    b->setStyle(own);
+    g->setItemCornerRadius(8);
+    checkInt("显式样式的按钮圆角不被组覆盖", b->cornerRadius(), 3);
+    delete host;
+}
+
+// ---------------------------------------------------------------- 6. 默认圆角档位
+
+// 口径：命令按钮 / 命令组的圆角 = 主题的控件级圆角 theme.radius
+//   · 默认主题（darkModern）6  —— 与输入框、卡片同档
+//   · 工业方角主题 4           —— 方角但不再是硬直角，且三档统一
+void testDefaultRadiusTiers() {
+    std::printf("\n[6] 默认圆角档位\n");
+
+    const Theme modern = Theme::darkModern();
+    checkInt("默认主题 theme.radius", modern.radius, 6);
+    checkInt("默认主题：命令按钮圆角", resolveCommandButton(modern, 1.f, nullptr).radius, 6);
+    checkInt("默认主题：命令组圆角", resolveCommandGroup(modern, 1.f).radius, 6);
+
+    const Theme ind = Theme::darkIndustrial();
+    checkInt("工业主题 theme.radius", ind.radius, 4);
+    checkInt("工业主题 theme.radiusSmall", ind.radiusSmall, 4);
+    checkInt("工业主题 theme.radiusLarge", ind.radiusLarge, 4);
+    checkInt("工业主题：命令按钮圆角", resolveCommandButton(ind, 1.f, nullptr).radius, 4);
+    checkInt("工业主题：命令组圆角", resolveCommandGroup(ind, 1.f).radius, 4);
+}
+
+// ---------------------------------------------------------------- 7. 溢出箭头透明度
+
+// 口径：翻页器**常态不铺底片**（以前那块圆角方块压在组边上，圆角跟组对不齐，一眼就是
+// "挂在外面的小药丸"），只有 hover / 按下才渐显一块很淡的**主题色**底，同时 chevron 从
+// arrowIdleOpacity 派生到 arrowHotOpacity —— 两档都要能测，不然又会退化成"没反应"。
+void testArrowOpacity() {
+    std::printf("\n[7] 溢出箭头：常态无底片 / hover 渐显主题色底 + 派生透明度\n");
+    Window win("cg-test-arrow");
+    win.resize(600, 200);
+    win.frameResize(Size(600, 200));
+    auto* g = makeStrip(&win, 8);
+    g->setGeometry(Rect(0, 20, 240, 40));
+    win.setVisible(true);
+    check(g->hasOverflow(), "窄带溢出");
+
+    const CommandGroupStyle& s = g->style();
+    const int wantIdle = static_cast<int>(std::lround(static_cast<double>(s.arrow.a) * s.arrowIdleOpacity));
+    const int wantHot = static_cast<int>(std::lround(static_cast<double>(s.arrow.a) * s.arrowHotOpacity));
+
+    // 右端箭头（scrollOffset=0 时只有右侧能滚）：底片数量/透明度 + chevron 的 alpha
+    int plateCount = 0;
+    int plateAlpha = -1;
+    int arrowAlpha = -1;
+    const auto snapshot = [&]() {
+        DisplayList list;
+        DisplayListCanvas canvas(list, Rect(0, 0, g->width(), g->height()), 1.f);
+        g->paint(canvas);
+        plateCount = 0;
+        plateAlpha = -1;
+        arrowAlpha = -1;
+        for (const DrawCmd& cmd : list.cmds) {
+            if (cmd.type == CmdType::FillRoundRect) {
+                if (cmd.rect.right() == g->width()) {   // 右端那块底片
+                    ++plateCount;
+                    plateAlpha = static_cast<int>(cmd.color.a);
+                }
+                continue;
+            }
+            // chevron 是最后画的，压在内容之上：取右端窄条里最后一个 FillPath
+            if (cmd.type == CmdType::FillPath && cmd.rect.right() >= g->width() - 24) {
+                arrowAlpha = static_cast<int>(cmd.color.a);
+            }
+        }
+    };
+
+    snapshot();
+    check(plateCount == 0, "常态不铺底片（剩下 " + std::to_string(plateCount) + " 块）");
+    check(arrowAlpha > 0 && std::abs(arrowAlpha - wantIdle) <= 2,
+          "常态箭头压到半透明档（" + std::to_string(arrowAlpha) + " ≈ " + std::to_string(wantIdle) + "）");
+
+    // 悬停到右箭头：渐显一层主题色底 + 箭头派生到 hot 档（动画要走满，单次大 dt 到不了位）
+    win.framePointer(PointerAction::Move, Point(240 - 4, 40), MouseButton::None, 0, 0, 0);
+    for (int i = 0; i < 20; ++i) anim::tickAll(16.0);
+    const int idleAlpha = arrowAlpha;
+    snapshot();
+    check(plateCount == 1, "hover 铺出 1 块底片（" + std::to_string(plateCount) + "）");
+    check(plateAlpha > 0 && std::abs(plateAlpha - static_cast<int>(s.arrowBgHover.a)) <= 3,
+          "hover 底片是淡主题色（" + std::to_string(plateAlpha) + " ≈ " +
+              std::to_string(static_cast<int>(s.arrowBgHover.a)) + "）");
+    check(plateAlpha < 160, "hover 底片保持半透明（不算实心块）");
+    check(arrowAlpha > idleAlpha + 20,
+          "hover 派生到 hot 档（" + std::to_string(idleAlpha) + " → " + std::to_string(arrowAlpha) + "）");
+    check(std::abs(arrowAlpha - wantHot) <= 3,
+          "hover 档位 ≈ arrowHotOpacity（" + std::to_string(arrowAlpha) + " ≈ " + std::to_string(wantHot) + "）");
+    win.framePointerLeave();
+}
+
 }  // namespace
 
 int main() {
@@ -236,6 +413,10 @@ int main() {
     testKeyboard();
     testOverflowKeyboard();
     testPaint();
+    testPillRadiusMatchesButton();
+    testExplicitStyleKeepsRadius();
+    testDefaultRadiusTiers();
+    testArrowOpacity();
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     std::printf("fails=%d\n", g_fail);

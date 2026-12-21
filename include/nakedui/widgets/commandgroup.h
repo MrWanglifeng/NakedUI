@@ -201,7 +201,6 @@ private:
 
     void ensureStyle() const;
     void syncButtonTextVisibility();
-    void applyItemStyles();
     void relayout();
     void syncChecked();
     void onButtonClicked(int button);
@@ -219,6 +218,8 @@ private:
     int itemContentOffset(int itemIndex) const;
     void ensureCursorVisible();
     int arrowExtentPx() const;
+    // 内容区四周给按钮**光晕**留的余量（沿轴两端 + 竖排的左右）；见 kGlowPadDp
+    int glowPadPx() const;
     int contentStart() const;
     int contentEnd() const;
     int maxScrollPx() const;

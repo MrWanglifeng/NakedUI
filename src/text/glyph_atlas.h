@@ -78,6 +78,12 @@ public:
     // 清空（换字体 / 换 DPI 时用）
     void clear();
 
+    // 图集坐标代际：clear()、重打包（rebuild）、淘汰（evictOne）都会让**已经发出去的
+    // Entry 坐标失效**（字形被搬到别处或被别的字形覆盖）。任何把 Entry 坐标烘进缓存
+    // 图元的地方（Renderer 的跨帧 Prim 复用）都必须拿这个值当版本号比对，
+    // 变了就必须丢弃旧坐标，否则会把邻字的覆盖率当成本字画出来 —— 显示上是整片"花屏"。
+    std::uint64_t generation() const { return generation_; }
+
 private:
     struct Slot {
         Entry e;
@@ -107,6 +113,7 @@ private:
     std::size_t repacks_ = 0;
     std::size_t resident_ = 0;
     uint64_t clock_ = 0;
+    std::uint64_t generation_ = 0;
 };
 
 } // namespace nui

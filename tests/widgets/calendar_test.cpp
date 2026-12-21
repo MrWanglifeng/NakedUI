@@ -1,9 +1,13 @@
 #include "nakedui/core/application.h"
 #include "nakedui/core/window.h"
+#include "nakedui/anim/anim.h"
+#include "nakedui/graphics/display_list.h"
 #include "nakedui/model/vector_table_model.h"
 #include "nakedui/widgets/dateedit.h"
 #include "nakedui/widgets/lineedit.h"
 #include "nakedui/widgets/tableview.h"
+#include "raster/display_list_canvas.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -112,6 +116,169 @@ void navigation() {
     CHECK(grid.cursorDate() == grid.maximumDate() && changed == 0 && activated == 0);
     CHECK(grid.keyPressEvent(choose) && grid.rangeStart() == Date{2024, 2, 29});
     CHECK(grid.rangeEnd() == grid.maximumDate() && changed == 1 && activated == 1);
+}
+
+// 面板表面回归：悬停底色、光晕、文字必须共用同一矩形与同一档圆角，
+// 标题不再铺 hover 底板，年视图年份文字与高亮块同心。
+DisplayList snapshot(Calendar& cal) {
+    DisplayList list;
+    DisplayListCanvas canvas(list, cal.rect(), cal.scaleFactor());
+    cal.paint(canvas);
+    return list;
+}
+
+void settle() {
+    for (int i = 0; i < 40; ++i) anim::tickAll(16.0);
+}
+
+void hoverAt(Calendar& cal, Point p) {
+    MouseEvent e(MouseAction::MouseMove, p, p, MouseButton::None, NoButton, 0, NoModifier);
+    cal.mouseMoveEvent(e);
+    settle();
+}
+
+bool sameRect(const Rect& a, const Rect& b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
+
+bool contains(const Rect& outer, Point p) {
+    return p.x >= outer.x && p.x < outer.right() && p.y >= outer.y && p.y < outer.bottom();
+}
+
+void surface() {
+    Calendar cal;
+    cal.resize(320, 300);
+    CHECK(cal.setDate({2026, 12, 21}));
+    const int themeRadius = cal.theme().radius;
+
+    // ---- 1. 日格悬停：底色 + 统一光晕 + 文字，三者同一矩形、同一圆角 ----
+    const Date day{2026, 12, 10};
+    const Rect dr = cal.dayRect(day);
+    CHECK(!dr.isEmpty());
+    if (dr.isEmpty()) return;
+    const Rect chip = dr.adjusted(1, 1, -1, -1);
+    const int chipRadius = std::min(themeRadius, chip.h / 2);
+    hoverAt(cal, Point(dr.x + dr.w / 2, dr.y + dr.h / 2));
+    auto list = snapshot(cal);
+    const DrawCmd* chipFill = nullptr;
+    const DrawCmd* chipGlow = nullptr;
+    Rect dayText;
+    for (const auto& c : list.cmds) {
+        if (c.type == CmdType::FillRoundRect && sameRect(c.rect, chip)) chipFill = &c;
+        if (c.type == CmdType::Shadow && sameRect(c.rect, chip)) chipGlow = &c;
+        if (c.type == CmdType::Text && c.text == "10" && sameRect(c.rect, chip)) dayText = c.rect;
+    }
+    CHECK(chipFill != nullptr);
+    if (chipFill) CHECK(static_cast<int>(std::lround(chipFill->radius)) == cal.dp(chipRadius));
+    // 光晕复用 paintSurfaceGlow：它是画在"同一个矩形、同一个圆角"上的
+    CHECK(chipGlow != nullptr);
+    if (chipGlow) CHECK(static_cast<int>(std::lround(chipGlow->radius)) == cal.dp(chipRadius));
+    // 文字画在 chip 上，位置计算只有一份，不会出现"块和字差半个像素"
+    CHECK(sameRect(dayText, chip));
+
+    // ---- 1b. 日格 hover 必须是淡入，不能一帧到终值（换一个干净的面板来取初值）----
+    {
+        Calendar fade;
+        fade.resize(320, 300);
+        CHECK(fade.setDate({2026, 12, 21}));
+        const Rect fr = fade.dayRect({2026, 12, 11});
+        const Rect fchip = fr.adjusted(1, 1, -1, -1);
+        auto chipAlpha = [&]() {
+            for (const auto& c : snapshot(fade).cmds)
+                if (c.type == CmdType::FillRoundRect && sameRect(c.rect, fchip)) return static_cast<int>(c.color.a);
+            return 0;
+        };
+        const Point fp(fr.x + fr.w / 2, fr.y + fr.h / 2);
+        MouseEvent start(MouseAction::MouseMove, fp, fp, MouseButton::None, NoButton, 0, NoModifier);
+        fade.mouseMoveEvent(start);
+        int early = 0;
+        int settled = 0;
+        int last = 0;
+        bool grew = false;   // 至少出现过一次"中间值"，即真的是渐变
+        for (int i = 1; i <= 20; ++i) {
+            anim::tickAll(16.0);
+            const int a = chipAlpha();
+            if (i == 2) early = a;
+            if (a > last) grew = true;
+            last = a;
+        }
+        settled = last;
+        std::printf("fade ramp: 32ms=%d full=%d\n", early, settled);
+        CHECK(grew);            // 中途出现过新亮度：确实在渐变
+        CHECK(early > 0);       // 已经开始出现，不是"没反应"
+        CHECK(early < settled); // 也不是一帧就跳到终值
+    }
+
+    // ---- 2. 翻页按钮悬停：底色与光晕同一矩形、圆角取 min(主题圆角, 边长/2) ----
+    const Point arrowPoint(cal.dp(22), cal.dp(22));
+    hoverAt(cal, arrowPoint);
+    list = snapshot(cal);
+    const DrawCmd* arrowFill = nullptr;
+    for (const auto& c : list.cmds)
+        if (c.type == CmdType::FillRoundRect && contains(c.rect, arrowPoint) && c.rect.w == c.rect.h) arrowFill = &c;
+    CHECK(arrowFill != nullptr);
+    if (arrowFill) {
+        const int expect = std::min(themeRadius, arrowFill->rect.w / 2);
+        CHECK(static_cast<int>(std::lround(arrowFill->radius)) == cal.dp(expect));
+        const DrawCmd* arrowGlow = nullptr;
+        for (const auto& c : list.cmds)
+            if (c.type == CmdType::Shadow && sameRect(c.rect, arrowFill->rect)) arrowGlow = &c;
+        CHECK(arrowGlow != nullptr);
+        if (arrowGlow) CHECK(static_cast<int>(std::lround(arrowGlow->radius)) == cal.dp(expect));
+    }
+
+    // ---- 3. 年月标题：悬停不再铺底板，文字矩形仍居中，颜色过渡到强调色 ----
+    const Point titlePoint(cal.width() / 2, cal.dp(22));
+    hoverAt(cal, titlePoint);
+    list = snapshot(cal);
+    int capsule = 0;
+    Rect titleText;
+    Color titleColor;
+    bool titleInk = false;
+    for (const auto& c : list.cmds) {
+        if (c.type == CmdType::FillRoundRect && contains(c.rect, titlePoint) && c.rect.w > cal.dp(60) && c.rect.w < cal.width() - cal.dp(4)) ++capsule;
+        if (c.type == CmdType::Text && contains(c.rect, titlePoint) && !c.text.empty()) {
+            titleText = c.rect;
+            titleColor = c.color;
+        }
+    }
+    CHECK(capsule == 0); // 以前这里铺一枚比文字宽很多的胶囊，两侧留白怎么都对不齐
+    CHECK(!titleText.isEmpty());
+    if (!titleText.isEmpty()) CHECK(std::abs(titleText.x + titleText.w / 2 - cal.width() / 2) <= 1);
+    // 悬停改为"文字变主题色"：不再是正文色
+    titleInk = titleColor == cal.theme().textPrimary;
+    CHECK(!titleInk);
+
+    // ---- 4. 年视图：年份文字与高亮块同心、圆角同口径 ----
+    auto click = [&](Point p) {
+        MouseEvent press(MouseAction::MousePress, p, p, MouseButton::Left, LeftButton, 0, NoModifier);
+        MouseEvent release(MouseAction::MouseRelease, p, p, MouseButton::Left, NoButton, 0, NoModifier);
+        cal.mousePressEvent(press);
+        cal.mouseReleaseEvent(release);
+    };
+    click(titlePoint); // 点年月标题切换到年视图
+    settle();
+    list = snapshot(cal);
+    const std::string current = std::to_string(cal.cursorDate().year);
+    Rect yearText;
+    const DrawCmd* yearFill = nullptr;
+    for (const auto& c : list.cmds) {
+        if (c.type == CmdType::Text && c.text == current) yearText = c.rect;
+        if (c.type == CmdType::FillRoundRect && c.color == cal.theme().accent) yearFill = &c;
+    }
+    CHECK(!yearText.isEmpty());
+    if (yearFill) {
+        CHECK(sameRect(yearText, yearFill->rect)); // 文字和高亮块同一个矩形 = 严格同心
+        CHECK(static_cast<int>(std::lround(yearFill->radius)) == cal.dp(std::min(themeRadius, yearFill->rect.h / 2)));
+    }
+    // 年视图里悬停另一个年份：光晕同样与高亮块同矩形
+    if (!yearText.isEmpty()) {
+        const Point other(yearText.x - yearText.w / 2, yearText.y + yearText.h / 2);
+        hoverAt(cal, other);
+        list = snapshot(cal);
+        int yearGlow = 0;
+        for (const auto& c : list.cmds)
+            if (c.type == CmdType::Shadow && !sameRect(c.rect, chip) && c.rect.w < cal.width() / 3) ++yearGlow;
+        CHECK(yearGlow >= 1);
+    }
 }
 
 void editing(Window::PopupPanelMode mode) {
@@ -236,6 +403,7 @@ int main() {
     dates();
     ranges();
     navigation();
+    surface();
     editing(Window::PopupPanelMode::Overlay);
     editing(Window::PopupPanelMode::TopLevel);
     cellEditing();

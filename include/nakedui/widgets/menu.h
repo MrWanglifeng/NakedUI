@@ -43,6 +43,8 @@ struct MenuQuickAction {
     std::string tooltip;
     bool enabled = true;
     float iconRotationDeg = 0.f;
+    // 图标着色（可选）。默认透明 = 沿用菜单主题文字色；非透明时按此颜色绘制图标。
+    Color iconColor{0, 0, 0, 0};
 };
 
 class Menu : public Widget {

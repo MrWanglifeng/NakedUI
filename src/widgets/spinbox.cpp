@@ -350,18 +350,19 @@ bool AbstractSpinBox::mousePressEvent(MouseEvent& e) {
     const auto life = guard();
     pressButton(b);
     if (life.expired()) return true;
-    // 按住连发：先等 400ms（避免手抖多跳），之后 60ms 一拍；accelerated 时每拍加速
+    // 按住连发：先等 300ms（避免手抖多跳），之后 50ms 一拍；accelerated 时每拍加速。
+    // 之前是 400ms / 60ms：按住不放时手感明显"先卡一下、后面也跟不上"。
     repeatTicks_ = 0;
     stopRepeat();
-    repeatTimer_ = Application::instance().startTimer(400, [this]() {
-        repeatTimer_ = Application::instance().startTimer(60, [this]() {
+    repeatTimer_ = Application::instance().startTimer(300, [this]() {
+        repeatTimer_ = Application::instance().startTimer(50, [this]() {
             if (pressedBtn_ == 0) {
                 stopRepeat();
                 return;
             }
             ++repeatTicks_;
             int steps = 1;
-            if (accelerated_ && repeatTicks_ > 8) steps = std::min(10, 1 + (repeatTicks_ - 8) / 4);
+            if (accelerated_ && repeatTicks_ > 6) steps = std::min(10, 1 + (repeatTicks_ - 6) / 3);
             stepBy(pressedBtn_ == 1 ? steps : -steps);
         });
         if (pressedBtn_ != 0) pressButton(pressedBtn_);
