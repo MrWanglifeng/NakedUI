@@ -7,6 +7,7 @@
 // 标题带上的按键自绘，不用子控件：页签宽度要随文本算、要能被拖着走、
 // 还要在拖动时整条带当"拖拽手柄"，做成按钮子控件反而更绕。
 #pragma once
+#include "nakedui/anim/hover.h"
 
 #include "nakedui/widgets/docktypes.h"
 #include "nakedui/core/widget.h"
@@ -107,8 +108,8 @@ private:
     DockArea* area_ = nullptr;
     int hoverTab_ = -1;
     int hoverTabClose_ = -1;   // 工作区页签上的关闭键悬停下标
-    float tabHover01_ = 1.f;   // 页签 hover 渐入（DockStyle.tab）
-    float buttonHover01_ = 1.f; // 标题按钮 hover 渐入（DockStyle.hover）
+    detail::ItemHover<int> tabFade_;
+    detail::ItemHover<int> buttonFade_, arrowFade_, closeFade_;
     DockTitleButton hoverButton_ = DockTitleButton::None;
     int scroll_ = 0;        // 第一个可见页签
     int hoverArrow_ = 0;    // -1 左箭头 / +1 右箭头 / 0 无

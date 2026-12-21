@@ -188,8 +188,26 @@ void testResize() {
     expectInt("缩小回原尺寸（右）", b->width(), 94);
 }
 
+// 握把点、胶囊外圈和内圈都用 FillRoundRect，颜色也可能相同。
+// 这两组竖向握把的点都能放进把手宽度内，胶囊则沿把手纵向延伸。
+void expectGripDots(const DisplayList& list, const Rect& handle, Color color, int diameter, int gap) {
+    const Rect middle(handle.x + (handle.w - diameter) / 2, handle.y + (handle.h - diameter) / 2,
+                      diameter, diameter);
+    int dots = 0;
+    int hits[3] = {};
+    for (const DrawCmd& cmd : list.cmds) {
+        if (cmd.type != CmdType::FillRoundRect || !handle.contains(cmd.rect) || cmd.rect.h > handle.w) continue;
+        ++dots;
+        for (int i = 0; i < 3; ++i) {
+            if (cmd.color == color && cmd.rect == middle.translated(0, (i - 1) * gap)) ++hits[i];
+        }
+    }
+    expectInt("握把点总数", dots, 3);
+    check(hits[0] == 1 && hits[1] == 1 && hits[2] == 1, "上中下各一颗，位置、尺寸和颜色正确",
+          "hits=" + std::to_string(hits[0]) + "/" + std::to_string(hits[1]) + "/" + std::to_string(hits[2]));
+}
+
 // ---- 6. 握把底色开关（setHandleBackgroundVisible）----
-// 关掉底色只该少一块 fillRect：三颗握把点还在，位置的 Rect 一点不变
 void testHandleBackground() {
     std::printf("\n[6] 握把底色开关\n");
     Splitter sp;
@@ -200,41 +218,68 @@ void testHandleBackground() {
     const Rect hr = sp.handleRect(0);
     expectInt("默认显示底色", sp.handleBackgroundVisible() ? 1 : 0, 1);
 
-    // 把一次 paint 拆成：握把矩形的 fillRect 数 / 握把内的圆点数
-    auto countOnHandle = [&](int& fills, int& dots) {
+    auto paintAndCheck = [&](const char* label, int expectedArea) {
         DisplayList list;
-        DisplayListCanvas c(list, Rect(0, 0, 300, 200), 1.f);
+        DisplayListCanvas c(list, sp.rect(), 1.f);
         sp.paint(c);
-        fills = 0;
-        dots = 0;
+        int area = 0;
         for (const DrawCmd& cmd : list.cmds) {
             // 底色可能按左右两侧面板底色各铺一半，所以按覆盖面积统计总填充面积。
-            if (cmd.type == CmdType::FillRect && hr.contains(cmd.rect)) fills += cmd.rect.w * cmd.rect.h;
-            // 握把点画在握把矩形里面（半径 3dp，不会溢出）
-            if (cmd.type == CmdType::FillRoundRect && hr.contains(Point(cmd.rect.x + cmd.rect.w / 2,
-                                                                       cmd.rect.y + cmd.rect.h / 2))) {
-                ++dots;
-            }
+            if (cmd.type == CmdType::FillRect && hr.contains(cmd.rect)) area += cmd.rect.w * cmd.rect.h;
         }
+        expectInt(label, area, expectedArea);
+        // 1 倍缩放下 6 × 200 的把手用偶数直径，三个点沿中线排列。
+        expectGripDots(list, hr, sp.style().gripIdle, 4, 6);
     };
 
-    int fills = 0;
-    int dots = 0;
     const int handleArea = hr.w * hr.h;
-    countOnHandle(fills, dots);
-    expectInt("默认画一块底色", fills, handleArea);
-    expectInt("三颗握把点", dots, 3);
+    paintAndCheck("默认画一块底色", handleArea);
 
     sp.setHandleBackgroundVisible(false);
     expectInt("关掉后状态为 false", sp.handleBackgroundVisible() ? 1 : 0, 0);
-    countOnHandle(fills, dots);
-    expectInt("关掉后不再画底色", fills, 0);
-    expectInt("握把点仍画三颗", dots, 3);
+    paintAndCheck("关掉后不再画底色", 0);
     expectRect("握把位置不受影响", sp.handleRect(0), hr);
 
     sp.setHandleBackgroundVisible(true);
-    countOnHandle(fills, dots);
-    expectInt("再打开恢复底色", fills, handleArea);
+    paintAndCheck("再打开恢复底色", handleArea);
+}
+
+void testGripCapsule() {
+    std::printf("\n[7] 自定义握把胶囊\n");
+    Splitter sp;
+    makePane(&sp, 20, 0);
+    makePane(&sp, 20, 0);
+    SplitterStyle style = sp.style();
+    style.handleLogical = 9;
+    style.dotSize = 3;
+    style.dotGap = 5;
+    style.gripIdle = Color::rgb(21, 34, 55);
+    style.gripCapFill = Color::rgb(233, 244, 255);
+    style.gripCapBorder = style.gripIdle;  // 同色时也必须能区分点和边框
+    style.gripCapPadX = 2;
+    style.gripCapPadY = 6;
+    style.gripRailLogical = 1;
+    sp.setStyle(style);
+    sp.setHandleBackgroundVisible(false);
+    sp.setGeometry(Rect(0, 0, 301, 201));
+
+    DisplayList list;
+    DisplayListCanvas canvas(list, sp.rect(), 1.f);
+    sp.paint(canvas);
+    const Rect hr = sp.handleRect(0);
+    expectGripDots(list, hr, style.gripIdle, 3, 5);
+    const Rect cap(hr.x + 1, hr.y + (hr.h - 25) / 2, 7, 25);
+    const Rect rail(hr.x + hr.w / 2, hr.y, 1, hr.h);
+    int rails = 0, fills = 0, borders = 0;
+    for (const DrawCmd& cmd : list.cmds) {
+        if (cmd.type == CmdType::FillRect && cmd.rect == rail && cmd.color == style.gripIdle) ++rails;
+        if (cmd.type != CmdType::FillRoundRect) continue;
+        if (cmd.rect == cap.adjusted(1, 1, 1, 1) && cmd.color == style.gripCapFill) ++fills;
+        if (cmd.rect == cap && cmd.color == style.gripCapBorder) ++borders;
+    }
+    expectInt("关闭底色后仍有居中拉线", rails, 1);
+    expectInt("显式胶囊底色只画一次", fills, 1);
+    expectInt("显式胶囊边框只画一次", borders, 1);
 }
 
 }  // namespace
@@ -248,6 +293,7 @@ int main() {
     testVertical();
     testResize();
     testHandleBackground();
+    testGripCapsule();
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

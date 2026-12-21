@@ -1,6 +1,12 @@
 // NakedUI - 独立顶层弹出窗口 / 顶层菜单试点测试
 // 期望输出末行 fails=0。
+#include "nakedui/core/dispatch.h"
 #include "nakedui/core/placement.h"
+#include "nakedui/model/filter_table_model.h"
+#include "nakedui/model/vector_table_model.h"
+#include "nakedui/widgets/filterpanel.h"
+#include "nakedui/widgets/tableview.h"
+#include <memory>
 #include "nakedui/core/window.h"
 #include "nakedui/graphics/font.h"
 #include "nakedui/widgets/combobox.h"
@@ -65,6 +71,90 @@ protected:
         return true;
     }
 };
+
+struct CountingFilter : FilterTableModel {
+    explicit CountingFilter(TableModel* model, int& counter) : writes(counter) { setSource(model); }
+    void applyColumnFilter(int col, std::vector<std::string> values) override {
+        ++writes;
+        FilterTableModel::applyColumnFilter(col, std::move(values));
+    }
+    void applyColumnNone(int col) override {
+        ++writes;
+        FilterTableModel::applyColumnNone(col);
+    }
+    int& writes;
+};
+
+FilterPanel* currentFilter(Window& owner) {
+    if (owner.usesTopLevelPopups()) {
+        if (owner.popupWindows().empty()) return nullptr;
+        auto* host = dynamic_cast<PopupWindow*>(owner.popupWindows().back());
+        return host ? dynamic_cast<FilterPanel*>(host->content()) : nullptr;
+    }
+    return owner.overlays().empty() ? nullptr : dynamic_cast<FilterPanel*>(owner.overlays().back());
+}
+
+void testFilterLifetime(Window::PopupPanelMode mode) {
+    Window owner;
+    owner.setPopupPanelMode(mode);
+    owner.setGeometry(Rect(100, 100, 500, 360));
+    VectorTableModel source;
+    source.setHeaders({"状态"});
+    source.setRowCount(2);
+    source.setCell(0, 0, "A");
+    source.setCell(1, 0, "B");
+    int oldWrites = 0, newWrites = 0, completed = 0;
+    CountingFilter next(&source, newWrites);
+    auto view = std::make_unique<TableView>(&owner);
+    view->setGeometry(owner.rect());
+    view->setFilterEnabled(true);
+    for (int i = 0; i < 100; ++i) {
+        auto old = std::make_unique<CountingFilter>(&source, oldWrites);
+        view->setModel(old.get());
+        view->setColumnFiltered(0, true);
+        view->openFilterPanel(0);
+        auto* panel = currentFilter(owner);
+        if (!panel) break;
+        // 模拟消息队列已复制的回调。面板和模型都可能在送达前消失。
+        auto apply = panel->onApply;
+        auto none = panel->onApplyNone;
+        auto only = panel->onOnlyThis;
+        auto dismiss = panel->onDismiss;
+        auto closed = panel->onClosed;
+        view->setModel(i % 2 ? &next : nullptr);
+        if (view->filterPanelOpen() || view->columnFiltered(0)) {
+            view->closeFilterPanel();
+            break;
+        }
+        old.reset();
+        post([=] {
+            apply(0, {"A"});
+            none(0);
+            only(0, "B");
+            dismiss();
+            closed();
+        });
+        view->setModel(&next);
+        view->openFilterPanel(0);
+        detail::dispatchDrain();
+        auto* fresh = currentFilter(owner);
+        if (!fresh || !view->filterPanelOpen() || oldWrites || newWrites != i) break;
+        fresh->onApply(0, {i % 2 ? "A" : "B"});
+        if (next.rowCount() != 1 || next.cellText(0, 0) != (i % 2 ? "A" : "B")) break;
+        if (i == 99) {
+            post([apply = fresh->onApplyNone, close = fresh->onClosed] { apply(0); close(); });
+            view.reset();
+        } else {
+            view->closeFilterPanel();
+        }
+        detail::dispatchDrain();
+        ++completed;
+    }
+    check(completed == 100 && !oldWrites && newWrites == 100,
+          owner.usesTopLevelPopups() ? "原生筛选面板换源并释放 100 次" : "浮层筛选面板换源并释放 100 次",
+          "completed=" + std::to_string(completed) + " old=" + std::to_string(oldWrites) +
+          " new=" + std::to_string(newWrites));
+}
 
 } // namespace
 
@@ -341,6 +431,8 @@ int main() {
         win.hide();
     }
 
+    testFilterLifetime(Window::PopupPanelMode::Overlay);
+    testFilterLifetime(Window::PopupPanelMode::TopLevel);
     std::printf("\nfails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
 }

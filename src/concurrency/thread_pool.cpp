@@ -1,27 +1,6 @@
 #include "thread_pool.h"
 
-#include <exception>
-
 namespace nui {
-
-namespace {
-
-// 每做完一项就减一；减到 0 的那一项负责唤醒调用线程。
-// 放在析构里，是为了 job(i) 抛异常时计数也能落回 0，不会把调用线程永久挂住。
-struct ItemGuard {
-    std::atomic<int>& left;
-    std::mutex& mutex;
-    std::condition_variable& done;
-
-    ~ItemGuard() {
-        if (left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            std::lock_guard<std::mutex> lk(mutex);
-            done.notify_all();
-        }
-    }
-};
-
-}  // namespace
 
 ThreadPool::ThreadPool(int threads) {
     if (threads < 1) threads = 1;
@@ -45,14 +24,10 @@ void ThreadPool::runJob(const std::function<void(int)>& job, int count) {
     for (;;) {
         const int i = next_.fetch_add(1, std::memory_order_relaxed);
         if (i >= count) break;
-        ItemGuard guard{remaining_, mutex_, done_};
         try {
             job(i);
         } catch (...) {
-            // 单项异常就地吞掉：计数已经减了，循环继续领下一项。
-            // 让异常逃出去会让调用线程跳过 done_.wait —— 那时 worker 还在写目标
-            // 像素，下一次 parallelFor 又会复用同一个 remaining_，正是踩堆的入口。
-            // 渲染任务本身不抛异常；真抛了也只是这一块 tile 没画出来。
+            // 保留既有单项异常隔离行为，继续处理本批后续任务。
         }
     }
 }
@@ -85,7 +60,6 @@ void ThreadPool::submit(int count, const std::function<void(int)>& fn) {
         job_ = fn;
         jobCount_ = count;
         next_.store(0, std::memory_order_relaxed);
-        remaining_.store(count, std::memory_order_release);
         ++generation_;
     }
     work_.notify_all();
@@ -106,11 +80,9 @@ void ThreadPool::wait() {
         if (job && count > 0) runJob(job, count);
         {
             std::unique_lock<std::mutex> lk(mutex_);
-            done_.wait(lk, [this] { return remaining_.load(std::memory_order_acquire) == 0; });
-        }
-        {
-            // job_ 的清理必须在锁里：worker 是在锁里读它的，裸着写就是数据竞争
-            std::lock_guard<std::mutex> lk(mutex_);
+            // 所有下标都已领出。最后一项完成之后，旧 worker 仍会再读一次 next_。
+            // 只有它们都离开 runJob，才可以在下一批把 next_ 重新置零。
+            done_.wait(lk, [this] { return activeWorkers_ == 0; });
             job_ = nullptr;
         }
         running_.clear(std::memory_order_release);
@@ -135,7 +107,7 @@ void ThreadPool::wait() {
 }
 
 void ThreadPool::workerLoop() {
-    int seen = 0;
+    unsigned seen = 0;
     for (;;) {
         std::function<void(int)> job;
         int count = 0;
@@ -144,11 +116,17 @@ void ThreadPool::workerLoop() {
             work_.wait(lk, [this, &seen] { return stop_ || generation_ != seen; });
             if (stop_) return;
             seen = generation_;
+            if (!job_ || next_.load(std::memory_order_relaxed) >= jobCount_) continue;
             job = job_;
             count = jobCount_;
+            ++activeWorkers_;
         }
-        if (!job || count <= 0) continue;
-        runJob(job, count);   // 单项异常已在 runJob 里就地吃掉
+        runJob(job, count);
+        job = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (--activeWorkers_ == 0) done_.notify_one();
+        }
     }
 }
 

@@ -1,3 +1,4 @@
+#include "nakedui/core/language.h"
 #include "nakedui/widgets/dialog.h"
 
 #include "nakedui/graphics/icon.h"
@@ -608,18 +609,18 @@ void Dialog::paint(Canvas& c) {
                    AlignLeft | AlignVCenter | TextEllipsis | TextClip);
 
         // 右上角关闭键（PipeUI TitleBarButton）：整格 hover 底 + 前景色 ×，常态无底只用次级色。
-        if (hoverClose_ && cb.w > 0) {
+        if (closeHoverLevel_ > 0.f && cb.w > 0) {
             if (overlay) {
                 c.save();
                 c.clipRoundRect(card, radius);
-                c.fillRect(cb, st.closeHoverBg);
+                c.fillRect(cb, st.closeHoverBg.withAlpha(int(st.closeHoverBg.a * closeHoverLevel_)));
                 c.restore();
             } else {
-                c.fillRect(cb, st.closeHoverBg);
+                c.fillRect(cb, st.closeHoverBg.withAlpha(int(st.closeHoverBg.a * closeHoverLevel_)));
             }
         }
         if (cb.w > 0) {
-            const Color glyph = hoverClose_ ? st.closeGlyphHover : st.closeGlyph;
+            const Color glyph = Color::lerp(st.closeGlyph, st.closeGlyphHover, closeHoverLevel_);
             const int gs = dp(kTitleGlyph);
             if (const PathRef x = iconPaintGeometry(IconId::Close, gs, 1.6f)) {
                 c.fillPath(x, Point(cb.x + (cb.w - gs) / 2, cb.y + (cb.h - gs) / 2), glyph);
@@ -666,10 +667,18 @@ bool Dialog::mousePressEvent(MouseEvent& e) {
     return true;  // 模态：点在卡片外也只是吃掉，不穿透
 }
 
+void Dialog::leaveEvent() {
+    if (!hoverClose_) return;
+    hoverClose_ = false;
+    anim::transition(this, closeHoverLevel_, 0.f, theme().motionFastMs, ease::outCubic());
+    update(closeButtonRect());
+}
+
 bool Dialog::mouseMoveEvent(MouseEvent& e) {
     const bool hover = closeButtonRect().contains(e.pos());
     if (hover != hoverClose_) {
         hoverClose_ = hover;
+        anim::transition(this, closeHoverLevel_, hover ? 1.f : 0.f, theme().motionFastMs, ease::outCubic());
         update(closeButtonRect());
     }
     e.accept();
@@ -729,6 +738,11 @@ Dialog* showMessageDialog(Window* owner, const MessageDialogOptions& opt) {
     auto* d = new Dialog(owner, opt.title);
     d->setMessage(opt.message);
     d->addButton(opt.okText, ButtonVariant::Primary, {});
+    bindLanguage(*d, [d, defaultTitle = opt.title == "提示", defaultButton = opt.okText == "知道了"] {
+        if (defaultTitle) d->setTitle(tr("dialog.notice"));
+        if (defaultButton) d->buttonAt(0)->setText(tr("dialog.gotIt"));
+        d->notifyStyleChanged();
+    });
     d->open(opt.presentation);
     return d;
 }
@@ -746,6 +760,11 @@ Dialog* showConfirmDialog(Window* owner, const std::string& title, const std::st
     d->setMessage(message);
     d->addButton(cancelText, ButtonVariant::Secondary, {});
     d->addButton(okText, ButtonVariant::Primary, std::move(onConfirm));
+    bindLanguage(*d, [d, ok = okText == "确定", cancel = cancelText == "取消"] {
+        if (cancel) d->buttonAt(0)->setText(tr("common.cancel"));
+        if (ok) d->buttonAt(1)->setText(tr("common.ok"));
+        d->notifyStyleChanged();
+    });
     d->open(presentation);
     return d;
 }

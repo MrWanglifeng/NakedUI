@@ -115,6 +115,7 @@ std::size_t layoutBytes(const TextLayout& l) {
 } // namespace
 
 FontEngine* fontEngine() { return g_engine; }
+std::uint64_t fontEngineGeneration() { return g_engineGeneration.load(); }
 void setFontEngine(FontEngine* engine) {
     if (g_engine == engine) return;
     g_engine = engine;

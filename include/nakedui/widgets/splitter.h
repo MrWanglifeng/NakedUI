@@ -12,6 +12,7 @@
 //   - 拖动只动被拖的两格，其余各格位置不动（总长守恒）；
 //   - 拉不开就停在边上，不把相邻格挤成负数。
 #pragma once
+#include "nakedui/anim/hover.h"
 
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
@@ -109,7 +110,7 @@ private:
     std::vector<int> sizes_;         // 沿轴像素（每次布局按份额重算）
     std::vector<double> weights_;    // 每格占的份额：窗口缩放按它重算，不攒累计误差
     int hoverHandle_ = -1;
-    float hover01_ = 0.f;   // 把手 hover 渐入系数（SplitterStyle.hover）
+    detail::ItemHover<int> handles_;
     int dragHandle_ = -1;
     int dragStart_ = 0;
     std::vector<int> dragBase_;

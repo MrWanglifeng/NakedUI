@@ -129,6 +129,7 @@ bool PlainTextEdit::mouseMoveEvent(MouseEvent& e) {
         const bool over = (vBar_.visible && vBar_.zone.contains(p)) || (hBar_.visible && hBar_.zone.contains(p));
         if (over != barHover_) {
             barHover_ = over;
+            detail::animate01(this, barHoverLevel_, over, style().focus);
             update();
         }
         return false;
@@ -487,6 +488,7 @@ void PlainTextEdit::leaveEvent() {
     hovered_ = false;
     detail::animate01(this, hover01_, false, style().focus);
     barHover_ = false;
+    detail::animate01(this, barHoverLevel_, false, style().focus);
     update();
 }
 

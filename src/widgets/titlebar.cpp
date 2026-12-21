@@ -634,7 +634,7 @@ void TitleBar::paint(Canvas& c) {
         const Rect br = buttonRect(b);
         if (br.isEmpty()) continue;
         const bool active = (pressed_ == b) || (hover_ == b && pressed_ == Btn::None);
-        if (active) {
+        if (active || (pressed_ == Btn::None && lastHover_ == b && hover01_ > 0)) {
             const bool isClose = (b == Btn::Close);
             const Color full = isClose ? (pressed_ == b ? s.closePressed : s.closeHover)
                                        : (pressed_ == b ? s.buttonPressed : s.buttonHover);
@@ -642,8 +642,9 @@ void TitleBar::paint(Canvas& c) {
                                            : detail::mix01(Color(full.r, full.g, full.b, 0), full, hover01_);
             if (bg.a > 0) c.fillRect(br, bg);
         }
-        const bool inverted = active && (b == Btn::Close);
-        const Color fg = inverted ? Color(0xFF, 0xFF, 0xFF) : (active ? s.buttonGlyphActive : s.buttonGlyph);
+        const auto hot = b == Btn::Close ? Color(255, 255, 255) : s.buttonGlyphActive;
+        const float fade = pressed_ == b ? 1.f : lastHover_ == b && pressed_ == Btn::None ? hover01_ : 0.f;
+        const Color fg = detail::mix01(s.buttonGlyph, hot, fade);
         drawGlyph(c, b, br, fg);
     }
 

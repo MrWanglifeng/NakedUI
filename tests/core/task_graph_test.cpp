@@ -215,6 +215,37 @@ int main() {
         check(w >= 1 && w <= 32, "[12] 默认线程数夹在 [1, 32]", std::to_string(w));
     }
 
+    // 同一优先级的就绪节点跨多个存储块，跳过被取消的头、中、尾节点。
+    {
+        nui::TaskGraph g(1);
+        std::atomic<bool> release{false};
+        auto root = g.add([&] { spinUntil(release); });
+        std::vector<nui::TaskHandle> handles;
+        std::vector<int> order, expected;
+        for (int i = 0; i < 1025; ++i) {
+            handles.push_back(g.add([&, i] { order.push_back(i); }));
+            if (i % 255 == 0 || i == 1024) handles.back().cancel();
+            else expected.push_back(i);
+        }
+        auto finish = g.add([&] { order.push_back(-1); }, {root, handles[256], handles[1023]});
+        expected.push_back(-1);
+        release = true;
+        g.waitIdle();
+        check(order == expected && finish.done() && !finish.cancelled(), "[13] 跨块 FIFO、取消与汇合依赖");
+        auto last = g.add([&] { order.push_back(-2); });
+        last.wait();
+        check(order.back() == -2 && g.pending() == 0, "[13] 队列排空后重新入队并唤醒");
+    }
+    {
+        nui::TaskGraph g(1);
+        auto failed = g.add([] { throw std::runtime_error("late"); });
+        failed.wait();
+        std::atomic<int> ran{0};
+        auto late = g.add([&] { ++ran; }, {failed});
+        late.wait();
+        check(failed.failed() && late.cancelled() && ran == 0, "[14] 失败后添加的下游仍须取消");
+    }
+
     std::printf("\nOK pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

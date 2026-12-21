@@ -64,6 +64,9 @@ public:
     // 局部重绘：只光栅化 regions 覆盖的 tile（矩形应是 tile 对齐的，可来自 TileGrid）
     void render(Surface& target, const DisplayList& list, const std::vector<Rect>& regions);
 
+    // 仅供离屏图元批次。按绘制顺序直接消费基础几何与文字，不保留逐项帧缓存。
+    bool renderFlatBatch(Surface& target, const DisplayList& list);
+
     // ---- M3：派发与等待两段式 ----
     // render() == submit() + waitRender()，行为完全不变。
     // 拆开的意义：submit() 做完 prepare 与派发就返回，调用方可以在这段时间里

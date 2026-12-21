@@ -1,3 +1,4 @@
+#include "nakedui/core/language.h"
 #include "nakedui/widgets/filterpanel.h"
 
 #include "nakedui/core/color_util.h"
@@ -14,15 +15,8 @@ namespace nui {
 
 namespace {
 
-// 值列表的"仅筛选此项"：悬停到某一行时，行右端浮出这枚小按钮（PipeUI 同款）。
+// 值列表的「仅筛选此项」：悬停到某一行时，行右端浮出这枚小按钮（PipeUI 同款）。
 // 文案固定，宽度也就固定，所以文字区永远给它留位 —— 悬停时不会因为按钮出现而重排。
-constexpr const char* kOnlyText = "仅筛选此项";
-constexpr const char* kAllText = "全选";
-constexpr const char* kNoneText = "清空";
-constexpr const char* kInvertText = "反选";
-constexpr const char* kClearText = "清除筛选";
-constexpr const char* kOkText = "确定";
-constexpr const char* kCancelText = "取消";
 
 char lowerAscii(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; }
 
@@ -50,12 +44,17 @@ FilterPanel::FilterPanel(Widget* parent) : Widget(parent) {
     // 面板里唯一的常驻子控件：搜索框。它不是"每格一个控件"那种用法，
     // 面板一次只活一个，副作用为零。
     search_ = new LineEdit(this);
-    search_->setPlaceholder("搜索值…");
+    bindLanguage(*this, [this] {
+        search_->setPlaceholder(title_.empty() ? tr("filter.search") : tr("filter.column", {title_}));
+        updateGeometry();
+        update();
+    });
     search_->setInnerPadding(4);
     searchConn_ = search_->textChanged.connect([this](const std::string& t) {
         if (searchText_ == t) return;
         searchText_ = t;
         offsetY_ = 0;
+        rowFade_.clear(this);
         hoverRow_ = -1;
         rebuildShown();
         update();
@@ -72,7 +71,7 @@ FilterPanel::~FilterPanel() {
 // ------------------------------------------------------------------ 打开
 
 void FilterPanel::open(int column, std::string title, std::vector<std::string> values,
-                       std::vector<std::string> selected) {
+                       std::vector<std::string> selected, bool selectNone) {
     column_ = column;
     title_ = std::move(title);
     values_ = std::move(values);
@@ -82,10 +81,11 @@ void FilterPanel::open(int column, std::string title, std::vector<std::string> v
     if (!std::is_sorted(values_.begin(), values_.end()))
         std::sort(values_.begin(), values_.end());
     checked_.assign(values_.size(), 0);
-    if (selected.empty()) {
+    noneOnOpen_ = selectNone;
+    if (!selectNone && selected.empty()) {
         // 空 = 全选（与 PipeUI 一致：没筛等于所有值都留着）
         std::fill(checked_.begin(), checked_.end(), 1);
-    } else {
+    } else if (!selectNone) {
         // 用哈希查勾选：百万个值 × 几百个已选项时，逐个 std::find 是 1e8 次比较，
         // 面板会像"没记住筛选状态"一样卡半天才弹出来。
         std::unordered_set<std::string_view> picked;
@@ -94,15 +94,15 @@ void FilterPanel::open(int column, std::string title, std::vector<std::string> v
         for (std::size_t i = 0; i < values_.size(); ++i)
             if (picked.count(values_[i]) != 0) checked_[i] = 1;
     }
-    snapshot_ = checked_;
 
     searchText_.clear();
     if (search_) {
         // setText 会触发 textChanged，那条路径只做 rebuildShown，这里再显式来一次也幂等
         search_->setText(std::string());
-        search_->setPlaceholder(title_.empty() ? "搜索值…" : ("搜索「" + title_ + "」的值…"));
+        search_->setPlaceholder(title_.empty() ? tr("filter.search") : tr("filter.column", {title_}));
     }
     offsetY_ = 0;
+    rowFade_.clear(this);
     hoverRow_ = -1;
     hoverOnly_ = false;
     pressedRow_ = -1;
@@ -118,6 +118,7 @@ void FilterPanel::setSearchText(std::string text) {
         if (searchText_ != text) {           // setText 判定"没变"时不会发信号，这里补一次
             searchText_ = text;
             offsetY_ = 0;
+            rowFade_.clear(this);
             hoverRow_ = -1;
             rebuildShown();
             update();
@@ -127,6 +128,7 @@ void FilterPanel::setSearchText(std::string text) {
     if (searchText_ == text) return;
     searchText_ = std::move(text);
     offsetY_ = 0;
+    rowFade_.clear(this);
     hoverRow_ = -1;
     rebuildShown();
     update();
@@ -192,7 +194,7 @@ Size FilterPanel::wantedSize(int minWidth, int maxHeight) const {
     // 上限：一列全是长备注时不能撑满整屏
     textW = std::min(textW, dp(170));
 
-    const int onlyW = measureTextStandalone(std::string(kOnlyText), f, sc).w + dp(16);
+    const int onlyW = measureTextStandalone(tr("filter.only"), f, sc).w + dp(16);
     int w = dp(kPad) * 2 + dp(kBoxSize) + dp(10) + textW + dp(8) + onlyW + dp(kBarGutter);
     w = std::max(w, dp(kMinWidth));
     w = std::min(w, dp(kMaxWidth));
@@ -249,6 +251,7 @@ void FilterPanel::scrollToBarY(int y) {
     // 溢出成负数后 offsetY_ 变负，绘制端拿它当行号就是越界访存 —— 之前的闪退。
     const long long off = static_cast<long long>(maxOff) * (top - bar.y) / travel;
     offsetY_ = static_cast<int>(std::clamp<long long>(off, 0, maxOff));
+    rowFade_.clear(this);
     hoverRow_ = -1;
     hoverOnly_ = false;
     update();
@@ -268,15 +271,15 @@ Rect FilterPanel::onlyButtonRect(const Rect& row, const std::string& text) const
     return Rect(row.right() - dp(4) - w, row.y + (row.h - h) / 2, w, h);
 }
 
-const char* FilterPanel::toolsLabel(int index) const {
-    // 「全选 / 清空」是同一枚按钮：全部勾上时变成"清空"（PipeUI 在这里用的是固定文案）
+std::string FilterPanel::toolsLabel(int index) const {
+    // 「全选 / 清空」是同一枚按钮：全部勾上时变成「清空」（PipeUI 在这里用的是固定文案）
     switch (index) {
     case 0:
-        return checkedCount() == static_cast<int>(checked_.size()) && !checked_.empty() ? kNoneText : kAllText;
+        return checkedCount() == static_cast<int>(checked_.size()) && !checked_.empty() ? tr("filter.none") : tr("filter.all");
     case 1:
-        return kInvertText;
+        return tr("filter.invert");
     default:
-        return kClearText;
+        return tr("filter.clear");
     }
 }
 
@@ -306,8 +309,8 @@ Rect FilterPanel::footerButtonRect(int index) const {
     f.pointSize = theme().fontNormal;
     const int y = rect().h - shadowExtent() - pad - dp(kFooterH);
     const int h = dp(kFooterH);
-    const int wOk = measureTextStandalone(std::string(kOkText), f, sc).w + dp(28);
-    const int wCancel = measureTextStandalone(std::string(kCancelText), f, sc).w + dp(24);
+    const int wOk = measureTextStandalone(tr("common.ok"), f, sc).w + dp(28);
+    const int wCancel = measureTextStandalone(tr("common.cancel"), f, sc).w + dp(24);
     // index 0 = 确定（最右），1 = 取消（确定左边）
     if (index == 0) return Rect(rect().w - pad - wOk, y, wOk, h);
     return Rect(rect().w - pad - wOk - dp(8) - wCancel, y, wCancel, h);
@@ -358,6 +361,7 @@ const FilterPanelStyle& FilterPanel::style() const {
 void FilterPanel::notifyStyleChanged() {
     styleDirty_ = true;
     Widget::notifyStyleChanged();
+    layoutSearch();
 }
 
 // ------------------------------------------------------------------ 绘制
@@ -382,8 +386,8 @@ void FilterPanel::paint(Canvas& c) {
     const Rect lr = listRect();
     if (shown_.empty()) {
         c.setFont(FontSpec{t.fontFamily, t.fontNormal, false, false});
-        c.drawText(lr, values_.empty() ? std::string("这一列没有可选值")
-                                       : std::string("没有匹配的值"),
+        c.drawText(lr, values_.empty() ? tr("filter.empty")
+                                       : tr("filter.noMatches"),
                    fs.textMuted, AlignHCenter | AlignVCenter);
     }
 
@@ -403,12 +407,12 @@ void FilterPanel::paint(Canvas& c) {
             const Rect row = rowRect(i);
             if (row.bottom() < lr.y || row.y > lr.bottom()) continue;
             const bool hov = (i == hoverRow_);
-            if (hov) {
+            if (const float fade = rowFade_.level(i + 1); fade > 0) {
                 const Color& hb = fs.rowHover;
                 const SurfaceGeometry g = makeSurfaceGeometry(
                     row.adjusted(dp(2), 0, dp(2), 0), fs.rowHoverRadius, 0, false, c.scaleFactor());
                 c.fillRoundRect(g.fill, g.fillRadius,
-                                detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_));
+                                detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, fade));
             }
 
             // 勾选框（复用外观函数，只有盒子，文字自己画以便裁剪）
@@ -417,12 +421,12 @@ void FilterPanel::paint(Canvas& c) {
             VisualState st;
             st.enabled = true;
             st.hovered = hov;
-            st.hover01 = hov ? 1.f : 0.f;
+            st.hover01 = rowFade_.level(i + 1);
             paintCheckVisual(c, boxRect, t, cs, st, isChecked(vi) ? 1.f : 0.f, false, CheckShape::Box,
                              std::string(), Rect(), 0);
 
             // 文字：右端永远给「仅筛选此项」留位（悬停时按钮出现，不重排）
-            const Rect only = onlyButtonRect(row, kOnlyText);
+            const Rect only = onlyButtonRect(row, tr("filter.only"));
             const int textX = boxRect.right() + dp(8);
             const Rect textRect(textX, row.y, std::max(0, only.x - dp(6) - textX), row.h);
             if (textRect.w > 0) {
@@ -438,7 +442,7 @@ void FilterPanel::paint(Canvas& c) {
                     makeSurfaceGeometry(only, 3, 0, false, c.scaleFactor());
                 paintSurfaceFill(c, g, onBtn ? fs.accent : withAlpha(fs.accent, 34));
                 c.setFont(FontSpec{t.fontFamily, t.fontSmall, false, false});
-                c.drawText(only, std::string(kOnlyText), onBtn ? fs.accentText : fs.accent,
+                c.drawText(only, tr("filter.only"), onBtn ? fs.accentText : fs.accent,
                            AlignHCenter | AlignVCenter);
             }
         }
@@ -466,9 +470,9 @@ void FilterPanel::paint(Canvas& c) {
             st.enabled = true;
             st.hovered = (i == pressedTool_ || i == hoverTool_);
             st.pressed = (i == pressedTool_);
-            // 第二枚是"清除筛选"：没有筛选时它没有意义，画成禁用态
+            // 第二枚是「清除筛选」：没有筛选时它没有意义，画成禁用态
             if (i == 2) st.enabled = checkedCount() < static_cast<int>(checked_.size()) || !searchText_.empty();
-            st.hover01 = st.hovered ? 1.f : 0.f;
+            st.hover01 = st.pressed ? 1.f : buttonFade_.level(i + 1);
             paintButtonVisual(c, br, t, bs, st, std::string(toolsLabel(i)), t.fontSmall);
         }
     }
@@ -478,10 +482,9 @@ void FilterPanel::paint(Canvas& c) {
         const Rect cancelR = footerButtonRect(1);
         const Rect okR = footerButtonRect(0);
         const Rect countR(dp(kPad), cancelR.y, std::max(0, cancelR.x - dp(kPad) - dp(8)), cancelR.h);
-        char buf[96];
-        std::snprintf(buf, sizeof buf, "已选 %d / %d", checkedCount(), static_cast<int>(values_.size()));
+        const auto count = tr("filter.count", {std::to_string(checkedCount()), std::to_string(values_.size())});
         c.setFont(FontSpec{t.fontFamily, t.fontSmall, false, false});
-        c.drawText(countR, std::string(buf), fs.textMuted, AlignLeft | AlignVCenter);
+        c.drawText(countR, count, fs.textMuted, AlignLeft | AlignVCenter);
 
         const ButtonStyle primary = resolveButton(t, ButtonVariant::Primary);
         const ButtonStyle secondary = resolveButton(t, ButtonVariant::Secondary);
@@ -489,14 +492,14 @@ void FilterPanel::paint(Canvas& c) {
         stOk.enabled = true;
         stOk.pressed = (pressedFooter_ == 0);
         stOk.hovered = (pressedFooter_ == 0 || hoverFooter_ == 0);
-        stOk.hover01 = stOk.hovered ? 1.f : 0.f;
-        paintButtonVisual(c, okR, t, primary, stOk, std::string(kOkText), t.fontNormal);
+        stOk.hover01 = stOk.pressed ? 1.f : buttonFade_.level(4);
+        paintButtonVisual(c, okR, t, primary, stOk, tr("common.ok"), t.fontNormal);
         VisualState stCancel;
         stCancel.enabled = true;
         stCancel.pressed = (pressedFooter_ == 1);
         stCancel.hovered = (pressedFooter_ == 1 || hoverFooter_ == 1);
-        stCancel.hover01 = stCancel.hovered ? 1.f : 0.f;
-        paintButtonVisual(c, cancelR, t, secondary, stCancel, std::string(kCancelText), t.fontNormal);
+        stCancel.hover01 = stCancel.pressed ? 1.f : buttonFade_.level(5);
+        paintButtonVisual(c, cancelR, t, secondary, stCancel, tr("common.cancel"), t.fontNormal);
     }
 
     // 内容画完追加一次（阴影、角标、渐变）：默认不设，等于没有
@@ -529,14 +532,14 @@ bool FilterPanel::focusGlow(FocusGlowSpec& out) const {
     } else if (hoverRow_ >= 0 && hoverRow_ < static_cast<int>(shown_.size())) {
         const Rect row = rowRect(hoverRow_);
         if (hoverOnly_ || pressedOnly_) {
-            target = onlyButtonRect(row, std::string(kOnlyText));
+            target = onlyButtonRect(row, tr("filter.only"));
             radius = 3;
             strength = pressedOnly_ ? 0.85f : 0.45f;
-        } else if (hover01_ > 0.001f) {
+        } else if (rowFade_.level(hoverRow_ + 1) > 0.001f) {
             // 与 paint 的 makeSurfaceGeometry(row.adjusted(dp(2), 0, dp(2), 0), ...) 完全同矩形。
             target = row.adjusted(dp(2), 0, dp(2), 0);
             radius = std::max(1, fs.rowHoverRadius);
-            strength = hover01_ * 0.45f;
+            strength = rowFade_.level(hoverRow_ + 1) * 0.45f;
         }
     }
     if (target.isEmpty() || strength <= 0.001f) return false;
@@ -551,6 +554,10 @@ bool FilterPanel::focusGlow(FocusGlowSpec& out) const {
 
 void FilterPanel::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
+    layoutSearch();
+}
+
+void FilterPanel::layoutSearch() {
     if (!search_) return;
     const int pad = dp(kPad);
     search_->setGeometry(Rect(pad, pad, std::max(0, rect().w - pad * 2), dp(kSearchH)));
@@ -575,7 +582,7 @@ int FilterPanel::rowOfPoint(const Point& p, bool* onOnlyButton) const {
     if (!lr.contains(p)) return -1;   // 空矩形时 contains 恒 false，正好
     const int i = (p.y - lr.y + offsetY_) / std::max(1, dp(kRowH));
     if (i < 0 || i >= static_cast<int>(shown_.size())) return -1;
-    if (onOnlyButton) *onOnlyButton = onlyButtonRect(rowRect(i), kOnlyText).contains(p);
+    if (onOnlyButton) *onOnlyButton = onlyButtonRect(rowRect(i), tr("filter.only")).contains(p);
     return i;
 }
 
@@ -588,6 +595,7 @@ bool FilterPanel::mouseMoveEvent(MouseEvent& e) {
         return true;
     }
     if (scrollBarThumbRect().contains(e.pos()) && hoverRow_ >= 0) {
+        rowFade_.clear(this);
         hoverRow_ = -1;
         hoverOnly_ = false;
         update();
@@ -604,6 +612,7 @@ bool FilterPanel::mouseMoveEvent(MouseEvent& e) {
     if (footerButtonRect(0).contains(e.pos())) hf = 0;
     else if (footerButtonRect(1).contains(e.pos())) hf = 1;
     if (ht != hoverTool_ || hf != hoverFooter_) {
+        buttonFade_.move(this, hf >= 0 ? hf + 4 : ht + 1, style().hover);
         hoverTool_ = ht;
         hoverFooter_ = hf;
         update();
@@ -611,10 +620,7 @@ bool FilterPanel::mouseMoveEvent(MouseEvent& e) {
     bool onOnly = false;
     const int row = rowOfPoint(e.pos(), &onOnly);
     if (row != hoverRow_ || onOnly != hoverOnly_) {
-        if (row != hoverRow_) {
-            if (row >= 0) detail::fadeIn01(this, hover01_, style().hover);
-            else detail::animate01(this, hover01_, false, style().hover);
-        }
+        rowFade_.move(this, row + 1, style().hover);
         hoverRow_ = row;
         hoverOnly_ = onOnly;
         update();
@@ -629,7 +635,8 @@ bool FilterPanel::mouseMoveEvent(MouseEvent& e) {
 
 void FilterPanel::leaveEvent() {
     if (hoverRow_ < 0 && !hoverOnly_ && hoverTool_ < 0 && hoverFooter_ < 0) return;
-    if (hoverRow_ >= 0) detail::animate01(this, hover01_, false, style().hover);
+    rowFade_.move(this, 0, style().hover);
+    buttonFade_.move(this, 0, style().hover);
     hoverRow_ = -1;
     hoverOnly_ = false;
     hoverTool_ = -1;
@@ -724,8 +731,8 @@ bool FilterPanel::mouseReleaseEvent(MouseEvent& e) {
             searchText_.clear();
             if (search_) search_->setText(std::string());
             rebuildShown();
-            applyNow();                 // 全选 → 空 values → 清除该列筛选
-            closeSelf(false, true);     // 已经写回，别再走一次确定
+            noneOnOpen_ = false;
+            closeSelf(false);
             return true;
         }
         update();
@@ -756,8 +763,7 @@ bool FilterPanel::mouseReleaseEvent(MouseEvent& e) {
                 // 「仅筛选此项」当场生效：只留这一个值，写回筛选后直接收面板
                 std::fill(checked_.begin(), checked_.end(), 0);
                 checked_[static_cast<std::size_t>(vi)] = 1;
-                applyNow();
-                closeSelf(false, true);
+                closeSelf(false);
                 return true;
             }
             setChecked(vi, !isChecked(vi));
@@ -778,6 +784,7 @@ bool FilterPanel::wheelEvent(MouseEvent& e) {
     const int lines = e.wheelDelta() / 120 * 3;
     offsetY_ = std::max(0, std::min(maxOff, offsetY_ - lines * dp(kRowH)));
     // 滚过的新一行不该继续显示旧行的悬停按钮
+    rowFade_.clear(this);
     hoverRow_ = -1;
     hoverOnly_ = false;
     update();
@@ -825,7 +832,9 @@ void FilterPanel::overlayClosing() {
 // ------------------------------------------------------------------ 生效 / 关闭
 
 void FilterPanel::applyNow() {
-    if (!onApply && !onApplyNone) return;
+    const auto apply = onApply;
+    const auto applyNone = onApplyNone;
+    if (!apply && !applyNone) return;
     // 搜索框里有词时，写回的候选范围就是"搜索命中的这些行"：
     // 用户打了关键字再点确定，本意是"只留匹配的"，不该把没显示的几百万个值也全选进去。
     const bool searching = !searchText_.empty();
@@ -838,16 +847,16 @@ void FilterPanel::applyNow() {
         for (char c : checked_)
             if (c) ++picked;
     }
-    if (total > 0 && picked == 0) {
-        // 一个都不勾 = 这列 0 行。不能走"空 values"那条路，那条是"清除筛选"
-        if (onApplyNone) {
-            onApplyNone(column_);
+    if (picked == 0 && (searching || total > 0 || noneOnOpen_)) {
+        // 一个都不勾 = 这列 0 行。不能走"空 values"那条路，那条是「清除筛选」
+        if (applyNone) {
+            applyNone(column_);
             return;
         }
-        if (onApply) onApply(column_, {});
+        if (apply) apply(column_, {});
         return;
     }
-    if (!onApply) return;
+    if (!apply) return;
     std::vector<std::string> vals;
     if (searching) {
         vals.reserve(static_cast<std::size_t>(picked));
@@ -862,18 +871,15 @@ void FilterPanel::applyNow() {
         for (std::size_t i = 0; i < values_.size(); ++i)
             if (checked_[i]) vals.push_back(values_[i]);
     }
-    onApply(column_, std::move(vals));
+    apply(column_, std::move(vals));
 }
 
-void FilterPanel::closeSelf(bool cancelled, bool applied) {
-    // 勾选一直是本地状态，模型没被改过：取消不用回滚，直接收面板。
-    // applied=true 表示调用方已经自己写回过了（「仅筛选此项」立即生效那条路径）。
-    if (!cancelled && !applied) applyNow();
-    if (onDismiss) onDismiss();
-}
-
-void FilterPanel::dismissSelf() {
-    if (onDismiss) onDismiss();
+void FilterPanel::closeSelf(bool cancelled) {
+    // 写入时的 changed 可能同步换源并关闭面板，之后不再解引用 this。
+    const auto dismiss = onDismiss;
+    const Guard life = guard();
+    if (!cancelled) applyNow();
+    if (life.alive() && dismiss) dismiss();
 }
 
 }  // namespace nui

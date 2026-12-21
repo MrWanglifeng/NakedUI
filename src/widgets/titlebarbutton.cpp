@@ -126,7 +126,7 @@ void TitleBarButton::paint(Canvas& c) {
     }
     (void)kHoverShrinkDp;
 
-    const Color fg = isEnabled() ? (hover_ || pressed_ ? t.textPrimary : t.textSecondary)
+    const Color fg = isEnabled() ? detail::mix01(t.textSecondary, t.textPrimary, pressed_ ? 1.f : hover01_)
                                  : t.textDisabled;
 
     const int iconPx = iconExtent();

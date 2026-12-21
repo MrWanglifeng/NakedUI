@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(NakedUI VERSION 0.1.0 LANGUAGES CXX)
+include(CTest)
+include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -85,6 +87,10 @@ set(NUI_SOURCES_CORE
     src/concurrency/task_queue.cpp
     src/concurrency/thread_pool.cpp
     src/core/application.cpp
+    src/core/command.cpp
+    src/core/shortcut.cpp
+    src/core/undo.cpp
+    src/core/language.cpp
     src/core/dispatch.cpp
     src/core/dirty.cpp
     src/core/engine.cpp
@@ -114,6 +120,7 @@ set(NUI_SOURCES_RENDER
     src/graphics/mask8.cpp
     src/graphics/path.cpp
     src/graphics/shapes.cpp
+    src/graphics/scene.cpp
     src/graphics/stroke.cpp
     src/raster/aniso.cpp
     src/raster/aniso_simd.cpp
@@ -201,11 +208,27 @@ set(NUI_SOURCES_WIDGETS
     src/widgets/sidebar.cpp
     src/widgets/slider.cpp
     src/widgets/spinbox.cpp
+    src/widgets/doublespinbox.cpp
+    src/widgets/calendar.cpp
+    src/widgets/dateedit.cpp
+    src/widgets/graphicsview.cpp
+    src/widgets/chart.cpp
+    src/widgets/wizard.cpp
+    src/widgets/inputdialog.cpp
+    src/widgets/loadingspinner.cpp
+    src/widgets/listview.cpp
+    src/widgets/propertygrid.cpp
     src/widgets/splitter.cpp
     src/widgets/statusbar.cpp
     src/widgets/switch.cpp
     src/widgets/table/tableview.cpp
     src/widgets/table/table_find.cpp
+    src/widgets/table/table_query.cpp
+    src/widgets/table/table_columns.cpp
+    src/widgets/table/table_merge.cpp
+    src/widgets/table/table_clipboard.cpp
+    src/widgets/table/table_edit.cpp
+    src/widgets/table/table_history.cpp
     src/widgets/tabwidget.cpp
     src/widgets/text/lineedit.cpp
     src/widgets/text/plaintextedit.cpp
@@ -277,19 +300,37 @@ add_library(nakedui STATIC
 )
 
 target_include_directories(nakedui
-    PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PUBLIC  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+target_compile_features(nakedui PUBLIC cxx_std_20)
+add_library(NakedUI::nakedui ALIAS nakedui)
 
 # 平台系统库与宏：只在这里按平台分支，别散到各个 target 里
 if(NAKEDUI_PLATFORM STREQUAL "windows")
     target_compile_definitions(nakedui PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     target_link_libraries(nakedui PUBLIC user32 gdi32 imm32 shell32 d3d11 dxgi dcomp)
-    target_link_libraries(nakedui PRIVATE uiautomationcore oleaut32 ole32 windowscodecs uuid mpr)
+    target_link_libraries(nakedui PRIVATE uiautomationcore oleaut32 ole32 windowscodecs uuid mpr dxguid)
 endif()
 
 # 字体解析库由内核侧 TtfFontEngine 使用；头文件目录随 PUBLIC 一起带出去
 target_link_libraries(nakedui PRIVATE nkfont)
+
+# 静态库的最终链接还需要 nkfont。两种配置可以安装到同一个可移动前缀。
+include(CMakePackageConfigHelpers)
+set(nui_config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/NakedUI")
+configure_package_config_file(cmake/NakedUIConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/NakedUIConfig.cmake" INSTALL_DESTINATION "${nui_config_dir}")
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/NakedUIConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMinorVersion)
+install(TARGETS nakedui nkfont EXPORT NakedUITargets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}/$<CONFIG>")
+install(DIRECTORY include/nakedui nkfont/include/nfont DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(EXPORT NakedUITargets NAMESPACE NakedUI:: DESTINATION "${nui_config_dir}")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/NakedUIConfig.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/NakedUIConfigVersion.cmake"
+        DESTINATION "${nui_config_dir}")
 
 # codec_registry.cpp 里的 detail::registerPlatformImageCodecs() 需要有实现方：
 # 有平台后端时由后端提供，没有时由注册表自己给一个空实现（否则链接期缺失）。
@@ -332,6 +373,23 @@ add_executable(nakedui_bench bench/bench.cpp)
 target_include_directories(nakedui_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(nakedui_bench PRIVATE nakedui)
 
+if(WIN32)
+    # 百万行交互基准需要真实桌面，显式构建以免拖慢一般构建。
+    add_executable(nakedui_table_bench EXCLUDE_FROM_ALL bench/table_query_bench.cpp)
+    target_link_libraries(nakedui_table_bench PRIVATE nakedui psapi)
+    add_executable(nakedui_font_combo_bench EXCLUDE_FROM_ALL bench/font_combo_bench.cpp)
+    target_include_directories(nakedui_font_combo_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(nakedui_font_combo_bench PRIVATE nakedui)
+    add_executable(nakedui_graphics_stress EXCLUDE_FROM_ALL bench/graphics_stress.cpp)
+    target_include_directories(nakedui_graphics_stress PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(nakedui_graphics_stress PRIVATE nakedui)
+    if(MSVC)
+        target_compile_options(nakedui_table_bench PRIVATE /utf-8)
+        target_compile_options(nakedui_font_combo_bench PRIVATE /utf-8)
+        target_compile_options(nakedui_graphics_stress PRIVATE /utf-8)
+    endif()
+endif()
+
 # 内核隔离测速：只看 blend 内核本身，不掺光栅与任务图
 add_executable(nakedui_simd_bench bench/simd_bench.cpp)
 target_include_directories(nakedui_simd_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -345,6 +403,11 @@ target_link_libraries(nakedui_golden PRIVATE nakedui)
 add_executable(nakedui_aa_report bench/aa_report.cpp)
 target_include_directories(nakedui_aa_report PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(nakedui_aa_report PRIVATE nakedui)
+if(MSVC)
+    foreach(bench IN ITEMS nakedui_bench nakedui_simd_bench nakedui_golden nakedui_aa_report)
+        target_compile_options(${bench} PRIVATE /utf-8)
+    endforeach()
+endif()
 
 # ---------------------------------------------------------------- 单元测试
 #
@@ -354,7 +417,7 @@ target_link_libraries(nakedui_aa_report PRIVATE nakedui)
 #   3. 零告警（-Wall -Wextra，未用参数不报）
 #
 # 平台相关的（字体引擎、UIA、文字旋转、字形渲染）放在 WIN32 分支。
-function(nui_unit_test name src)
+function(nui_test_program name src)
     add_executable(${name} ${src})
     # 一律带 nkfont：字体相关用例要自己构造 TtfFontEngine，用不到的目标准静态链接不会拉进符号
     target_link_libraries(${name} PRIVATE nakedui nkfont ${ARGN})
@@ -367,16 +430,59 @@ function(nui_unit_test name src)
     endif()
 endfunction()
 
+# 基准和演示沿用原构建目标，但不进入 CTest。
+nui_test_program(dock_bench tests/widgets/dock_bench.cpp)
+if(NAKEDUI_PLATFORM STREQUAL "windows")
+    nui_test_program(text_render_demo tests/raster/text_render_demo.cpp)
+    nui_test_program(gdi_nfont_compare tests/text/gdi_nfont_compare.cpp gdi32 user32)
+endif()
+
+if(NOT BUILD_TESTING)
+    # 同一构建目录从 ON 切换到 OFF 时，覆盖上次生成的 CTestTestfile。
+    if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+        enable_testing()
+    endif()
+    return()
+endif()
+
+configure_file(tests/data/sbix.ttf tests/data/sbix.ttf COPYONLY)
+option(NAKEDUI_TEST_ISOLATE_IME "Disable third-party IMEs on the Windows test thread (ASan diagnostics only)" OFF)
+
+function(nui_unit_test name src)
+    set(label auto)
+    if(ARGC GREATER 2)
+        if(NOT ARGV2 MATCHES "^(desktop|deferred)$" OR ARGC GREATER 3)
+            message(FATAL_ERROR "Invalid test category for ${name}: ${ARGN}")
+        endif()
+        set(label "${ARGV2}")
+    endif()
+    nui_test_program(${name} ${src})
+    if(WIN32 AND NAKEDUI_TEST_ISOLATE_IME)
+        target_sources(${name} PRIVATE tests/platform/isolated_ime.cpp)
+    endif()
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES LABELS "${label}" TIMEOUT 180)
+    if(NOT label STREQUAL "auto")
+        set_tests_properties(${name} PROPERTIES RUN_SERIAL TRUE)
+    endif()
+endfunction()
+
 # ---- core：控件树 / 事件 / 布局 / 模型 / 并发 ----
 nui_unit_test(layout_test           tests/core/layout_test.cpp)
 nui_unit_test(dispatch_test         tests/core/dispatch_test.cpp)
 nui_unit_test(event_test            tests/core/event_test.cpp)
+nui_unit_test(command_test          tests/core/command_test.cpp)
+nui_unit_test(undo_test             tests/core/undo_test.cpp)
+nui_unit_test(language_test         tests/core/language_test.cpp)
 nui_unit_test(screen_event_test     tests/core/screen_event_test.cpp)
 nui_unit_test(json_test             tests/core/json_test.cpp)
 nui_unit_test(task_queue_test       tests/core/task_queue_test.cpp)
 nui_unit_test(task_graph_test       tests/core/task_graph_test.cpp)
 nui_unit_test(tile_band_test        tests/raster/tile_band_test.cpp)
 nui_unit_test(table_model_test      tests/core/table_model_test.cpp)
+# 这三项有墙钟耗时或分片加速比断言，避免同一测试进程组争抢 CPU。
+set_tests_properties(task_graph_test tile_band_test table_model_test PROPERTIES RUN_SERIAL TRUE)
+nui_unit_test(table_snapshot_test   tests/core/table_snapshot_test.cpp)
 nui_unit_test(lazy_tree_model_test  tests/model/lazy_tree_model_test.cpp)
 nui_unit_test(table_range_test      tests/core/table_range_test.cpp)
 nui_unit_test(drop_test             tests/core/drop_test.cpp)
@@ -445,16 +551,32 @@ nui_unit_test(scroll_test           tests/widgets/scroll_test.cpp)
 nui_unit_test(scrollbar_test        tests/widgets/scrollbar_test.cpp)
 nui_unit_test(scrollbar_hover_test  tests/widgets/scrollbar_hover_test.cpp)
 nui_unit_test(table_view_test       tests/widgets/table_view_test.cpp)
+nui_unit_test(table_query_test      tests/widgets/table_query_test.cpp desktop)
+nui_unit_test(table_merge_test      tests/widgets/table_merge_test.cpp desktop)
+nui_unit_test(widget_visual_test    tests/widgets/widget_visual_test.cpp desktop)
+nui_unit_test(table_columns_test    tests/widgets/table_columns_test.cpp)
+nui_unit_test(table_paste_test      tests/widgets/table_paste_test.cpp)
+nui_unit_test(table_editor_test     tests/widgets/table_editor_test.cpp)
 nui_unit_test(treeview_test         tests/widgets/treeview_test.cpp)
 nui_unit_test(tabwidget_test        tests/widgets/tabwidget_test.cpp)
 nui_unit_test(progressbar_test      tests/widgets/progressbar_test.cpp)
 nui_unit_test(switch_test           tests/widgets/switch_test.cpp)
 nui_unit_test(spinbox_test          tests/widgets/spinbox_test.cpp)
+nui_unit_test(doublespinbox_test    tests/widgets/doublespinbox_test.cpp)
+nui_unit_test(widget_motion_test    tests/widgets/widget_motion_test.cpp desktop)
+nui_unit_test(calendar_test         tests/widgets/calendar_test.cpp desktop)
+nui_unit_test(graphics_scene_test   tests/widgets/graphics_scene_test.cpp)
+nui_unit_test(chart_test            tests/widgets/chart_test.cpp)
+nui_unit_test(wizard_test           tests/widgets/wizard_test.cpp desktop)
+nui_unit_test(input_dialog_test     tests/widgets/input_dialog_test.cpp desktop)
+nui_unit_test(loading_spinner_test  tests/widgets/loading_spinner_test.cpp desktop)
+nui_unit_test(list_view_test        tests/widgets/list_view_test.cpp)
+nui_unit_test(property_grid_test    tests/widgets/property_grid_test.cpp)
 nui_unit_test(splitter_test         tests/widgets/splitter_test.cpp)
-nui_unit_test(dock_test             tests/widgets/dock_test.cpp)
-nui_unit_test(dock_bench            tests/widgets/dock_bench.cpp)
+nui_unit_test(dock_test             tests/widgets/dock_test.cpp desktop)
 nui_unit_test(toolbar_test          tests/widgets/toolbar_test.cpp)
 nui_unit_test(ribbon_test           tests/widgets/ribbon_test.cpp)
+nui_unit_test(ribbon_sync_test      tests/widgets/ribbon_sync_test.cpp)
 nui_unit_test(lineedit_test         tests/widgets/lineedit_test.cpp)
 nui_unit_test(plaintext_edit_test   tests/widgets/plaintext_edit_test.cpp)
 nui_unit_test(colorpicker_test      tests/widgets/colorpicker_test.cpp)
@@ -463,13 +585,16 @@ nui_unit_test(combobox_test         tests/widgets/combobox_test.cpp)
 nui_unit_test(expander_test         tests/widgets/expander_test.cpp)
 nui_unit_test(accordion_window_test tests/widgets/accordion_window_test.cpp)
 nui_unit_test(file_dialog_test      tests/widgets/file_dialog_test.cpp)
-nui_unit_test(file_picker_test      tests/widgets/file_picker_test.cpp)
+nui_unit_test(file_picker_test      tests/widgets/file_picker_test.cpp desktop)
 target_sources(file_picker_test PRIVATE tests/widgets/file_picker_showcase.cpp)
 nui_unit_test(commandgroup_test     tests/widgets/commandgroup_test.cpp)
-nui_unit_test(surface_geometry_test tests/widgets/surface_geometry_test.cpp)
-nui_unit_test(toast_test            tests/widgets/toast_test.cpp)
-nui_unit_test(notification_test     tests/widgets/notification_test.cpp)
-nui_unit_test(popup_window_test     tests/widgets/popup_window_test.cpp)
+nui_unit_test(surface_geometry_test tests/widgets/surface_geometry_test.cpp desktop)
+nui_unit_test(toast_test            tests/widgets/toast_test.cpp desktop)
+nui_unit_test(notification_test     tests/widgets/notification_test.cpp desktop)
+nui_unit_test(popup_window_test     tests/widgets/popup_window_test.cpp desktop)
+set_tests_properties(popup_window_test PROPERTIES ENVIRONMENT "NAKEDUI_POPUP_LIVE=1")
+set_tests_properties(notification_test PROPERTIES ENVIRONMENT "NAKEDUI_NOTIFICATION_LIVE=1")
+set_tests_properties(toast_test PROPERTIES ENVIRONMENT "NAKEDUI_TOAST_LIVE=1")
 
 # 同一套模板的导航类控件（导览条 / 分页控制 / 面包屑 / 侧栏）
 # statusbar_test 已按用户决定删除：唯一一条断言（sizeGrip 右槽按 dp(14) 算）与现行
@@ -481,7 +606,8 @@ endforeach()
 # ---- 平台相关（Windows）：字体引擎 / 字形 / UIA / 旋转 / Shell 图标 ----
 if(NAKEDUI_PLATFORM STREQUAL "windows")
     nui_unit_test(shell_icon_test       tests/platform/shell_icon_test.cpp)
-    nui_unit_test(treeview_uia_test     tests/core/treeview_uia_test.cpp)
+    nui_unit_test(table_clipboard_test  tests/platform/table_clipboard_test.cpp desktop)
+    nui_unit_test(treeview_uia_test     tests/core/treeview_uia_test.cpp deferred)
     nui_unit_test(application_exit_test tests/core/application_exit_test.cpp)
     nui_unit_test(font_engine_test      tests/text/font_engine_test.cpp)
     nui_unit_test(color_glyph_test      tests/text/color_glyph_test.cpp)
@@ -490,6 +616,20 @@ if(NAKEDUI_PLATFORM STREQUAL "windows")
     nui_unit_test(font_feature_test     tests/text/font_feature_test.cpp)
     nui_unit_test(font_hint_test        tests/text/font_hint_test.cpp)
     nui_unit_test(text_rotate_test      tests/text/text_rotate_test.cpp)
-    nui_unit_test(text_render_demo      tests/raster/text_render_demo.cpp)
-    nui_unit_test(gdi_nfont_compare     tests/text/gdi_nfont_compare.cpp gdi32 user32)
+endif()
+
+# 仅用于检测漏登，文件名不决定是否创建或运行测试。
+if(NAKEDUI_PLATFORM STREQUAL "windows")
+    file(GLOB_RECURSE test_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*_test.cpp")
+    get_property(registered DIRECTORY PROPERTY TESTS)
+    foreach(source IN LISTS test_sources)
+        get_filename_component(name "${source}" NAME_WE)
+        if(NOT TARGET "${name}" OR NOT name IN_LIST registered)
+            message(FATAL_ERROR "Test source is not registered: ${source}")
+        endif()
+        list(REMOVE_ITEM registered "${name}")
+    endforeach()
+    if(NOT test_sources OR registered)
+        message(FATAL_ERROR "Test inventory is empty or has unmatched entries: ${registered}")
+    endif()
 endif()

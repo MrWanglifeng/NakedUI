@@ -8,6 +8,7 @@
 //      先按全放得下算，放不下才把这一块预留出来 —— 这一步顺序反了就会出现
 //      "刚好差 20px 时不溢出、但溢出按钮把最后一项盖住"。
 #include "nakedui/widgets/toolbar.h"
+#include "nakedui/core/command.h"
 
 #include "nakedui/core/color_util.h"
 #include "nakedui/graphics/font.h"
@@ -91,7 +92,50 @@ int Toolbar::addWidget(Widget* w) {
     return append(std::move(it));
 }
 
+void Toolbar::setCommands(CommandRegistry& registry, std::vector<int> ids) {
+    clear();
+    commandsBound_ = true;
+    auto refresh = [this, &registry, ids = std::move(ids)] {
+        const int selected = isButtonLike(current_) ? items_[current_].id : 0;
+        std::vector<Item> next;
+        for (int id : ids) {
+            Item item;
+            if (!id) {
+                if (next.empty() || next.back().kind == Kind::Separator) continue;
+                item.kind = Kind::Separator;
+            } else {
+                const auto* action = registry.find(id);
+                if (!action || !registry.visibleForRole(*action)) continue;
+                item.kind = action->kind == ActionKind::Toggle ? Kind::Toggle : Kind::Button;
+                item.id = id;
+                item.text = action->text;
+                item.tooltip = action->tooltip.empty() ? action->text : action->tooltip;
+                item.icon = action->icon;
+                item.bitmapIcon = action->bitmapIcon;
+                item.enabled = action->enabled;
+                item.checked = action->checked;
+            }
+            next.push_back(std::move(item));
+        }
+        if (!next.empty() && next.back().kind == Kind::Separator) next.pop_back();
+        items_ = std::move(next);
+        current_ = indexOfId(selected);
+        hovered_ = pressed_ = lastHoverItem_ = lastPressItem_ = -1;
+        invalidate();
+        updateGeometry();
+        update();
+    };
+    actionsChanged_ = registry.changed.scopedConnect(guard(), refresh);
+    actionTriggered_ = clicked.scopedConnect(registry.guard(), [&registry](int id) { registry.trigger(id); });
+    actionsClosing_ = registry.closing.scopedConnect(guard(), [this] { clear(); });
+    refresh();
+}
+
 void Toolbar::clear() {
+    commandsBound_ = false;
+    actionsChanged_.disconnect();
+    actionTriggered_.disconnect();
+    actionsClosing_.disconnect();
     for (Item& it : items_) {
         if (it.kind == Kind::Widget && it.widget) {
             it.widget->setParent(nullptr);  // 释放所有权前先摘掉，避免析构里再动 items_
@@ -874,13 +918,12 @@ void Toolbar::paint(Canvas& c) {
         //    以前 press 分支把 hover 整段跳过，一按下去那颗按钮的 hover 观感就没了。
         const bool en = isEnabled() && it.enabled;
         const bool press = en && pressed_ == i;
-        const bool hov = en && (hovered_ == i || press);
         const SurfaceGeometry sgr = makeSurfaceGeometry(ir, radius, 0, false, c.scaleFactor());
 
         Color bg(0, 0, 0, 0);
-        const float h01 = (en && hov) ? hover01_ : 0.f;
-        if (it.checked) bg = mixColor(s.bgChecked, s.bgHover, hov ? 0.5f * h01 : 0.f);
-        else if (hov) bg = detail::mix01(Color(s.bgHover.r, s.bgHover.g, s.bgHover.b, 0), s.bgHover, h01);
+        const float h01 = en && lastHoverItem_ == i ? hover01_ : 0.f;
+        if (it.checked) bg = mixColor(s.bgChecked, s.bgHover, 0.5f * h01);
+        else if (h01 > 0) bg = detail::mix01(Color(s.bgHover.r, s.bgHover.g, s.bgHover.b, 0), s.bgHover, h01);
         if (bg.a > 0) paintSurfaceFill(c, sgr, bg);
 
         if (press) {
@@ -1009,11 +1052,10 @@ void Toolbar::paint(Canvas& c) {
     // 5) 溢出按钮：贴右贯通整高的收起/折叠入口。
     //    左侧用一根分割线隔开，hover/pressed 底铺满整个按钮区（外轮廓由面板圆角裁剪）。
     if (!overflowRect_.isEmpty()) {
-        const bool hov = hovered_ == -2 && isEnabled();
         const bool press = pressed_ == -2 && isEnabled();
         Color bg(0, 0, 0, 0);
         if (press) bg = s.bgPressed;
-        else if (hov) bg = detail::mix01(Color(s.bgHover.r, s.bgHover.g, s.bgHover.b, 0), s.bgHover, hover01_);
+        else if (lastHoverItem_ == -2 && isEnabled()) bg = detail::mix01(Color(s.bgHover.r, s.bgHover.g, s.bgHover.b, 0), s.bgHover, hover01_);
         // 溢出按钮是贴着工具栏右/下边缘的整高条：hover/按下底必须直角铺满到边缘，
 // 不能用圆角块，否则右侧上下角会露出面板底色。外圆角由面板裁剪处理。
         if (bg.a > 0) c.fillRect(overflowRect_, bg);
@@ -1274,14 +1316,16 @@ void Toolbar::activate(int index) {
     Item& it = items_[static_cast<size_t>(index)];
     if (!isEnabled() || !it.enabled) return;
     if (it.kind == Kind::Toggle) {
-        it.checked = !it.checked;
+        if (!commandsBound_) it.checked = !it.checked;
         update();
         // 两个信号都发（与 QAbstractButton 一致：clicked 之后跟 toggled）。
         // 以前 Toggle 只发 toggled —— 宿主把 toggle 当按钮连 clicked 就"点了没反应"，
         // 状态栏那颗侧栏开关就是这么静默失效的。只关心"点了一下"的宿主连 clicked，
         // 关心新状态的连 toggled，两拨人都不必知道对方存在。
-        clicked.emit(it.id);
-        toggled.emit(it.id, it.checked);
+        const int id = it.id;
+        const auto life = guard();
+        clicked.emit(id);
+        if (life.alive() && indexOfId(id) >= 0) toggled.emit(id, isItemChecked(id));
         return;
     }
     clicked.emit(it.id);
@@ -1325,7 +1369,7 @@ void Toolbar::openMenu(int index) {
     if (!menu) return;
     // 注释：菜单归窗口所有，窗口关闭时先释放浮层；工具条比窗口活得久（它是子控件），
     // 所以这里的 this 在菜单生命周期内始终有效
-    menu->triggered.connect([this, itemId](int chosen) {
+    menu->triggered.connect(guard(), [this, itemId](int chosen) {
         if (itemId >= 0) {
             menuTriggered.emit(itemId, chosen);
             return;

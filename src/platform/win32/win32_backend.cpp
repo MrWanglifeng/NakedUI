@@ -1,4 +1,8 @@
 #include "platform/win32/dcomp_presenter.h"
+// DComp 引入的 rpcndr.h 将 small 定义为 char，和主题字段名冲突。
+#ifdef small
+#undef small
+#endif
 #include "platform/win32/screen_target.h"
 #include "platform/win32/win32_font.h"
 #include "platform/win32/win32_font_catalog.h"
@@ -20,6 +24,12 @@
 #include <imm.h>
 #include <ole2.h>       // OleInitialize / OleUninitialize（OLE 拖放的前置）
 #include <shellapi.h>   // DragAcceptFiles / DragQueryFileW（WM_DROPFILES 降级路径）
+
+// MinGW 的 winuser.h 在 WINVER 低于 Windows 8 时隐藏此标志。
+// 仅补齐样式常量，实际启用 Acrylic 仍由运行时系统版本决定。
+#ifndef WS_EX_NOREDIRECTIONBITMAP
+#define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
+#endif
 
 #include "win32_drop_target.h"
 
@@ -2024,6 +2034,7 @@ LRESULT CALLBACK Win32WindowImpl::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         return DefWindowProcW(hwnd, WM_NCACTIVATE, wp, -1);
 
     case WM_ACTIVATE: {
+        if (self->owner_) self->owner_->frameActivation(LOWORD(wp) != WA_INACTIVE);
         if (self->popupWindow_) {
             if (LOWORD(wp) == WA_INACTIVE) {
                 // 焦点切到弹窗家族之外（其他应用窗口等）时收起整组弹窗；
@@ -3093,35 +3104,47 @@ void platformRaiseWindow(void* nativeHandle) {
 
 // ---------------------------------------------------------------- 剪贴板
 // 内核的文本编辑只认 UTF-8 字符串，这里负责跟 CF_UNICODETEXT 互转。
-std::string platformClipboardText() {
-    std::string out;
-    if (!OpenClipboard(nullptr)) return out;
-    HANDLE h = GetClipboardData(CF_UNICODETEXT);
-    if (h) {
-        const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(h));
-        if (p) {
-            out = toUtf8(std::wstring(p));
+bool platformReadClipboardText(std::string& out) {
+    if (!OpenClipboard(nullptr)) return false;
+    bool ok = false;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        const size_t capacity = GlobalSize(h) / sizeof(wchar_t);
+        if (const auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+            const auto* end = std::find(p, p + capacity, L'\0');
+            if (end != p + capacity) {
+                out = toUtf8(std::wstring(p, end));
+                ok = end == p || !out.empty();
+            }
             GlobalUnlock(h);
         }
     }
     CloseClipboard();
-    return out;
+    return ok;
 }
 
-void platformClipboardSetText(const std::string& text) {
-    if (!OpenClipboard(GetActiveWindow())) return;
+std::string platformClipboardText() {
+    std::string text;
+    platformReadClipboardText(text);
+    return text;
+}
+
+bool platformClipboardSetText(const std::string& text, void* owner) {
     const std::wstring w = toWide(text);
+    if ((!text.empty() && w.empty()) || text.find('\0') != std::string::npos) return false;
+    HWND window = owner ? static_cast<HWND>(owner) : GetActiveWindow();
+    if (!window || !OpenClipboard(window)) return false;
+    bool ok = false;
     const size_t bytes = (w.size() + 1) * sizeof(wchar_t);
     if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
         if (void* dst = GlobalLock(h)) {
             std::memcpy(dst, w.c_str(), bytes);
             GlobalUnlock(h);
-            if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
-        } else {
-            GlobalFree(h);
+            ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, h);
         }
+        if (!ok) GlobalFree(h);
     }
     CloseClipboard();
+    return ok;
 }
 
 double platformRefreshRate() {

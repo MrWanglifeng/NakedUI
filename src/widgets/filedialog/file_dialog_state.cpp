@@ -52,7 +52,12 @@ std::string formatSize(const std::string& bytes) {
 
 std::string modifiedText(fs::file_time_type time) {
     using namespace std::chrono;
-    const auto stamp = system_clock::to_time_t(fs::file_time_type::clock::to_sys(time));
+#ifdef _MSVC_STL_VERSION
+    const auto stamp = system_clock::to_time_t(clock_cast<system_clock>(time));
+#else
+    const auto sysTime = fs::file_time_type::clock::to_sys(time);
+    const auto stamp = system_clock::to_time_t(time_point_cast<system_clock::duration>(sysTime));
+#endif
     std::tm local{};
 #ifdef _WIN32
     if (localtime_s(&local, &stamp)) return {};

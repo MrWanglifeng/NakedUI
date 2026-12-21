@@ -63,6 +63,7 @@ public:
     using TableView::mouseReleaseEvent;
     using TableView::mouseMoveEvent;
     using TableView::mouseDoubleClickEvent;
+    using TableView::advanceRangeScroll;
     using TableView::hitTestContent;
     using TableView::childAt;
     using ScrollView::horizontalBar;
@@ -748,6 +749,81 @@ void testRangeSelection() {
 }
 
 // ---- 13. 单元格编辑：编辑态才建控件，提交写回 Model，取消不写 ----
+void testRangeAutoScroll() {
+    std::puts("[12b] range auto scroll: 8 directions, frozen and variable heights");
+    VectorTableModel model;
+    model.setHeaders(std::vector<std::string>(12, "header"));
+    model.setRowCount(100);
+    for (int r = 0; r < 100; r += 4) model.setCell(r, 2, std::string(60, 'X'));
+    const auto pointer = [](TestTable& t, MouseAction action, Point p, int buttons = LeftButton) {
+        MouseEvent e(action, p, Point(), action == MouseMove ? MouseButton::None : MouseButton::Left,
+                     action == MouseRelease ? 0 : buttons, 0, NoModifier);
+        t.sendEvent(e);
+    };
+    const auto same = [](const TableView::CellRange& a, const TableView::CellRange& b) {
+        return a.top == b.top && a.bottom == b.bottom && a.left == b.left && a.right == b.right;
+    };
+    for (int x : {-1, 0, 1}) for (int y : {-1, 0, 1}) {
+        if (!x && !y) continue;
+        Window host("Auto scroll");
+        host.resize(600, 350);
+        auto& t = *new TestTable();
+        host.addChild(&t);
+        t.setGeometry(Rect(0, 0, 355, 220));
+        t.setSelectionMode(TableView::SelectionMode::Range);
+        t.setModel(&model);
+        t.setColumnWidths(std::vector<int>(12, 82));
+        t.setCellWrap(true);
+        t.setAutoRowHeight(true);
+        t.setFrozenColumnCount(1);
+        t.setScrollOffset(300, 800);
+        const Point start(170, 110);
+        const Point outside(x < 0 ? -50 : x ? t.viewport().w + 50 : start.x,
+                            y < 0 ? -50 : y ? t.viewport().h + 50 : start.y);
+        pointer(t, MousePress, start);
+        host.setMouseGrab(&t);
+        const auto anchor = t.selection();
+        pointer(t, MouseMove, outside);
+        const Point before(t.scrollX(), t.scrollY());
+        t.advanceRangeScroll();
+        const Point step(t.scrollX(), t.scrollY());
+        for (int i = 0; i < 6; ++i) t.advanceRangeScroll();
+        const auto current = t.selection();
+        const int hitRow = t.rowIndexAt(std::clamp(outside.y, t.headerHeight(), t.viewport().h - 1) + t.scrollY());
+        const int hitCol = t.visualColumnIndex(t.columnIndexAt(
+            std::clamp(outside.x, 0, t.viewport().w - 1) + t.scrollX()));
+        check((x ? x * (step.x - before.x) > 0 && x * (t.scrollX() - step.x) > 0 : t.scrollX() == before.x) &&
+              (y ? y * (step.y - before.y) > 0 && y * (t.scrollY() - step.y) > 0 : t.scrollY() == before.y),
+              "静止越界持续滚动", std::to_string(x) + "," + std::to_string(y));
+        check(current.valid() && current.left == std::min(anchor.left, hitCol) &&
+              current.right == std::max(anchor.right, hitCol) && current.top == std::min(anchor.top, hitRow) &&
+              current.bottom == std::max(anchor.bottom, hitRow), "拖动终点等于边界格", "frozen + wrap");
+        if (y < 0) host.setMouseGrab(nullptr);
+        else if (y > 0) pointer(t, MouseRelease, outside);
+        else if (x < 0) pointer(t, MouseMove, outside, 0);
+        else t.setModel(nullptr);
+        const Point stopped(t.scrollX(), t.scrollY());
+        const auto finalSelection = t.selection();
+        for (int i = 0; i < 10; ++i) t.advanceRangeScroll();
+        check(t.scrollX() == stopped.x && t.scrollY() == stopped.y && same(finalSelection, t.selection()),
+              "停止后再推进十次", "selection + offset");
+    }
+    TestTable ends;
+    ends.setGeometry(Rect(0, 0, 270, 160));
+    ends.setModel(&model);
+    ends.setSelectionMode(TableView::SelectionMode::Range);
+    pointer(ends, MousePress, Point(150, 65));
+    pointer(ends, MouseMove, Point(800, 800));
+    for (int i = 0; i < 120; ++i) ends.advanceRangeScroll();
+    check(ends.selection().bottom == 99 && ends.selection().right == 11 &&
+          ends.scrollY() == ends.maximumScrollY(), "拖至最后一格", "99,11");
+    pointer(ends, MouseMove, Point(-500, -500));
+    for (int i = 0; i < 120; ++i) ends.advanceRangeScroll();
+    check(ends.selection().top == 0 && ends.selection().left == 0 && !ends.scrollY() && !ends.scrollX(),
+          "拖回首格", "0,0");
+    pointer(ends, MouseMove, Point(600, 600)); // 让析构处理尚未触发的定时器
+}
+
 void testEdit() {
     std::printf("\n[13] 单元格编辑\n");
     VectorTableModel m;
@@ -1852,6 +1928,73 @@ void testFilterDragFuzz() {
 }
 
 // ---- 筛选面板：搜索后点确定，按命中结果写回，而不是全选 ----
+void testEmptyFilterResult() {
+    VectorTableModel rows;
+    rows.setHeaders({"类别", "状态"});
+    rows.setRowCount(3);
+    rows.setRow(0, {"A", "在用"});
+    rows.setRow(1, {"B", "在用"});
+    rows.setRow(2, {"B", "停用"});
+    FilterTableModel proxy;
+    proxy.setSource(&rows);
+    proxy.setColumnFilter(1, {"在用"});
+    proxy.setColumnFilter(0, {"A"});
+    Window owner;
+    owner.resize(520, 360);
+    owner.setPopupPanelMode(Window::PopupPanelMode::Overlay);
+    TableView view(&owner);
+    view.setGeometry(owner.rect());
+    view.setModel(&proxy);
+    view.setFilterEnabled(true);
+    auto open = [&]() -> FilterPanel* {
+        view.openFilterPanel(0);
+        auto* panel = owner.overlays().empty() ? nullptr : dynamic_cast<FilterPanel*>(owner.overlays().back());
+        check(panel && panel->visibleCount() == 2, "级联候选 A、B", "");
+        return panel;
+    };
+    auto key = [](FilterPanel& p, int k) {
+        KeyEvent event(k, NoModifier, "");
+        p.keyPressEvent(event);
+    };
+    auto clickTools = [](FilterPanel& p, bool clear) {
+        const Point at(clear ? p.width() - p.dp(15) : p.dp(15), p.dp(55));
+        MouseEvent down(MouseAction::MousePress, at, at, MouseButton::Left, LeftButton, 0, NoModifier);
+        MouseEvent up(MouseAction::MouseRelease, at, at, MouseButton::Left, NoButton, 0, NoModifier);
+        p.mousePressEvent(down);
+        p.mouseReleaseEvent(up);
+    };
+
+    auto* p = open();
+    if (!p) return;
+    p->setSearchText("Z");
+    key(*p, Key_Escape);
+    check(proxy.rowCount() == 1 && proxy.cellText(0, 0) == "A", "无命中取消保持原条件", "");
+    if (!(p = open())) return;
+    p->setSearchText("Z");
+    key(*p, Key_Return);
+    check(proxy.rowCount() == 0 && proxy.filter().columnBlocked(0) && view.columnFiltered(0),
+          "搜索零命中确定应显示零行并点亮漏斗", std::to_string(proxy.rowCount()));
+    if (!(p = open())) return;
+    expectInt("零命中重开无勾选", p->checkedCount(), 0);
+    clickTools(*p, false);
+    key(*p, Key_Escape);
+    check(proxy.filter().columnBlocked(0), "重开后取消仍保留全不选", "");
+    if (!(p = open())) return;
+    clickTools(*p, true);
+    check(proxy.rowCount() == 2 && !view.columnFiltered(0) && !view.filterPanelOpen(),
+          "清除筛选只移除当前列", std::to_string(proxy.rowCount()));
+    if (!(p = open())) return;
+    clickTools(*p, false);
+    key(*p, Key_Return);
+    expectInt("全不选得到零行", proxy.rowCount(), 0);
+    if (!(p = open())) return;
+    expectInt("全不选重开无勾选", p->checkedCount(), 0);
+    clickTools(*p, false);
+    key(*p, Key_Return);
+    check(proxy.rowCount() == 2 && !proxy.filter().columnBlocked(0) &&
+          proxy.columnFilter(1) == std::vector<std::string>{"在用"}, "全选恢复另一列匹配记录", "");
+}
+
 void testFilterSearchApply() {
     std::printf("\n[z] 筛选面板搜索后确定\n");
     FilterPanel p;
@@ -2126,6 +2269,7 @@ int main() {
     testResizeModes();
     testHorizontalScroll();
     testRangeSelection();
+    testRangeAutoScroll();
     testEdit();
     testEditFollowsCell();
     testFilterProxy();
@@ -2147,6 +2291,7 @@ int main() {
     testFilterDragFuzz();
     testFilterBarHugeList();
     testFilterSearchApply();
+    testEmptyFilterResult();
     testSortModel();
     testHeaderClickSort();
     testMultiRowSelection();

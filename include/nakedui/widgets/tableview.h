@@ -11,22 +11,29 @@
 //   2. 默认固定行高：行 i 的位置 = i * rowH，可见区间 O(1)
 //   3. 单元格不建控件：默认委托直接画，进编辑态才建那一个控件（第 5 步）
 #pragma once
+#include "nakedui/anim/hover.h"
 
 #include "nakedui/model/table_model.h"
+#include "nakedui/core/undo.h"
+#include "celleditor.h"
+#include "tablequery.h"
 #include "scrollview.h"
 
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace nui {
 
+class CommandRegistry;
 class LineEdit;
 class FilterPanel;
 class PopupWindow;
 
-class TableView : public ScrollView {
+class TableView : public ScrollView, private EventFilter {
 public:
     enum class SelectionMode {
         None,
@@ -47,6 +54,32 @@ public:
         int right = -1;
         bool valid() const { return top >= 0 && left >= 0 && bottom >= top && right >= left; }
     };
+
+    struct CellPosition {
+        int row = -1, column = -1;
+        bool valid() const { return row >= 0 && column >= 0; }
+        bool operator==(const CellPosition&) const = default;
+    };
+    struct CellFormat {
+        std::optional<Color> background, foreground;
+    };
+    using ConditionalFormat = std::function<CellFormat(int, int, std::string_view)>;
+    // 只在绘制可见主格时调用。回调不得改动视图或模型。
+    void setConditionalFormat(ConditionalFormat format);
+
+    // 合并是视图状态，不清空被覆盖的值。CellRange 使用显示列，其余接口使用模型列。
+    enum class MergeError { None, InvalidRange, Overlap, FrozenBoundary, SplitColumns, SplitRows,
+                            ActiveEditor, NoStableRecords, SourceChanged };
+    bool mergeCells(CellRange range);
+    bool unmergeCell(int row, int col);
+    void clearMerges();
+    int mergeCount() const { return static_cast<int>(merges_.size()); }
+    CellRange mergedRange(int row, int col) const;
+    CellPosition masterCell(int row, int col) const;
+    CellPosition cellAt(Point local) const;
+    std::string_view cellText(int row, int col) const;
+    MergeError lastMergeError() const { return mergeError_; }
+    Signal<MergeError> mergeRejected;
 
     explicit TableView(Widget* parent = nullptr);
     ~TableView() override;
@@ -136,6 +169,22 @@ public:
     bool columnsMovable() const { return columnsMovable_; }
     int logicalColumnIndex(int visualIndex) const;   // 显示序号 -> 模型列号，越界返回 -1
     int visualColumnIndex(int col) const;            // 模型列号 -> 显示序号，越界返回 -1
+    // 显示序号只计可见列。列号始终指模型列。
+    int visibleColumnCount() const { return static_cast<int>(columnOrder_.size()); }
+    void setColumnHidden(int col, bool hidden);
+    bool isColumnHidden(int col) const;
+    void setHeaderMenuEnabled(bool on) { headerMenuEnabled_ = on; }
+    bool headerMenuEnabled() const { return headerMenuEnabled_; }
+    void setContextCommands(CommandRegistry* registry, std::vector<int> commandIds);
+    void showAllColumns();
+    void resetColumnLayout();
+    void setFrozenColumnCount(int count);
+    int frozenColumnCount() const { return frozenColumns_; }
+    int frozenWidth() const;
+    std::string saveState() const;
+    bool restoreState(const std::string& state);
+    // 调整显示顺序，不受用户拖动开关限制。
+    bool moveColumn(int fromVisual, int toVisual);
 
     // ---- 外观（L5）----
     void setStyle(const TableViewStyle& s);
@@ -161,6 +210,10 @@ public:
     // 点表头是否自动排序（默认开）。关掉后行为回到"只发 headerClicked"。
     void setClickSortEnabled(bool on);
     bool clickSortEnabled() const { return clickSort_; }
+    void setMultiSortEnabled(bool on) { multiSort_ = on; }
+    bool multiSortEnabled() const { return multiSort_; }
+    const std::vector<TableSortKey>& sortKeys() const { return sortKeys_; }
+    bool sortByColumns(std::vector<TableSortKey> keys);
     // 自定义比较器（可空 = SmartComparator：能当数字按数值，否则按文本）。
     // 只在 Model 实现 SortableTableModel 时生效，View 把它原样传给 Model。
     void setSortComparator(std::shared_ptr<const CellComparator> cmp);
@@ -236,6 +289,33 @@ public:
     // 进入：双击 / F2 / beginEdit()。提交：Enter、点到别处、开始编辑另一格。取消：Esc。
     void setEditable(bool on);
     bool isEditable() const { return editable_; }
+    // 默认关闭。只有提供稳定且唯一的 recordId 和 columnId 的模型可回放。
+    void setUndoEnabled(bool on);
+    bool undoEnabled() const { return undoEnabled_; }
+    UndoStack& undoStack() { return history_; }
+    UndoResult undo();
+    UndoResult redo();
+    enum class PasteError { None, Disabled, NoTarget, ClipboardUnavailable, InvalidText, SourceChanged, MergeConflict };
+    struct PasteResult {
+        int written = 0;   // 实际改变的单元格
+        int skipped = 0;   // 未改变、只读、超出目标区域
+        int failed = 0;    // 模型拒绝或无法可靠定位
+        PasteError error = PasteError::None;
+        bool ok() const { return error == PasteError::None && failed == 0; }
+    };
+    void setClipboardEnabled(bool on) { clipboardEnabled_ = on; }
+    bool clipboardEnabled() const { return clipboardEnabled_; }
+    std::string selectionText() const;
+    bool copySelection() const;
+    PasteResult pasteText(const std::string& text);
+    PasteResult pasteFromClipboard();
+    Signal<PasteResult> pasteFinished;
+    using EditorProvider = std::function<CellEditorFactory(int row, int col)>;
+    void setColumnEditor(int col, CellEditorFactory factory);
+    void setCellEditorProvider(EditorProvider provider) { editorProvider_ = std::move(provider); }
+    Widget* activeEditor() const { return editor_; }
+    const std::string& editError() const { return editError_; }
+    bool tryCommitEdit();
     bool beginEdit(int row, int col);
     void commitEdit();
     void cancelEdit();
@@ -261,7 +341,16 @@ public:
         bool backwards = false;
         bool wholeCell = false;  // 窗口的“全字匹配”：内容必须整格相等
     };
-    int findNext(const FindSpec& spec, int fromRow);   // 命中行号（会自动滚动并选中该格），-1 = 没找到
+    int findNext(const FindSpec& spec, int fromRow);
+    // 异步入口在 UI 线程调用。同一视图只接受最新请求，取消和过期请求不发 queryFinished。
+    // 无法提供安全快照或参数无效时返回空句柄，保留同步 API。
+    TableQuery findNextAsync(const FindSpec& spec, int fromRow);
+    TableQuery applyFilterAsync(TableFilter filter);
+    void cancelQuery();
+    bool queryPending() const { return static_cast<bool>(query_); }
+    void setAsyncQueriesEnabled(bool enabled); // 开启后查找窗口和筛选弹层优先使用快照
+    bool asyncQueriesEnabled() const { return asyncQueries_; }
+    Signal<const TableQueryResult&> queryFinished;   // 命中行号（会自动滚动并选中该格），-1 = 没找到
     bool replaceAt(int row, int col, const std::string& find, const std::string& with, bool matchCase);
     // 返回替换了几格；limit > 0 时替换到上限就停（1000 万行的表别让它跑到底）
     int replaceAll(const std::string& find, const std::string& with, bool matchCase, int column = -1,
@@ -296,7 +385,8 @@ public:
     Signal<int, int> columnResized;   // (列号, 新宽度/设备像素)，拖完松手才发
     Signal<int, int, int> columnMoved;   // (模型列号, 原显示序号, 新显示序号)
     Signal<int, int, int, int> rangeChanged;   // (top, left, bottom, right)
-    Signal<int, int> editStarted;    // (行, 列)
+    Signal<int, int> editStarted;
+    Signal<int, int, const std::string&> editRejected;    // (行, 列)
     Signal<int, int, const std::string&> editCommitted;   // (行, 列, 新文本)
     Signal<int> filterClicked;       // 点了某列表头的漏斗（列号）
     // 格内部件被点中（行, 列, 部件 id）。Model 的 cellPartActivated 返回 true 时不发。
@@ -323,6 +413,9 @@ protected:
     // 固定表头独占命中，滚到表头下方的编辑框不能截走拖动
     Widget* childAt(const Point& localPos) const override;
     void leaveEvent() override;
+    void mouseCaptureLostEvent() override;
+    // 与实际定时器共用的单步操作，允许宿主用确定时钟验证拖动。
+    void advanceRangeScroll();
     bool keyPressEvent(KeyEvent& e) override;
 
 private:
@@ -332,6 +425,9 @@ private:
     int bodyHeight() const;             // 视口减表头，至少 1
     int rowTop(int row) const;          // 内容 y：表头高度 + row*rowH
     void paintRow(Canvas& c, int row, const Rect& rowRect, int firstCol, int lastCol);
+    void paintDataCell(Canvas& c, int row, int col, const Rect& cell, const CellState& state,
+                       const TableViewStyle& style);
+    void paintMergedCells(Canvas& c, const Rect& clip, int firstCol, int lastCol);
     void paintHeader(Canvas& c, const Rect& headerRect, int firstCol, int lastCol);
     void setSelectedRow(int row, bool ensureScroll);
     // 多选集统一入口：排好序、去重、夹边界，脏整表（虚拟化只重画可见行）后发信号
@@ -353,8 +449,13 @@ private:
     int columnX(int col) const;
     void cancelHeaderDrag();
     void updateHeaderDrag(int localX);
-    void moveColumn(int from, int to);
-    void clickHeader(int col);
+    void openColumnMenu(Point local);
+    void applyColumnLayout();
+    int columnOffset(int visual) const;
+    int firstScrollableColumn() const;
+    Rect columnClip(int col) const;
+    void ensureColumnVisible(int col);
+    void clickHeader(int col, int modifiers);
     void applyDeviceWidth(int col, int deviceWidth);
     int rowAtLocal(int localY) const;          // 局部 y -> 行号（含表头偏移），越界 -1
     int rowAtLocalClamped(int localY) const;   // 拖框选时越界就夹到首/末可见行
@@ -366,6 +467,16 @@ private:
     class FindWindow;
     bool handleFindKey(KeyEvent& e);
     int findFrom(const FindSpec& spec, int row, int visual);
+    void showFindHit(int row, int col);
+    TableQuery findFromAsync(const FindSpec& spec, int row, int visual);
+    struct QueryWork;
+    TableQuery startQuery(std::shared_ptr<QueryWork> work);
+    void finishQuery(QueryWork& work);
+    bool filterColumnAsync(int column, const std::vector<std::string>& values, bool none);
+    TableQuery query_;
+    std::uint64_t querySequence_ = 0;
+    Connection queryWindowClosing_;
+    bool asyncQueries_ = false;
     int replaceMatches(const FindSpec& spec, const std::string& with, int row, int limit);
     bool findReplaceEnabled_ = false;
     std::unique_ptr<Window> findWindow_;
@@ -391,13 +502,53 @@ private:
     bool columnUserResizable(int col) const;   // Interactive 且不被末列铺满覆盖
     void recomputeRowHeights();
 
+    struct Merge {
+        CellRange range;
+        std::vector<int> columns;
+        std::vector<std::string> columnIds;
+        std::vector<std::uint64_t> records;
+    };
+    ConditionalFormat format_;
+    std::vector<Merge> merges_;
+    std::vector<Connection> mergeChecks_;
+    Guard mergeSource_;
+    MergeError mergeError_ = MergeError::None;
+    const Merge* mergeAt(int row, int col) const;
+    std::vector<CellRange> visibleMerges() const;
+    CellRange expandRange(CellRange range) const;
+    bool rejectMerge(MergeError error);
+    bool acceptColumnLayout(const std::vector<int>& order, const std::vector<bool>& hidden, int frozen);
+    bool acceptRowOrder(const TableModel::RowLocator& locate);
+    bool acceptFilterEdit(std::uint64_t id, int col, std::string_view text);
+    void watchMerges();
+    void refreshMerges(bool rowsChanged = true);
+
+    friend class TableOperation;
+    void syncHistorySource();
+    Guard historySource_;
+    Connection modelClosing_;
+    UndoStack history_;
+    bool undoEnabled_ = false;
     TableModel* model_ = nullptr;
-    LineEdit* editor_ = nullptr;   // 只在编辑态存在
+    bool eventFilter(Widget& target, Event& event) override;
+    void bindEditor(Widget* editor);
+    bool ownsEditorFocus(const Widget* child) const;
+    Widget* editor_ = nullptr;
+    Connection editorFocus_;
+    CellEditorFactory factory_;
+    std::unordered_map<int, CellEditorFactory> columnEditors_;
+    EditorProvider editorProvider_;
+    std::string editError_;
+    std::string editOriginal_;   // 只在编辑态存在
     FilterPanel* filterPanel_ = nullptr;   // 只在面板打开时存在（窗口浮层，不占子控件位）
     PopupWindow* filterPanelHost_ = nullptr;  // 顶层弹窗形态下的宿主窗口
     int editRow_ = -1;
     int editCol_ = -1;
     bool editable_ = false;
+    bool clipboardEnabled_ = false;
+    bool handleClipboardKey(KeyEvent& e);
+    PasteResult pasteParsed(const std::string& text);
+    std::uint64_t modelRevision_ = 0;
     bool wrap_ = false;
     std::vector<int> columnAlign_;   // 列级对齐覆盖，-1/缺省 = 用 Model 的 cellAlign
 
@@ -407,7 +558,14 @@ private:
     int minColumnLogical_ = 24;   // 列宽下限（逻辑像素）
     std::vector<float> columnLogical_;   // 拖动 1 个设备像素可能不足 1 个逻辑像素
     std::vector<int> widths_;   // 设备像素，长度 = columnCount
-    std::vector<int> columnOrder_;     // 显示序号 -> 模型列号
+    std::vector<int> fullOrder_;     // 包括隐藏列。重新显示时保留原来的位置。
+    std::vector<bool> hidden_;
+    std::vector<int> columnOrder_;   // 仅含可见列，供绘制、命中和选区共用。
+    int frozenColumns_ = 0;
+    bool headerMenuEnabled_ = false;
+    CommandRegistry* contextCommands_ = nullptr;
+    Guard contextCommandsLife_;
+    std::vector<int> contextIds_;
     std::vector<int> visualIndices_;   // 模型列号 -> 显示序号
     std::vector<int> columnEdges_;     // 按显示顺序累加的右边界（内容坐标）
     int rowH_ = 26;             // 设备像素
@@ -433,7 +591,10 @@ private:
     bool sortAsc_ = true;
     bool clickSort_ = true;                              // 点表头自动排序
     std::shared_ptr<const CellComparator> sortCmp_;      // 空 = SmartComparator
-    bool applyHeaderSort(int col);                       // 点表头时切换方向并交给 Model
+    bool applyHeaderSort(int col, bool append);
+    int sortPriority(int col) const;
+    bool multiSort_ = false;
+    std::vector<TableSortKey> sortKeys_;                       // 点表头时切换方向并交给 Model
 
     SelectionMode selectionMode_ = SelectionMode::SingleRow;
     bool alternatingRows_ = false;
@@ -448,7 +609,7 @@ private:
     bool verticalGrid_ = true;
     int selected_ = -1;
     int hover_ = -1;
-    float hover01_ = 0.f;   // 行 hover 渐入系数（TableViewStyle.hover）
+    detail::ItemHover<std::pair<int, int>> cellHover_;
     int hoverCol_ = -1;      // 悬停高亮只落在这一格（不再整行铺色）
     int headerHoverCol_ = -1;  // 表头漏斗的悬停列：只给那枚图标垫一层底
     int lastHeaderHoverCol_ = -1;
@@ -459,6 +620,12 @@ private:
     int anchorRow_ = -1, anchorCol_ = -1;
     int activeRow_ = -1, activeCol_ = -1;
     bool rangeDragging_ = false;
+    Point dragPoint_;
+    int dragTimer_ = 0;
+    void cancelRangeDrag();
+    void updateRangeDrag();
+    Point dragVelocity() const;
+    void scheduleRangeScroll();
 
     // 整行多选：升序行号表 + Shift 连选/拖选的锚点 + "按住左键拖一段"标志。
     // 只存整数，和一张表有几百万行无关。

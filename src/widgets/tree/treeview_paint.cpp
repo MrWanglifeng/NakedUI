@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <utility>
 
@@ -371,7 +372,10 @@ void TreeView::paintTreeColumn(Canvas& c, const RowGeom& geom, int id, bool sele
         const bool open = isOpen(id);
         const float wantOpen = open ? 1.f : 0.f;
         auto [it, inserted] = chevronAnim01_.try_emplace(id, wantOpen);
-        if (!inserted) detail::animateTo01(this, it->second, wantOpen, ts.expand);
+        if (branch_.id == id) {
+            anim::stopTransition(this, &it->second);
+            it->second = reveal_;
+        } else if (!inserted) detail::animateTo01(this, it->second, wantOpen, ts.expand);
         const int px = dp(kChevronGlyphLogical);
         const int gx = geom.chevron.x + (geom.chevron.w - px) / 2;
         const int gy = geom.chevron.y + (geom.chevron.h - px) / 2;
@@ -405,7 +409,8 @@ void TreeView::paintTreeColumn(Canvas& c, const RowGeom& geom, int id, bool sele
     const bool hovPart = hoverPartId_ == id && hoverPartKind_ == 2 && hoverPart01_ > 0.001f;
     const bool prsPart = pressPartId_ == id && pressPartKind_ == 2 && pressPart01_ > 0.001f;
     vs.hovered = hovPart;
-    vs.hover01 = hovPart ? hoverPart01_ : 0.f;
+    const bool leaving = !hoverPartId_ && lastHoverPartId_ == id && lastHoverPartKind_ == 2;
+    vs.hover01 = hovPart || leaving ? hoverPart01_ : 0.f;
     vs.pressed = prsPart;
     vs.press01 = prsPart ? pressPart01_ : 0.f;
     paintCheckVisual(c, geom.check, th, cs, vs, it->second,
@@ -469,25 +474,24 @@ void TreeView::paintContent(Canvas& c, const Rect& view) {
         const auto widths = columnWidths();
         const TreeViewStyle& s = style();
         const auto [first, end] = visibleRows(view);
-        for (int row = first; row < end; ++row) {
-            const int id = idAtRow(row);
-            const auto geom = geomOfRow(row, widths, viewWidth);
+        auto drawRow = [&](int row, int id, const RowGeom& geom, const Rect& clip) {
             const bool selected = isSelected(id);
-            const bool hovered = row == hoverRow_;
+            const float fade = rowHover_.level(id);
+            const bool hovered = id == idAtRow(hoverRow_);
             // 行底板可以整体交给外观函数；不给就按"选中 > 悬停 > 当前 > 斑马"的次序铺色
             if (s.rowShape) {
                 VisualState vs;
                 vs.enabled = isEnabled();
                 vs.hovered = hovered;
                 vs.focused = id == current_ && hasFocus();
-                vs.hover01 = hovered ? hover01_ : 0.f;
+                vs.hover01 = fade;
                 vs.checkT = selected ? 1.f : 0.f;   // 选中程度走 checkT，外观函数据此决定"整行高亮"还是"左侧色条"
                 s.rowShape.call(c, geom.row, vs);
             } else if (selected) {
                 c.fillRect(geom.row, s.rowSelected);
-            } else if (hovered) {
+            } else if (fade > 0) {
                 const Color& hb = s.rowHover;
-                c.fillRect(geom.row, detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_));
+                c.fillRect(geom.row, detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, fade));
             } else if (id == current_ && hasFocus()) {
                 // 键盘移动当前行但未选中：用一层淡色代替原来的焦点描边
                 c.fillRect(geom.row, s.rowCurrent);
@@ -497,11 +501,45 @@ void TreeView::paintContent(Canvas& c, const Rect& view) {
                 c.fillRect(geom.row, s.rowBg);
             }
             for (size_t col = 0; col < geom.cells.size(); ++col) {
-                if (!geom.cells[col].intersected(view).isEmpty()) {
+                if (!geom.cells[col].intersected(clip).isEmpty()) {
                     paintCell(c, geom, id, static_cast<int>(col), selected, hovered, font);
                 }
             }
             if (horizontalGrid_) c.fillRect(Rect(0, geom.row.bottom() - 1, geom.row.w, 1), s.gridLine);
+        };
+        auto drawRange = [&](int start, int limit, Rect clip) {
+            for (int row = start; row < limit; ++row)
+                drawRow(row, idAtRow(row), geomOfRow(row, widths, viewWidth), clip);
+        };
+        if (!branch_.id) {
+            drawRange(first, end, view);
+        } else {
+            const auto& b = branch_;
+            drawRange(first, std::min(end, b.parent + 1), view);
+            const int h = revealedHeight();
+            if (h > 0) {
+                c.save();
+                c.clipRect(Rect(view.x, b.top, view.w, h));
+                if (b.opening) {
+                    drawRange(b.parent + 1, std::min(end, b.tail), view);
+                } else {
+                    int row = b.parent + 1;
+                    for (const auto& [id, geom] : b.children) {
+                        if (geom.row.y >= b.top + h) break;
+                        drawRow(row++, id, geom, view);
+                    }
+                }
+                c.restore();
+            }
+            if (b.top + h < view.bottom() && b.tail < visibleRowCount()) {
+                const int dy = h - (b.opening ? b.height : 0);
+                const Rect shifted(view.x, view.y - dy, view.w, view.h);
+                const auto [lo, hi] = visibleRows(shifted);
+                c.save();
+                c.translate(0, dy);
+                drawRange(std::max(lo, b.tail), hi, shifted);
+                c.restore();
+            }
         }
     }
 

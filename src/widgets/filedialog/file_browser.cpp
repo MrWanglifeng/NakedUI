@@ -168,7 +168,7 @@ SplitterStyle browserSplitterStyle(const Theme& theme) {
     // NakedZip uses a split hairline with a capsule around the three grip dots.
     style.decor = makeVisualPaint([](Canvas& c, const Rect& r, const VisualState& state) {
         const auto& t = Application::instance().theme();
-        const auto color = state.hovered ? t.textSecondary : t.windowFrame;
+        const auto color = detail::mix01(t.windowFrame, t.textSecondary, state.hover01);
         const int x = r.x + r.w/2;
         const int line = std::max(1,c.dp(1));
         const int w = c.dp(3) + 2*c.dp(2);

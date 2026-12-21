@@ -185,12 +185,17 @@ CommandButton* CommandGroup::addButton(int commandId, std::string text, IconId i
         if (RibbonCommand* c = registry_->find(commandId))
             if (c->category.empty()) c->category = defaultCategory_;
     }
+    if (registry_) refreshCommands();
     return b;
 }
 
 void CommandGroup::setCommandRegistry(RibbonCommandRegistry* reg) {
+    registryChanged_.disconnect();
+    registryClosing_.disconnect();
     registry_ = reg;
-    if (!registry_) return;
+    if (!registry_) { refreshCommands(); return; }
+    registryChanged_ = reg->changed.scopedConnect(guard(), [this] { refreshCommands(); });
+    registryClosing_ = reg->closing.scopedConnect(guard(), [this] { setCommandRegistry(nullptr); });
     // 组可能"先 addButton 后挂进页"（OnePDF 的焊缝标注组就是这样）：这里把已经带着
     // 命令 id 的按钮补登记一遍。顺序无关 —— 谁先谁后，按钮都进命令工厂。
     for (const Item& it : items_) {
@@ -199,6 +204,24 @@ void CommandGroup::setCommandRegistry(RibbonCommandRegistry* reg) {
         if (RibbonCommand* c = registry_->find(it.commandId))
             if (c->category.empty()) c->category = defaultCategory_;
     }
+    refreshCommands();
+}
+
+void CommandGroup::refreshCommands() {
+    for (auto& item : items_) {
+        if (!item.button || !item.commandId) continue;
+        const auto* cmd = registry_ ? registry_->find(item.commandId) : nullptr;
+        item.hiddenByRole = registry_ && (!cmd || !registry_->visibleForRole(*cmd));
+        if (item.hiddenByRole) item.button->setVisible(false);
+        if (!cmd) continue;
+        item.button->setText(cmd->text);
+        item.button->setIcon(cmd->icon);
+        item.button->setEnabled(cmd->enabled);
+        if (cmd->kind == ActionKind::Toggle) item.button->setChecked(cmd->checked);
+    }
+    relayout();
+    updateGeometry();
+    update();
 }
 
 void CommandGroup::addSeparator() {
@@ -337,6 +360,16 @@ void CommandGroup::syncChecked() {
 }
 
 void CommandGroup::onButtonClicked(int buttonIndex) {
+    auto* target = button(buttonIndex);
+    if (!isEnabled() || !target || !target->isEnabled()) return;
+    if (registry_) {
+        for (const auto& it : items_) {
+            if (it.button != target || !it.commandId) continue;
+            const auto life = guard();
+            if (it.hiddenByRole || !registry_->trigger(it.commandId) || life.expired()) return;
+            break;
+        }
+    }
     cursor_ = buttonIndex;
     // 先落状态、再发信号（与 Qt 的 QAbstractButton/triggered 同序）。
     // 反过来的话，监听方在信号里改状态（典型：侧栏窄条点当前页 = 收起，
@@ -483,6 +516,7 @@ int CommandGroup::arrowExtentPx() const {
 
 int CommandGroup::itemExtentPx(int itemIndex, CommandButtonSize sz) const {
     const Item& it = items_[static_cast<size_t>(itemIndex)];
+    if (it.hiddenByRole) return 0;
     if (!it.button) return std::max(1, dp(1));
     const Size s = it.button->sizeForMetrics(metricsOf(sz));
     return orientation_ == Orientation::Horizontal ? s.w : s.h;
@@ -492,6 +526,7 @@ int CommandGroup::totalExtentPx(CommandButtonSize sz) const {
     int total = 0;
     const int gap = dp(spacing_);
     for (int i = 0; i < itemCount(); ++i) {
+        if (items_[i].hiddenByRole) continue;
         total += itemExtentPx(i, sz);
         if (i + 1 < itemCount()) total += gap;
     }
@@ -584,7 +619,8 @@ Rect CommandGroup::itemRectAt(int itemIndex) const {
     const int cross = crossExtentPx();
     int at = contentStart() - scrollOffset_;
     const int gap = dp(spacing_);
-    for (int i = 0; i < itemIndex && i < itemCount(); ++i) at += itemExtentPx(i, resolvedSize_) + gap;
+    for (int i = 0; i < itemIndex && i < itemCount(); ++i)
+        if (!items_[i].hiddenByRole) at += itemExtentPx(i, resolvedSize_) + gap;
     const int extent = itemExtentPx(itemIndex, resolvedSize_);
     if (orientation_ == Orientation::Horizontal) {
         // 与 relayout 同口径：按钮高是"这一档的行高"，不是组高；比组矮就垂直居中
@@ -787,6 +823,7 @@ void CommandGroup::relayout() {
     int at = start - scrollOffset_;
     for (int i = 0; i < itemCount(); ++i) {
         Item& it = items_[static_cast<size_t>(i)];
+        if (it.hiddenByRole) continue;
         const int extent = itemExtentPx(i, resolvedSize_);
         if (it.button) {
             it.button->setSize(resolvedSize_);
@@ -1029,8 +1066,7 @@ void CommandGroup::animateArrowFade() {
     for (int dir = -1; dir <= 1; dir += 2) {
         float& v = arrowFade_[static_cast<size_t>(dir + 1)];
         const float target = (hoverArrow_ == dir || pressedArrow_ == dir) ? 1.f : 0.f;
-        if (v == target) continue;
-        anim::tween(&v, v, target, s.hover.ms, s.hover.ease)->attach(this)->start();
+        anim::transition(this, v, target, s.hover.ms, s.hover.ease);
     }
 }
 // ------------------------------------------------------------------ 交互（按钮自己的事件在 CommandButton 里）

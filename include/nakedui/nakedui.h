@@ -12,6 +12,9 @@
 
 // ---- core：应用与窗口、控件树、事件、布局、脏区、信号、计时、绘制指令 ----
 #include "core/application.h"
+#include "core/command.h"
+#include "core/undo.h"
+#include "core/language.h"
 #include "core/window.h"
 #include "core/widget.h"
 #include "core/event.h"
@@ -57,6 +60,7 @@
 
 // ---- graphics：几何、路径、画布、位图、字体、图标 ----
 #include "graphics/geometry.h"
+#include "graphics/scene.h"
 #include "graphics/canvas.h"
 #include "graphics/brush.h"
 #include "graphics/path.h"
@@ -81,6 +85,7 @@
 #include "widgets/checkbox.h"
 #include "widgets/colorpicker.h"
 #include "widgets/combobox.h"
+#include "widgets/commandbutton.h"
 #include "widgets/commandgroup.h"
 #include "widgets/contentpanel.h"
 #include "widgets/dialog.h"
@@ -112,6 +117,16 @@
 #include "widgets/sidebar.h"
 #include "widgets/slider.h"
 #include "widgets/spinbox.h"
+#include "widgets/doublespinbox.h"
+#include "widgets/calendar.h"
+#include "widgets/dateedit.h"
+#include "widgets/graphicsview.h"
+#include "widgets/chart.h"
+#include "widgets/wizard.h"
+#include "widgets/inputdialog.h"
+#include "widgets/loadingspinner.h"
+#include "widgets/listview.h"
+#include "widgets/propertygrid.h"
 #include "widgets/splitter.h"
 #include "widgets/statusbar.h"
 #include "widgets/switch.h"

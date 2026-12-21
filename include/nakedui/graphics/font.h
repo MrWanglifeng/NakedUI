@@ -146,6 +146,8 @@ public:
 
 // 全局字体引擎（由后端在 Application::init 时注入）
 FontEngine* fontEngine();
+// 每次替换引擎都会递增，供依赖字形的离屏缓存判定失效。
+std::uint64_t fontEngineGeneration();
 std::vector<std::string> installedFontFamilies();
 void setFontEngine(FontEngine* engine);
 

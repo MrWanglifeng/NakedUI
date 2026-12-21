@@ -133,7 +133,7 @@ void Slider::tweenHover(float target) {
         update();
         return;
     }
-    anim::tween(&hover01_, hover01_, target, m.ms, m.ease)->attach(this)->start();
+    anim::transition(this, hover01_, target, m.ms, m.ease);
 }
 
 void Slider::tweenPress(float target) {

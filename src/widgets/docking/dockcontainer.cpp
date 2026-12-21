@@ -53,9 +53,10 @@ DockContainer::~DockContainer() = default;
 DockArea* DockContainer::createArea() {
     auto* area = new DockArea(manager_, this, root_);
     // 区域空了就收掉：这是"关掉最后一个面板 / 把最后一块拖走"的统一出口
-    area->becameEmpty.connect([this](DockArea* empty) {
-        if (manager_) manager_->releaseAreaIfEmpty(empty);
-        else removeArea(empty);
+    area->becameEmpty.connect([](DockArea* empty) {
+        // 还原的区域可能已停回主窗，创建它的浮窗容器此时已销毁。
+        if (auto* manager = empty->manager()) manager->releaseAreaIfEmpty(empty);
+        else if (auto* owner = empty->container()) owner->removeArea(empty);
     });
     areaCreated.emit(area);
     return area;
@@ -63,9 +64,9 @@ DockArea* DockContainer::createArea() {
 
 DockArea* DockContainer::makeArea(DockWidget* dock) {
     auto* area = new DockArea(manager_, this, this);
-    area->becameEmpty.connect([this](DockArea* empty) {
-        if (manager_) manager_->releaseAreaIfEmpty(empty);
-        else removeArea(empty);
+    area->becameEmpty.connect([](DockArea* empty) {
+        if (auto* manager = empty->manager()) manager->releaseAreaIfEmpty(empty);
+        else if (auto* owner = empty->container()) owner->removeArea(empty);
     });
     areaCreated.emit(area);
     if (dock) area->addDockWidget(dock);

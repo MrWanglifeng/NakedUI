@@ -12,6 +12,7 @@
 // 两条例外是「仅筛选此项」和「清除筛选」—— 它们本身就是一次明确的动作，点下去立即生效。
 // 取消 / Esc / 点外部一律丢弃本次勾选（模型从头到尾没被动过，不需要回滚）。
 #pragma once
+#include "nakedui/anim/hover.h"
 
 #include "nakedui/model/table_model.h"
 #include "nakedui/core/widget.h"
@@ -33,9 +34,9 @@ public:
     FilterPanel(const FilterPanel&) = delete;
     FilterPanel& operator=(const FilterPanel&) = delete;
 
-    // 打开一次所需的全部输入。selected 为空 = 全选（与 PipeUI 一致：空值等价于没筛）
+    // selected 为空时默认全选。selectNone 显式区分“全不选”和“未筛选”。
     void open(int column, std::string title, std::vector<std::string> values,
-              std::vector<std::string> selected);
+              std::vector<std::string> selected, bool selectNone = false);
 
     int column() const { return column_; }
     const std::vector<std::string>& values() const { return values_; }
@@ -107,6 +108,7 @@ public:
 private:
     // 搜索命中的行（下标指向 values_）
     void rebuildShown();
+    void layoutSearch();
     void setChecked(int index, bool on);
     void applyNow();
     int rowAt(const Point& p) const;           // 命中的行（values_ 下标），-1 = 没有
@@ -118,23 +120,22 @@ private:
     Rect onlyButtonRect(const Rect& row, const std::string& text) const;
     Rect toolsButtonRect(int index) const;     // 工具行三枚按钮
     Rect footerButtonRect(int index) const;    // 0=确定 1=取消
-    const char* toolsLabel(int index) const;
+    std::string toolsLabel(int index) const;
     void ensureVisible(int shownIndex);
     int maxListScroll() const;
     int rowOfPoint(const Point& p, bool* onOnlyButton) const;
-    void closeSelf(bool cancelled, bool alreadyApplied = false);
-    void dismissSelf();   // 丢弃本次勾选直接收面板（模型未改，不需要回滚）
+    void closeSelf(bool cancelled);
 
     int column_ = -1;
     std::string title_;
     std::vector<std::string> values_;
     std::vector<char> checked_;      // 与 values_ 同长
     std::vector<int> shown_;         // 搜索命中的下标，顺序即显示顺序
-    std::vector<char> snapshot_;     // 打开时的勾选快照（取消用）
+    bool noneOnOpen_ = false;       // 级联候选为空时也要保留显式的全不选
     std::string searchText_;
 
     int hoverRow_ = -1;              // shown_ 下标
-    float hover01_ = 0.f;            // 当前行 hover 渐入系数（FilterPanelStyle.hover）
+    detail::ItemHover<int> rowFade_, buttonFade_;
     bool hoverOnly_ = false;         // 悬停落在「仅筛选此项」上
     bool pressedOnly_ = false;
     int pressedRow_ = -1;            // values_ 下标

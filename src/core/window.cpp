@@ -88,6 +88,8 @@ Window::~Window() {
     }
     overlayWidgets_.clear();
     overlayPolicies_.clear();
+    // 浮层中的焦点控件已经销毁。基类析构时不能再把自己当作仍有成员的 Window。
+    isWindow_ = false;
     impl_.reset();
 }
 
@@ -238,7 +240,7 @@ void Window::untrackOverlayAnchor(Widget* overlay) {
                           overlayAnchors_.end());
 }
 
-void Window::refreshTrackedPopups() {
+void Window::refreshTrackedPopups(Widget* resized) {
     // 1) 窗口内浮层：按锚点控件当前的窗口矩形重新定位。
     if (!overlayAnchors_.empty()) {
         std::vector<Widget*> toClose;
@@ -255,7 +257,7 @@ void Window::refreshTrackedPopups() {
             }
             const Rect ar = t.anchor->windowRect();
             const Rect cur(ar.x + t.anchorLocal.x, ar.y + t.anchorLocal.y, t.anchorLocal.w, t.anchorLocal.h);
-            if (cur != t.lastWindowRect) {
+            if (cur != t.lastWindowRect || resized == t.overlay) {
                 t.lastWindowRect = cur;
                 if (t.reposition) t.reposition(cur);
             }
@@ -414,7 +416,7 @@ void Window::attachModalOwner(Window& owner) {
     owner.modalChild_ = this;
     owner.hideToolTip();
     owner.clearHover();
-    owner.mouseGrab_ = nullptr;
+    owner.setMouseGrab(nullptr);
     if (impl_ && owner.impl_) {
         setDialogOwner(owner);
         owner.impl_->setInputEnabled(false);
@@ -771,7 +773,7 @@ void Window::addOverlay(Widget* overlay, OverlayPolicy policy) {
     if (policy == OverlayPolicy::Modal) {
         // 记下"弹出之前焦点在哪"：关掉对话框要还回去。
         modalFocusHistory_.emplace_back(overlay, focus_);
-        mouseGrab_ = nullptr;
+        setMouseGrab(nullptr);
         // 已经挂在链上的"压模态"浮层（Toast）要重新抬到最上面，
         // 否则对话框一开就把它们盖住了 —— 它们是提示，不是内容。
         std::vector<Widget*> above;
@@ -1502,7 +1504,7 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
         if (blockingPopup) {
             // 这一下用于关闭弹窗，不进入主树派发；顺手清掉可能残留的抓取，
             // 免得下一次点击被转给旧控件。
-            mouseGrab_ = nullptr;
+            setMouseGrab(nullptr);
             dismissAllPopups();
             return;
         }
@@ -1601,7 +1603,7 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
                                            modifiers);
             }
             if (ma == MousePress) {
-                mouseGrab_ = accepted;
+                setMouseGrab(accepted);
                 focusAfterPress(accepted, previous, previousOverlay);
             } else if (ma == MouseRelease) {
                 mouseGrab_ = nullptr;
@@ -1652,7 +1654,7 @@ void Window::framePointer(PointerAction action, const Point& pos, MouseButton bu
     }
 
     if (ma == MousePress) {
-        mouseGrab_ = accepted;
+        setMouseGrab(accepted);
         focusAfterPress(accepted, previous, previousOverlay);
     } else if (ma == MouseRelease) {
         mouseGrab_ = nullptr;
@@ -1777,14 +1779,38 @@ void Window::framePointerLeave() {
 }
 
 void Window::frameKeyPress(int key, int modifiers) {
-    if (modalChild_) return;
+    const auto windowLife = guard();
+    if (modalChild_ || !keyboardActive_ || (focus_ && focus_->isComposing())) return;
+    auto& shortcuts = Application::instance().shortcuts();
+    const Shortcut stroke{key, modifiers};
+    // 编辑中的剪贴板和文本历史始终由输入框处理，防止写到表格或其他文档。
+    if (focus_ && focus_->isTextInput() && (modifiers & ControlModifier) &&
+        (key == 'C' || key == 'X' || key == 'V' || key == 'Z' || key == 'Y' || key == 'A')) {
+        KeyEvent event(key, modifiers, {});
+        ++eventDispatchDepth_;
+        focus_->sendEvent(event);
+        if (windowLife.expired()) return;
+        --eventDispatchDepth_;
+        flushPendingOverlayDeletes();
+        return;
+    }
+    if (shortcuts.dispatch(*this, ShortcutScope::Focus, stroke) ||
+        shortcuts.dispatch(*this, ShortcutScope::Popup, stroke)) return;
     // 0) 前置按键监听先跑：功能区的 Alt 属于窗口级快捷键，不管焦点在哪都该生效。
     //    只消费自己认得的那几个键，别的原样往下发。
     if (!keyListeners_.empty()) {
+        // 监听器也会关闭浮层。与焦点控件一致，等整次按键分派返回后再释放它。
+        ++eventDispatchDepth_;
+        bool consumed = false;
         const auto list = keyListeners_;
         for (const auto& ent : list) {
-            if (ent.second && ent.second(key, modifiers)) return;
+            if (ent.second && ent.second(key, modifiers)) { consumed = true; break; }
+            if (windowLife.expired()) return;
         }
+        if (windowLife.expired()) return;
+        --eventDispatchDepth_;
+        flushPendingOverlayDeletes();
+        if (consumed || windowLife.expired()) return;
     }
 
     // VK_ESCAPE：浮层的通用关闭键（整条链一起关，子菜单不会残留）
@@ -1824,10 +1850,22 @@ void Window::frameKeyPress(int key, int modifiers) {
     bool handled = false;
     // 焦点控件不要的键，沿祖先链往上冒：对话框里焦点落在某个按钮上时，Esc 仍然
     // 该被对话框接住（否则"按 Esc 关对话框"只在焦点恰好在对话框自己身上时有效）。
-    for (Widget* p = f; p && p != this && !handled; p = p->parent()) {
-        if (p->sendEvent(e)) handled = true;
+    for (Widget* p = f; p && p != this;) {
+        const auto life = p->guard();
+        if (p->sendEvent(e) || life.expired()) {
+            handled = true;
+            break;
+        }
+        p = p->parent();
     }
+    if (windowLife.expired()) return;
     if (!handled && focus_ && sendEvent(e)) handled = true;
+    if (windowLife.expired()) return;
+    if (!handled && !hasModalOverlay()) {
+        handled = shortcuts.dispatch(*this, ShortcutScope::Window, stroke) ||
+                  shortcuts.dispatch(*this, ShortcutScope::Application, stroke);
+    }
+    if (windowLife.expired()) return;
 
     // Tab / Shift+Tab：控件自己不要（编辑框要 Tab 就自己 return true），走焦点链。
     // 这一条是"这个库还没有 Tab 导航"的那个缺口 —— 从 v1.41 起补上了。
@@ -1931,9 +1969,13 @@ CursorShape Window::frameCursorAt(const Point& pos) {
 void Window::setFocusWidget(Widget* w) {
     if (focus_ == w) return;
     Widget* old = focus_;
+    const auto life = guard();
+    const Guard oldLife = old ? old->guard() : Guard{};
     focus_ = w;
-    if (old) old->focusOutEvent();
-    if (focus_ && focus_ == w) focus_->focusInEvent();
+    focusChanging.emit(w);
+    if (life.expired()) return;
+    if (oldLife.alive() && focus_ != old) old->focusOutEvent();
+    if (life.alive() && focus_ && focus_ == w) focus_->focusInEvent();
 }
 
 void Window::forgetWidget(const Widget* w) {

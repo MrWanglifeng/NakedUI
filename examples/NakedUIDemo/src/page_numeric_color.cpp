@@ -1,5 +1,8 @@
 // 独立示例：滑块 · 进度条 · 数字输入 · 取色器
 #include "ui_helpers.h"
+#include "nakedui/widgets/doublespinbox.h"
+#include "nakedui/widgets/dateedit.h"
+#include "nakedui/widgets/chart.h"
 
 #include <memory>
 #include <string>
@@ -123,14 +126,48 @@ Widget* makeNumericColorPage(Window* win) {
         sp4->setEnabled(false);
         sp4->setMinimumSize(Size(row->dp(124), row->dp(30)));
         rl->addWidget(sp4);
+        auto* pressure = new DoubleSpinBox(row);
+        pressure->setRange(-5, 60);
+        pressure->setSingleStep(0.01);
+        pressure->setValue(1.25);
+        pressure->setSuffix(" MPa");
+        pressure->setAccessibleLabel("压力");
+        pressure->setMinimumSize(Size(row->dp(130), row->dp(30)));
+        rl->addWidget(pressure);
         rl->addStretch(1);
 
         auto* spinEcho = new Label("壁厚 120 mm", card);
         spinEcho->setMuted(true);
         spinEcho->setFontSize(9);
         card->layout()->addWidget(spinEcho);
+        pressure->valueChanged.connect([pressure, spinEcho](double) { spinEcho->setText("压力 " + pressure->text()); });
         sp1->valueChanged.connect([spinEcho](int v) { spinEcho->setText("壁厚 " + std::to_string(v) + " mm"); });
         sp2->valueChanged.connect([spinEcho](int v) { spinEcho->setText("数量 " + std::to_string(v)); });
+    }
+
+    {
+        auto* card = addCard(root, lay, "日期与时间 · Calendar / DateEdit / DateTimeEdit",
+                             "点日历按钮或按 F4 选择日期。右侧日历依次点选两天可以选定范围。");
+        auto* row = addRow(card, card->layout(), 18);
+        auto* fields = new Panel(row);
+        fields->setLayout(std::make_unique<Layout>(Layout::Vertical, Margins(0), 8));
+        auto* inputs = fields->layout();
+        inputs->addWidget(new Label("检查日期", fields));
+        inputs->addWidget(new DateEdit(fields));
+        inputs->addWidget(new Label("记录时间", fields));
+        inputs->addWidget(new DateTimeEdit(fields));
+        auto* period = new Label("请选择日期范围", fields);
+        period->setMuted(true);
+        inputs->addWidget(period);
+        inputs->addStretch(1);
+        row->layout()->addWidget(fields, 1);
+        auto* range = new Calendar(row);
+        range->setSelectionMode(Calendar::SelectionMode::Range);
+        range->setMinimumSize(range->sizeHint());
+        range->activated.connect([period](Date from, Date to) {
+            period->setText(from.toString() + " 至 " + to.toString());
+        });
+        row->layout()->addWidget(range);
     }
 
     // 3. 内嵌 ColorPickerPanel / ColorEditor
@@ -198,6 +235,24 @@ Widget* makeNumericColorPage(Window* win) {
         });
     }
 
+    {
+        auto* card = addCard(root, lay, "管材用量 · Chart", "用同一份数据查看各规格的安装长度和占比。");
+        auto* row = addRow(card, card->layout());
+        auto* chart = new Chart(card);
+        chart->setMinimumSize({0, card->dp(232)});
+        chart->setData("安装长度（米）", {{"DN50", 64}, {"DN80", 108}, {"DN100", 96},
+                                         {"DN150", 150}, {"DN200", 55}, {"DN250", 32}});
+        auto mode = [row, chart](const char* text, Chart::Type type) {
+            auto* button = new Button(text, row);
+            row->layout()->addWidget(button);
+            button->clicked.connect([chart, type] { chart->setType(type); });
+        };
+        mode("折线", Chart::Type::Line);
+        mode("柱状", Chart::Type::Bar);
+        mode("饼图", Chart::Type::Pie);
+        row->layout()->addStretch(1);
+        card->layout()->addWidget(chart);
+    }
     lay->addStretch(1);
     return page;
 }

@@ -4,7 +4,7 @@
 
 #include <chrono>
 #include <condition_variable>
-#include <deque>
+#include <stdexcept>
 #include <exception>
 #include <mutex>
 #include <thread>
@@ -30,7 +30,8 @@ thread_local const TaskGraphImpl* t_workerGraph = nullptr;
 struct TaskGraphImpl {
     struct Node {
         std::function<void()> fn;
-        std::vector<std::uint32_t> children;   // 下游（只需要"完成时通知谁"和"取消时连坐谁"）
+        std::unique_ptr<std::vector<std::uint32_t>> children;   // 下游（只需要"完成时通知谁"和"取消时连坐谁"）
+        std::uint32_t nextReady = UINT32_MAX;
         int pending = 0;                       // 还没完成的上游数
         std::uint8_t state = kPending;
         bool cancelledDownstream = false;      // 取消只沿下游传播一次
@@ -38,12 +39,47 @@ struct TaskGraphImpl {
         bool failed = false;
     };
 
+    // 句柄和依赖只记录递增编号。分块扩展避免搬迁已入图的函数与依赖表，
+    // 大批独立任务也不再为每个空的下游列表分配迭代器状态。
+    struct Nodes {
+        static constexpr size_t blockSize = 256;
+        std::vector<std::unique_ptr<Node[]>> blocks;
+        Node* tail = nullptr;
+        size_t count = 0;
+        size_t size() const { return count; }
+        Node& operator[](size_t index) { return blocks[index / blockSize][index % blockSize]; }
+        const Node& operator[](size_t index) const { return blocks[index / blockSize][index % blockSize]; }
+        Node& append() {
+            if (count % blockSize == 0) {
+                blocks.push_back(std::make_unique_for_overwrite<Node[]>(blockSize));
+                tail = blocks.back().get();
+            }
+            return tail[count++ % blockSize];
+        }
+    };
+    // 节点地址稳定，四个优先级各用一条 FIFO，不为相同的编号再分配队列块。
+    struct ReadyQueue {
+        std::uint32_t first = UINT32_MAX;
+        Node* last = nullptr;
+        bool empty() const { return !last; }
+        void push(std::uint32_t id, Node& node) {
+            if (last) last->nextReady = id;
+            else first = id;
+            last = &node;
+        }
+        void pop(const Node& node) {
+            first = node.nextReady;
+            if (first == UINT32_MAX) last = nullptr;
+        }
+    };
+
     mutable std::mutex m;
     std::condition_variable cv;
-    std::vector<Node> nodes;
-    std::deque<std::uint32_t> ready[4];
+    Nodes nodes;
+    ReadyQueue ready[4];
     std::size_t unfinished = 0;
     int waiters = 0;
+    int sleeping = 0;
     bool stop = false;
     std::vector<std::thread> threads;
 
@@ -63,9 +99,9 @@ struct TaskGraphImpl {
         for (int p = 3; p >= 0; --p) {
             auto& q = ready[p];
             while (!q.empty()) {
-                const std::uint32_t i = q.front();
-                q.pop_front();
+                const std::uint32_t i = q.first;
                 Node& n = nodes[i];
+                q.pop(n);
                 if (n.state != kQueued) continue;
                 n.state = kRunning;
                 fn = std::move(n.fn);
@@ -76,11 +112,9 @@ struct TaskGraphImpl {
         return false;
     }
 
-    // newWork = 这次调用往桶里放了东西。必须唤：空闲 worker 睡在同一个条件变量上，
-    // 它们不在 waiters 里。反过来，没有新活、也没人等、图还没空，就一次都不唤 ——
-    // 100k 个互不依赖的空任务跑完只在最后 unfinished 归零时唤一次。
+    // sleeping 和等待谓词都由 m 保护。繁忙期间不向无人等待的条件变量广播。
     void wake(bool newWork) {
-        if (newWork || waiters > 0 || unfinished == 0) cv.notify_all();
+        if ((newWork && sleeping) || waiters || unfinished == 0) cv.notify_all();
     }
 
     // 正常完成（持锁）：扣未完成数、放就绪的下游、必要时唤醒
@@ -90,13 +124,15 @@ struct TaskGraphImpl {
         n.state = kDone;
         if (unfinished > 0) --unfinished;
         bool newWork = false;
-        for (const std::uint32_t c : n.children) {
-            Node& ch = nodes[c];
-            if (ch.state != kPending) continue;      // 已被取消
-            if (--ch.pending == 0) {
-                ch.state = kQueued;
-                ready[static_cast<int>(ch.prio)].push_back(c);
-                newWork = true;
+        if (n.children) {
+            for (const std::uint32_t c : *n.children) {
+                Node& ch = nodes[c];
+                if (ch.state != kPending) continue;      // 已被取消
+                if (--ch.pending == 0) {
+                    ch.state = kQueued;
+                    ready[static_cast<int>(ch.prio)].push(c, ch);
+                    newWork = true;
+                }
             }
         }
         wake(newWork);
@@ -119,7 +155,7 @@ struct TaskGraphImpl {
                 if (unfinished > 0) --unfinished;
             }
             // kRunning：动不了，让它跑完；kDone / kCancelled：已是终态
-            for (const std::uint32_t c : n.children) stack.push_back(c);
+            if (n.children) stack.insert(stack.end(), n.children->begin(), n.children->end());
         }
         wake(false);   // 取消不产生新活，只可能让等待者醒
     }
@@ -136,7 +172,9 @@ struct TaskGraphImpl {
         n.fn = nullptr;
         n.state = kDone;
         if (unfinished > 0) --unfinished;
-        for (const std::uint32_t c : n.children) cancelNode(c);
+        if (n.children) {
+            for (const std::uint32_t c : *n.children) cancelNode(c);
+        }
         wake(false);
     }
 
@@ -164,7 +202,11 @@ struct TaskGraphImpl {
             std::uint32_t idx = 0;
             {
                 std::unique_lock<std::mutex> lk(m);
-                cv.wait(lk, [this] { return stop || anyReady(); });
+                if (!stop && !anyReady()) {
+                    ++sleeping;
+                    cv.wait(lk, [this] { return stop || anyReady(); });
+                    --sleeping;
+                }
                 if (stop) return;                       // 析构：放弃未开始的（析构前已全部取消）
                 if (!takeReady(idx, fn)) continue;       // 只可能是被取消的空桶
             }
@@ -283,47 +325,50 @@ int TaskGraph::workerCount() const {
 }
 
 TaskHandle TaskGraph::add(std::function<void()> fn, TaskPriority prio) {
-    static const std::vector<TaskHandle> kNoDeps;
-    return add(std::move(fn), kNoDeps, prio);
+    return append(std::move(fn), nullptr, 0, prio);
 }
 
 TaskHandle TaskGraph::add(std::function<void()> fn, const std::vector<TaskHandle>& deps,
                           TaskPriority prio) {
+    return append(std::move(fn), deps.data(), deps.size(), prio);
+}
+
+TaskHandle TaskGraph::append(std::function<void()>&& fn, const TaskHandle* deps, size_t count, TaskPriority prio) {
     if (!impl_) return TaskHandle();
     TaskGraphImpl& im = *impl_;
     std::lock_guard<std::mutex> lk(im.m);
 
+    if (im.nodes.size() >= UINT32_MAX) throw std::length_error("TaskGraph node limit exceeded");
     const std::uint32_t idx = static_cast<std::uint32_t>(im.nodes.size());
-    im.nodes.emplace_back();
+    auto& n = im.nodes.append();
     bool queued = false;
-    {
-        TaskGraphImpl::Node& n = im.nodes.back();
-        n.fn = std::move(fn);
-        n.prio = prio;
+    n.fn = std::move(fn);
+    n.prio = prio;
 
-        bool dead = false;
-        for (const TaskHandle& d : deps) {
-            if (d.impl_ != impl_) continue;          // 跨图依赖忽略
-            if (d.index_ >= idx) continue;           // 只能依赖已添加的节点（保证无环）
-            TaskGraphImpl::Node& dn = im.nodes[d.index_];
-            if (dn.state == kCancelled) { dead = true; break; }
-            if (dn.state == kDone) continue;         // 已完成的上游不占计数
-            dn.children.push_back(idx);
-            ++n.pending;
-        }
+    bool dead = false;
+    for (size_t i = 0; i < count; ++i) {
+        const TaskHandle& d = deps[i];
+        if (d.impl_ != impl_) continue;          // 跨图依赖忽略
+        if (d.index_ >= idx) continue;           // 只能依赖已添加的节点（保证无环）
+        TaskGraphImpl::Node& dn = im.nodes[d.index_];
+        if (dn.state == kCancelled || dn.failed || dn.cancelledDownstream) { dead = true; break; }
+        if (dn.state == kDone) continue;         // 已完成的上游不占计数
+        if (!dn.children) dn.children = std::make_unique<std::vector<std::uint32_t>>();
+        dn.children->push_back(idx);
+        ++n.pending;
+    }
 
-        if (dead) {
-            // 上游被取消了，这个节点永远不会拿到输入：直接取消，不占未完成数
-            n.state = kCancelled;
-            n.cancelledDownstream = true;
-            n.fn = nullptr;
-        } else {
-            ++im.unfinished;
-            if (n.pending == 0) {
-                n.state = kQueued;
-                im.ready[static_cast<int>(prio)].push_back(idx);
-                queued = true;
-            }
+    if (dead) {
+        // 上游被取消了，这个节点永远不会拿到输入：直接取消，不占未完成数
+        n.state = kCancelled;
+        n.cancelledDownstream = true;
+        n.fn = nullptr;
+    } else {
+        ++im.unfinished;
+        if (n.pending == 0) {
+            n.state = kQueued;
+            im.ready[static_cast<int>(prio)].push(idx, n);
+            queued = true;
         }
     }
     im.wake(queued);

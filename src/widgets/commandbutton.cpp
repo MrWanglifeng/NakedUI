@@ -289,12 +289,10 @@ void CommandButton::paint(Canvas& c) {
 
     const Color fg = !en ? s.fgDisabled
                      : checked_ ? s.fgChecked
-                     : (hovered_ || pressed_) ? s.fgHover
-                                              : s.fg;
+                     : mixColor(s.fg, s.fgHover, pressed_ ? 1.f : hover01_);
     const Color ic = !en ? s.iconDisabled
                      : checked_ ? s.iconChecked
-                     : (hovered_ || pressed_) ? s.iconHover
-                                              : s.icon;
+                     : mixColor(s.icon, s.iconHover, pressed_ ? 1.f : hover01_);
 
     if (m.iconAboveText) {
         // 竖排（Large）：图标在上、文字在下，整块垂直居中
@@ -349,9 +347,8 @@ void CommandButton::paint(Canvas& c) {
 
 void CommandButton::animateHoverTo(float target) {
     hover01_ = hover01_ < 0.f ? 0.f : (hover01_ > 1.f ? 1.f : hover01_);
-    if (hover01_ == target) return;
     const CommandButtonStyle& s = style();
-    anim::tween(&hover01_, hover01_, target, s.hover.ms, s.hover.ease)->attach(this)->start();
+    anim::transition(this, hover01_, target, s.hover.ms, s.hover.ease);
 }
 
 void CommandButton::animatePressTo(float target) {
