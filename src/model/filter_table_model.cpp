@@ -3,56 +3,127 @@
 #include <algorithm>
 #include <cstdint>
 #include <unordered_set>
+#include <typeinfo>
 
 namespace nui {
+
+namespace {
+class FilterSnapshot final : public TableReadSnapshot {
+public:
+    FilterSnapshot(Guard version, std::shared_ptr<const TableReadSnapshot> source, bool identity,
+                   const std::vector<int>& rows)
+        : TableReadSnapshot(std::move(version)), source_(std::move(source)), identity_(identity), rows_(rows) {}
+    bool current() const override { return TableReadSnapshot::current() && source_->current(); }
+    int rowCount() const override { return identity_ ? source_->rowCount() : static_cast<int>(rows_.size()); }
+    int columnCount() const override { return source_->columnCount(); }
+    std::string_view cellText(int row, int col) const override {
+        return row >= 0 && row < rowCount() ? source_->cellText(identity_ ? row : rows_[row], col) : std::string_view{};
+    }
+    std::uint64_t recordId(int row) const override {
+        return row >= 0 && row < rowCount() ? source_->recordId(identity_ ? row : rows_[row]) : 0;
+    }
+private:
+    std::shared_ptr<const TableReadSnapshot> source_;
+    bool identity_;
+    std::vector<int> rows_;
+};
+} // namespace
+
+std::shared_ptr<const TableReadSnapshot> FilterTableModel::readSnapshot() const {
+    if (!src_ || batchDepth_ || typeid(*this) != typeid(FilterTableModel)) return {};
+    auto source = src_->readSnapshot();
+    if (!source) return {};
+    return std::make_shared<FilterSnapshot>(snapshotVersion(), std::move(source), filter_.empty(), rows_);
+}
+
+bool FilterTableModel::publishFilter(TableFilter filter, std::vector<int> rows, int scanned) {
+    if (src_ && hasOrderChecks()) {
+        const bool all = filter.empty();
+        if (!acceptsOrder([&](std::uint64_t id) {
+            const int row = src_->rowForRecord(id);
+            if (row < 0 || all) return row;
+            const auto it = std::lower_bound(rows.begin(), rows.end(), row);
+            return it == rows.end() || *it != row ? -1 : static_cast<int>(it - rows.begin());
+        })) return false;
+    }
+    invalidateSnapshots();
+    filter_ = std::move(filter);
+    rows_ = std::move(rows);
+    scanned_ = scanned;
+    changed.emit();
+    return true;
+}
 
 FilterTableModel::~FilterTableModel() { disconnectSource(); }
 
 void FilterTableModel::disconnectSource() {
-    if (!src_) return;
-    if (changedConn_) src_->changed.disconnect(changedConn_);
-    if (cellConn_) src_->cellChanged.disconnect(cellConn_);
-    if (dataConn_) src_->dataChanged.disconnect(dataConn_);
-    changedConn_ = 0;
-    cellConn_ = 0;
-    dataConn_ = 0;
+    sourceGuard_.reset();
+    sourceConnections_.clear();
+    batchDepth_ = 0;
+    batchReset_ = false;
+    batchRange_ = {};
+    if (auto* previous = std::exchange(batchSource_, nullptr)) previous->endBatchEdit();
 }
 
 void FilterTableModel::setSource(TableModel* src) {
     if (src == src_) return;
+    invalidateSnapshots();
     disconnectSource();
     src_ = src;
     invalidateValueIndex();   // 换源 = 换了一份数据，值索引整体作废
     if (src_) {
-        changedConn_ = src_->changed.connect([this] { onSourceChanged(); });
-        cellConn_ = src_->cellChanged.connect([this](int row, int col) { onSourceCellChanged(row, col); });
-        dataConn_ = src_->dataChanged.connect(
-            [this](int r0, int r1, int c0, int c1) { onSourceDataChanged(r0, r1, c0, c1); });
+        // emit 遍历连接快照。先作废旧 guard，保证在其他回调里换源也不会收到旧通知。
+        sourceGuard_ = Guard::make();
+        auto& connections = sourceConnections_;
+        connections.push_back(src_->destroying.scopedConnect(sourceGuard_, [this] {
+            batchSource_ = nullptr;
+            setSource(nullptr);
+        }));
+        connections.push_back(src_->changed.scopedConnect(sourceGuard_, [this] { onSourceChanged(); }));
+        connections.push_back(src_->cellChanged.scopedConnect(sourceGuard_,
+            [this](int row, int col) { onSourceCellChanged(row, col); }));
+        connections.push_back(src_->dataChanged.scopedConnect(sourceGuard_,
+            [this](int r0, int r1, int c0, int c1) { onSourceDataChanged(r0, r1, c0, c1); }));
+        const auto rowsChanged = [this](int, int) { onSourceChanged(); };
+        connections.push_back(src_->rowsInserted.scopedConnect(sourceGuard_, rowsChanged));
+        connections.push_back(src_->rowsRemoved.scopedConnect(sourceGuard_, rowsChanged));
     }
     rescan();
 }
 
-void FilterTableModel::setFilter(TableFilter f) {
-    filter_ = std::move(f);
-    rescan();
+void FilterTableModel::setFilter(TableFilter f) { trySetFilter(std::move(f)); }
+
+bool FilterTableModel::trySetFilter(TableFilter f) {
+    if (!hasOrderChecks()) {
+        filter_ = std::move(f);
+        rescan();
+        return true;
+    }
+    const int n = src_ ? src_->rowCount() : 0;
+    std::vector<int> next;
+    if (!f.empty()) {
+        next.reserve(static_cast<size_t>(std::min(n, 1 << 20)));
+        for (int r = 0; r < n; ++r)
+            if (src_->rowMatches(r, f)) next.push_back(r);
+    }
+    return publishFilter(std::move(f), std::move(next), n);
 }
 
 void FilterTableModel::setColumnFilter(int col, std::vector<std::string> values) {
-    filter_.setColumn(col, std::move(values));
-    rescan();
+    auto f = filter_;
+    f.setColumn(col, std::move(values));
+    trySetFilter(std::move(f));
 }
 
 void FilterTableModel::clearFilters() {
-    if (filter_.empty()) return;
-    filter_.clear();
-    rescan();
+    if (!filter_.empty()) trySetFilter({});
 }
 
 void FilterTableModel::rescan() {
+    invalidateSnapshots();
     rows_.clear();
     scanned_ = 0;
     // 注意：这里**不**清值索引。筛选只改"哪些行通过"，不改变列里出现过哪些值；
-    // 以前每次重扫都把索引扔掉，于是每换一次筛选、每排一次序，面板首开都要重建一遍。
     if (src_) {
         const int n = src_->rowCount();
         scanned_ = n;
@@ -83,7 +154,8 @@ int FilterTableModel::sourceRow(int displayRow) const {
 
 int FilterTableModel::displayRowOf(int sourceRow) const {
     if (!src_) return -1;
-    if (rows_.empty() && filter_.empty()) return sourceRow;
+    if (sourceRow < 0 || sourceRow >= src_->rowCount()) return -1;
+    if (filter_.empty()) return sourceRow;
     auto it = std::lower_bound(rows_.begin(), rows_.end(), sourceRow);
     if (it == rows_.end() || *it != sourceRow) return -1;
     return static_cast<int>(it - rows_.begin());
@@ -296,35 +368,51 @@ bool FilterTableModel::sortByColumn(int col, SortOrder order, const CellComparat
     return sortable->sortByColumn(col, order, cmp);
 }
 
+bool FilterTableModel::sortByColumns(const std::vector<TableSortKey>& keys, const CellComparator* cmp) {
+    auto* sortable = dynamic_cast<SortableTableModel*>(src_);
+    return sortable && sortable->sortByColumns(keys, cmp);
+}
+
 void FilterTableModel::beginBatchEdit() {
-    if (++batchDepth_ == 1 && src_) src_->beginBatchEdit();
+    if (++batchDepth_ == 1 && src_) {
+        batchSource_ = src_;
+        src_->beginBatchEdit();
+    }
 }
 
 void FilterTableModel::endBatchEdit() {
-    if (batchDepth_ == 0 || --batchDepth_ != 0) return;
-    // 内置源模型会在这里发一次 dataChanged。逐格通知的自定义源则在下面统一刷新。
-    if (src_) src_->endBatchEdit();
-    if (batchChanged_) {
-        batchChanged_ = false;
-        if (filter_.empty()) notifyAllChanged();
-        else rescan();
+    if (!batchDepth_) return;
+    if (batchDepth_ > 1) {
+        --batchDepth_;
+        return;
     }
+    // 源模型的 end 也可能发布数据区间或结构信号，属于当前批次。
+    if (auto* source = std::exchange(batchSource_, nullptr)) {
+        const auto life = sourceGuard_;
+        source->endBatchEdit();
+        if (life.expired()) return;
+    }
+    batchDepth_ = 0;
+    const bool reset = std::exchange(batchReset_, false);
+    const Rect range = std::exchange(batchRange_, Rect{});
+    if (reset || (!range.isEmpty() && !filter_.empty())) rescan();
+    else if (!range.isEmpty()) notifyDataChanged(range.y, range.y + range.h - 1, range.x, range.x + range.w - 1);
 }
 
 void FilterTableModel::onSourceChanged() {
-    if (batchDepth_ > 0) {
-        batchChanged_ = true;
-        invalidateValueIndex();
-        return;
-    }
-    rescan();
+    invalidateSnapshots();
+    // 同数量替换也可能改变所有候选值。不能只靠缓存的行数判定。
+    invalidateValueIndex();
+    if (batchDepth_ > 0) batchReset_ = true;
+    else rescan();
 }
 
 void FilterTableModel::onSourceDataChanged(int r0, int r1, int c0, int c1) {
+    invalidateSnapshots();
     for (int col = c0; col <= c1 && col < static_cast<int>(valueCacheBuilt_.size()); ++col)
         invalidateValueIndex(col);
     if (batchDepth_ > 0) {
-        batchChanged_ = true;
+        batchRange_ = batchRange_.united(Rect(c0, r0, c1 - c0 + 1, r1 - r0 + 1));
         return;
     }
     if (filter_.empty()) {
@@ -336,11 +424,12 @@ void FilterTableModel::onSourceDataChanged(int r0, int r1, int c0, int c1) {
 }
 
 void FilterTableModel::onSourceCellChanged(int row, int col) {
+    invalidateSnapshots();
     // 这一列的值集合可能少了旧值/多了新值：只作废这一列，下次开面板重建它
     if (col >= 0 && col < static_cast<int>(valueCacheBuilt_.size()))
         valueCacheBuilt_[static_cast<std::size_t>(col)] = 0;
     if (batchDepth_ > 0) {
-        batchChanged_ = true;
+        batchRange_ = batchRange_.united(Rect(col, row, 1, 1));
         return;
     }
     // 源行号 → 显示行号；这一行可能刚变得不再匹配，也可能本来不在结果里

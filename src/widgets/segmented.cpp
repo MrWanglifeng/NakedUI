@@ -214,7 +214,7 @@ void SegmentedControl::paint(Canvas& c) {
         const SurfaceGeometry g = makeSurfaceGeometry(sr, style().thumbRadius, 0, false, c.scaleFactor());
         if (pressed_ == i) {
             c.fillRoundRect(g.fill, g.fillRadius, style().bgPressed);
-        } else if (hovered_ == i) {
+        } else if (lastHovered_ == i && hover01_ > 0) {
             const Color& hb = style().bgHover;
             c.fillRoundRect(g.fill, g.fillRadius,
                             detail::mix01(Color(hb.r, hb.g, hb.b, 0), hb, hover01_));
@@ -252,8 +252,8 @@ void SegmentedControl::paint(Canvas& c) {
             color = style().textDisabled;
         } else if (i == current_) {
             color = style().textSelected;
-        } else if (hovered_ == i) {
-            color = style().textHover;
+        } else if (lastHovered_ == i && hover01_ > 0) {
+            color = detail::mix01(color, style().textHover, hover01_);
         }
         const Rect textRect(sr.x + textPad, sr.y, std::max(0, sr.w - textPad * 2), sr.h);
         c.drawText(textRect, items_[static_cast<size_t>(i)], color,

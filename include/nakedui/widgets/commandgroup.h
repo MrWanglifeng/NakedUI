@@ -195,6 +195,7 @@ private:
     struct Item {
         CommandButton* button = nullptr;   // nullptr = 分割线
         std::string keyTip;                // 显式 KeyTip（空 = 派生）
+        bool hiddenByRole = false;
         int commandId = 0;                 // 登记进命令表用的 id（0 = 没登记）
     };
 
@@ -229,6 +230,8 @@ private:
     void animateArrowFade();                            // 按 hoverArrow_ 把两头底片渐变到位
 
     std::vector<Item> items_;
+    void refreshCommands();
+    Connection registryChanged_, registryClosing_;
     RibbonCommandRegistry* registry_ = nullptr;
     std::string defaultCategory_;      // 登记命令时的默认分组（功能区里 = 组标题）
     int current_ = -1;

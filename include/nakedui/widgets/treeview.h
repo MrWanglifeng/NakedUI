@@ -5,9 +5,11 @@
 #pragma once
 
 #include "nakedui/data/json.h"
+#include "nakedui/core/undo.h"
 #include "nakedui/model/tree_proxy_model.h"
 #include "nakedui/model/vector_tree_model.h"
 #include "scrollview.h"
+#include "nakedui/anim/hover.h"
 
 #include <chrono>
 #include <map>
@@ -165,6 +167,9 @@ public:
 
     void setDragDropEnabled(bool on);
     void setDropValidator(DropValidator validator);
+    void setUndoEnabled(bool on);
+    bool undoEnabled() const { return undoEnabled_; }
+    UndoStack& undoStack() { return history_; }
     bool moveNode(int id, int parentId, int index);          // 目标下标见 TreeModel::moveNode
     Signal<int, int, int> nodeMoved;
 
@@ -305,6 +310,9 @@ private:
     SortTreeModel ordered_;
     TreeModel* const model_ = &ordered_;                    // 包含排序的视图投影
     int modelRevision_ = 0;
+    TreeModel* historyRoot_ = nullptr;
+    UndoStack history_;
+    bool undoEnabled_ = false;
     std::string accessibleName_ = "树视图";
     std::vector<Row> rows_;
     std::unordered_map<int, int> rowIndex_;
@@ -317,10 +325,20 @@ private:
     int currentColumn_ = 0;
     int selectionAnchor_ = 0;
     int hoverRow_ = -1;
-    float hover01_ = 0.f;   // 行 hover 渐入系数（TreeViewStyle.hover）
+    detail::ItemHover<int> rowHover_;
     // 行内绘制部件（不是实体 Widget）：勾选淡入淡出 + 展开箭头旋转
     std::unordered_map<int, float> checkAnim01_;
     std::unordered_map<int, float> chevronAnim01_;
+    // 结构与选择立即生效，折叠时仅保留视口内子行的绘制几何。
+    struct Branch {
+        int id = 0, parent = 0, top = 0, height = 0, extent = 0, tail = 0;
+        bool opening = false;
+        std::vector<std::pair<int, RowGeom>> children;
+    } branch_;
+    float reveal_ = 0;
+    void stopBranch();
+    int revealedHeight() const;
+    Point treePoint(Point local) const;
     // 行内可点部件（1=展开箭头，2=勾选框）的悬停/按下光晕状态
     int hoverPartId_ = 0;
     int hoverPartKind_ = 0;

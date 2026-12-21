@@ -247,7 +247,7 @@ public:
         case Role::List:
             return screenRect(*element.widget, element.widget->rect());
         case Role::ListItem:
-            return screenRect(*element.list, element.list->rowRectOf(key.node)
+            return screenRect(*element.list, element.list->itemRect(key.node)
                 .translated(element.list->childOffset()).intersected(element.list->viewport()));
         case Role::Row: {
             const auto& tree = *element.tree;
@@ -557,7 +557,7 @@ private:
         if (element.list) {
             const auto local = screen - element.list->mapToGlobal(Point());
             if (element.list->viewport().contains(local)) {
-                const int row = element.list->rowIndexAt(local.y - element.list->childOffset().y);
+                const int row = element.list->itemAt(local - element.list->childOffset());
                 if (row >= 0) return listItemKey(key, *element.list, row);
             }
             return key;

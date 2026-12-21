@@ -65,13 +65,13 @@ std::string trim(const std::string& s) {
 
 }  // namespace
 
-SpinBox::SpinBox(Widget* parent) : Widget(parent) {
+AbstractSpinBox::AbstractSpinBox(Widget* parent) : Widget(parent) {
     auto* f = new SpinField(this);
     edit_ = f;
     f->setInnerPadding(3);
     f->setCornerRadius(0);
     f->specialKey = [this](KeyEvent& e) -> bool {
-        if (!isEnabled()) return false;
+        if (!isEnabled() || isReadOnly()) return false;
         switch (e.key()) {
         case Key_Up:
             stepBy(1);
@@ -82,13 +82,11 @@ SpinBox::SpinBox(Widget* parent) : Widget(parent) {
             e.accept();
             return true;
         case Key_PageUp:
-            applyValue(value_ + pageStep_, true);
-            refreshText();
+            stepPage(1);
             e.accept();
             return true;
         case Key_PageDown:
-            applyValue(value_ - pageStep_, true);
-            refreshText();
+            stepPage(-1);
             e.accept();
             return true;
         default:
@@ -96,32 +94,21 @@ SpinBox::SpinBox(Widget* parent) : Widget(parent) {
         }
     };
     f->textChanged.connect([this](const std::string&) {
-        if (syncing_ || !tracking_) return;
-        static int dummy = 0;
-        if (parseText(edit_->text(), dummy) && dummy >= min_ && dummy <= max_ && dummy != value_) {
-            applyValue(dummy, true);  // 实时跟踪：不回写文本，别打断正在打的字
-        }
+        if (!syncing_ && tracking_ && isEnabled() && !readOnly_) readField(false);
     });
-    f->returnPressed.connect([this]() {
-        commitFromText();
-        editingFinished.emit();
-    });
-    f->blurHook = [this]() {
-        commitFromText();
-        editingFinished.emit();
-    };
+    f->returnPressed.connect([this] { commitFromText(); });
+    f->blurHook = [this] { commitFromText(); };
     f->clickHook = [this]() {
-        const std::string digits = std::to_string(value_);
-        const size_t n0 = prefix_.size();
-        edit_->selectRange(n0, n0 + digits.size());
+        const size_t begin = prefix_.size();
+        const size_t length = edit_->text().size();
+        if (length >= begin + suffix_.size()) edit_->selectRange(begin, length - suffix_.size());
     };
     f->focusHook = [this](bool on) { detail::animate01(this, focus01_, on, style().focus); };
     applyFieldStyle();
-    refreshText();
     placeField();
 }
 
-void SpinBox::applyFieldStyle() {
+void AbstractSpinBox::applyFieldStyle() {
     if (!edit_) return;
     const Theme& t = theme();
     LineEditStyle ls;
@@ -139,33 +126,41 @@ void SpinBox::applyFieldStyle() {
     edit_->setStyle(ls);
 }
 
-void SpinBox::notifyStyleChanged() {
+void AbstractSpinBox::notifyStyleChanged() {
     applyFieldStyle();
     Widget::notifyStyleChanged();
 }
 
-SpinBox::~SpinBox() {
+AbstractSpinBox::~AbstractSpinBox() {
     stopRepeat();
 }
 
 // ------------------------------------------------------------------ 值与文本
 
-std::string SpinBox::formatValue(int v) const { return prefix_ + std::to_string(v) + suffix_; }
+SpinBox::SpinBox(Widget* parent) : AbstractSpinBox(parent) { refreshText(); }
+
+std::string SpinBox::formatValue(int v) const { return prefix() + std::to_string(v) + suffix(); }
 
 std::string SpinBox::text() const { return formatValue(value_); }
 
-bool SpinBox::parseText(const std::string& raw, int& out) const {
-    std::string s = trim(raw);
+bool AbstractSpinBox::numericPart(const std::string& raw, std::string& s) const {
+    s = trim(raw);
     if (!prefix_.empty()) {
         if (s.rfind(prefix_, 0) != 0) return false;
-        s = trim(s.substr(prefix_.size()));
+        s.erase(0, prefix_.size());
     }
     if (!suffix_.empty()) {
         if (s.size() < suffix_.size() || s.compare(s.size() - suffix_.size(), suffix_.size(), suffix_) != 0)
             return false;
-        s = trim(s.substr(0, s.size() - suffix_.size()));
+        s.resize(s.size() - suffix_.size());
     }
-    if (s.empty()) return false;
+    s = trim(s);
+    return !s.empty();
+}
+
+bool SpinBox::parseText(const std::string& raw, int& out) const {
+    std::string s;
+    if (!numericPart(raw, s)) return false;
     // 只接受十进制整数（允许前导 + / -）。手打 "3abc" 不算数，整串必须吃完
     size_t i = 0;
     bool neg = false;
@@ -184,13 +179,13 @@ bool SpinBox::parseText(const std::string& raw, int& out) const {
     return true;
 }
 
-void SpinBox::refreshText() {
+void AbstractSpinBox::refreshText() {
     if (!edit_) return;
     // 前缀 / 后缀是只读装饰：光标、选区、删除、粘贴都不能进入这两段，
     // 只有中间数值区可选中可编辑。
     edit_->setReadOnlyPrefix(prefix_.size());
     edit_->setReadOnlySuffix(suffix_.size());
-    const std::string want = formatValue(value_);
+    const std::string want = text();
     if (edit_->text() == want) return;
     syncing_ = true;
     edit_->setText(want);
@@ -200,14 +195,24 @@ void SpinBox::refreshText() {
     edit_->setCaret(want.size());
 }
 
-void SpinBox::commitFromText() {
-    int v = 0;
-    if (!parseText(edit_->text(), v)) {
-        refreshText();  // 解析不出来：退回上一个有效值
-        return;
-    }
-    applyValue(v, true);
-    refreshText();  // 规范化（去掉前导零、补前缀后缀、夹到范围）
+void AbstractSpinBox::commitFromText() {
+    if (syncing_ || !isEnabled() || readOnly_) return;
+    const auto life = guard();
+    readField(true);
+    if (life.expired()) return;
+    refreshText();
+    if (life.alive()) editingFinished.emit();
+}
+
+void SpinBox::readField(bool commit) {
+    int n = 0;
+    if (parseText(editor()->text(), n) && (commit || (n >= min_ && n <= max_))) applyValue(n);
+}
+
+void SpinBox::stepPage(int direction) {
+    const auto life = guard();
+    applyValue(value_ + std::int64_t(direction) * pageStep_);
+    if (life.alive()) refreshText();
 }
 
 void SpinBox::setRange(int minimum, int maximum) {
@@ -221,35 +226,29 @@ void SpinBox::setRange(int minimum, int maximum) {
     if (value_ != before) valueChanged.emit(value_);
 }
 
-void SpinBox::applyValue(int v, bool fromUser) {
-    (void)fromUser;  // 两者都发信号：QSpinBox 的 valueChanged 对程序设值同样发
-    int target = v;
-    if (wrapping_ && max_ > min_) {
-        const int span = max_ - min_ + 1;
+void SpinBox::applyValue(std::int64_t target) {
+    if (wrapping() && max_ > min_) {
+        const auto span = std::int64_t(max_) - min_ + 1;
         target = min_ + ((target - min_) % span + span) % span;
     } else {
-        target = std::clamp(v, min_, max_);
+        target = std::clamp<std::int64_t>(target, min_, max_);
     }
     if (target == value_) return;
-    value_ = target;
+    value_ = static_cast<int>(target);
     valueChanged.emit(value_);
 }
 
 void SpinBox::setValue(int v) {
-    applyValue(v, false);
-    refreshText();
+    const auto life = guard();
+    applyValue(v);
+    if (life.alive()) refreshText();
 }
 
 void SpinBox::stepBy(int steps) {
-    if (!isEnabled() || steps == 0) return;
-    // 用 long long 算，免得 singleStep 很大时溢出
-    const long long delta = static_cast<long long>(steps) * singleStep_;
-    long long target = static_cast<long long>(value_) + delta;
-    if (!wrapping_) {
-        target = std::clamp<long long>(target, min_, max_);
-    }
-    applyValue(static_cast<int>(target), true);
-    refreshText();
+    if (!isEnabled() || isReadOnly() || steps == 0) return;
+    const auto life = guard();
+    applyValue(value_ + std::int64_t(steps) * singleStep_);
+    if (life.alive()) refreshText();
 }
 
 void SpinBox::setSingleStep(int s) {
@@ -260,27 +259,27 @@ void SpinBox::setPageStep(int s) {
     pageStep_ = s != 0 ? s : singleStep_ * 10;
 }
 
-void SpinBox::setPrefix(const std::string& s) {
+void AbstractSpinBox::setPrefix(const std::string& s) {
     prefix_ = s;
     refreshText();
     updateGeometry();
     update();
 }
 
-void SpinBox::setSuffix(const std::string& s) {
+void AbstractSpinBox::setSuffix(const std::string& s) {
     suffix_ = s;
     refreshText();
     updateGeometry();
     update();
 }
 
-void SpinBox::setReadOnly(bool on) {
+void AbstractSpinBox::setReadOnly(bool on) {
     readOnly_ = on;
     if (edit_) edit_->setReadOnly(on);
     update();
 }
 
-void SpinBox::setButtonSymbols(ButtonSymbols s) {
+void AbstractSpinBox::setButtonSymbols(ButtonSymbols s) {
     if (symbols_ == s) return;
     symbols_ = s;
     placeField();
@@ -288,7 +287,7 @@ void SpinBox::setButtonSymbols(ButtonSymbols s) {
     update();
 }
 
-void SpinBox::setFontSize(int pointSize) {
+void AbstractSpinBox::setFontSize(int pointSize) {
     fontSize_ = pointSize;
     updateGeometry();
     update();
@@ -296,7 +295,7 @@ void SpinBox::setFontSize(int pointSize) {
 
 // ------------------------------------------------------------------ 几何
 
-Rect SpinBox::buttonColumnRect() const {
+Rect AbstractSpinBox::buttonColumnRect() const {
     if (symbols_ == ButtonSymbols::NoButtons) return Rect();
     const SpinBoxStyle& s = style();
     const int w = std::min(width(), dp(s.arrowColW));
@@ -305,50 +304,52 @@ Rect SpinBox::buttonColumnRect() const {
     return Rect(width() - w, 0, w, height());
 }
 
-Rect SpinBox::fieldRect() const {
+Rect AbstractSpinBox::fieldRect() const {
     const Rect col = buttonColumnRect();
     if (col.isEmpty()) return Rect(0, 0, width(), height());
     return Rect(0, 0, std::max(0, col.x), height());
 }
 
-Rect SpinBox::upButtonRect() const {
+Rect AbstractSpinBox::upButtonRect() const {
     const Rect col = buttonColumnRect();
     if (col.isEmpty()) return Rect();
     return Rect(col.x, col.y, col.w, col.h / 2);
 }
 
-Rect SpinBox::downButtonRect() const {
+Rect AbstractSpinBox::downButtonRect() const {
     const Rect col = buttonColumnRect();
     if (col.isEmpty()) return Rect();
     return Rect(col.x, col.y + col.h / 2, col.w, col.h - col.h / 2);
 }
 
-void SpinBox::placeField() {
+void AbstractSpinBox::placeField() {
     if (edit_) edit_->setGeometry(fieldRect());
 }
 
-void SpinBox::resizeEvent(const Size& oldSize) {
+void AbstractSpinBox::resizeEvent(const Size& oldSize) {
     Widget::resizeEvent(oldSize);
     placeField();
 }
 
 // ------------------------------------------------------------------ 命中与交互
 
-int SpinBox::buttonAt(const Point& p) const {
+int AbstractSpinBox::buttonAt(const Point& p) const {
     if (symbols_ == ButtonSymbols::NoButtons) return 0;
     if (upButtonRect().contains(p)) return 1;
     if (downButtonRect().contains(p)) return 2;
     return 0;
 }
 
-bool SpinBox::mousePressEvent(MouseEvent& e) {
-    if (!isEnabled() || e.button() != MouseButton::Left) return false;
+bool AbstractSpinBox::mousePressEvent(MouseEvent& e) {
+    if (!isEnabled() || readOnly_ || e.button() != MouseButton::Left) return false;
     const int b = buttonAt(e.pos());
     if (b == 0) return false;
     e.accept();
     pressedBtn_ = b;
     detail::animate01(this, press01_, true, style().press);
+    const auto life = guard();
     pressButton(b);
+    if (life.expired()) return true;
     // 按住连发：先等 400ms（避免手抖多跳），之后 60ms 一拍；accelerated 时每拍加速
     repeatTicks_ = 0;
     stopRepeat();
@@ -369,7 +370,7 @@ bool SpinBox::mousePressEvent(MouseEvent& e) {
     return true;
 }
 
-void SpinBox::pressButton(int which) {
+void AbstractSpinBox::pressButton(int which) {
     if (which == 1) {
         stepBy(1);
     } else if (which == 2) {
@@ -377,7 +378,7 @@ void SpinBox::pressButton(int which) {
     }
 }
 
-bool SpinBox::mouseReleaseEvent(MouseEvent& e) {
+bool AbstractSpinBox::mouseReleaseEvent(MouseEvent& e) {
     if (pressedBtn_ == 0) return false;
     e.accept();
     pressedBtn_ = 0;
@@ -387,11 +388,11 @@ bool SpinBox::mouseReleaseEvent(MouseEvent& e) {
     return true;
 }
 
-bool SpinBox::mouseMoveEvent(MouseEvent& e) {
+bool AbstractSpinBox::mouseMoveEvent(MouseEvent& e) {
     if (!isEnabled()) {
         if (hoverBtn_ != 0) {
             hoverBtn_ = 0;
-            detail::animate01(this, hover01_, false, style().hover);
+            buttonHover_.move(this, 0, style().hover);
             setCursor(CursorShape::Arrow);
             update();
         }
@@ -400,25 +401,24 @@ bool SpinBox::mouseMoveEvent(MouseEvent& e) {
     const int b = buttonAt(e.pos());
     if (b != hoverBtn_) {
         hoverBtn_ = b;
-        if (b != 0) detail::fadeIn01(this, hover01_, style().hover);
-        else detail::animate01(this, hover01_, false, style().hover);
+        buttonHover_.move(this, b, style().hover);
         setCursor(b != 0 ? CursorShape::Hand : CursorShape::Arrow);
         update();
     }
     return false;
 }
 
-void SpinBox::leaveEvent() {
+void AbstractSpinBox::leaveEvent() {
     if (hoverBtn_ != 0) {
         hoverBtn_ = 0;
-        detail::animate01(this, hover01_, false, style().hover);
+        buttonHover_.move(this, 0, style().hover);
         setCursor(CursorShape::Arrow);
         update();
     }
 }
 
-bool SpinBox::wheelEvent(MouseEvent& e) {
-    if (!isEnabled()) return false;
+bool AbstractSpinBox::wheelEvent(MouseEvent& e) {
+    if (!isEnabled() || readOnly_) return false;
     const int notches = e.wheelDelta() / 120;
     if (notches == 0) return false;
     stepBy(notches);
@@ -426,7 +426,7 @@ bool SpinBox::wheelEvent(MouseEvent& e) {
     return true;
 }
 
-void SpinBox::stopRepeat() {
+void AbstractSpinBox::stopRepeat() {
     if (repeatTimer_ != 0) {
         Application::instance().stopTimer(repeatTimer_);
         repeatTimer_ = 0;
@@ -435,7 +435,7 @@ void SpinBox::stopRepeat() {
 
 // ------------------------------------------------------------------ 绘制
 
-Size SpinBox::sizeHint() const {
+Size AbstractSpinBox::sizeHint() const {
     const Theme& t = theme();
     const SpinBoxStyle& s = style();
     const int pt = fontSize_ > 0 ? fontSize_ : t.fontNormal;
@@ -443,42 +443,43 @@ Size SpinBox::sizeHint() const {
     f.family = t.fontFamily;
     f.pointSize = pt;
     const float sc = scaleFactor();
-    const std::string widest = formatValue(std::max(std::abs(min_), std::abs(max_)));
-    int tw = measureTextStandalone(widest, f, sc).w;
-    tw = std::max(tw, measureTextStandalone(formatValue(value_), f, sc).w);
+    const auto [smallest, largest] = rangeTexts();
+    const int tw = std::max({measureTextStandalone(smallest, f, sc).w,
+                             measureTextStandalone(largest, f, sc).w,
+                             measureTextStandalone(text(), f, sc).w});
     const int extra = symbols_ == ButtonSymbols::NoButtons ? 0 : dp(s.arrowColW);
     const Size want(tw + dp(20) + extra, dp(s.heightLog > 0 ? s.heightLog : t.controlHeight));
     const Size min = minimumSizeHint();
     return Size(std::max(want.w, min.w), std::max(want.h, min.h));
 }
 
-Size SpinBox::minimumSizeHint() const {
+Size AbstractSpinBox::minimumSizeHint() const {
     const SpinBoxStyle& s = style();
     const int extra = symbols_ == ButtonSymbols::NoButtons ? 0 : dp(s.arrowColW);
     const int h = s.heightLog > 0 ? s.heightLog : theme().controlHeight;
     return Size(dp(s.minWidth) + extra, dp(h));
 }
 
-void SpinBox::setStyle(const SpinBoxStyle& s) {
+void AbstractSpinBox::setStyle(const SpinBoxStyle& s) {
     style_ = s;
     hasStyle_ = true;
     updateGeometry();
     update();
 }
 
-void SpinBox::clearStyle() {
+void AbstractSpinBox::clearStyle() {
     hasStyle_ = false;
     updateGeometry();
     update();
 }
 
-const SpinBoxStyle& SpinBox::style() const {
+const SpinBoxStyle& AbstractSpinBox::style() const {
     if (hasStyle_) return style_;
     cached_ = resolveSpinBox(theme());
     return cached_;
 }
 
-bool SpinBox::focusGlow(FocusGlowSpec& out) const {
+bool AbstractSpinBox::focusGlow(FocusGlowSpec& out) const {
     if (!isVisible() || !isEnabled() || focus01_ <= 0.001f) return false;
     const SpinBoxStyle& s = style();
     if (s.borderFocus.a <= 0) return false;
@@ -491,7 +492,7 @@ bool SpinBox::focusGlow(FocusGlowSpec& out) const {
     return true;
 }
 
-void SpinBox::paint(Canvas& c) {
+void AbstractSpinBox::paint(Canvas& c) {
     const Theme& t = theme();
     const SpinBoxStyle& s = style();
     const Rect r = rect();
@@ -521,11 +522,11 @@ void SpinBox::paint(Canvas& c) {
         c.save();
         c.clipRoundRect(r, g.radius);
         const auto btnBg = [&](const Rect& rr, int which, const Color& full) {
-            const bool hot = pressedBtn_ == which || (hoverBtn_ == which && on);
+            const bool hot = pressedBtn_ == which || (buttonHover_.level(which) > 0 && on);
             if (!hot) return;
             const Color col = pressedBtn_ == which
                                   ? detail::mix01(s.buttonHover, s.buttonPressed, press01_)
-                                  : detail::mix01(Color(full.r, full.g, full.b, 0), full, hover01_);
+                                  : detail::mix01(Color(full.r, full.g, full.b, 0), full, buttonHover_.level(which));
             if (col.a > 0) c.fillRect(rr, col);
         };
         btnBg(up, 1, s.buttonHover);

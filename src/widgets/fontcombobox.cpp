@@ -1,6 +1,7 @@
 #include "nakedui/widgets/fontcombobox.h"
 
 #include "motion_util.h"
+#include "nakedui/core/timer.h"
 #include "nakedui/core/layout.h"
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/widgets/lineedit.h"
@@ -9,6 +10,8 @@
 
 #include <algorithm>
 #include <utility>
+#include <chrono>
+#include <unordered_set>
 
 namespace nui {
 namespace {
@@ -25,6 +28,7 @@ public:
     FontRow() : Widget(nullptr) {}
     std::string family;
     bool current = false;
+    bool preview = false;
     bool hovered_ = false;
     float hover01_ = 0.f;
 
@@ -62,12 +66,18 @@ public:
             canvas.fillRoundRect(rect(), 4, detail::mix01(Color(h.r, h.g, h.b, 0), to, hover01_));
         }
         FontSpec font;
-        font.family = family;
+        font.family = preview ? family : theme().fontFamily;
         font.pointSize = theme().fontNormal;
         canvas.setFont(font);
         canvas.drawText(rect().adjusted(dp(12), 0, -dp(12), 0), family,
                         theme().textPrimary, AlignLeft | AlignVCenter);
     }
+};
+
+class FontRows final : public VirtualList {
+public:
+    using VirtualList::VirtualList;
+    using VirtualList::rowWidgetOf;
 };
 
 class FontList final : public Widget {
@@ -79,16 +89,28 @@ public:
             const auto found = std::find(families_.begin(), families_.end(), *it);
             if (found != families_.end()) std::rotate(families_.begin(), found, found + 1);
         }
+        folded_.reserve(families_.size());
+        for (const auto& family : families_) folded_.push_back(foldAscii(family));
         auto layout = std::make_unique<Layout>(Layout::Vertical, Margins(0), 6);
         search_ = new LineEdit(this);
         search_->setPlaceholder("搜索字体");
-        list_ = new VirtualList(this);
+        list_ = new FontRows(this);
         list_->setAccessibleLabel("字体列表");
         list_->setRowHeight(36);
+        list_->setOverscan(0);
         list_->setItemFactory([] { return new FontRow; });
         list_->setItemBinder([this](Widget* widget, int index) {
             auto& row = static_cast<FontRow&>(*widget);
-            row.family = families_[matches_[static_cast<size_t>(index)]];
+            const auto& family = families_[matches_[static_cast<size_t>(index)]];
+            if (row.family != family) {
+                row.family = family;
+                row.preview = ready_.contains(family);
+                // 同一轮可见行换绑只挂一个定时器，连续滚动时延后昂贵的字体加载。
+                if (!row.preview) {
+                    resume_ = Clock::now() + std::chrono::milliseconds(90);
+                    if (!previews_.isActive()) previews_.start(90, [this] { previewNext(); });
+                }
+            }
             row.current = index == list_->currentIndex();
         });
         list_->currentChanged.connect([this](int) {
@@ -101,6 +123,7 @@ public:
         layout->addWidget(search_);
         layout->addWidget(list_, 1);
         setLayout(std::move(layout));
+        list_->setAccessibleRows([this](int row) { return families_[matches_[static_cast<size_t>(row)]]; });
         filter({});
     }
 
@@ -131,17 +154,43 @@ public:
     Signal<> cancelled;
 
 private:
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point resume_{};
+    std::unordered_set<std::string> ready_;
+    void previewNext() {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(resume_ - Clock::now()).count();
+        if (remaining > 0) {
+            previews_.restart(static_cast<int>(remaining));
+            return;
+        }
+        int budget = 2;
+        for (int i = list_->firstVisibleRow(); i < list_->lastVisibleRow(); ++i) {
+            auto* row = static_cast<FontRow*>(list_->rowWidgetOf(i));
+            if (!row || row->preview) continue;
+            if (ready_.size() >= 64) ready_.erase(ready_.begin());
+            ready_.insert(row->family);
+            row->preview = true;
+            row->update();
+            if (--budget) continue;
+            previews_.restart(16);
+            return;
+        }
+    }
+
+    Timer previews_;
     void filter(const std::string& text) {
         const std::string query = foldAscii(text);
         matches_.clear();
         int initial = -1;
         for (size_t i = 0; i < families_.size(); ++i) {
-            if (foldAscii(families_[i]).find(query) == std::string::npos) continue;
+            if (folded_[i].find(query) == std::string::npos) continue;
             if (families_[i] == selected_) initial = static_cast<int>(matches_.size());
             matches_.push_back(i);
         }
-        list_->setItemCount(static_cast<int>(matches_.size()));
-        list_->setAccessibleRows([this](int row) { return families_[matches_[static_cast<size_t>(row)]]; });
+        const int count = static_cast<int>(matches_.size());
+        // 行数发生变化时 setItemCount 已发布无障碍树更新。同样数量的筛选也要刷新行名。
+        if (list_->itemCount() != count) list_->setItemCount(count);
+        else list_->setAccessibleRows([this](int row) { return families_[matches_[static_cast<size_t>(row)]]; });
         list_->setCurrentIndex(initial >= 0 ? initial : matches_.empty() ? -1 : 0);
         list_->refreshRows(0, static_cast<int>(matches_.size()) - 1);
     }
@@ -153,10 +202,11 @@ private:
     }
 
     std::vector<std::string> families_;
+    std::vector<std::string> folded_;
     std::vector<size_t> matches_;
     std::string selected_;
     LineEdit* search_ = nullptr;
-    VirtualList* list_ = nullptr;
+    FontRows* list_ = nullptr;
 };
 
 } // namespace

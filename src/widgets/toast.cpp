@@ -44,6 +44,7 @@ struct ToastItem {
     int offsetX = 0;
     int offsetY = 0;
     int lifeMs = 2600;   // <= 0 表示常驻
+    float closeLevel = 0.f;
     float ageMs = 0.f;
     int w = 0;
     int h = 0;
@@ -297,8 +298,9 @@ public:
 
             // 关闭按钮（右上/垂直居中）：hover 时补一圈淡底，点按后走淡出移除。
             const Rect cr = closeRectFor(card);
-            if (i == hoverClose_ && cr.w > 0) {
-                c.fillRoundRect(cr, std::max(1, cr.w / 2), fade(Color(st.text.r, st.text.g, st.text.b, 34)));
+            const float closeLevel = motionEnabled() ? it.closeLevel : float(i == hoverClose_);
+            if (closeLevel > 0 && cr.w > 0) {
+                c.fillRoundRect(cr, std::max(1, cr.w / 2), fade(Color(st.text.r, st.text.g, st.text.b, int(34 * closeLevel))));
             }
             if (cr.w > 0) {
                 const int inset = std::max(dp(5), cr.w / 4);
@@ -324,7 +326,10 @@ public:
         const float dt = static_cast<float>(std::max(0.0, dtMs));
         const float outMs = static_cast<float>(std::max(1, st.toastOut.ms));
         const float moveMs = static_cast<float>(std::max(120, st.toastIn.ms + 60));
+        const float hoverStep = motionEnabled() && theme().motionFastMs > 0 ? dt / theme().motionFastMs : 1.f;
+        int index = 0;
         for (ToastItem& it : items_) {
+            it.closeLevel = std::clamp(it.closeLevel + (index++ == hoverClose_ ? hoverStep : -hoverStep), 0.f, 1.f);
             it.ageMs += dt;
             if (it.closing) it.closeAge += dt;
             if (it.moveT < 1.f) {

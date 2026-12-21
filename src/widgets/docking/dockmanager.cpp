@@ -1,6 +1,9 @@
+#include "nakedui/anim/hover.h"
 #include "nakedui/widgets/dockmanager.h"
 
 #include "nakedui/core/application.h"
+#include "nakedui/core/dispatch.h"
+#include <charconv>
 #include "nakedui/graphics/canvas.h"
 #include "nakedui/graphics/icon.h"
 #include "nakedui/core/visual.h"
@@ -29,7 +32,7 @@
 #include "raster/renderer.h"
 #endif
 
-// 布局快照用 JSON（本库自带的极简实现：src/core/json.h）。
+// 布局快照用 JSON（本库自带的极简实现：src/data/json.h）。
 // 只在本文件与 dockcontainer.cpp 里出现，公共头不带任何第三方类型。
 #include "data/json.h"
 #include "platform/platform.h"
@@ -253,7 +256,8 @@ public:
                                 floating_->isMaximized() ? IconId::Restore : IconId::Maximize, IconId::Close};
         for (int i = 0; i < 4; ++i) {
             const Rect box = button(i);
-            if (isEnabled() && i == hover_) c.fillRect(box, ds.floatButtonHover);
+            if (const float level = fade_.level(i + 1); isEnabled() && level > 0)
+                c.fillRect(box, ds.floatButtonHover.withAlpha(int(ds.floatButtonHover.a * level)));
             detail::paintDockButtonIcon(c, icons[i], box, ds.floatTitleText);
         }
         c.fillRect(Rect(0, height() - 1, width(), 1), ds.floatBorder);
@@ -290,6 +294,7 @@ public:
             return moving_;
         }
         hover_ = isEnabled() ? hit(e.pos()) : -1;
+        fade_.move(this, hover_ + 1, {theme().motionFastMs, ease::outCubic()});
         const char* labels[] = {"停靠", "最小化", "最大化或还原", "关闭"};
         setToolTip(hover_ >= 0 ? labels[hover_] : "");
         update();
@@ -321,6 +326,7 @@ public:
 
     void leaveEvent() override {
         hover_ = -1;
+        fade_.move(this, 0, {theme().motionFastMs, ease::outCubic()});
         update();
     }
 
@@ -339,6 +345,7 @@ private:
     DockArea* area_;
     Window* floating_;
     Point start_;
+    detail::ItemHover<int> fade_;
     int hover_ = -1;
     int buttonDown_ = -1;
     bool pressed_ = false;
@@ -349,12 +356,12 @@ class DockFloatWindow : public Window {
 public:
     DockFloatWindow(DockManager* manager, DockArea* area, bool grouped)
         : manager_(manager), area_(area), caption_(new DockFloatCaption(manager, area, this)),
-          titleWasVisible_(area->titleBar()->isVisible()), grouped_(grouped) {
+          titleWasVisible_(!area || area->titleBar()->isVisible()), grouped_(grouped) {
         setFrameless(true);
         setFrameBorder(detail::WindowFrameBorder::Native);
         setMinimumWindowSize(grouped ? Size(240, 160) : Size(280, 200));
         // 浮窗里的页签带规则交给区域自己：一页收起、多页露面（拖回来的页签能让它自己恢复）
-        area->setTitleBarAutoHide(true);
+        if (area) area->setTitleBarAutoHide(true);
         // 浮窗里自成一棵小停靠树：这样拖到窗内的四边才有地方切一刀（PipeUI 里浮窗也是容器）。
         // 只有一块区域时这棵树只挂一个子项，外观和直接用区域完全一样。
         content_ = new DockContainer(manager, this);
@@ -370,13 +377,14 @@ public:
         // 浮窗销毁时，容器里还挂着的区域绝不能跟着一起死：它们是管理器的资产
         // （areas_ / docks_ / floatOrigin_ 都还按指针引着），被顺手 delete 掉就会留下
         // 野指针，下一次重绘就是整片乱码（表现为拖分割条时炸在软件光栅化里）。
-        if (content_) {
+        // 管理器一并销毁时，由浮窗的控件树释放面板，不再把它们摘成孤立对象。
+        if (content_ && manager_ && manager_->guard().alive()) {
             for (DockArea* a : content_->areas()) {
                 if (!a) continue;
                 a->setParent(nullptr);
                 a->setTitleBarAutoHide(false);   // 回到主树就恢复"页签带常在"
                 a->setTitleBarVisible(true);
-                a->setContainer(manager_ ? manager_->container() : nullptr);
+                a->setContainer(manager_->container());
             }
         }
     }
@@ -566,6 +574,7 @@ DockManager::DockManager(Widget* parent) : Widget(parent) {
 
 DockManager::~DockManager() {
     lifetime_.reset();
+    guard_.reset();
     cleanupDrag();
     closeAutoHideFlyout();
     for (const auto& entry : floatWindows_) delete entry.second;
@@ -897,11 +906,17 @@ void DockManager::closeFloatingArea(DockArea* area) {
     if (window == floatWindows_.end()) return;
     // 浮窗里拆分过就关整扇窗：点标题栏的关闭/停靠按钮，语义是"这扇浮窗"而不是"某一格"
     DockContainer* fc = static_cast<DockFloatWindow*>(window->second)->container();
-    const auto areasInWindow = fc->areas();
-    for (DockArea* page : areasInWindow) {
+    // close() 会摘下标签，closed 回调还可能改变同窗其他页的归属和可关闭状态。
+    const Guard containerLife = fc->guard();
+    std::vector<std::pair<DockWidget*, Guard>> pending;
+    for (DockArea* page : fc->areas()) {
         for (DockWidget* dock : page->docks()) {
-            if (dock->hasFeature(DockFeature::Closable)) dock->close();
+            if (dock->closable()) pending.emplace_back(dock, dock->guard());
         }
+    }
+    for (const auto& [dock, life] : pending) {
+        if (containerLife.expired()) break;
+        if (life.alive() && dock->container() == fc && dock->closable()) dock->close();
     }
 }
 
@@ -937,8 +952,17 @@ Size DockManager::floatingSize(const DockArea* area, bool whole) const {
 }
 
 void DockManager::floatArea(DockArea* area, const Point& position, bool grouped) {
-    installWindowHooks();
     auto* floating = new DockFloatWindow(this, area, grouped);
+    area->setWindowContent(true);
+    floating->adopt(area);
+    const Size extent = hasPendingFloatSize_ ? pendingFloatSize_ : floatingSize(area, area->count() > 1);
+    hasPendingFloatSize_ = false;
+    showFloatWindow(floating, area, Rect(position.x, position.y, extent.w, extent.h));
+}
+
+void DockManager::showFloatWindow(Window* window, DockArea* area, const Rect& frame) {
+    installWindowHooks();
+    auto* floating = static_cast<DockFloatWindow*>(window);
     floating->addKeyListener([this, floating](int key, int modifiers) {
         if (floating->hasModalOverlay()) return false;
         KeyEvent event(key, modifiers, {});
@@ -946,11 +970,6 @@ void DockManager::floatArea(DockArea* area, const Point& position, bool grouped)
     });
     floatWindows_[area] = floating;
     bindFloatCaption(floating, area);
-    area->setWindowContent(true);
-    floating->adopt(area);
-    const Size extent = hasPendingFloatSize_ ? pendingFloatSize_ : floatingSize(area, area->count() > 1);
-    hasPendingFloatSize_ = false;
-    const Rect frame(position.x, position.y, extent.w, extent.h);
     floating->setGeometry(frame);
     area->setVisible(true);
     area->setCurrentIndex(area->currentIndex());
@@ -1905,7 +1924,7 @@ bool recordDockId(const json& value, std::set<std::string>& placed) {
     return value.isString() && !value.asString().empty() && placed.insert(value.asString()).second;
 }
 
-bool validateTree(const json& tree, std::set<std::string>& placed) {
+bool validateTree(const json& tree, std::set<std::string>& placed, bool root = true) {
     if (!tree.isObject()) return false;
     const auto& type = tree["type"].asString();
     if (type == "area") {
@@ -1916,8 +1935,8 @@ bool validateTree(const json& tree, std::set<std::string>& placed) {
     if (type != "split" || (tree["orientation"].asString() != "h" && tree["orientation"].asString() != "v")) return false;
     const auto& children = tree["children"];
     const auto& sizes = tree["sizes"];
-    return children.isArray() && validSizes(sizes) && sizes.size() == children.size() &&
-           std::ranges::all_of(children, [&](const json& entry) { return validateTree(entry, placed); });
+    return children.isArray() && (root || !children.empty()) && validSizes(sizes) && sizes.size() == children.size() &&
+           std::ranges::all_of(children, [&](const json& entry) { return validateTree(entry, placed, false); });
 }
 
 DockSide sideFromName(const std::string& name) {
@@ -1928,10 +1947,21 @@ DockSide sideFromName(const std::string& name) {
 }
 
 bool validOrigin(const json& item) {
-    if (!item.contains("origin")) return true;
-    const auto& path = item["origin"];
-    return path.isString() && path.asString().find_first_not_of("0123456789/") == std::string::npos &&
-           integerIn(item["originIndex"], -1, 100000) && validSizes(item["originSizes"]);
+    if (!item.contains("origin")) return !item.contains("originIndex") && !item.contains("originSizes");
+    if (!item["origin"].isString() || !integerIn(item["originIndex"], -1, 100000) ||
+        !validSizes(item["originSizes"])) return false;
+    const auto& path = item["origin"].asString();
+    if (path.empty()) return true; // 根分割器
+    for (size_t start = 0; start < path.size();) {
+        const auto end = path.find('/', start);
+        const auto* stop = path.data() + (end == std::string::npos ? path.size() : end);
+        unsigned index = 0;
+        const auto parsed = std::from_chars(path.data() + start, stop, index);
+        if (parsed.ec != std::errc{} || parsed.ptr != stop || index > 100000) return false;
+        if (end == std::string::npos) return true;
+        start = end + 1;
+    }
+    return false;
 }
 
 bool recordGroup(const json& group, std::set<std::string>& placed) {
@@ -1942,18 +1972,27 @@ bool recordGroup(const json& group, std::set<std::string>& placed) {
 
 bool validateSnapshot(const json& snapshot) {
     if (!snapshot.isObject() || snapshot["format"].asString() != "nakedui.dock" ||
-        !integerIn(snapshot["version"], 2, 3)) return false;
+        !integerIn(snapshot["version"], 2, 4)) return false;
     const int version = snapshot["version"].get<int>();
     const auto& tree = snapshot["tree"];
     std::set<std::string> placed;
-    if ((!tree.isNull() || version == 3) && !validateTree(tree, placed)) return false;
+    if ((!tree.isNull() || version >= 3) && !validateTree(tree, placed)) return false;
     const auto& central = snapshot["central"];
-    if (!central.isNull() && (!central.isString() || (version == 3 && !placed.contains(central.asString())))) return false;
+    if (!central.isNull() && (!central.isString() || (version >= 3 && !placed.contains(central.asString())))) return false;
 
-    if (snapshot.contains("floating") && !snapshot["floating"].isArray()) return false;
+    if ((version == 4 || snapshot.contains("floating")) && !snapshot["floating"].isArray()) return false;
     for (const auto& group : snapshot["floating"]) {
         const auto& frame = group["rect"];
-        if (!recordGroup(group, placed) || !frame.isArray() || frame.size() != 4 ||
+        if (version == 4) {
+            // 主区域决定标题及原停靠位置。每个浮窗内的所有页签都要参与全局查重。
+            std::set<std::string> local;
+            if (!group["maximized"].isBool() || !group["grouped"].isBool() ||
+                !validateTree(group["tree"], local) || !validOrigin(group) ||
+                !local.contains(group["primary"].asString())) return false;
+            for (const auto& id : local)
+                if (!placed.insert(id).second) return false;
+        } else if (!recordGroup(group, placed)) return false;
+        if (!frame.isArray() || frame.size() != 4 ||
             !integerIn(frame[0], -1000000, 1000000) || !integerIn(frame[1], -1000000, 1000000) ||
             !integerIn(frame[2], 1, 100000) || !integerIn(frame[3], 1, 100000) ||
             (group.contains("maximized") && !group["maximized"].isBool()) ||
@@ -1973,7 +2012,7 @@ bool validateSnapshot(const json& snapshot) {
                 !integerIn(group["extent"], 1, 100000)) return false;
         }
     }
-    return true;
+    return !snapshot.contains("workspace") || validateSnapshot(snapshot["workspace"]);
 }
 
 Rect keepOnScreen(Rect frame) {
@@ -1991,16 +2030,12 @@ Rect keepOnScreen(Rect frame) {
 std::string DockManager::saveState() const {
     json snapshot = json::object();
     snapshot["format"] = "nakedui.dock";
-    snapshot["version"] = 3;
+    snapshot["version"] = 4;
     snapshot["tree"] = json::parse(container_->saveLayout());
     if (centralDock_ && centralDock_->area()) snapshot["central"] = dockId(centralDock_);
 
-    auto saveGroup = [this](DockArea* area, const FloatOrigin& origin) {
+    auto saveOrigin = [this](const FloatOrigin& origin) {
         json group = json::object();
-        json ids = json::array();
-        for (DockWidget* dock : area->docks()) ids.push_back(dockId(dock));
-        group["docks"] = std::move(ids);
-        group["active"] = area->currentIndex();
         const auto placement = resolveOrigin(origin);
         if (placement.valid()) {
             group["origin"] = container_->nodePath(placement.splitter);
@@ -2019,7 +2054,9 @@ std::string DockManager::saveState() const {
         const auto window = floatWindows_.find(area);
         if (window == floatWindows_.end() || !saved.insert(area).second) continue;
         const auto origin = floatOrigin_.find(area);
-        json group = saveGroup(area, origin == floatOrigin_.end() ? FloatOrigin{} : origin->second);
+        json group = saveOrigin(origin == floatOrigin_.end() ? FloatOrigin{} : origin->second);
+        group["primary"] = dockId(area->currentDock());
+        group["tree"] = json::parse(area->container()->saveLayout());
         const Rect frame = normalFrame(*window->second);
         group["rect"] = json::array({frame.x, frame.y, frame.w, frame.h});
         group["maximized"] = window->second->isMaximized();
@@ -2029,7 +2066,10 @@ std::string DockManager::saveState() const {
 
     snapshot["autoHide"] = json::array();
     for (const HiddenGroup& group : hiddenGroups_) {
-        json entry = saveGroup(group.area, group.origin);
+        json entry = saveOrigin(group.origin);
+        entry["docks"] = json::array();
+        for (DockWidget* dock : group.area->docks()) entry["docks"].push_back(dockId(dock));
+        entry["active"] = group.area->currentIndex();
         entry["side"] = sideName(group.side);
         entry["extent"] = group.extent;
         snapshot["autoHide"].push_back(std::move(entry));
@@ -2099,10 +2139,32 @@ bool DockManager::restoreState(const std::string& data) {
     };
 
     for (const auto& group : snapshot["floating"]) {
-        auto [docks, active] = getGroup(group);
-        if (docks.empty()) continue;
         const auto& r = group["rect"];
         const Rect frame = keepOnScreen(Rect(r[0].get<int>(), r[1].get<int>(), r[2].get<int>(), r[3].get<int>()));
+        if (version == 4) {
+            auto floating = std::make_unique<DockFloatWindow>(this, nullptr, group["grouped"].asBool());
+            floating->setGeometry(frame);
+            DockContainer* content = floating->container();
+            content->restoreLayout(group["tree"].dump());
+            const auto panes = content->areas();
+            if (panes.empty()) continue;   // 此浮窗中的面板在新版本里已全部注销
+            DockWidget* saved = dockWidget(group["primary"].asString());
+            DockArea* primary = saved && saved->area() ? saved->area() : panes.front();
+            for (DockArea* pane : panes) {
+                pane->setWindowContent(pane == primary);
+                for (DockWidget* dock : pane->docks()) {
+                    modes_[dock] = ViewMode::Floating;
+                    dock->closed_ = false;
+                }
+            }
+            floating->rebindArea(primary);
+            floatOrigin_[primary] = restoreOrigin(group);
+            showFloatWindow(floating.release(), primary, frame);
+            if (group["maximized"].asBool()) floatWindows_.at(primary)->toggleMaximize();
+            continue;
+        }
+        auto [docks, active] = getGroup(group);
+        if (docks.empty()) continue;
         const bool grouped = group.contains("grouped") ? group["grouped"].asBool() : group["docks"].size() > 1;
         floatGroup(docks, frame, active, grouped);
         DockArea* area = docks.front()->area();
@@ -2184,18 +2246,53 @@ void DockManager::removePerspective(const std::string& name) { perspectives_.era
 bool DockManager::saveStateToFile(const std::string& path) const {
     if (path.empty()) return false;
     const auto destination = std::filesystem::path(std::u8string(path.begin(), path.end()));
-    auto temporary = destination;
-    temporary += ".tmp";
-    std::ofstream stream(temporary, std::ios::binary);
-    stream << saveState();
-    stream.close();
+    namespace fs = std::filesystem;
+    const auto state = saveState();
+    if (!validateSnapshot(json::parse(state))) return false;
     std::error_code ec;
-    if (stream) {
-        std::filesystem::rename(temporary, destination, ec);
-        if (!ec) return true;
+    const auto read = [](const fs::path& file, std::string& data) {
+        std::ifstream input(file, std::ios::binary);
+        if (!input) return false;
+        data.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        return !input.bad();
+    };
+    const bool exists = fs::exists(destination, ec);
+    if (ec) return false;
+    std::string original;
+    if (exists) {
+        if (!fs::is_regular_file(fs::symlink_status(destination, ec)) || ec || !read(destination, original)) return false;
+        const json previous = json::parse(original);
+        // 不覆盖未知版本或损坏的旧布局。同一份备份可重试，绝不覆盖同名的其他版本。
+        if (!validateSnapshot(previous)) return false;
+        const int version = previous["version"].get<int>();
+        if (version < 4) {
+            auto backup = destination;
+            backup += ".v" + std::to_string(version) + ".bak";
+            if (!fs::exists(backup, ec) && !ec)
+                fs::copy_file(destination, backup, fs::copy_options::none, ec);
+            if (ec || !fs::is_regular_file(fs::symlink_status(backup, ec)) || ec) return false;
+            std::string copy;
+            if (!read(backup, copy) || copy != original) return false;
+        }
     }
-    std::filesystem::remove(temporary, ec);
-    return false;
+
+    // 以独占创建的同级目录隔离并发保存，不打开或清理其他调用方的临时文件。
+    auto staging = destination;
+    staging += ".nui-" + std::to_string(nextTaskKey());
+    if (!fs::create_directory(staging, ec)) return false;
+    const auto temporary = staging / "state";
+    std::ofstream stream(temporary, std::ios::binary);
+    stream << state;
+    stream.close();
+    std::string current;
+    bool saved = false;
+    if (stream && (exists ? read(destination, current) && current == original : !fs::exists(destination, ec) && !ec)) {
+        fs::rename(temporary, destination, ec);
+        saved = !ec;
+    }
+    if (!saved) fs::remove(temporary, ec);
+    fs::remove(staging, ec);
+    return saved;
 }
 
 bool DockManager::loadStateFromFile(const std::string& path) {

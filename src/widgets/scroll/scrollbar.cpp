@@ -164,7 +164,7 @@ void ScrollBar::paint(Canvas& c, const Theme& t) const {
     const ScrollBarStyle& s = styleFor(t);
     const float k = reveal_ < 0.f ? 0.f : (reveal_ > 1.f ? 1.f : reveal_);
     // 浮层条不随 reveal 显隐：静止时也以半透明细条常驻，光标进入边缘带后加宽并加深。
-    const bool active = hover_ || dragging_;
+    const float active = dragging_ ? 1.f : hover01_;
     const Rect bar = visualThumb();
     const int radius = std::max(1, std::min(bar.w, bar.h) / 2);
     int trackA = 0;
@@ -176,10 +176,10 @@ void ScrollBar::paint(Canvas& c, const Theme& t) const {
                                   (s.thumbAlphaOverlayActive - s.thumbAlphaOverlayIdle) * t);
     } else {
         // 轨道：随显形淡入（预留模式静止时那条格子就是纯背景，看不见，也不显得空）
-        trackA = static_cast<int>((active ? s.trackAlphaActive : s.trackAlphaIdle) * k);
+        trackA = static_cast<int>((s.trackAlphaIdle + active * (s.trackAlphaActive - s.trackAlphaIdle)) * k);
         // 滑块：平时也看得见（只是细），悬停再抬亮度
         thumbA = static_cast<int>(s.thumbAlphaBase +
-                                  (active ? s.thumbAlphaHoverGain : s.thumbAlphaIdleGain) * k);
+                                  (s.thumbAlphaIdleGain + active * (s.thumbAlphaHoverGain - s.thumbAlphaIdleGain)) * k);
     }
     if (thumbA > 255) thumbA = 255;
     if (trackA > 0) c.fillRoundRect(track, radius, s.track.withAlpha(trackA));

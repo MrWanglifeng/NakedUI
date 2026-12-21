@@ -12,17 +12,20 @@
 // 粘贴全是现成的），SpinBox 只管"数字语义 + 上下箭头 + 提交与回退"。
 // 焦点也留给内部编辑框 —— Tab 进去就能直接打字，这是和 Qt 一致的手感。
 #pragma once
+#include "nakedui/anim/hover.h"
 
 #include "nakedui/theme/style.h"
 #include "nakedui/core/widget.h"
 
 #include <string>
+#include <utility>
+#include <cstdint>
 
 namespace nui {
 
 class LineEdit;
 
-class SpinBox : public Widget {
+class AbstractSpinBox : public Widget {
 public:
     enum class ButtonSymbols {
         UpDownArrows,  // 上箭头 / 下箭头（默认）
@@ -30,27 +33,15 @@ public:
         NoButtons,     // 只有编辑框
     };
 
-    explicit SpinBox(Widget* parent = nullptr);
-    ~SpinBox() override;
-
-    // ---- 值与范围 ----
-    void setRange(int minimum, int maximum);  // 倒序参数自动交换
-    int minimum() const { return min_; }
-    int maximum() const { return max_; }
-    void setValue(int v);  // 夹进范围；值真变才发 valueChanged
-    int value() const { return value_; }
-    void stepBy(int steps);  // 以 singleStep 为单位，正负都行
-
-    void setSingleStep(int s);
-    int singleStep() const { return singleStep_; }
-    void setPageStep(int s);
-    int pageStep() const { return pageStep_; }
+    explicit AbstractSpinBox(Widget* parent = nullptr);
+    ~AbstractSpinBox() override;
+    virtual void stepBy(int steps) = 0;
 
     void setPrefix(const std::string& s);
     void setSuffix(const std::string& s);
     const std::string& prefix() const { return prefix_; }
     const std::string& suffix() const { return suffix_; }
-    std::string text() const;  // 当前显示串（prefix + 数字 + suffix）
+    virtual std::string text() const = 0;  // 当前显示串（prefix + 数字 + suffix）
 
     // ---- 行为开关 ----
     void setWrapping(bool on) { wrapping_ = on; }
@@ -87,7 +78,6 @@ public:
     Rect upButtonRect() const;
     Rect downButtonRect() const;
 
-    Signal<int> valueChanged;  // 值真的变了（含程序 setValue，与 QSpinBox 一致）
     Signal<> editingFinished;  // 回车 / 失焦提交完成
 
     // 内部编辑框（贴 IME 候选窗、测试走真实按键路径时用得到）
@@ -101,24 +91,22 @@ public:
     bool hasStyle() const { return hasStyle_; }
     const SpinBoxStyle& style() const;
 
+protected:
+    void refreshText();
+    bool numericPart(const std::string& raw, std::string& digits) const;
+    virtual void readField(bool commit) = 0;
+    virtual void stepPage(int direction) = 0;
+    virtual std::pair<std::string, std::string> rangeTexts() const = 0;
+
 private:
     void applyFieldStyle();
-    void applyValue(int v, bool fromUser);
-    void refreshText();
     void commitFromText();
-    bool parseText(const std::string& s, int& out) const;
-    std::string formatValue(int v) const;
     void placeField();
     int buttonAt(const Point& p) const;  // 1 = 上，2 = 下，0 = 没有
     void pressButton(int which);
     void stopRepeat();
 
     LineEdit* edit_ = nullptr;
-    int min_ = 0;
-    int max_ = 99;
-    int value_ = 0;
-    int singleStep_ = 1;
-    int pageStep_ = 10;
     std::string prefix_;
     std::string suffix_;
     bool wrapping_ = false;
@@ -130,7 +118,7 @@ private:
     int fontSize_ = 0;
     int hoverBtn_ = 0;    // 光标压在哪个箭头上
     int pressedBtn_ = 0;  // 按住的箭头（拖出去也不改）
-    float hover01_ = 0.f;   // 箭头 hover 渐入系数
+    detail::ItemHover<int> buttonHover_;
     float press01_ = 0.f;   // 箭头按下渐入系数
     float focus01_ = 0.f;   // 焦点边框渐入系数
     int repeatTimer_ = 0;
@@ -138,6 +126,41 @@ private:
     SpinBoxStyle style_;
     mutable SpinBoxStyle cached_;
     bool hasStyle_ = false;
+};
+
+class SpinBox : public AbstractSpinBox {
+public:
+    explicit SpinBox(Widget* parent = nullptr);
+    // ---- 值与范围 ----
+    void setRange(int minimum, int maximum);  // 倒序参数自动交换
+    int minimum() const { return min_; }
+    int maximum() const { return max_; }
+    void setValue(int v);  // 夹进范围；值真变才发 valueChanged
+    int value() const { return value_; }
+    void stepBy(int steps) override;  // 以 singleStep 为单位，正负都行
+
+    void setSingleStep(int s);
+    int singleStep() const { return singleStep_; }
+    void setPageStep(int s);
+    int pageStep() const { return pageStep_; }
+
+    std::string text() const override;
+    Signal<int> valueChanged;
+
+private:
+    void applyValue(std::int64_t value);
+    void readField(bool commit) override;
+    void stepPage(int direction) override;
+    bool parseText(const std::string& s, int& out) const;
+    std::string formatValue(int v) const;
+    std::pair<std::string, std::string> rangeTexts() const override {
+        return {formatValue(min_), formatValue(max_)};
+    }
+    int min_ = 0;
+    int max_ = 99;
+    int value_ = 0;
+    int singleStep_ = 1;
+    int pageStep_ = 10;
 };
 
 }  // namespace nui

@@ -255,7 +255,7 @@ void runVirtual() {
 }
 
 // P0 视觉原料：渐变 / 圆角裁剪 / 组透明的正确性与开销
-void runVisualVerify(int w, int h) {
+bool runVisualVerify(int w, int h) {
     // 用真的画布录制，而不是手搓 DrawCmd —— 这样录进去的就是控件 paint() 会录到的东西
     DisplayList scene;
     DisplayListCanvas c(scene, Rect(0, 0, w, h), 1.f);
@@ -698,10 +698,11 @@ void runVisualVerify(int w, int h) {
 
     EngineConfig restore;
     setEngineConfig(restore);
+    return diff == 0;
 }
 
 // 双缓冲逐像素比对：验证多线程结果与单线程完全一致
-void runVerify(const DisplayList& scene, int w, int h) {
+bool runVerify(const DisplayList& scene, int w, int h) {
     std::vector<uint32_t> a(static_cast<size_t>(w) * h, 0xCCCCCCCCu);
     std::vector<uint32_t> b(static_cast<size_t>(w) * h, 0xCCCCCCCCu);
     Surface sa = Surface::fromBuffer(a.data(), w, h, w, PixelFormat::BGRA8);
@@ -764,6 +765,7 @@ void runVerify(const DisplayList& scene, int w, int h) {
     // 恢复默认配置：后面的段（滚动/虚拟列表/图层）不能继承单线程 + gamma 的状态
     EngineConfig restore;
     setEngineConfig(restore);
+    return diffCount == 0;
 }
 
 // 线程扩展性：同一场景，逐档改工作线程数
@@ -1295,7 +1297,7 @@ void runIcons() {
         const double t0 = ms();
         for (int i = 0; i < n; ++i) sink += iconGeometry(IconId::Settings, 20, 1.6f)->pts.size();
         const double dt = ms() - t0;
-        std::printf("  命中缓存                : %6.1f ns/次  (sink=%zu)\n", dt * 1e6 / n, sink ? 1 : 0);
+        std::printf("  命中缓存                : %6.1f ns/次  (sink=%d)\n", dt * 1e6 / n, sink ? 1 : 0);
         std::printf("  缓存条目                : %d 个几何\n", iconCacheSize());
     }
 
@@ -2006,6 +2008,15 @@ void runTableHuge() {
                 tv.liveChildren(), tv.paintedCells(), tv.layoutNodes());
 }
 
+// 常规计时仍返回成功，只有 --verify 要求两组单、多线程结果均一致。
+static constexpr int pixelCheckExitCode(bool verify, bool sceneMatches, bool visualsMatch) {
+    return verify && (!sceneMatches || !visualsMatch) ? 1 : 0;
+}
+static_assert(pixelCheckExitCode(true, true, true) == 0);
+static_assert(pixelCheckExitCode(true, false, true) == 1);
+static_assert(pixelCheckExitCode(true, true, false) == 1);
+static_assert(pixelCheckExitCode(false, false, false) == 0);
+
 int main(int argc, char** argv) {
     detail::platformInit();
 
@@ -2067,8 +2078,9 @@ int main(int argc, char** argv) {
     }
 
     runScale(full, w, h);
-    runDirty(full, w, h);    if (verify) runVerify(full, w, h);
-    runVisualVerify(w, h);
+    runDirty(full, w, h);
+    const bool sceneMatches = !verify || runVerify(full, w, h);
+    const bool visualsMatch = runVisualVerify(w, h);
     std::printf("\nP1 样式与动画\n");
     runStyleAnim();
     runIcons();
@@ -2079,5 +2091,10 @@ int main(int argc, char** argv) {
     runTable();
     runTableHuge();
     runLayers(w, h, 1.0f);
-    return 0;
+    const int result = pixelCheckExitCode(verify, sceneMatches, visualsMatch);
+    if (result != 0) {
+        std::fprintf(stderr, "Single-threaded and multi-threaded pixels differ (scene=%s, visuals=%s)\n",
+                     sceneMatches ? "ok" : "failed", visualsMatch ? "ok" : "failed");
+    }
+    return result;
 }

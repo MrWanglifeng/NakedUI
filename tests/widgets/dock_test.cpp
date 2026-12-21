@@ -8,6 +8,7 @@
 //   7) 对话框（模态阻断 + Tab 焦点锁 + Esc）
 //   8) Toast（不挡鼠标）
 // 期望输出末行 fails=0。
+#include "data/json.h"
 #include "nakedui/anim/anim.h"
 #include "nakedui/theme/theme.h"
 #include "nakedui/widgets/button.h"
@@ -23,6 +24,10 @@
 #include "nakedui/core/window.h"
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <chrono>
+#include <vector>
 #include <string>
 
 using namespace nui;
@@ -215,7 +220,7 @@ void testJsonSnapshot() {
 
     const std::string state = mgr->saveState();
     check(state.find("\"format\": \"nakedui.dock\"") != std::string::npos, "快照是 NakedUI JSON", "");
-    check(state.find("\"version\": 3") != std::string::npos, "版本号 = 3", "");
+    check(state.find("\"version\": 4") != std::string::npos, "版本号 = 4", "");
     check(state.find("\"floating\"") != std::string::npos, "写了浮窗段", "");
     check(state.find("\"autoHide\"") != std::string::npos, "写了自动隐藏段", "");
 
@@ -426,6 +431,9 @@ void testDialog() {
     auto* dlg = new Dialog(&win, "确认");
     dlg->setMessage("要删除吗？");
     bool confirmed = false;
+    // 事件派发结束就可能销毁对话框，结果必须在 finished 中取得。
+    std::vector<int> results;
+    dlg->finished.connect([&](int value) { results.push_back(value); });
     dlg->addButton("取消", ButtonVariant::Secondary, {});
     dlg->addButton("删除", ButtonVariant::Primary, [&] { confirmed = true; });
     dlg->open();
@@ -453,10 +461,11 @@ void testDialog() {
     // Esc 关闭，结果码 -1
     win.frameKeyPress(Key_Escape, 0);
     check(!win.hasModalOverlay(), "Esc 关闭", "");
-    expectInt("结果码 -1", dlg->result(), -1);
+    check(results == std::vector<int>{-1}, "Esc 仅返回一次 -1", "");
 
     // 点主按钮 → 回调 + 结果码
     auto* d2 = new Dialog(&win, "再来一次");
+    d2->finished.connect([&](int value) { results.push_back(value); });
     d2->setMessage("确认？");
     d2->addButton("取消", ButtonVariant::Secondary, {});
     d2->addButton("确定", ButtonVariant::Primary, [&] { confirmed = true; });
@@ -464,7 +473,7 @@ void testDialog() {
     win.frameKeyPress(Key_Return, 0);
     check(confirmed, "回车触发默认键", "");
     check(!win.hasModalOverlay(), "回车后关闭", "");
-    expectInt("结果码 = 按钮序号", d2->result(), 1);
+    check(results == std::vector<int>{-1, 1}, "回车仅返回一次按钮序号 1", "");
 }
 
 // ---------------------------------------------------------------- 8. Toast
@@ -750,6 +759,173 @@ void testFloatingTabDrag() {
     check(floating->isMaximized(), "取消整窗拖动后仍可点击最大化", "");
 }
 
+struct NestedFloatFixture {
+    Window win;
+    DockManager* manager = new DockManager(&win);
+    DockWidget* base = makeDock(manager, "main", "主面板");
+    DockWidget* primary = makeDock(manager, "left", "图层");
+    DockWidget* second = makeDock(manager, "tab", "属性");
+    DockWidget* top = makeDock(manager, "top", "目录");
+    DockWidget* bottom = makeDock(manager, "bottom", "预览");
+
+    NestedFloatFixture() {
+        win.resize(980, 680);
+        manager->setGeometry(win.rect());
+        manager->addDockWidget(DockSide::Center, base);
+        manager->addDockWidget(DockSide::Left, primary, base->area());
+        for (auto* dock : {second, top, bottom})
+            manager->addDockWidget(DockSide::Center, dock, primary->area());
+    }
+
+    DockContainer* makeFloat() {
+        manager->floatDockArea(primary->area());
+        auto* floating = primary->window();
+        if (!floating || floating == &win) return nullptr;
+        floating->setGeometry(Rect(110, 120, 700, 460));
+        auto* tree = primary->area()->container();
+        auto* right = tree->addDockWidget(DockSide::Right, top, primary->area());
+        tree->addDockWidget(DockSide::Bottom, bottom, right);
+        primary->area()->setCurrentIndex(1);
+        auto* outer = tree->splitterAt("");
+        auto* inner = tree->splitterAt("1");
+        if (!outer || !inner || outer->count() != 2 || inner->count() != 2) return nullptr;
+        outer->setSizes({2, 3});
+        inner->setSizes({3, 4});
+        return tree;
+    }
+
+    bool restored(const std::string& savedTree) {
+        auto* window = primary->window();
+        if (!window || window == &win || !primary->area() || second->area() != primary->area() ||
+            primary->area()->currentDock() != second || !base->area() || base->window() != &win) return false;
+        for (auto* dock : {primary, second, top, bottom})
+            if (dock->window() != window || !manager->isFloating(dock) || !dock->area()) return false;
+        return primary->area()->container()->saveLayout() == savedTree;
+    }
+};
+
+void testNestedFloatRoundTrip() {
+    std::string snapshot, before;
+    Guard primaryLife;
+    {
+        NestedFloatFixture fixture;
+        primaryLife = fixture.primary->guard();
+        auto* tree = fixture.makeFloat();
+        check(tree && tree->areas().size() == 3, "构造横分、右侧纵分、左侧双标签的浮窗", "");
+        if (!tree) return;
+        before = tree->saveLayout();
+        snapshot = fixture.manager->saveState();
+    }
+    check(primaryLife.expired(), "管理器销毁时不遗留浮窗内的面板", "");
+    NestedFloatFixture restored;
+    check(restored.manager->restoreState(snapshot), "新管理器接受浮窗快照", "");
+    auto* area = restored.primary->area();
+    const auto after = area ? area->container()->saveLayout() : "(missing)";
+    check(restored.restored(before), "浮窗根节点右侧包含上下两个区域，左侧保留活动页及比例",
+          "before=" + before + " after=" + after);
+    if (!restored.restored(before)) return;
+
+    auto& m = *restored.manager;
+    const auto saved = m.saveState();
+    Json bad = Json::parse(saved);
+    bad["floating"][0]["tree"]["children"][1]["children"][0]["docks"][0]["id"] = "main";
+    check(!m.restoreState(bad.dump()) && m.saveState() == saved, "浮窗与主窗重复 ID 不改当前状态", "");
+    bad = Json::parse(saved);
+    bad["floating"][0]["tree"]["children"][1]["sizes"] = Json::array({5});
+    check(!m.restoreState(bad.dump()) && m.saveState() == saved, "浮窗比例与节点数不符时拒绝", "");
+    bad = Json::parse(saved);
+    bad["workspace"] = Json::parse(R"({"format":"nakedui.dock","version":999})");
+    check(!m.restoreState(bad.dump()) && m.saveState() == saved, "内层工作区非法不修改外层", "");
+    bad = Json::parse(saved);
+    bad["floating"][0]["primary"] = "main";
+    check(!m.restoreState(bad.dump()) && m.saveState() == saved, "主区域必须属于该浮窗", "");
+
+    bad = Json::parse(saved);
+    bad["floating"][0]["tree"]["children"][1]["children"][0] =
+        Json::parse(R"({"type":"split","orientation":"v","sizes":[],"children":[]})");
+    check(!m.restoreState(bad.dump()) && m.saveState() == saved, "损坏的嵌套空分割拒绝且布局不变", "");
+    bad = Json::parse(saved);
+    bad["floating"][0]["origin"] = "1//2";
+    bad["floating"][0]["originIndex"] = 0;
+    bad["floating"][0]["originSizes"] = Json::array({1, 1});
+    check(!m.restoreState(bad.dump()) && m.saveState() == saved, "来源路径损坏时保留整个布局", "");
+    bad = Json::parse(saved);
+    bad["floating"][0]["grouped"] = nullptr;
+    check(!m.restoreState(bad.dump()) && m.saveState() == saved, "损坏的浮窗分组标志被拒绝", "");
+    check(!m.restoreState(R"({"format":"nakedui.dock","version":4,"tree":{"type":"split","orientation":"h","sizes":[],"children":[]},"autoHide":[]})") &&
+          m.saveState() == saved, "v4 缺少浮窗列表时不能清空布局", "");
+    int cycles = 0;
+    std::string current = saved;
+    for (; cycles < 20; ++cycles) {
+        if (!m.restoreState(current) || !restored.restored(before)) break;
+        current = m.saveState();
+        if (current != saved) break;
+        m.redockDockArea(restored.primary->area());
+        if (restored.primary->isFloating() || restored.primary->window() != &restored.win) break;
+        if (restored.top->isFloating()) m.redockDockArea(restored.top->area());
+        if (restored.bottom->isFloating()) m.redockDockArea(restored.bottom->area());
+        if (restored.top->window() != &restored.win || restored.bottom->window() != &restored.win) break;
+    }
+    expectInt("恢复、另存、停回连续二十轮布局无漂移", cycles, 20);
+    Json maximum = Json::parse(saved);
+    maximum["floating"][0]["maximized"] = true;
+    check(m.restoreState(maximum.dump()) && restored.primary->window()->isMaximized(), "浮窗最大化恢复", "");
+    const auto maximized = m.saveState();
+    check(m.restoreState(maximized) && restored.primary->window()->isMaximized() &&
+          restored.primary->area()->container()->areas().size() == 3, "最大化往返仍有三块区域", "");
+    Json offscreen = Json::parse(saved);
+    offscreen["floating"][0]["rect"] = Json::array({-800000, -800000, 700, 460});
+    check(m.restoreState(offscreen.dump()) && restored.primary->window()->frameGeometry().x > -800000 &&
+          restored.primary->window()->frameGeometry().y > -800000, "离线副屏的坐标恢复到可用屏幕", "");
+
+    const std::string legacy = R"({"format":"nakedui.dock","version":3,"tree":{"type":"area","current":0,"docks":[{"id":"main"}]},"floating":[{"docks":["left","removed","tab"],"active":2,"rect":[120,120,620,360],"grouped":true}],"autoHide":[{"docks":["top","bottom"],"active":1,"side":"left","extent":260}]})";
+    check(m.restoreState(legacy) && restored.primary->isFloating() && restored.primary->area()->count() == 2 &&
+          restored.primary->area()->currentDock() == restored.second && m.isAutoHidden(restored.bottom) &&
+          restored.bottom->area()->currentDock() == restored.bottom, "v3 跳过缺失面板并保留活动标签与收边分组", "");
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("nakedui-dock-" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (fs::create_directory(dir)) {
+        const auto layout = dir / u8"中文 布局.json";
+        auto path = layout.u8string();
+        const std::string file(path.begin(), path.end());
+        auto backup = layout;
+        backup += ".v3.bak";
+        auto unrelated = layout;
+        unrelated += ".tmp";
+        auto read = [](const fs::path& path) {
+            std::ifstream input(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(input), {});
+        };
+        std::ofstream(layout, std::ios::binary) << legacy;
+        std::ofstream(unrelated) << "another writer";
+        check(m.loadStateFromFile(file) && read(layout) == legacy, "读 v3 时不迁移磁盘文件", "");
+        check(m.saveStateToFile(file) && read(backup) == legacy && Json::parse(read(layout))["version"].get<int>() == 4,
+              "显式保存到中文路径时原样备份 v3 并升级", "");
+        check(read(unrelated) == "another writer", "同名临时文件不被覆盖", "");
+        check(m.saveStateToFile(file) && read(backup) == legacy, "重复保存 v4 不覆盖历史备份", "");
+        std::ofstream(layout, std::ios::binary) << legacy << " ";
+        check(!m.saveStateToFile(file) && read(layout) == legacy + " " && read(backup) == legacy,
+              "备份冲突时旧布局和已有备份都保留", "");
+        const std::string v2 = R"({"format":"nakedui.dock","version":2,"tree":{"type":"area","current":0,"docks":[{"id":"main"}]},"floating":[],"autoHide":{}})";
+        auto v2Backup = layout;
+        v2Backup += ".v2.bak";
+        std::ofstream(layout, std::ios::binary) << v2;
+        check(m.loadStateFromFile(file) && m.saveStateToFile(file) && read(v2Backup) == v2 &&
+              read(backup) == legacy, "v2 和 v3 备份互不影响", "");
+        std::ofstream(layout, std::ios::binary) << "{incomplete";
+        check(!m.saveStateToFile(file) && read(layout) == "{incomplete", "已有损坏文件不覆盖", "");
+        std::error_code ec;
+        for (const auto& created : {layout, backup, v2Backup, unrelated, dir}) fs::remove(created, ec);
+    } else check(false, "创建独立布局测试目录", "");
+    Json missing = Json::parse(saved);
+    missing["floating"][0]["tree"]["children"][0]["docks"][1]["id"] = "unregistered";
+    missing["floating"][0]["primary"] = "unregistered";
+    check(m.restoreState(missing.dump()) && restored.primary->isFloating() &&
+          restored.primary->area()->container()->areas().size() == 3 &&
+          restored.second->isClosed(), "主标签已注销时选择有效面板，新增面板保持关闭", "");
+}
+
 void testFloatSplitTabs() {
     std::printf("\n[11b] 浮窗内切格之后的页签带\n");
     Window win;
@@ -821,6 +997,37 @@ void testFloatSplitTabs() {
     }
 }
 
+void testFloatingCloseCallbacks() {
+    Window win;
+    win.setGeometry(Rect(50, 50, 900, 600));
+    win.show();
+    auto* manager = new DockManager(&win);
+    manager->setGeometry(win.rect());
+    auto* first = manager->addDockWidget(DockSide::Left, makeDock(manager, "first", "First"));
+    auto* target = manager->addDockWidget(DockSide::Right, makeDock(manager, "target", "Target"));
+    DockArea* group = first->area();
+    auto* moving = manager->addDockWidget(DockSide::Center, makeDock(manager, "move", "Move"), group);
+    auto* locked = manager->addDockWidget(DockSide::Center, makeDock(manager, "lock", "Lock"), group);
+    auto* last = manager->addDockWidget(DockSide::Center, makeDock(manager, "last", "Last"), group);
+    manager->floatDockArea(group);
+    Window* floating = first->window();
+    int firstClosed = 0, lastClosed = 0;
+    first->closed.connect([&] {
+        ++firstClosed;
+        manager->removeDockWidget(moving, false);
+        manager->addDockWidget(DockSide::Center, moving, target->area());
+        locked->setClosable(false);
+    });
+    last->closed.connect([&] { ++lastClosed; });
+    if (floating && floating != &win) floating->close();
+    check(firstClosed == 1 && lastClosed == 1 && first->isClosed() && last->isClosed(),
+          "关闭首个标签后，末尾标签仍恰好关闭一次", "");
+    check(!moving->isClosed() && moving->area() == target->area() && moving->window() == &win,
+          "关闭回调中已移到主窗的页保留", "");
+    check(!locked->isClosed() && locked->window() == floating && floating && floating->isShown(),
+          "关闭过程中变为不可关闭的页保留在浮窗", "");
+}
+
 void testGroupLifecycleAndSnapshots() {
     std::printf("\n[12] 整组浮动、自动隐藏与快照兼容\n");
     Window win;
@@ -867,14 +1074,14 @@ void testGroupLifecycleAndSnapshots() {
     const std::string hidden = manager->saveState();
     check(hidden.find("\"extent\": 245") != std::string::npos, "快照记录弹出尺寸", "");
     manager->restoreAutoHideDockArea(group);
-    check(manager->restoreState(hidden), "恢复整组隐藏的 v3 快照", "");
+    check(manager->restoreState(hidden), "恢复整组隐藏的 v4 快照", "");
     check(manager->isAutoHidden(a) && a->area() == b->area() && a->area()->currentDock() == b,
           "组、页序与当前页从快照还原", "");
     check(a->content() == content, "快照恢复保留内容对象", "");
 
     const std::string beforeInvalid = manager->saveState();
     const std::string duplicate = R"({"format":"nakedui.dock","version":3,"tree":{"type":"area","current":0,"docks":[{"id":"a"},{"id":"a"}]},"autoHide":[]})";
-    const std::string future = R"({"format":"nakedui.dock","version":4})";
+    const std::string future = R"({"format":"nakedui.dock","version":5})";
     const std::string brokenTree = R"({"format":"nakedui.dock","version":3,"tree":{"type":"split","orientation":"v","sizes":[1],"children":[{"type":"other"}]},"autoHide":[]})";
     check(!manager->restoreState(duplicate) && !manager->restoreState(future) && !manager->restoreState(brokenTree),
           "重复放置、未知版本、损坏子树都拒绝", "");
@@ -1121,7 +1328,9 @@ int main() {
     testCrossWindowDrag();
     testFloatingTabDrag();
     testFloatSplitTabs();
+    testNestedFloatRoundTrip();
     testGroupLifecycleAndSnapshots();
+    testFloatingCloseCallbacks();
     testWorkspace();
     testScrollPaginationAnimation();
     std::printf("\nfails=%d\n", g_fails);

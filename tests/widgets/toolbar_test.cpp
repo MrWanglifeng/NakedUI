@@ -350,10 +350,14 @@ void testPaint() {
     expectInt("悬停后 1 层", hov, 1);
     expectInt("悬停命中的项", tb.itemAt(Point(22, 17)) >= 0 ? 1 : 0, 1);
 
-    // 移出 → 清零
+    // 移出后经过淡出，再清零。
     MouseEvent away = move(Point(390, 33));
     tb.mouseMoveEvent(away);
     int after = 0;
+    anim::tickAll(16);
+    countRounded(after);
+    expectInt("移出时保留正在淡出的底片", after, 1);
+    anim::finishAll();
     countRounded(after);
     expectInt("移开后回到 0 层", after, 0);
 

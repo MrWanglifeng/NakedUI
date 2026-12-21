@@ -428,6 +428,9 @@ void testPaint() {
     MouseEvent away = move(Point(360, 60));
     p->mouseMoveEvent(away);
     p->setItemChecked(2, true);
+    anim::tickAll(16);
+    expectInt("移出时旧悬停层与新选中层共存", countBg(), 2);
+    anim::finishAll();
     expectInt("选中项画一层底", countBg(), 1);
 
     // 分隔线 + 组间 divider 都是细 FillRect
@@ -1122,6 +1125,8 @@ void testSplitHover() {
         anim::finishAll();
         expectRect("从主体移到箭头时只亮箭头区", paintedBackground(style.btnBgHover), base.intersected(arrow));
         page->leaveEvent();
+        expectRect("箭头区原地淡出，不闪到主体", paintedBackground(style.btnBgHover), base.intersected(arrow));
+        anim::finishAll();
         check(paintedBackground(style.btnBgHover).isEmpty(), "移出后悬停清除", "");
 
         page->setItemSplit(7, false);

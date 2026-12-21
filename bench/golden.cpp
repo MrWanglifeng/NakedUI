@@ -22,6 +22,7 @@
 //   组透明（嵌套）/圆角裁剪/路径裁剪
 //
 // 注意：本工具**不写任何日志文件**，只往 stdout 打一行结论；--store/--diff 是显式参数。
+#include "golden/fingerprint.h"
 #include "nakedui/core/engine.h"
 #include "nakedui/graphics/brush.h"
 #include "nakedui/graphics/canvas.h"
@@ -352,32 +353,8 @@ bool writeRaw(const std::string& path, const std::vector<uint32_t>& px) {
 int tilesX() { return (gW + 255) / 256; }
 int tilesY() { return (gH + 255) / 256; }
 
-uint64_t fnv1a(const uint32_t* p, size_t n) {
-    uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < n; ++i) {
-        const uint32_t v = p[i];
-        for (int b = 0; b < 4; ++b) {
-            h ^= (v >> (b * 8)) & 0xFFu;
-            h *= 1099511628211ull;
-        }
-    }
-    return h;
-}
-
 void tileHashes(const std::vector<uint32_t>& px, std::vector<uint64_t>& out) {
-    out.assign(static_cast<size_t>(tilesX()) * tilesY(), 0);
-    for (int ty = 0; ty < tilesY(); ++ty) {
-        for (int tx = 0; tx < tilesX(); ++tx) {
-            const int x0 = tx * 256, y0 = ty * 256;
-            const int x1 = std::min(x0 + 256, gW), y1 = std::min(y0 + 256, gH);
-            uint64_t h = 1469598103934665603ull;
-            for (int y = y0; y < y1; ++y) {
-                h = fnv1a(px.data() + static_cast<size_t>(y) * gW + x0, static_cast<size_t>(x1 - x0)) ^ h;
-                h *= 1099511628211ull;
-            }
-            out[static_cast<size_t>(ty) * tilesX() + tx] = h;
-        }
-    }
+    golden::tileHashes(px, gW, gH, out);
 }
 
 bool writeHash(const std::string& path, const std::vector<uint32_t>& px) {

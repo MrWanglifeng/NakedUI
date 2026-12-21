@@ -8,7 +8,7 @@
 //      覆盖 (x * 0x8081) >> 23 这个近似式的整个取值域；
 //   2. 随机行：随机 src/dst，长度含非 8/16 整数倍的尾巴，验尾部标量路径；
 //   3. 跨档位横比：scalar / sse2 / avx2 / avx512 四档结果两两相同（本机不支持的档位跳过）。
-#include "raster/simd.h"
+#include "simd_expectation.h"
 
 #include <cstdio>
 #include <cstring>
@@ -59,9 +59,8 @@ const Level kLevels[] = {Level::Scalar, Level::Sse2, Level::Avx2, Level::Avx512}
 
 bool supported(Level lv) { return static_cast<int>(lv) <= static_cast<int>(simd::cpuLevel()); }
 
-// 请求的档位必须真的生效：自检失败会悄悄退回标量，那样"逐位一致"其实比的是标量对标量，
+// 请求的档位必须真的生效：向量构建自检失败会悄悄退回标量，那样"逐位一致"其实比的是标量对标量，
 // 一行 SIMD 都没跑到（SSE2 内核写错过一次，就是靠这条才发现的）。
-bool levelTook(Level lv) { return simd::activeLevel() == lv; }
 
 void testExhaustive() {
     std::printf("\n[1] 穷举 通道值 x 组 alpha x 源 alpha 档位\n");
@@ -74,7 +73,7 @@ void testExhaustive() {
             continue;
         }
         simd::setLevelOverride(lv);
-        check(levelTook(lv), (std::string("生效档位 = ") + simd::levelName(lv)).c_str(),
+        check(test::dispatchMatches(lv), (std::string("核对请求与分发 ") + simd::levelName(lv)).c_str(),
               simd::levelName(simd::activeLevel()));
         bool ok = true;
         std::string where;
@@ -232,7 +231,7 @@ void testLevelLadder() {
             continue;
         }
         simd::setLevelOverride(lv);
-        check(simd::activeLevel() == lv, (std::string("active = ") + simd::levelName(lv)).c_str(),
+        check(test::dispatchMatches(lv), (std::string("核对请求与分发 ") + simd::levelName(lv)).c_str(),
               simd::levelName(simd::activeLevel()));
     }
     // 往高请求只能被硬件能力钳住，不能越过 cpuLevel()

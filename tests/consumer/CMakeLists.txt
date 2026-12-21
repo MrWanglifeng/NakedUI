@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(NakedUIConsumer LANGUAGES CXX)
+find_package(NakedUI CONFIG REQUIRED)
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE NakedUI::nakedui)
+if(MSVC)
+    target_compile_options(consumer PRIVATE /utf-8)
+endif()

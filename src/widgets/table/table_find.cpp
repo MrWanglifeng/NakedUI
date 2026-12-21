@@ -1,4 +1,6 @@
+#include "nakedui/core/language.h"
 #include "nakedui/widgets/tableview.h"
+#include "table_match.h"
 
 #include "nakedui/core/application.h"
 #include "nakedui/core/window.h"
@@ -9,123 +11,53 @@
 #include "nakedui/widgets/titlebar.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace nui {
 namespace {
 
-char lowerAscii(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
-
-bool wordByte(unsigned char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80;
-}
-
-// 每次操作只处理一次查找串。区分大小写或不含英文字母时直接走 string_view::find。
-class CellMatcher {
-public:
-    explicit CellMatcher(const TableView::FindSpec& spec)
-        : text_(spec.text), wholeCell_(spec.wholeCell), wholeWord_(spec.wholeWord) {
-        if (!spec.matchCase) {
-            for (char& ch : text_) {
-                ch = lowerAscii(ch);
-                if (ch >= 'a' && ch <= 'z') fold_ = true;
-            }
-        }
-    }
-
-    std::size_t find(std::string_view cell, std::size_t start = 0) const {
-        constexpr auto none = std::string_view::npos;
-        if (wholeCell_ && (start || cell.size() != text_.size())) return none;
-        if (text_.empty() || text_.size() > cell.size()) return none;
-        while (start <= cell.size() - text_.size()) {
-            if (fold_) {
-                const auto it = std::search(cell.begin() + start, cell.end(), text_.begin(), text_.end(),
-                                            [](char a, char b) { return lowerAscii(a) == b; });
-                if (it == cell.end()) return none;
-                start = static_cast<std::size_t>(it - cell.begin());
-            } else {
-                start = cell.find(text_, start);
-                if (start == none) return none;
-            }
-            const auto end = start + text_.size();
-            if (!wholeWord_ || ((!start || !wordByte(cell[start - 1])) &&
-                                (end == cell.size() || !wordByte(cell[end])))) return start;
-            ++start;
-        }
-        return none;
-    }
-
-    bool replace(TableModel& model, int row, int col, const std::string& with) const {
-        const auto cell = model.cellText(row, col);
-        auto pos = find(cell);
-        if (pos == std::string_view::npos) return false;
-        std::string out;
-        out.reserve(cell.size());
-        std::size_t start = 0;
-        do {
-            out.append(cell.substr(start, pos - start));
-            out.append(with);
-            start = pos + text_.size();
-            pos = find(cell, start);
-        } while (pos != std::string_view::npos);
-        out.append(cell.substr(start));
-        return cell != out && model.setCellText(row, col, std::move(out));
-    }
-
-private:
-    std::string text_;
-    bool wholeCell_, wholeWord_;
-    bool fold_ = false;
-};
+using table_detail::CellMatcher;
 
 struct BatchEdit {
-    explicit BatchEdit(TableModel& m) : model(m) { model.beginBatchEdit(); }
-    ~BatchEdit() { model.endBatchEdit(); }
+    explicit BatchEdit(TableModel& m) : life(m.modelGuard()), model(m) { model.beginBatchEdit(); }
+    ~BatchEdit() { if (life.alive()) model.endBatchEdit(); }
+    Guard life;
     TableModel& model;
 };
 
 } // namespace
 
 int TableView::findNext(const FindSpec& spec, int fromRow) {
-    return findFrom(spec, fromRow, spec.backwards ? columnCount() - 1 : 0);
+    return findFrom(spec, fromRow, spec.backwards ? visibleColumnCount() - 1 : 0);
 }
 
 // 按显示顺序逐格前进，最多绕一圈。同一行可以有多个命中，限定列时每行只读一格。
 int TableView::findFrom(const FindSpec& spec, int row, int visual) {
-    if (!model_ || spec.text.empty()) return -1;
-    const int rows = model_->rowCount();
-    const int cols = columnCount();
-    if (rows <= 0 || cols <= 0 || spec.column >= cols) return -1;
-    const CellMatcher match(spec);
-    const int dir = spec.backwards ? -1 : 1;
-    const int count = spec.column >= 0 ? 1 : cols;
-    row = std::clamp(row, 0, rows - 1);
-    if (spec.column >= 0) visual = 0;
-    for (std::int64_t left = static_cast<std::int64_t>(rows) * count; left > 0; --left) {
-        if (visual == count) {
-            visual = 0;
-            if (++row == rows) row = 0;
-        } else if (visual < 0) {
-            visual = count - 1;
-            if (--row < 0) row = rows - 1;
-        }
-        const int col = spec.column >= 0 ? spec.column : logicalColumnIndex(visual);
-        if (match.find(model_->cellText(row, col)) != std::string_view::npos) {
-            setRangeFrom(row, col, row, col);
-            setSelectedRow(row, false);
-            const Rect cell = cellRect(row, col);
-            const int x = cell.x - std::max(0, viewport().w - cell.w) / 2;
-            const int y = cell.y - headerHeight() - std::max(0, bodyHeight() - cell.h) / 2;
-            setScrollOffset(x, y);
-            return row;
-        }
-        visual += dir;
-    }
-    return -1;
+    cancelQuery();
+    if (!model_ || spec.column >= columnCount() || isColumnHidden(spec.column)) return -1;
+    const auto hit = table_detail::scan(*model_, spec, row, visual, columnOrder_, visibleMerges(), [](auto) { return false; });
+    if (hit.row >= 0) showFindHit(hit.row, hit.column);
+    return hit.row;
+}
+
+void TableView::showFindHit(int row, int col) {
+    const auto life = guard();
+    const auto revision = modelRevision_;
+    setRangeFrom(row, col, row, col);
+    if (life.expired() || revision != modelRevision_) return;
+    setSelectedRow(row, false);
+    if (life.expired() || revision != modelRevision_) return;
+    const Rect cell = cellRect(row, col);
+    const int x = visualColumnIndex(col) < frozenColumns_ ? scrollX() :
+        cell.x - frozenWidth() - std::max(0, viewport().w - frozenWidth() - cell.w) / 2;
+    const int y = cell.y - headerHeight() - std::max(0, bodyHeight() - cell.h) / 2;
+    setScrollOffset(x, y);
 }
 
 bool TableView::replaceAt(int row, int col, const std::string& find, const std::string& with, bool matchCase) {
     if (row < 0 || col < 0) return false;
-    return replaceMatches({find, col, matchCase}, with, row, 1) != 0;
+    const auto pos = masterCell(row, col);
+    return pos.valid() && replaceMatches({find, pos.column, matchCase}, with, pos.row, 1) != 0;
 }
 
 int TableView::replaceAll(const std::string& find, const std::string& with, bool matchCase, int column, int limit) {
@@ -133,33 +65,48 @@ int TableView::replaceAll(const std::string& find, const std::string& with, bool
 }
 
 int TableView::replaceMatches(const FindSpec& spec, const std::string& with, int row, int limit) {
+    cancelQuery();
     if (!model_ || spec.text.empty()) return 0;
     const int rows = model_->rowCount();
     const int cols = columnCount();
-    if (rows <= 0 || cols <= 0 || row >= rows || spec.column >= cols) return 0;
+    if (rows <= 0 || cols <= 0 || row >= rows || spec.column >= cols || isColumnHidden(spec.column)) return 0;
     const CellMatcher match(spec);
-    if (row >= 0) return spec.column >= 0 && match.replace(*model_, row, spec.column, with);
+    TableOperation operation(*this);
+    if (row >= 0) {
+        const bool changed = spec.column >= 0 && match.replace(operation, *model_, row, spec.column, with);
+        operation.finish("replace");
+        return changed;
+    }
 
-    // 代理在整批写完前保留原行映射，避免改掉筛选列时漏行或错写下一行。
-    BatchEdit batch(*model_);
-    const int first = std::max(0, spec.column);
-    const int end = spec.column < 0 ? cols : first + 1;
+    const auto life = guard();
+    const auto revision = modelRevision_;
     int done = 0;
-    for (int r = 0; r < rows; ++r) {
-        for (int c = first; c < end; ++c) {
-            if (model_ != &batch.model) return done;
-            if (!match.replace(batch.model, r, c, with)) continue;
-            ++done;
-            if (limit > 0 && done == limit) return done;
+    {
+        BatchEdit batch(*model_);
+        const int first = spec.column < 0 ? 0 : visualColumnIndex(spec.column);
+        const int end = spec.column < 0 ? visibleColumnCount() : first + 1;
+        bool stop = false;
+        for (int r = 0; r < rows && !stop; ++r) {
+            for (int c = first; c < end; ++c) {
+                if (life.expired() || batch.life.expired() || model_ != &batch.model || revision != modelRevision_) {
+                    stop = true;
+                    break;
+                }
+                const int col = logicalColumnIndex(c);
+                if (!merges_.empty() && masterCell(r, col) != CellPosition{r, col}) continue;
+                if (!match.replace(operation, batch.model, r, col, with)) continue;
+                if (++done == limit && limit > 0) { stop = true; break; }
+            }
         }
     }
+    operation.finish("replace-all");
     return done;
 }
 
 // 独立非模态窗口。表格持有它，关闭只隐藏，重新打开时保留关键字和匹配选项。
 class TableView::FindWindow final : public Window {
 public:
-    FindWindow(TableView& table, Window& owner) : Window("查找和替换"), table_(table) {
+    FindWindow(TableView& table, Window& owner) : Window(tr("find.title")), table_(table) {
         setDialogOwner(owner);
         setFrameless(true);
         setMaximizable(false);
@@ -170,8 +117,26 @@ public:
         title_->setBarHeight(34);
         findLabel_->setAlignment(AlignRight);
         replaceLabel_->setAlignment(AlignRight);
-        find_->setAccessibleLabel("查找");
-        replace_->setAccessibleLabel("替换为");
+        bindLanguage(*this, [this] {
+            setTitle(tr("find.title"));
+            title_->setTitle(title());
+            findLabel_->setText(tr("find.text"));
+            replaceLabel_->setText(tr("find.with"));
+            find_->setAccessibleLabel(findLabel_->text());
+            replace_->setAccessibleLabel(replaceLabel_->text());
+            matchCase_->setText(tr("find.matchCase"));
+            whole_->setText(tr("find.wholeCell"));
+            prev_->setText(tr("find.previous"));
+            next_->setText(tr("find.next"));
+            one_->setText(tr("find.replace"));
+            all_->setText(tr("find.all"));
+            close_->setText(tr("common.close"));
+            updateStatus(statusCode_);
+            const int minWidth = requiredWidth();
+            setMinimumWindowSize(Size(static_cast<int>(std::ceil(minWidth / scaleFactor())), 206));
+            if (isShown() && width() < minWidth) resize(minWidth, height());
+            layoutFields();
+        });
         status_->setMuted(true);
         status_->setAlignment(AlignRight);
         next_->setPrimary(true);
@@ -184,7 +149,12 @@ public:
         find_->returnPressed.connect([this] { step(false); });
         replace_->returnPressed.connect([this] { step(false); });
         find_->textChanged.connect([this](const std::string&) { refreshActions(); });
-        replace_->textChanged.connect([this](const std::string&) { status_->setText(""); });
+        table_.queryFinished.connect(guard(), [this](const TableQueryResult& result) {
+            if (!isShown() || result.request != findRequest_) return;
+            if (!result.error.empty()) status_->setText(result.error);
+            else updateStatus(result.row < 0 ? -1 : -2);
+        });
+        replace_->textChanged.connect([this](const std::string&) { updateStatus(-2); });
         matchCase_->toggled.connect([this](bool) { refreshActions(); });
         whole_->toggled.connect([this](bool) { refreshActions(); });
         // 点击窗口空白处会清掉焦点，窗口级快捷键仍要生效。
@@ -207,7 +177,7 @@ public:
         const Point center(frame.x + frame.w / 2, frame.y + frame.h / 2);
         const auto& app = Application::instance();
         const Rect screen = app.screenRect(app.screenAt(center));
-        const int w = owner.dp(460), h = owner.dp(206);
+        const int w = std::max(owner.dp(460), requiredWidth()), h = owner.dp(206);
         int x = center.x - w / 2;
         int y = frame.y + (frame.h - h) / 4;
         if (!screen.isEmpty()) {
@@ -221,7 +191,7 @@ public:
     void focusFind() {
         const int row = currentRow();
         if (find_->text().empty() && row >= 0 && table_.currentCol_ >= 0)
-            find_->setText(std::string(table_.model_->cellText(row, table_.currentCol_)));
+            find_->setText(std::string(table_.cellText(row, table_.currentCol_)));
         raiseToFront();
         find_->setFocus();
         find_->selectAll();
@@ -234,7 +204,7 @@ public:
         const int visual = table_.visualColumnIndex(table_.currentCol_);
         if (row < 0 || visual < 0) {
             search(backwards, backwards ? table_.model_->rowCount() - 1 : 0,
-                   backwards ? table_.columnCount() - 1 : 0);
+                   backwards ? table_.visibleColumnCount() - 1 : 0);
         } else {
             search(backwards, row, visual + (backwards ? -1 : 1));
         }
@@ -254,8 +224,20 @@ protected:
     }
 
 private:
+    int requiredWidth() const {
+        int buttons = dp(32 + 4 * 8);
+        for (auto* b : {prev_, next_, one_, all_, close_}) buttons += b->sizeHint().w;
+        return std::max({buttons, dp(460), matchCase_->sizeHint().w + whole_->sizeHint().w + dp(260),
+                         std::max(findLabel_->sizeHint().w, replaceLabel_->sizeHint().w) + dp(230)});
+    }
+    void updateStatus(int count) {
+        statusCode_ = count;
+        status_->setText(count == -2 ? std::string{} : count < 0 ? tr("find.missing") :
+                         tr("find.changed", {std::to_string(count)}));
+    }
+
     void layoutFields() {
-        const int margin = dp(16), gap = dp(10), label = dp(42), field = dp(30);
+        const int margin = dp(16), gap = dp(10), label = std::max({dp(42), findLabel_->sizeHint().w, replaceLabel_->sizeHint().w}), field = dp(30);
         const int x = margin + label + gap;
         title_->setGeometry(Rect(0, 0, width(), dp(34)));
         int y = title_->height() + margin;
@@ -266,26 +248,23 @@ private:
         replace_->setGeometry(Rect(x, y, width() - x - margin, field));
         y += field + gap;
         const int options = dp(22);
-        matchCase_->setGeometry(Rect(margin, y, dp(94), options));
-        whole_->setGeometry(Rect(matchCase_->geometry().right() + dp(16), y, dp(80), options));
+        matchCase_->setGeometry(Rect(margin, y, matchCase_->sizeHint().w, options));
+        whole_->setGeometry(Rect(matchCase_->geometry().right() + dp(16), y, whole_->sizeHint().w, options));
         const int statusX = whole_->geometry().right() + gap;
         status_->setGeometry(Rect(statusX, y, width() - margin - statusX, options));
         const int buttonY = height() - margin - dp(28);
         int left = margin;
-        auto place = [&](Button* button, int w) {
-            button->setGeometry(Rect(left, buttonY, dp(w), dp(28)));
+        for (auto* button : {prev_, next_, one_, all_, close_}) {
+            const int w = button->sizeHint().w;
+            if (button == close_) left = width() - margin - w;
+            button->setGeometry(Rect(left, buttonY, w, dp(28)));
             left = button->geometry().right() + dp(8);
-        };
-        place(prev_, 88);
-        place(next_, 88);
-        place(one_, 58);
-        place(all_, 78);
-        left = width() - margin - dp(60);
-        place(close_, 60);
+        }
     }
 
     void refreshActions() {
-        status_->setText("");
+        if (findRequest_ && table_.query_.request() == findRequest_) table_.cancelQuery();
+        updateStatus(-2);
         for (auto* b : {prev_, next_, one_, all_}) b->setEnabled(!find_->text().empty());
     }
 
@@ -311,8 +290,15 @@ private:
     void search(bool backwards, int row, int visual) {
         FindSpec spec = query();
         spec.backwards = backwards;
+        if (table_.asyncQueriesEnabled()) {
+            if (auto ticket = table_.findFromAsync(spec, row, visual)) {
+                findRequest_ = ticket.request();
+                updateStatus(-2);
+                return;
+            }
+        }
         const bool found = table_.findFrom(spec, row, visual) >= 0;
-        status_->setText(found ? "" : "未找到匹配项");
+        updateStatus(found ? -2 : -1);
     }
 
     void replace(bool all) {
@@ -320,7 +306,7 @@ private:
         FindSpec spec = query();
         if (all) {
             const int changed = table_.replaceMatches(spec, replace_->text(), -1, 0);
-            status_->setText("已替换 " + std::to_string(changed) + " 个单元格");
+            updateStatus(changed);
             return;
         }
         const int row = currentRow();
@@ -337,23 +323,25 @@ private:
         const int remaining = table_.model_->rowCount();
         if (remaining < rows) search(false, row < remaining ? row : 0, 0);
         else search(false, row, next);
-        if (changed) status_->setText("已替换 1 个单元格");
+        if (changed) updateStatus(1);
     }
 
+    std::uint64_t findRequest_ = 0;
+    int statusCode_ = -2; // -2 无提示，-1 无匹配，非负数是替换格数
     TableView& table_;
     TitleBar* title_ = new TitleBar(title(), this);
-    Label* findLabel_ = new Label("查找", this);
+    Label* findLabel_ = new Label("", this);
     LineEdit* find_ = new LineEdit(this);
-    Label* replaceLabel_ = new Label("替换为", this);
+    Label* replaceLabel_ = new Label("", this);
     LineEdit* replace_ = new LineEdit(this);
-    CheckBox* matchCase_ = new CheckBox("区分大小写", this);
-    CheckBox* whole_ = new CheckBox("全字匹配", this);
+    CheckBox* matchCase_ = new CheckBox("", this);
+    CheckBox* whole_ = new CheckBox("", this);
     Label* status_ = new Label("", this);
-    Button* prev_ = new Button("查找上一个", this);
-    Button* next_ = new Button("查找下一个", this);
-    Button* one_ = new Button("替换", this);
-    Button* all_ = new Button("全部替换", this);
-    Button* close_ = new Button("关闭", this);
+    Button* prev_ = new Button("", this);
+    Button* next_ = new Button("", this);
+    Button* one_ = new Button("", this);
+    Button* all_ = new Button("", this);
+    Button* close_ = new Button("", this);
 };
 
 void TableView::setFindReplaceEnabled(bool on) {
@@ -373,6 +361,7 @@ void TableView::openFindReplace() {
 
 void TableView::closeFindReplace() {
     if (!findReplaceOpen()) return;
+    cancelQuery();
     findWindow_->setFocusWidget(nullptr);
     findWindow_->hide();
     update();

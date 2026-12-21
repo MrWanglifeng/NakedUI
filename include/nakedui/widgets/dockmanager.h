@@ -146,6 +146,8 @@ public:
     std::string saveState() const;
     bool restoreState(const std::string& data);
     // 落盘（UTF-8 JSON）。写盘是用户显式动作，不做任何后台/定时写。
+    // UTF-8 路径。显式覆盖 v2/v3 时同目录保留 .v2.bak / .v3.bak。
+    // 已有不同备份或读到损坏/未来格式时返回 false，目标不变。
     bool saveStateToFile(const std::string& path) const;
     bool loadStateFromFile(const std::string& path);
     // 清空所有面板与树（恢复出厂布局前用；面板对象不销毁，只摘下来隐藏）
@@ -191,6 +193,7 @@ private:
     void focusDock(DockWidget* dock);
     DockArea* takeAreaFor(DockWidget* dock);   // 把面板"就地"变成一块独立区域（必要时）
     void floatArea(DockArea* area, const Point& globalTopLeft, bool grouped);
+    void showFloatWindow(Window* window, DockArea* primary, const Rect& frame);
     Size floatingSize(const DockArea* area, bool whole) const;
     // 恢复浮窗时按"一组页签"整体浮出（单面板也走它，只是 group 只有一个）
     void floatGroup(const std::vector<DockWidget*>& group, const Rect& globalRect, int active, bool grouped);

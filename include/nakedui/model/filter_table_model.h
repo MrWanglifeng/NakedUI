@@ -38,7 +38,8 @@ public:
 
     // ---- 筛选 ----
     const TableFilter& filter() const { return filter_; }
-    void setFilter(TableFilter f);          // 重扫 → changed
+    void setFilter(TableFilter f);
+    bool trySetFilter(TableFilter f);          // 重扫 → changed
     void setColumnFilter(int col, std::vector<std::string> values);
     void clearFilters();
     int matchedRows() const { return static_cast<int>(rows_.size()); }
@@ -69,6 +70,7 @@ public:
         return uniqueValues(col, cascade);
     }
     std::vector<std::string> columnFilter(int col) const override { return filter_.columnValues(col); }
+    bool columnFilterNone(int col) const override { return filter_.columnBlocked(col); }
     void applyColumnFilter(int col, std::vector<std::string> values) override {
         setColumnFilter(col, std::move(values));
     }
@@ -80,13 +82,28 @@ public:
 
     // SortableTableModel：转给源模型；源不是 SortableTableModel 就返回 false（View 不改箭头）
     bool sortByColumn(int col, SortOrder order, const CellComparator* cmp = nullptr) override;
+    bool sortByColumns(const std::vector<TableSortKey>& keys, const CellComparator* cmp = nullptr) override;
 
     // ---- TableModel ----
     int rowCount() const override;
+    std::shared_ptr<const TableReadSnapshot> readSnapshot() const override;
     int columnCount() const override;
     std::string_view cellText(int row, int col) const override;
     int cellAlign(int row, int col) const override;
     std::string_view headerText(int col) const override;
+    std::string_view columnId(int col) const override { return src_ ? src_->columnId(col) : std::string_view{}; }
+    std::uint64_t recordId(int row) const override {
+        const int source = sourceRow(row);
+        return source >= 0 ? src_->recordId(source) : 0;
+    }
+    int rowForRecord(std::uint64_t id) const override {
+        return src_ ? displayRowOf(src_->rowForRecord(id)) : -1;
+    }
+    TableModel* recordSource() override { return src_ ? src_->recordSource() : nullptr; }
+    bool isCellEditable(int row, int col) const override {
+        const int source = sourceRow(row);
+        return source >= 0 && src_->isCellEditable(source, col);
+    }
     void cellPaint(int row, int col, Canvas& c, const Rect& cell, const CellState& st) override;
     bool setCellText(int row, int col, std::string text) override;
     void beginBatchEdit() override;
@@ -96,9 +113,11 @@ public:
     void cellLayout(int row, int col, const CellMetrics& m, CellLayout& out) const override;
     bool cellPartActivated(int row, int col, std::uint16_t id) override;
 
-    int liveConnections() const { return changedConn_ != 0 ? 3 : 0; }
+    int liveConnections() const { return static_cast<int>(sourceConnections_.size()); }
 
 private:
+    friend class TableView;
+    bool publishFilter(TableFilter filter, std::vector<int> rows, int scanned);
     void rescan();
     void ensureValueColumn(int col) const; // 行数变了/没建过 → 建这一列；建过就直接用
     void buildValueColumn(int col) const;  // 只建某一列的 distinct 值索引
@@ -112,13 +131,14 @@ private:
     std::vector<int> rows_;      // 匹配的源行号，升序
     int scanned_ = 0;
 
-    int changedConn_ = 0;
-    int cellConn_ = 0;
-    int dataConn_ = 0;
+    Guard sourceGuard_;
+    std::vector<Connection> sourceConnections_;
     int batchDepth_ = 0;
-    bool batchChanged_ = false;
+    TableModel* batchSource_ = nullptr;
+    bool batchReset_ = false;
+    Rect batchRange_;   // x 是模型列，y 是源行
 
-    // 值集合索引：建好常驻，排序/改筛选都不丢；行数变化自动作废。
+    // 值集合索引：建好常驻，改筛选不丢；源数据重置、增删行时作废。
     // 按列懒建而不是一次性建全表：点开「规格」只扫规格这一列，别为它顺带把 8 列都哈希一遍。
     mutable std::vector<std::vector<std::string>> valueCache_;
     mutable std::vector<char> valueCacheBuilt_;

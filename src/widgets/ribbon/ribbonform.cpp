@@ -30,9 +30,9 @@ RibbonForm::RibbonForm(Widget* parent) : Widget(parent) {
 
     quick_ = new RibbonQuickAccessBar();
     quick_->setModel(&qat_);
+    quick_->clicked.connect(ribbon_->guard(), [bar = ribbon_](int id) { bar->activateQuickAccess(id); });
 
     search_ = new RibbonCommandSearchButton();
-    search_->setTooltip("搜索命令");
     // 放大镜被本壳收进了标题栏：页签行右端那一格是空的，所以必须把**自己的窗口坐标**
     // 当锚点交给命令面板。走 openCommandSearch() 会让面板按"页签行那一格"定位，
     // 那格为空 → 直接 return，表现为"点了没反应"。
@@ -168,6 +168,7 @@ void RibbonForm::setQuickAccessCommands(const std::vector<int>& commandIds) {
         const RibbonCommand* c = reg.find(id);
         qat_.add(id, c ? c->icon : IconId::None, c ? (c->text.empty() ? c->tooltip : c->text) : std::string());
     }
+    qat_.syncFromRegistry(reg);
 }
 
 std::vector<int> RibbonForm::quickAccessCommands() const {

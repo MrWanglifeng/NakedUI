@@ -116,6 +116,15 @@ struct Edge {
     float x0, y0, x1, y1;
 };
 
+struct ScanSpan { float start, end; };
+
+template<class T>
+void appendScratch(std::vector<T>& values, size_t& count, const T& value) {
+    if (count == values.size()) values.push_back(value);
+    else values[count] = value;
+    ++count;
+}
+
 void addSpan(std::vector<float>& cov, int base, int width, float xa, float xb, float weight) {
     if (xb <= xa) return;
     float fa = xa - static_cast<float>(base);
@@ -151,36 +160,40 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
     static thread_local std::vector<int> active;
     static thread_local std::vector<float> xs;
     static thread_local std::vector<int> dirs;
-    static thread_local std::vector<float> spans;
+    static thread_local std::vector<ScanSpan> spans;
     // 大交点集的排序用：下标数组 + 一次性置换的两个临时缓冲（不换的话 xs/dirs 得来回搬）
     static thread_local std::vector<int> xi;
     static thread_local std::vector<float> xsTmp;
     static thread_local std::vector<int> dirsTmp;
 
-    edges.clear();
-    for (const auto& c : cs) {
+    size_t edgeCount = 0;
+    for (size_t index = 0; index < cs.size(); ++index) {
+        const auto& c = cs[index];
         if (c.size() < 3) continue;
         for (size_t i = 0; i < c.size(); ++i) {
             if (!(i & 255u) && renderStopRequested()) return;
             const PointF& a = c[i];
             const PointF& b = c[(i + 1) % c.size()];
             if (a.y == b.y) continue;
-            edges.push_back(Edge{a.x, a.y, b.x, b.y});
+            appendScratch(edges, edgeCount, Edge{a.x, a.y, b.x, b.y});
         }
     }
-    if (edges.empty()) return;
+    if (!edgeCount) return;
     const bool evenOdd = (rule == FillRule::EvenOdd);
 
-    const int n = static_cast<int>(edges.size());
-    order.resize(static_cast<size_t>(n));
+    const int n = static_cast<int>(edgeCount);
+    if (order.size() < edgeCount) order.resize(edgeCount);
     for (int i = 0; i < n; ++i) order[static_cast<size_t>(i)] = i;
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
+    std::sort(order.data(), order.data() + edgeCount, [&](int a, int b) {
         const float ya = std::min(edges[static_cast<size_t>(a)].y0, edges[static_cast<size_t>(a)].y1);
         const float yb = std::min(edges[static_cast<size_t>(b)].y0, edges[static_cast<size_t>(b)].y1);
         return ya < yb;
     });
 
-    active.clear();
+    // 每条边在一次采样中至多贡献一个交点。保留线程本地的工作区，
+    // 只更新有效长度，避免在热循环中反复注册、失效 STL 调试迭代器。
+    if (active.size() < edgeCount) active.resize(edgeCount);
+    size_t activeCount = 0;
     int cursor = 0;
 
     for (int y = area.top(); y < area.bottom(); ++y) {
@@ -191,18 +204,20 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
         while (cursor < n) {
             const Edge& e = edges[static_cast<size_t>(order[static_cast<size_t>(cursor)])];
             if (std::min(e.y0, e.y1) >= bandHi) break;
-            active.push_back(order[static_cast<size_t>(cursor)]);
+            active[activeCount++] = order[static_cast<size_t>(cursor)];
             ++cursor;
         }
         size_t keep = 0;
-        for (size_t i = 0; i < active.size(); ++i) {
+        for (size_t i = 0; i < activeCount; ++i) {
             const Edge& e = edges[static_cast<size_t>(active[i])];
             if (std::max(e.y0, e.y1) > bandLo) active[keep++] = active[i];
         }
-        active.resize(keep);
-        if (active.empty()) continue;
+        activeCount = keep;
+        if (!activeCount) continue;
+        if (xs.size() < activeCount) xs.resize(activeCount);
+        if (dirs.size() < activeCount) dirs.resize(activeCount);
 
-        spans.clear();
+        size_t spanCount = 0;
         float rowMin = 1e30f;
         float rowMax = -1e30f;
         float maxStart = -1e30f;
@@ -211,10 +226,9 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
 
         for (int k = 0; k < subSamples; ++k) {
             const float sy = static_cast<float>(y) + (static_cast<float>(k) + 0.5f) / static_cast<float>(subSamples);
-            xs.clear();
-            dirs.clear();
-            for (int idx : active) {
-                const Edge& e = edges[static_cast<size_t>(idx)];
+            int m = 0;
+            for (size_t i = 0; i < activeCount; ++i) {
+                const Edge& e = edges[static_cast<size_t>(active[i])];
                 if ((e.y0 <= sy && sy < e.y1) || (e.y1 <= sy && sy < e.y0)) {
                     // 竖边（x0==x1）在 UI 轮廓里占绝大多数：矩形/圆角矩形的四条直边、
                     // 表格线、分隔线都是。此时 t*(x1-x0) 必然等于 +0，直接取 x0 ——
@@ -223,11 +237,11 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
                     const float x = (e.x0 == e.x1)
                                         ? e.x0
                                         : e.x0 + ((sy - e.y0) / (e.y1 - e.y0)) * (e.x1 - e.x0);
-                    xs.push_back(x);
-                    dirs.push_back(e.y1 > e.y0 ? 1 : -1);
+                    xs[m] = x;
+                    dirs[m] = e.y1 > e.y0 ? 1 : -1;
+                    ++m;
                 }
             }
-            const int m = static_cast<int>(xs.size());
             if (m < 2) {
                 uniform = false;
                 continue;
@@ -243,8 +257,8 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
                 sortMergeStable(xi, [&](int a, int b) {
                     return xs[static_cast<size_t>(a)] < xs[static_cast<size_t>(b)];
                 });
-                xsTmp.resize(static_cast<size_t>(m));
-                dirsTmp.resize(static_cast<size_t>(m));
+                if (xsTmp.size() < activeCount) xsTmp.resize(activeCount);
+                if (dirsTmp.size() < activeCount) dirsTmp.resize(activeCount);
                 for (int i = 0; i < m; ++i) {
                     const size_t src = static_cast<size_t>(xi[static_cast<size_t>(i)]);
                     xsTmp[static_cast<size_t>(i)] = xs[src];
@@ -286,8 +300,7 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
                 if (wind != 0) continue;  // 刚进内部，还没到出
                 const float en = xs[static_cast<size_t>(i)];
                 if (en > st) {
-                    spans.push_back(st);
-                    spans.push_back(en);
+                    appendScratch(spans, spanCount, ScanSpan{st, en});
                     rowMin = std::min(rowMin, st);
                     rowMax = std::max(rowMax, en);
                     if (cnt == 0) {
@@ -296,7 +309,8 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
                     }
                     ++cnt;
                 }
-            }            if (cnt != 1) uniform = false;
+            }
+            if (cnt != 1) uniform = false;
         }
 
         if (rowMin > rowMax) continue;
@@ -327,21 +341,20 @@ void scanContours(const Contours& cs, const Rect& area, std::vector<float>& cov,
         if (allowInterior) {
             const int leftTo = std::max(0, iStart - base);
             const int rightFrom = std::max(0, iEnd - base);
-            if (leftTo > 0) std::fill(cov.begin(), cov.begin() + leftTo, 0.f);
-            if (rightFrom < width) std::fill(cov.begin() + rightFrom, cov.begin() + width, 0.f);
+            if (leftTo > 0) std::fill_n(cov.data(), leftTo, 0.f);
+            if (rightFrom < width) std::fill_n(cov.data() + rightFrom, width - rightFrom, 0.f);
 
             const float fStart = static_cast<float>(iStart);
             const float fEnd = static_cast<float>(iEnd);
-            for (size_t i = 0; i + 1 < spans.size(); i += 2) {
-                const float a = spans[i];
-                const float b = spans[i + 1];
+            for (size_t i = 0; i < spanCount; ++i) {
+                const auto [a, b] = spans[i];
                 addSpan(cov, base, width, a, std::min(b, fStart), 1.f / static_cast<float>(subSamples));
                 addSpan(cov, base, width, std::max(a, fEnd), b, 1.f / static_cast<float>(subSamples));
             }
         } else {
-            std::fill(cov.begin(), cov.begin() + width, 0.f);
-            for (size_t i = 0; i + 1 < spans.size(); i += 2) {
-                addSpan(cov, base, width, spans[i], spans[i + 1], 1.f / static_cast<float>(subSamples));
+            std::fill_n(cov.data(), width, 0.f);
+            for (size_t i = 0; i < spanCount; ++i) {
+                addSpan(cov, base, width, spans[i].start, spans[i].end, 1.f / static_cast<float>(subSamples));
             }
         }
 

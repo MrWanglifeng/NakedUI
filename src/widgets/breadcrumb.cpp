@@ -285,7 +285,7 @@ void BreadcrumbBar::paint(Canvas& c) {
         const SurfaceGeometry g = makeSurfaceGeometry(r, style().radius, 0, false, c.scaleFactor());
         if (pressed_ == i) {
             c.fillRoundRect(g.fill, g.fillRadius, style().bgPressed);
-        } else if (hovered_ == i) {
+        } else if (lastHovered_ == i && hover01_ > 0) {
             c.fillRoundRect(g.fill, g.fillRadius,
                             detail::mix01(Color(style().bgHover.r, style().bgHover.g, style().bgHover.b, 0),
                                           style().bgHover, hover01_));
@@ -295,7 +295,7 @@ void BreadcrumbBar::paint(Canvas& c) {
         const SurfaceGeometry g = makeSurfaceGeometry(overflowRect_, style().radius, 0, false, c.scaleFactor());
         if (pressed_ == -2) {
             c.fillRoundRect(g.fill, g.fillRadius, style().bgPressed);
-        } else if (hovered_ == -2) {
+        } else if (lastHovered_ == -2 && hover01_ > 0) {
             c.fillRoundRect(g.fill, g.fillRadius,
                             detail::mix01(Color(style().bgHover.r, style().bgHover.g, style().bgHover.b, 0),
                                           style().bgHover, hover01_));
@@ -331,8 +331,8 @@ void BreadcrumbBar::paint(Canvas& c) {
         Color color = (i == lastVisible) ? style().textCurrent : style().text;
         if (!isEnabled()) {
             color = style().textDisabled;
-        } else if (hovered_ == i) {
-            color = style().textHover;
+        } else if (lastHovered_ == i && hover01_ > 0) {
+            color = detail::mix01(color, style().textHover, hover01_);
         }
         const int padX = dp(style().padX);
         const Rect tr(r.x + padX, r.y, std::max(0, r.w - padX * 2), r.h);
@@ -467,7 +467,7 @@ bool BreadcrumbBar::focusGlow(FocusGlowSpec& out) const {
 }
 
 void BreadcrumbBar::leaveEvent() {
-    if (hovered_ < 0 && pressed_ < 0 && pressed_ != -2 && pressed_ != -3) return;
+    if (hovered_ == -1 && pressed_ == -1) return;
     hovered_ = -1;
     detail::animate01(this, hover01_, false, style().hover);
     pressed_ = -1;

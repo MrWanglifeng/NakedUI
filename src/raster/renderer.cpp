@@ -1917,6 +1917,23 @@ void Renderer::emitRichText(const DrawCmd& cmd, Prim& p) {
 
 // ---------------------------------------------------------------- 光栅阶段
 
+bool Renderer::renderFlatBatch(Surface& target, const DisplayList& list) {
+    // 独立同步渲染器，不与窗口的 submit / waitRender 共用。图集跨批复用。
+    const bool gamma = engineConfig().gammaCorrectBlend;
+    for (const auto& cmd : list.cmds) {
+        if (renderStopRequested()) return false;
+        if (cmd.type != CmdType::Text && cmd.type != CmdType::FillRect &&
+            cmd.type != CmdType::FillRoundRect && cmd.type != CmdType::Line) return false;
+        Surface s = target;
+        s.clip = target.clip.intersected(cmd.clip);
+        if (s.clip.isEmpty()) continue;
+        Prim p;
+        buildPrim(cmd, p);
+        if (!p.bounds.intersected(s.clip).isEmpty()) drawPrimClipped(p, s, target.clip, gamma);
+    }
+    return true;
+}
+
 void Renderer::render(Surface& target, const DisplayList& list) {
     submit(target, list);
     waitRender();

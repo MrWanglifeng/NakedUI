@@ -63,7 +63,7 @@ public:
     virtual Point childOffset() const { return Point(0, 0); }
     // 面板实际铺底颜色：分割器据此让两侧把手背景分别贴合相邻面板。
     // 默认透明 = 调用方（如 Splitter）沿用自身把手样式。
-    virtual Color backgroundColor() const { return Color(); }
+    virtual Color backgroundColor() const { return Color(0, 0, 0, 0); }
 
     // ---- 几何 ----
     const Rect& geometry() const { return geo_; }
@@ -137,7 +137,7 @@ public:
     // ---- 动画 ----
     // 打开后窗口每帧回调 animate()，帧率跟随显示器刷新率
     void setAnimated(bool on);
-    bool isAnimated() const { return animated_; }
+    virtual bool isAnimated() const { return animated_; }
     void setMotionEnabled(bool on) { motionEnabled_ = on; }
     bool motionEnabled() const;
     void setAccessibleLabel(std::string label) { accessibleLabel_ = std::move(label); }
@@ -309,6 +309,8 @@ public:
     // GCS_CURSORPOS 就是按 UTF-16 给的：用户可以在候选串中间移动光标，
     // 候选窗与 preedit 内的竖线都得跟着走。默认什么都不做。
     virtual void compositionCursorEvent(int utf16Offset) { (void)utf16Offset; }
+    virtual bool isComposing() const { return false; }
+    virtual bool isTextInput() const { return false; }
     // 输入法候选窗该贴在哪儿：返回**窗口客户区坐标**里的插入光标矩形；
     // 空矩形表示本控件不要输入法。
     virtual Rect inputMethodRect() const { return Rect(); }
@@ -318,6 +320,8 @@ public:
     virtual void overlayClosed() {}
     virtual void enterEvent() {}
     virtual void leaveEvent() {}
+    // 系统抢走鼠标捕获时可能收不到 Release，控件应取消拖动及定时器。
+    virtual void mouseCaptureLostEvent() {}
     virtual void focusInEvent() {}
     virtual void focusOutEvent() {}
     virtual void resizeEvent(const Size& oldSize) { (void)oldSize; }

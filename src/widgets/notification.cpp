@@ -126,6 +126,8 @@ struct NotificationItem {
     bool hovered = false;
     bool hoverClose = false;
     int hoverAction = -1;
+    float closeLevel = 0;
+    std::vector<float> actionLevels;
     bool pressedClose = false;
     int pressedAction = -1;
 
@@ -371,6 +373,15 @@ public:
         const float moveMs = static_cast<float>(std::max(120, st.toastIn.ms + 60));
         const float inMs = static_cast<float>(std::max(1, st.toastIn.ms));
         for (NotificationItem& it : items_) {
+            // 卡片按值存储，沿用宿主时钟，避免动画持有会被 vector 搬移的字段地址。
+            const float step = motionEnabled() && theme().motionFastMs > 0 ? dt / theme().motionFastMs : 1.f;
+            const auto advance = [&](float& value, bool on) {
+                const float next = std::clamp(value + (on ? step : -step), 0.f, 1.f);
+                if (next != value) { value = next; ++it.visualRev; }
+            };
+            advance(it.closeLevel, it.hoverClose);
+            it.actionLevels.resize(it.actions.size());
+            for (size_t i = 0; i < it.actions.size(); ++i) advance(it.actionLevels[i], it.hoverAction == int(i));
             // 悬停暂停倒计时；入场动画期间照常走完，避免卡片停在放大中途。
             const bool paused = it.pauseOnHover && it.hovered && !it.closing && it.ageMs >= inMs;
             if (!paused) it.ageMs += dt;
@@ -804,13 +815,14 @@ private:
         }
         // 关闭按钮
         if (parts.close.w > 0) {
-            if (it.hoverClose || it.pressedClose) {
+            const float fade = motionEnabled() ? it.closeLevel : float(it.hoverClose);
+            if (fade > 0.f || it.pressedClose) {
                 c.fillRoundRect(parts.close, std::max(1, parts.close.w / 2),
-                                it.pressedClose ? t.controlPressed : t.controlHover);
+                                it.pressedClose ? t.controlPressed : t.controlHover.withAlpha(int(fade * t.controlHover.a)));
             }
             if (PathRef x = iconGeometry(IconId::Close, parts.close.w - dp(8), 1.6f)) {
                 c.fillPath(x, Point(parts.close.x + dp(4), parts.close.y + dp(4)),
-                           it.hoverClose ? t.textPrimary : t.textSecondary);
+                           Color::lerp(t.textSecondary, t.textPrimary, fade));
             }
         }
         // 操作按钮
@@ -818,14 +830,14 @@ private:
         for (int i = 0; i < static_cast<int>(it.actions.size()) && i < static_cast<int>(parts.actions.size()); ++i) {
             const NotificationAction& act = it.actions[static_cast<size_t>(i)];
             const Rect r = parts.actions[static_cast<size_t>(i)];
-            const bool hot = it.hoverAction == i;
+            const float hot = motionEnabled() && size_t(i) < it.actionLevels.size() ? it.actionLevels[i] : float(it.hoverAction == i);
             const bool down = it.pressedAction == i;
             if (act.primary) {
-                const Color bg = down ? t.accentPressed : (hot ? t.accentHover : t.accent);
+                const Color bg = down ? t.accentPressed : Color::lerp(t.accent, t.accentHover, hot);
                 c.fillRoundRect(r, std::max(1, dp(4)), bg);
                 c.drawText(r, act.text, t.textOnAccent, AlignHCenter | AlignVCenter | TextEllipsis);
             } else {
-                if (hot || down) c.fillRoundRect(r, std::max(1, dp(4)), down ? t.controlPressed : t.controlHover);
+                if (hot || down) c.fillRoundRect(r, std::max(1, dp(4)), down ? t.controlPressed : t.controlHover.withAlpha(int(hot * t.controlHover.a)));
                 c.strokeRoundRect(r, std::max(1, dp(4)), st.toastBorder, std::max(1, visualStroke(c, 1)));
                 c.drawText(r, act.text, t.textPrimary, AlignHCenter | AlignVCenter | TextEllipsis);
             }

@@ -17,6 +17,8 @@
 #include "raster/renderer.h"
 #include "raster/render_control.h"
 
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -92,6 +94,30 @@ void testThreadPoolTwoPhase() {
     bool allDone = true;
     for (int i = 0; i < N; ++i) allDone = allDone && d[i] == i + 7 && e[i] == i + 9;
     check(allDone, "连发两批：wait 后两批都完成（第二批走内联降级）");
+}
+
+void testBatchHandoff() {
+    // 小批次往往在部分 worker 刚醒来时就已完成。下一批用不同的长度，
+    // 让任何拿着旧回调去领新下标的 worker 都能被独立检测出来。
+    std::atomic<int> epoch{0}, stale{0};
+    std::array<std::atomic<int>, 31> hits{};
+    ThreadPool pool(8);
+    constexpr int sizes[] = {31, 2, 7, 3};
+    bool exact = true;
+    for (int round = 0; round < 4096; ++round) {
+        const int count = sizes[round % 4];
+        epoch.store(round);
+        pool.submit(count, [&, round](int i) {
+            if (epoch.load() != round) ++stale;
+            ++hits[i];
+        });
+        pool.wait();
+        for (int i = 0; i < 31; ++i) {
+            if (hits[i].exchange(0) != (i < count ? 1 : 0)) exact = false;
+        }
+    }
+    check(stale.load() == 0, "跨批次不能执行上一批的回调", std::to_string(stale.load()));
+    check(exact, "每批的每个任务恰好执行一次");
 }
 
 void testSubmitMatchesRender() {
@@ -202,6 +228,7 @@ void testRenderCancellation() {
 
 int main() {
     testThreadPoolTwoPhase();
+    testBatchHandoff();
     testSubmitMatchesRender();
     testRenderingFlag();
     testDoubleSubmitDrains();

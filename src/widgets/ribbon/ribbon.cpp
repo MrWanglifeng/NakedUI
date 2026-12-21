@@ -1,3 +1,5 @@
+#include "nakedui/core/language.h"
+#include <array>
 // NakedUI - 功能区（Ribbon）实现  v1.42
 //
 // 几何口径（改之前先看这几条，都是从 PipeUI 的 RibbonPage / RibbonMetrics 搬来的语义）：
@@ -13,6 +15,7 @@
 //      "刚好差 20px 不溢出、但「»」把最后一组盖住"（Toolbar 踩过同一个坑）。
 //   6. ScrollCompact 档不折叠：所有项单行（大项退化成小项），越过页宽的靠箭头 / 滚轮横翻。
 #include "nakedui/widgets/ribbon.h"
+#include "nakedui/anim/hover.h"
 
 #include "nakedui/anim/anim.h"
 #include "nakedui/core/color_util.h"
@@ -110,226 +113,7 @@ PathRef edgePlatePath(const Rect& r, int radius, bool roundRight) {
 } // namespace
 
 // ======================================================================
-// RibbonCommandRegistry —— 命令的单一来源
-//
-// PipeUI 里叫 RibbonCommandRegistry + RibbonCommandSpec。这里刻意做得很薄：
-// 只做 id → 规格的查表与几个 setter，不掺布局、不掺绘制。功能区里的项只记 id，
-// 文本 / 图标 / 勾选 / 可用性随时可以从表里再刷一遍（refreshCommands）。
-// ======================================================================
-
-void RibbonCommandRegistry::add(RibbonCommand cmd) {
-    if (cmd.id == 0) return;
-    for (RibbonCommand& c : items_) {
-        if (c.id == cmd.id) {
-            c = std::move(cmd);
-            changed.emit();
-            return;
-        }
-    }
-    items_.push_back(std::move(cmd));
-    changed.emit();
-}
-
-void RibbonCommandRegistry::add(int id, const std::string& text, IconId icon, const std::string& tooltip,
-                                const std::string& shortcut, const std::string& keyTip) {
-    RibbonCommand c;
-    c.id = id;
-    c.text = text;
-    c.icon = icon;
-    c.tooltip = tooltip;
-    c.shortcut = shortcut;
-    c.keyTip = keyTip;
-    add(std::move(c));
-}
-
-bool RibbonCommandRegistry::addIfAbsent(int id, const std::string& text, IconId icon,
-                                        const std::string& tooltip, RibbonCommandKind kind) {
-    if (id == 0) return false;
-    if (find(id)) return false;
-    RibbonCommand c;
-    c.id = id;
-    c.text = text;
-    c.icon = icon;
-    c.tooltip = tooltip;
-    c.kind = kind;
-    // 静默入表：调用点正处在"往页里加项"的中途，这里若发 changed，
-    // RibbonBar 的整页刷新会在半改状态上跑一遍。
-    items_.push_back(std::move(c));
-    return true;
-}
-
-void RibbonCommandRegistry::remove(int id) {
-    for (size_t i = 0; i < items_.size(); ++i) {
-        if (items_[i].id == id) {
-            items_.erase(items_.begin() + static_cast<long>(i));
-            changed.emit();
-            return;
-        }
-    }
-}
-
-// 按名称排序的 id 列表（视图，不改 items_ 物理顺序）。
-std::vector<int> RibbonCommandRegistry::sortedCommandIds() const {
-    std::vector<const RibbonCommand*> list;
-    list.reserve(items_.size());
-    for (const RibbonCommand& c : items_) list.push_back(&c);
-    std::stable_sort(list.begin(), list.end(),
-                     [](const RibbonCommand* a, const RibbonCommand* b) {
-                         return a->text < b->text;
-                     });
-    std::vector<int> ids;
-    ids.reserve(list.size());
-    for (const RibbonCommand* c : list) ids.push_back(c->id);
-    return ids;
-}
-
-// 按「分组 → 名称」排序：给需要成组展示的地方用（自定义对话框左树）。
-// 空分组（多数页签项可能没有）垫底，相当于"其他"。
-std::vector<int> RibbonCommandRegistry::groupedCommandIds() const {
-    std::vector<const RibbonCommand*> list;
-    list.reserve(items_.size());
-    for (const RibbonCommand& c : items_) list.push_back(&c);
-    std::stable_sort(list.begin(), list.end(),
-                     [](const RibbonCommand* a, const RibbonCommand* b) {
-                         const bool ae = a->category.empty();
-                         const bool be = b->category.empty();
-                         if (ae != be) return !ae;            // 有分组的在前，空分组垫底
-                         if (a->category != b->category) return a->category < b->category;
-                         return a->text < b->text;
-                     });
-    std::vector<int> ids;
-    ids.reserve(list.size());
-    for (const RibbonCommand* c : list) ids.push_back(c->id);
-    return ids;
-}
-
-void RibbonCommandRegistry::clear() {
-    if (items_.empty()) return;
-    items_.clear();
-    changed.emit();
-}
-
-void RibbonCommandRegistry::replaceFrom(const RibbonCommandRegistry& source) {
-    if (&source == this) return;
-    items_ = source.items_;
-    role_ = source.role_;
-    changed.emit();
-}
-
-void RibbonCommandRegistry::setRole(const std::string& role) {
-    if (role_ == role) return;
-    role_ = role;
-    changed.emit();
-}
-
-const RibbonCommand* RibbonCommandRegistry::find(int id) const {
-    for (const RibbonCommand& c : items_) {
-        if (c.id == id) return &c;
-    }
-    return nullptr;
-}
-
-RibbonCommand* RibbonCommandRegistry::find(int id) {
-    for (RibbonCommand& c : items_) {
-        if (c.id == id) return &c;
-    }
-    return nullptr;
-}
-
-bool RibbonCommandRegistry::setEnabled(int id, bool on) {
-    RibbonCommand* c = find(id);
-    if (!c || c->enabled == on) return false;
-    c->enabled = on;
-    changed.emit();
-    return true;
-}
-
-bool RibbonCommandRegistry::setChecked(int id, bool on) {
-    RibbonCommand* c = find(id);
-    if (!c || c->checked == on) return false;
-    c->checked = on;
-    changed.emit();
-    return true;
-}
-
-bool RibbonCommandRegistry::setText(int id, const std::string& text) {
-    RibbonCommand* c = find(id);
-    if (!c || c->text == text) return false;
-    c->text = text;
-    changed.emit();
-    return true;
-}
-
-bool RibbonCommandRegistry::setIcon(int id, IconId icon) {
-    RibbonCommand* c = find(id);
-    if (!c || c->icon == icon) return false;
-    c->icon = icon;
-    changed.emit();
-    return true;
-}
-
-bool RibbonCommandRegistry::setBitmapIcon(int id, const ImageRef& bitmap) {
-    RibbonCommand* c = find(id);
-    if (!c || c->bitmapIcon == bitmap) return false;
-    c->bitmapIcon = bitmap;
-    changed.emit();
-    return true;
-}
-
-bool RibbonCommandRegistry::setCategory(int id, const std::string& category) {
-    RibbonCommand* c = find(id);
-    if (!c || c->category == category) return false;
-    c->category = category;
-    changed.emit();
-    return true;
-}
-
-bool RibbonCommandRegistry::setRoles(int id, std::vector<std::string> roles) {
-    RibbonCommand* c = find(id);
-    if (!c || c->roles == roles) return false;
-    c->roles = std::move(roles);
-    changed.emit();
-    return true;
-}
-
-bool RibbonCommandRegistry::setKind(int id, RibbonCommandKind kind) {
-    RibbonCommand* c = find(id);
-    if (!c || c->kind == kind) return false;
-    c->kind = kind;
-    changed.emit();
-    return true;
-}
-
-int RibbonCommandRegistry::setEnabledAll(bool on) {
-    int n = 0;
-    for (RibbonCommand& c : items_) {
-        if (c.enabled != on) {
-            c.enabled = on;
-            ++n;
-        }
-    }
-    if (n > 0) changed.emit();
-    return n;
-}
-
-int RibbonCommandRegistry::setEnabledForCategory(const std::string& category, bool on) {
-    int n = 0;
-    for (RibbonCommand& c : items_) {
-        if (c.category != category || c.enabled == on) continue;
-        c.enabled = on;
-        ++n;
-    }
-    if (n > 0) changed.emit();
-    return n;
-}
-
-bool RibbonCommandRegistry::visibleForRole(const RibbonCommand& cmd) const {
-    if (role_.empty() || cmd.roles.empty()) return true;
-    for (const std::string& r : cmd.roles) {
-        if (r == role_) return true;
-    }
-    return false;
-}
+// RibbonCommandRegistry 的搜索和 KeyTip 派生，公共状态与触发逻辑在 core/command.cpp。
 
 // 本库没有 ICU，做不了完整 NFKC；把命令搜索实际会遇到的差异折掉：
 // 全角 ASCII（U+FF01–FF5E）→ 半角、全角空格（U+3000）→ 空格、ASCII 字母小写。
@@ -546,9 +330,9 @@ public:
                 continue;
             }
             const Entry& e = entries_[static_cast<size_t>(cell.entry)];
-            const bool hot = hover_ == cell.entry;
+            const float hot = e.enabled ? popupFade_.level(cell.entry + 1) : 0.f;
             if (e.checked) c.fillRoundRect(cell.r, chipRadius, s.btnBgChecked);
-            else if (hot) c.fillRoundRect(cell.r, chipRadius, s.chipBgHover);
+            else if (hot) c.fillRoundRect(cell.r, chipRadius, s.chipBgHover.withAlpha(int(hot * s.chipBgHover.a)));
             const Color fg = e.enabled ? s.text : s.textDisabled;
             int left = cell.r.x + dp(kChipPadX);
             if ((e.icon != IconId::None || static_cast<bool>(e.bitmapIcon)) && iconPx > 0) {
@@ -582,6 +366,7 @@ public:
         const int idx = cellAt(e.pos());
         if (idx != hover_) {
             hover_ = idx;
+            popupFade_.move(this, idx + 1, {theme().motionFastMs, ease::outCubic()});
             update();
         }
         return false;
@@ -618,6 +403,7 @@ public:
     void leaveEvent() override {
         if (hover_ == -1) return;
         hover_ = -1;
+        popupFade_.move(this, 0, {theme().motionFastMs, ease::outCubic()});
         update();
     }
 
@@ -650,7 +436,7 @@ private:
 
         int chipW = dp(72);
         for (const Entry& e : entries_) {
-            const std::string label = e.text.empty() ? std::string("项") : e.text;
+            const std::string label = e.text.empty() ? nui::tr("ribbon.item") : e.text;
             int w = measureTextStandalone(label, f, sc).w + dp(kChipPadX) * 2;
             if (e.icon != IconId::None) w += iconPx + iconGap;
             chipW = std::max(chipW, w);
@@ -721,6 +507,7 @@ private:
     std::string title_;
     std::vector<Entry> entries_;
     int columns_ = 4;
+    detail::ItemHover<int> popupFade_;
     int hover_ = -1;
     int press_ = -1;
 
@@ -861,11 +648,12 @@ public:
             // 底色矩形（整格）跟里面的输入框（内缩 2/3dp）会差一圈，hover 一亮就露馅。
             if (isRealCell(static_cast<int>(i))) continue;
             const bool hot = e.enabled && hover_ == static_cast<int>(i);
+            const float level = e.enabled ? popupFade_.level(static_cast<int>(i) + 1) : 0.f;
             const bool press = e.enabled && press_ == static_cast<int>(i);
             Color bg(0, 0, 0, 0);
             if (press) bg = s.btnBgPressed;
             else if (e.checked) bg = s.btnBgChecked;
-            else if (hot) bg = s.btnBgHover;
+            else if (level > 0) bg = s.btnBgHover.withAlpha(int(s.btnBgHover.a * level));
             if (bg.a > 0) {
                 const Rect br = r.adjusted(dp(1), dp(1), dp(1), dp(1));
                 c.fillRoundRect(br.w > 0 && br.h > 0 ? br : r, std::max(2, s.radius - 1), bg);
@@ -880,7 +668,7 @@ public:
                 const Rect box = r.adjusted(dp(2), dp(2), dp(2), dp(2));
                 if (box.w <= 0 || box.h <= 0) continue;
                 if (ls.bg.a > 0) c.fillRoundRect(box, rr, ls.bg);
-                c.strokeRoundRect(box, rr, hot ? ls.borderFocus : ls.border,
+                c.strokeRoundRect(box, rr, detail::mix01(ls.border, ls.borderFocus, level),
                                   std::max(1, visualStroke(c, ls.borderWidth)));
                 if (!e.hint.empty()) {
                     c.setFont(f);
@@ -900,7 +688,7 @@ public:
                     VisualState vs;
                     vs.enabled = e.enabled;
                     vs.hovered = hot;
-                    vs.hover01 = hot ? 1.f : 0.f;
+                    vs.hover01 = level;
                     paintCheckVisual(c, b, theme(), cs, vs, e.checked ? 1.f : 0.f, false,
                                      CheckShape::Box, std::string(), Rect(), 0);
                     return;
@@ -963,6 +751,7 @@ public:
         const int idx = cellAt(e.pos());
         if (idx != hover_) {
             hover_ = idx;
+            popupFade_.move(this, idx + 1, {theme().motionFastMs, ease::outCubic()});
             update();
         }
         return false;
@@ -1007,6 +796,7 @@ public:
     void leaveEvent() override {
         if (hover_ == -1) return;
         hover_ = -1;
+        popupFade_.move(this, 0, {theme().motionFastMs, ease::outCubic()});
         update();
     }
 
@@ -1086,7 +876,7 @@ private:
                     w[i] = std::max(dp(164), s.spacing * 13);
                     continue;
                 }
-                const std::string label = e.text.empty() ? std::string("项") : e.text;
+                const std::string label = e.text.empty() ? nui::tr("ribbon.item") : e.text;
                 const int textW = measureTextStandalone(label, f, sc).w;
                 if (e.kind == 1) {
                     w[i] = std::max(iconLarge + dp(10), textW + dp(10));
@@ -1187,6 +977,7 @@ private:
     std::string title_;
     std::vector<Entry> entries_;
     int wantWidth_ = 0;
+    detail::ItemHover<int> popupFade_;
     int hover_ = -1;
     int press_ = -1;
     std::vector<LineEdit*> fieldEdits_;   // 面板里的真输入框（一格一个）
@@ -1450,7 +1241,26 @@ bool RibbonPage::groupDialogLauncher(int group) const {
     return groups_[static_cast<size_t>(group)].launcher;
 }
 
+void RibbonPage::setCommandRegistry(RibbonCommandRegistry* reg) {
+    if (registry_ == reg) return;
+    closingRegistry_.disconnect();
+    registry_ = reg;
+    if (registry_) {
+        closingRegistry_ = registry_->closing.scopedConnect(guard(), [this] { registry_ = nullptr; });
+        refreshCommands();
+    }
+}
+
 int RibbonPage::append(int group, Item it) {
+    if (registry_ && isButtonLike(it.kind)) {
+        if (const auto* cmd = registry_->find(it.id)) {
+            it.commandBound = true;
+            it.commandHidden = !registry_->visibleForRole(*cmd);
+            it.enabled = cmd->enabled;
+            it.checked = cmd->checked;
+            it.bitmapIcon = cmd->bitmapIcon;
+        }
+    }
     // 项随布局换序时身份保持不变，重复命令和相同标签也各有自己的 key。
     std::string base = std::to_string(it.id);
     if (it.kind == Kind::Label) base = "label:" + it.text;
@@ -1742,6 +1552,7 @@ void RibbonPage::setItemCheckState(int id, CheckState state) {
         it.checked = c;
         it.partial = p;
         update();
+        if (registry_) registry_->setChecked(id, c);
         return;
     }
 }
@@ -1818,7 +1629,14 @@ void RibbonPage::refreshCommands() {
             changed = true;   // 绑定的条目状态可能变了，标脏让它重画
             continue;
         }
+        if (!isButtonLike(it.kind)) continue;
         const RibbonCommand* c = registry_->find(it.id);
+        if (c) it.commandBound = true;
+        const bool hidden = it.commandBound && (!c || !registry_->visibleForRole(*c));
+        if (hidden != it.commandHidden) {
+            changed = true;
+            it.commandHidden = hidden;
+        }
         if (!c) continue;
         if (it.text != c->text || it.icon != c->icon || it.enabled != c->enabled ||
             it.checked != c->checked || it.bitmapIcon != c->bitmapIcon) {
@@ -1850,7 +1668,7 @@ bool RibbonPage::galleryEntryIsChecked(const RibbonGalleryEntry& e) const {
 
 bool RibbonPage::galleryEntryIsEnabled(const RibbonGalleryEntry& e) const {
     if (!e.enabled) return false;
-    if (const RibbonCommand* c = galleryCommand(e)) return c->enabled;
+    if (e.commandId && registry_) return registry_->canTrigger(e.commandId);
     return true;
 }
 
@@ -2408,6 +2226,7 @@ void RibbonPage::setItemEnabled(int id, bool on) {
     if (i < 0 || items_[static_cast<size_t>(i)].enabled == on) return;
     items_[static_cast<size_t>(i)].enabled = on;
     update();
+    if (registry_) registry_->setEnabled(id, on);
 }
 
 bool RibbonPage::isItemEnabled(int id) const {
@@ -2420,6 +2239,7 @@ void RibbonPage::setItemChecked(int id, bool on) {
     if (i < 0 || items_[static_cast<size_t>(i)].checked == on) return;
     items_[static_cast<size_t>(i)].checked = on;
     update();
+    if (registry_) registry_->setChecked(id, on);
 }
 
 bool RibbonPage::isItemChecked(int id) const {
@@ -2617,7 +2437,7 @@ void RibbonPage::setItemToolTip(int id, const std::string& tip) {
 bool RibbonPage::itemAccessible(int index) const {
     if (index < 0 || index >= itemCount()) return false;
     const Item& item = items_[static_cast<size_t>(index)];
-    return !item.hidden && item.kind != Kind::Separator && item.kind != Kind::Spacer &&
+    return !item.hiddenNow() && item.kind != Kind::Separator && item.kind != Kind::Spacer &&
            item.kind != Kind::Widget && item.kind != Kind::Label;
 }
 
@@ -2897,7 +2717,8 @@ void RibbonPage::galleryPage(int itemIndex, int dir) {
 bool RibbonPage::interactive(int index) const {
     if (index < 0 || index >= itemCount()) return false;
     const Item& it = items_[static_cast<size_t>(index)];
-    return isButtonLike(it.kind) && it.enabled && isEnabled();
+    return isButtonLike(it.kind) && !it.hiddenNow() && it.enabled && isEnabled() &&
+           (!it.commandBound || (registry_ && registry_->canTrigger(it.id)));
 }
 
 // 项宽：三档口径逐条照 RibbonButton::sizeHint。
@@ -2949,7 +2770,7 @@ int RibbonPage::groupWidthPx(int group) const {
     };
     for (int i = grp.first; i < grp.first + grp.count && i < itemCount(); ++i) {
         const Item& it = items_[static_cast<size_t>(i)];
-        if (it.hidden) continue;
+        if (it.hiddenNow()) continue;
         if (it.kind == Kind::Separator) {
             flush();
             x += m.separatorWidth + sp / 2;
@@ -3042,7 +2863,7 @@ int RibbonPage::foldedWidth(const Group& g) const {
     f.pointSize = style().titlePt;
     // PipeUI RibbonCollapsedGroupButton::sizeHint：组名是**横排**的，
     // 宽 = max(compactGroupMinWidth, 整串字宽 + spacing*2 + 10)，不是逐字取最宽。
-    const std::string title = g.title.empty() ? std::string("组") : g.title;
+    const std::string title = g.title.empty() ? nui::tr("ribbon.group") : g.title;
     const int textW = measureTextStandalone(title, f, scaleFactor()).w;
     return std::max(m.compactGroupMinWidth, textW + m.spacing * 2 + dp(10));
 }
@@ -3116,7 +2937,7 @@ void RibbonPage::ensureLayout() const {
     // C5：有 Auto 项就量两套宽（大档 / 小档），最终用哪套由"能放下更多组"决定。
     bool hasAuto = false;
     for (const Item& it : items_) {
-        if (it.autoSize && !it.hidden) {
+        if (it.autoSize && !it.hiddenNow()) {
             hasAuto = true;
             break;
         }
@@ -3292,7 +3113,7 @@ void RibbonPage::ensureLayout() const {
         int stacked[2] = {0, 0};
         for (int i = grp.first; i < grp.first + grp.count && i < itemCount(); ++i) {
             const Item& it = items_[static_cast<size_t>(i)];
-            if (it.hidden) continue;
+            if (it.hiddenNow()) continue;
             if (it.kind == Kind::Separator) {
                 Col c;
                 c.kind = 2;
@@ -3940,7 +3761,7 @@ void RibbonPage::paint(Canvas& c) {
             vs.hovered = folded && hoveredGroupBtn_ == g;
             vs.pressed = false;
             vs.checkT = isCollapsedGroupActive(g) ? 1.f : 0.f;
-            vs.hover01 = vs.hovered ? 1.f : 0.f;
+            vs.hover01 = folded ? groupFade_.level(g + 1) : 0.f;
             s.groupShape.call(c, gr, vs);
         }
 
@@ -3955,7 +3776,7 @@ void RibbonPage::paint(Canvas& c) {
             // 横排组名居中 + 底部居中一个 14×8、2px 线的"向下小箭头"，明示点这里是展开面板；
             // 悬停时底片 + 组名下方一条向两边展开的下划线。
             const Rect cr = collapsedRects_[gi];
-            const bool hot = hoveredGroupBtn_ == g;
+            const float hot = groupFade_.level(g + 1);
             // C2：面板打开中的组名按钮给一层"选中底"，和 hover 叠着也不冲突
             const bool active = isCollapsedGroupActive(g);
             if (active && s.btnBgChecked.a > 0)
@@ -3963,7 +3784,7 @@ void RibbonPage::paint(Canvas& c) {
                                 cornerRadiusFor(Kind::MediumButton, cr.h), s.btnBgChecked);
             else if (hot && s.chipBgHover.a > 0)
                 c.fillRoundRect(cr.adjusted(dp(1), dp(1), dp(1), dp(1)),
-                                cornerRadiusFor(Kind::MediumButton, cr.h), s.chipBgHover);
+                                cornerRadiusFor(Kind::MediumButton, cr.h), s.chipBgHover.withAlpha(int(s.chipBgHover.a * hot)));
 
             const int arrowW = dp(14), arrowH = dp(8);
             // 箭头离底边再松开一点：贴着底线时（3dp）跟组名挤在一起，像被切掉了下半截
@@ -3985,7 +3806,7 @@ void RibbonPage::paint(Canvas& c) {
                     c.fillPath(gpath, Point(static_cast<float>(ix),
                                             static_cast<float>(iy) + static_cast<float>(iconBox) / 2.f -
                                                 (ib.y + static_cast<float>(ib.h) / 2.f)),
-                               hot || active ? s.icon : s.groupIconIdle);
+                               detail::mix01(s.groupIconIdle, s.icon, active ? 1.f : hot));
                 }
             }
 
@@ -3993,7 +3814,7 @@ void RibbonPage::paint(Canvas& c) {
             const int textTop = contentTop + iconBox + (iconBox > 0 ? dp(1) : 0) +
                                 std::max(0, (contentBottom - contentTop - iconBox - textH) / 2);
             const Rect titleRect(cr.x + dp(2), cr.y + textTop, std::max(1, cr.w - dp(4)), textH);
-            const Color fg = hot || active ? s.text : s.groupTitle;
+            const Color fg = detail::mix01(s.groupTitle, s.text, active ? 1.f : hot);
             c.setFont(titleFont);
             c.drawText(titleRect, grp.title, fg, AlignHCenter | AlignVCenter | TextEllipsis | TextClip);
 
@@ -4004,11 +3825,11 @@ void RibbonPage::paint(Canvas& c) {
                 const int tw = std::max(1, std::min(measureTextStandalone(grp.title, titleFont, scaleFactor()).w,
                                                     titleRect.w));
                 const Rect ul(titleRect.x + (titleRect.w - tw) / 2, titleRect.y + textH, tw, uw);
-                c.fillRect(ul, s.tabHoverUnderline);
+                c.fillRect(ul, s.tabHoverUnderline.withAlpha(int(s.tabHoverUnderline.a * hot)));
             }
 
             // 下拉箭头：PipeUI 是 kRibbonChevronBoxWidth=14 / Height=8、线宽固定 2px
-            const Color ac = hot ? s.chevronHot : s.chevronIdle;
+            const Color ac = detail::mix01(s.chevronIdle, s.chevronHot, hot);
             paintChevron(Rect(cr.x + (cr.w - arrowW) / 2, cr.y + arrowTop, arrowW, arrowH), ac,
                          std::max(1, dp(2)), false);
             continue;
@@ -4030,9 +3851,9 @@ void RibbonPage::paint(Canvas& c) {
         if (grp.launcher) {
             const Rect lr = launchers_[gi];
             if (!lr.isEmpty()) {
-                const bool hot = hoveredLauncher_ == g;
-                const Color fg = hot ? s.text : s.groupTitle;
-                if (hot && s.chipBgHover.a > 0) c.fillRoundRect(lr, 2, s.chipBgHover);
+                const float hot = groupFade_.level(-g - 1);
+                const Color fg = detail::mix01(s.groupTitle, s.text, hot);
+                if (hot && s.chipBgHover.a > 0) c.fillRoundRect(lr, 2, s.chipBgHover.withAlpha(int(s.chipBgHover.a * hot)));
                 // PipeUI paintDialogLauncher 的形状：一条 45° 斜箭杆 + 一个"直角弯"箭嘴
                 // （横边 + 竖边在右下角闭合）。
                 // 以前是"drawLine 斜杆 + 两个 fillRect 拼箭嘴"，加粗之后箭嘴跟斜杆之间
@@ -4174,13 +3995,13 @@ void RibbonPage::paint(Canvas& c) {
                 const bool eOn = galleryEntryIsEnabled(e);
                 const IconId eIcon = galleryEntryIcon(e);
                 const std::string eText = galleryEntryText(e);
-                const bool hot = en && slotVisible && hovered_ == i && hoveredChip_ == kSlot;
+                const float hot = en && slotVisible ? chipFade_.level({i + 1, kSlot}) : 0.f;
                 // 圆角按"大按钮"口径、用实际格高算（跟大按钮同一套公式）
                 const int chipRadius = cornerRadiusFor(Kind::LargeButton, cr.h);
                 if (eChk) c.fillRoundRect(cr, chipRadius, s.btnBgChecked);
                 else if (hot) c.fillRoundRect(cr, chipRadius,
                                               detail::mix01(Color(s.btnBgHover.r, s.btnBgHover.g, s.btnBgHover.b, 0),
-                                                            s.btnBgHover, hover01_));
+                                                            s.btnBgHover, hot));
                 // 内容按"格子实际高度"自适应（PipeUI paintCell 的 fittingIcon 口径）：
                 // 紧凑档格子是近正方形，图标 + 一行字常常比格子高，直接把文字挤出格子下沿（会被面板边裁掉）。
                 // 先把图标压到"放得下这一行字"，压到 18dp 还放不下就只画图标。
@@ -4241,9 +4062,10 @@ void RibbonPage::paint(Canvas& c) {
                 // 跟"右侧是一条竖直导轨"的观感对不上。
                 auto cellFill = [&](const Rect& r, int tag, bool usable) {
                     if (!usable || r.isEmpty()) return;
-                    if (hovered_ != i || hoveredChip_ != tag) return;
+                    const float fade = chipFade_.level({i + 1, tag});
+                    if (fade <= 0.f) return;
                     const bool pressed = pressed_ == i;
-                    c.fillRect(r, pressed ? s.railCellPressed : s.railCellHover);
+                    c.fillRect(r, pressed ? s.railCellPressed : s.railCellHover.withAlpha(int(s.railCellHover.a * fade)));
                 };
                 cellFill(upR, -3, anyUp);
                 cellFill(dnR, -4, anyDown);
@@ -4265,8 +4087,8 @@ void RibbonPage::paint(Canvas& c) {
                         c.fillRect(Rect(rail.x + dp(1), exR.y - std::max(1, dp(1)), std::max(1, rail.w - dp(2)),
                                         std::max(1, dp(1))), div);
                     }
-                    const bool hov = hovered_ == i && hoveredChip_ == -2;
-                    const Color cch = hov ? s.text : norm;
+                    const float hov = chipFade_.level({i + 1, -2});
+                    const Color cch = detail::mix01(norm, s.text, hov);
                     const int cx = exR.x + exR.w / 2;
                     const int barW = std::min(dp(9), std::max(dp(4), rail.w - dp(2)));
                     const int barY = exR.y + exR.h / 2 - chH;
@@ -4280,9 +4102,11 @@ void RibbonPage::paint(Canvas& c) {
         const bool press = en && pressed_ == i;
         // 按下时也别把 hover 观感丢掉：hover 底照铺，按下只在它上面叠一层。
         const bool hov = en && (hovered_ == i || press);
+        const float level = en ? pageFade_.level(i + 1) : 0.f;
+        const bool fading = !hov && level > 0;
         const Rect menuRect = itemMenuRectAt(i);
         const bool split = it.split && !menuRect.isEmpty();
-        const bool arrowHov = split && hov && hoveredMenu_ == i;
+        const bool arrowHov = split && ((hov && hoveredMenu_ == i) || (fading && lastHoveredMenu_ == i));
 
         // 主体和箭头使用同一个圆角外形，分别裁到自己的命中区。
         const Rect inset = ir.adjusted(dp(1), dp(1), dp(1), dp(1));
@@ -4308,16 +4132,16 @@ void RibbonPage::paint(Canvas& c) {
             vs.hovered = hov && !arrowHov;
             vs.pressed = press;
             vs.focused = false;
-            vs.hover01 = vs.hovered ? hover01_ : 0.f;
+            vs.hover01 = arrowHov ? 0.f : level;
             vs.checkT = it.checked ? 1.f : 0.f;
             s.shape.call(c, background, vs);
         } else {
             // 1) hover / 选中底
             const Color hoverCol = detail::mix01(Color(s.btnBgHover.r, s.btnBgHover.g, s.btnBgHover.b, 0),
-                                                s.btnBgHover, press ? 1.f : hover01_);
+                                                s.btnBgHover, press ? 1.f : level);
             Color bg(0, 0, 0, 0);
             if (it.checked) bg = s.btnBgChecked;
-            else if (hov && !arrowHov) bg = hoverCol;
+            else if ((hov || fading) && !arrowHov) bg = hoverCol;
             paintBackground(bg, mainRegion);
             if (arrowHov) paintBackground(hoverCol, menuRect);
 
@@ -4351,8 +4175,8 @@ void RibbonPage::paint(Canvas& c) {
                 const Rect b(left + (boxW - bs) / 2, top + (boxH - bs) / 2, bs, bs);
                 VisualState vs;
                 vs.enabled = en;
-            vs.hovered = hov && !arrowHov;
-            vs.hover01 = vs.hovered ? 1.f : 0.f;
+                vs.hovered = hov && !arrowHov;
+                vs.hover01 = arrowHov ? 0.f : level;
                 paintCheckVisual(c, b, theme(), cs, vs, it.checked ? 1.f : 0.f, false, CheckShape::Box,
                                  std::string(), Rect(), 0);
                 if (it.partial) {
@@ -4499,7 +4323,7 @@ void RibbonPage::paint(Canvas& c) {
             vs.enabled = en;
             vs.hovered = hov && !arrowHov;
             vs.pressed = press;
-            vs.hover01 = vs.hovered ? 1.f : 0.f;
+            vs.hover01 = arrowHov ? 0.f : level;
             vs.checkT = it.checked ? 1.f : 0.f;
             s.decor.call(c, ir, vs);
         }
@@ -4515,7 +4339,7 @@ void RibbonPage::paint(Canvas& c) {
             vs.enabled = isEnabled();
             vs.hovered = !collapsedRects_[gi].isEmpty() && hoveredGroupBtn_ == g;
             vs.checkT = isCollapsedGroupActive(g) ? 1.f : 0.f;
-            vs.hover01 = vs.hovered ? 1.f : 0.f;
+            vs.hover01 = !collapsedRects_[gi].isEmpty() ? groupFade_.level(g + 1) : 0.f;
             s.groupDecor.call(c, gr, vs);
         }
     }
@@ -4542,11 +4366,11 @@ void RibbonPage::paint(Canvas& c) {
 
     // 3) 右端「」：还有组没放下
     if (!overflowRect_.isEmpty()) {
-        const bool hov = hovered_ == -2;
+        const float hov = pageFade_.level(-2);
         if (hov) c.fillRoundRect(overflowRect_, radius,
                                  detail::mix01(Color(s.btnBgHover.r, s.btnBgHover.g, s.btnBgHover.b, 0),
-                                               s.btnBgHover, hover01_));
-        const Color fg = hov ? s.text : s.icon;
+                                               s.btnBgHover, hov));
+        const Color fg = detail::mix01(s.icon, s.text, hov);
         const int ap = std::max(4, dp(5));
         const int cx = overflowRect_.x + overflowRect_.w / 2;
         const int cy = overflowRect_.y + overflowRect_.h / 2;
@@ -4566,7 +4390,7 @@ void RibbonPage::paint(Canvas& c) {
     //    边上一段翻页带，而不是浮在卡片里的一个小方块。
     auto paintArrow = [&](const Rect& r, bool left) {
         if (r.isEmpty()) return;
-        const bool hov = hovered_ == (left ? -3 : -4);
+        const float hov = pageFade_.level(left ? -3 : -4);
         const Color plate = s.pageSurface.a > 0 ? s.pageSurface : s.pageBg;
         if (plate.a > 0) {
             const PathRef pp = edgePlatePath(r, dp(std::max(0, s.contentRadius)), !left);
@@ -4583,7 +4407,7 @@ void RibbonPage::paint(Canvas& c) {
         const float halfW = std::max(2.5f, std::min(static_cast<float>(gb.w) * 0.42f,
                                                     static_cast<float>(gb.h) * 0.62f));
         const float halfH = std::max(1.8f, std::min(static_cast<float>(gb.h) * 0.34f, halfW * 0.55f));
-        const Color fg = hov ? s.scrollArrowHot : s.scrollArrowIdle;   // secondaryColor 0.9 / 0.62
+        const Color fg = detail::mix01(s.scrollArrowIdle, s.scrollArrowHot, hov);   // secondaryColor 0.9 / 0.62
         const int aw = std::max(1, static_cast<int>(std::lround(1.2 * static_cast<double>(scaleFactor()))));
         if (left) {
             c.drawLine(Point(cx + halfH, cy - halfW), Point(cx - halfH, cy), fg, aw);
@@ -4652,14 +4476,7 @@ void RibbonPage::paint(Canvas& c) {
 // ------------------------------------------------------------------ 交互
 
 void RibbonPage::updateHover(int index) {
-    if (hovered_ == index) {
-        // 折叠组按钮 / 启动器共用 hover01_ 但 hovered_ 恒为 -1：离开后仍要把 hover01_ 收回去
-        if (index < 0 && hover01_ > 0.001f) {
-            detail::animate01(this, hover01_, false, style().hover);
-            update();
-        }
-        return;
-    }
+    if (hovered_ == index) return;
     hovered_ = index;
     if (index >= 0) lastHovered_ = index;
     if (index >= 0) detail::fadeIn01(this, hover01_, style().hover);
@@ -4739,6 +4556,7 @@ bool RibbonPage::mouseMoveEvent(MouseEvent& e) {
             if (!mr.isEmpty() && mr.contains(p)) menuHover = idx;
         }
     }
+    if (idx >= 0) lastHoveredMenu_ = menuHover;
     if (hoveredMenu_ != menuHover) {
         hoveredMenu_ = menuHover;
         update();
@@ -4746,15 +4564,15 @@ bool RibbonPage::mouseMoveEvent(MouseEvent& e) {
 
     std::string tip;
     if (btn >= 0) {
-        tip = groups_[static_cast<size_t>(btn)].title + "（单击展开该组）";
+        tip = groups_[static_cast<size_t>(btn)].title + nui::tr("ribbon.expand");
     } else if (idx >= 0 && idx < itemCount()) {
         tip = items_[static_cast<size_t>(idx)].tooltip;
         if (chip == -2) {
-            tip = "展开全部";
+            tip = nui::tr("ribbon.expandAll");
         } else if (chip == -3) {
-            tip = "上一页";
+            tip = nui::tr("ribbon.previous");
         } else if (chip == -4) {
-            tip = "下一页";
+            tip = nui::tr("ribbon.next");
         } else if (chip >= 0) {
             const Item& git = items_[static_cast<size_t>(idx)];
             const int ei = git.baseFirst + chip;
@@ -4765,6 +4583,11 @@ bool RibbonPage::mouseMoveEvent(MouseEvent& e) {
 
     const bool changed = (btn != hoveredGroupBtn_) || (chip != hoveredChip_) || (idx != hovered_) ||
                          (lg != hoveredLauncher_);
+    const auto motion = style().hover;
+    groupFade_.move(this, btn >= 0 ? btn + 1 : lg >= 0 ? -lg - 1 : 0, motion);
+    chipFade_.move(this, idx >= 0 && chip != -1 ? std::pair{idx + 1, chip} : std::pair{0, 0}, motion);
+    pageFade_.move(this, idx == -1 ? 0 : idx < 0 ? idx : idx + 1, motion);
+    const bool fromGroup = hoveredGroupBtn_ >= 0 || hoveredLauncher_ >= 0;
     hoveredGroupBtn_ = btn;
     hoveredChip_ = chip;
     hoveredLauncher_ = lg;
@@ -4776,11 +4599,12 @@ bool RibbonPage::mouseMoveEvent(MouseEvent& e) {
     }
     if (btn >= 0 || lg >= 0) {
         // 折叠组按钮 / 组启动器也走同一套 hover 渐入；hovered_ 保持 -1，目标由 focusGlow 单独取
-        if (hovered_ != -1) hovered_ = -1;
-        if (hover01_ < 0.999f) detail::animateTo01(this, hover01_, 1.f, style().hover);
+        hovered_ = lastHovered_ = -1;
+        if (!fromGroup) detail::animateTo01(this, hover01_, 1.f, style().hover);
         setCursor(CursorShape::Hand);
         update();
     } else {
+        if (fromGroup && idx == -1) detail::animate01(this, hover01_, false, motion);
         updateHover(idx);
     }
     return false;   // 悬停不算吃掉事件：外层的分栏拖动仍要能感知
@@ -5025,6 +4849,9 @@ void RibbonPage::leaveEvent() {
     if (hovered_ == -1 && hoveredLauncher_ == -1 && hoveredGroupBtn_ == -1 && hoveredChip_ == -1 &&
         hoveredMenu_ == -1 && pressed_ == -1)
         return;
+    groupFade_.move(this, 0, style().hover);
+    chipFade_.move(this, {}, style().hover);
+    pageFade_.move(this, 0, style().hover);
     hovered_ = -1;
     detail::animate01(this, hover01_, false, style().hover);
     hoveredMenu_ = -1;
@@ -5048,6 +4875,21 @@ void RibbonPage::activate(int index) {
     // 下拉按钮：整颗按钮弹菜单（SplitButton 的主体仍然发 clicked，箭头区另算）
     if (!it.menu.empty() && !it.split) {
         openItemMenu(index);
+        return;
+    }
+    if (it.commandBound && registry_) {
+        const auto life = guard();
+        const auto regLife = registry_->guard();
+        const int id = it.id;
+        const bool toggle = it.checkBox || isToggle(it.kind);
+        const bool partial = it.partial;
+        it.partial = false;
+        const auto* command = registry_->find(id);
+        if (!command || !registry_->canTrigger(id)) return;
+        const bool handled = toggle ? registry_->triggerChecked(id, partial || !command->checked) : registry_->trigger(id);
+        if (!handled || regLife.expired() || life.expired()) return;
+        if (toggle) toggled.emit(id, isItemChecked(id));
+        else clicked.emit(id);
         return;
     }
     if (it.checkBox) {
@@ -5101,8 +4943,13 @@ void RibbonPage::activateEntry(int index, int entryId) {
         if (e.id != entryId) continue;
         if (!galleryEntryIsEnabled(e)) return;   // 禁用的格子在弹层里点不响
         if (const RibbonCommand* c = galleryCommand(e)) {
-            // 绑了注册表：翻转的是表里的勾选，表会发 changed，功能区各处一起变
-            registry_->setChecked(e.commandId, !c->checked);
+            const auto life = guard();
+            const auto regLife = registry_->guard();
+            const int id = e.commandId;
+            if (!registry_->triggerChecked(id, !c->checked) || life.expired() || regLife.expired()) return;
+            update();
+            clicked.emit(entryId);
+            return;
         } else {
             e.checked = !e.checked;
         }
@@ -5171,13 +5018,13 @@ void RibbonPage::openGroupMenu() {
         const Group& grp = groups_[gi];
         for (int i = grp.first; i < grp.first + grp.count && i < itemCount(); ++i) {
             const Item& it = items_[static_cast<size_t>(i)];
-            if (it.hidden) continue;
+            if (it.hiddenNow()) continue;
             if (it.kind == Kind::Gallery) {
                 for (const RibbonGalleryEntry& e : it.entries) {
                     MenuItem mi;
                     const std::string label = galleryEntryText(e);
                     mi.label = (grp.title.empty() ? std::string() : grp.title + " · ") +
-                               (label.empty() ? std::string("项") : label);
+                               (label.empty() ? nui::tr("ribbon.item") : label);
                     mi.id = e.id;
                     mi.enabled = galleryEntryIsEnabled(e);
                     mi.checked = galleryEntryIsChecked(e);
@@ -5188,7 +5035,7 @@ void RibbonPage::openGroupMenu() {
             if (!isButtonLike(it.kind)) continue;
             MenuItem mi;
             const std::string name =
-                !it.text.empty() ? it.text : (!it.tooltip.empty() ? it.tooltip : std::string("项"));
+                !it.text.empty() ? it.text : (!it.tooltip.empty() ? it.tooltip : nui::tr("ribbon.item"));
             mi.label = grp.title.empty() ? name : grp.title + " · " + name;
             mi.id = it.id;
             mi.enabled = it.enabled;
@@ -5225,7 +5072,7 @@ void RibbonPage::openGroupPanel(int group) {
     const Group& grp = groups_[static_cast<size_t>(group)];
     for (int i = grp.first; i < grp.first + grp.count && i < itemCount(); ++i) {
         const Item& it = items_[static_cast<size_t>(i)];
-        if (it.hidden) continue;
+        if (it.hiddenNow()) continue;
         RibbonGroupPanel::Entry ge;
         if (it.kind == Kind::Widget) {
             // 真控件（输入框之类）也要有一条替身，否则"只有一个输入框的组"
@@ -5473,17 +5320,23 @@ RibbonBar::RibbonBar(Widget* parent) : Widget(parent), pageSlide_(new detail::Pa
     // 「▾」= 自定义快速访问栏（PipeUI RibbonQuickAccessBar::_customize）
     quickAccessDropClicked.connect([this] { openQuickCustomize(); });
     // QAT 数据改了（自己加、宿主换模型、注册表同步）就重排页签行：左端预留宽跟着变
-    quickConn_ = quick_->changed.connect([this] {
+    quickConn_ = quick_->changed.connect(guard(), [this] {
         refreshTabRowLayout();
         update();
     });
     // 命令注册表是"唯一真相"：任何一条命令改了（含画廊条目的 C11 绑定），整条跟着刷
     registry_.changed.connect([this] { refreshCommands(); });
+    shortcutBinding_ = Application::instance().shortcuts().bind(registry_, ShortcutScope::Window, this);
+    bindLanguage(*this, [this] {
+        if (!customGroupTitle_) newGroupTitle_ = nui::tr("ribbon.newCommands");
+        update();
+    });
     // 构造时父链已经通了：顺手把 Alt 的前置监听挂上（不在 paint 里等第一次绘制）
     ensureKeyListener();
 }
 
 RibbonBar::~RibbonBar() {
+    Application::instance().shortcuts().unbind(shortcutBinding_);
     closeCollapsePreviewNow();
     cancelKeyTipTimer();
     if (renamePressToken_ != 0) {
@@ -5781,14 +5634,16 @@ void RibbonBar::showPageContextMenu(int index, const Point& windowPos) {
     std::vector<MenuItem> items;
     {
         MenuItem mi;
-        mi.label = "重命名此页";
+        mi.labelKey = "ribbon.rename";
+        mi.label = nui::tr(mi.labelKey);
         mi.id = 1;
         mi.showCheck = false;
         items.push_back(mi);
     }
     {
         MenuItem mi;
-        mi.label = "隐藏此页";
+        mi.labelKey = "ribbon.hide";
+        mi.label = nui::tr(mi.labelKey);
         mi.id = 2;
         mi.showCheck = false;
         mi.enabled = pageClosable(index) && pageCount() > 1;
@@ -5796,7 +5651,8 @@ void RibbonBar::showPageContextMenu(int index, const Point& windowPos) {
     }
     if (hiddenPageCount() > 0) {
         MenuItem root;
-        root.label = "恢复隐藏页";
+        root.labelKey = "ribbon.restore";
+        root.label = nui::tr(root.labelKey);
         root.showCheck = false;
         root.id = 0;
         const std::vector<std::string> ids = hiddenPageIds();
@@ -5816,7 +5672,8 @@ void RibbonBar::showPageContextMenu(int index, const Point& windowPos) {
     }
     {
         MenuItem mi;
-        mi.label = "自定义此页…";
+        mi.labelKey = "ribbon.customizeTab";
+        mi.label = nui::tr(mi.labelKey);
         mi.id = 3;
         mi.showCheck = false;
         items.push_back(mi);
@@ -6378,11 +6235,22 @@ void RibbonBar::setGroupTitlesVisible(bool on) {
 // ---- Quick Access ----
 
 int RibbonBar::addQuickAccess(int id, IconId icon, const std::string& tooltip, bool checked) {
-    return quick_->add(id, icon, tooltip, checked);
+    const int index = quick_->add(id, icon, tooltip, checked);
+    quick_->syncFromRegistry(registry_);
+    return index;
 }
 
 int RibbonBar::quickIndexById(int id) const {
     return quick_->indexOf(id);
+}
+
+bool RibbonBar::activateQuickAccess(int id) {
+    const auto* item = quick_->find(id);
+    if (!item || item->hidden || !item->enabled || !isEnabled()) return false;
+    const auto life = guard();
+    if (item->bound && !registry_.trigger(id)) return false;
+    if (life.alive()) quickAccessClicked.emit(id);
+    return true;
 }
 
 void RibbonBar::removeQuickAccess(int id) {
@@ -6403,7 +6271,8 @@ void RibbonBar::bindQuickModel(RibbonQuickAccessModel* m) {
     if (!m || m == quick_) return;
     quick_->changed.disconnect(quickConn_);
     quick_ = m;
-    quickConn_ = quick_->changed.connect([this] {
+    quick_->syncFromRegistry(registry_);
+    quickConn_ = quick_->changed.connect(guard(), [this] {
         refreshTabRowLayout();
         update();
     });
@@ -6415,7 +6284,7 @@ void RibbonBar::bindQuickModel(RibbonQuickAccessModel* m) {
 // 不是右端。左栏起点 = contentSideMargin(10)，页签从这里往后接。
 // 按钮是**正方形**：边长恒等于 controlSide（页签行里的控件高），不再按图标宽度撑宽。
 int RibbonBar::visibleQuickCount() const {
-    const int n = quick_->count();
+    const int n = quick_->displayCount();
     if (quickMax_ > 0) return std::min(n, quickMax_);
     return n;
 }
@@ -6434,15 +6303,15 @@ Rect RibbonBar::quickStripRect() const {
     const RibbonMetrics& m = metrics();
     const int itemW = quickItemWidth();
     const int h = m.controlSide;
-    const int total = vis * itemW + (vis < quick_->count() ? itemW : 0);
+    const int total = vis * itemW + (vis < quick_->displayCount() ? itemW : 0);
     return Rect(m.spacing + dp(2), (tabHeight() - h) / 2, total, h);
 }
 
 // QAT 溢出「⋯」：放不下的项收进一个菜单（PipeUI RibbonQuickAccessBar::_overflow）
 Rect RibbonBar::quickOverflowRect() const {
-    if (!showQuick_ || quick_->empty()) return Rect();
+    if (!showQuick_ || quick_->displayCount() == 0) return Rect();
     const int vis = visibleQuickCount();
-    if (vis >= quick_->count()) return Rect();
+    if (vis >= quick_->displayCount()) return Rect();
     const RibbonMetrics& m = metrics();
     const int side = quickItemWidth();
     const int x = m.spacing + dp(2) + vis * quickItemWidth();
@@ -6467,23 +6336,23 @@ Rect RibbonBar::quickAccessRect(int index) const {
 }
 
 IconId RibbonBar::quickAccessIcon(int index) const {
-    if (index < 0 || index >= quick_->count()) return IconId::None;
-    return quick_->item(index).icon;
+    if (index < 0 || index >= quick_->displayCount()) return IconId::None;
+    return quick_->displayItem(index).icon;
 }
 
 std::string RibbonBar::quickAccessLabel(int index) const {
-    if (index < 0 || index >= quick_->count()) return std::string();
-    return quick_->item(index).tooltip;
+    if (index < 0 || index >= quick_->displayCount()) return std::string();
+    return quick_->displayItem(index).tooltip;
 }
 
 // 快速访问栏右端的「▾」：PipeUI RibbonQuickAccessBar::_customize，一颗方按钮画一个小三角。
 // 它的宽也要计入页签的左起点，否则页签会压在它上面。
 Rect RibbonBar::quickAccessDropRect() const {
-    if (!showQuick_ || !showQuickDrop_ || quick_->empty()) return Rect();
+    if (!showQuick_ || !showQuickDrop_ || quick_->displayCount() == 0) return Rect();
     const RibbonMetrics& m = metrics();
     const int side = m.controlSide;
     const int vis = visibleQuickCount();
-    const int extra = (vis < quick_->count()) ? quickItemWidth() : 0;
+    const int extra = (vis < quick_->displayCount()) ? quickItemWidth() : 0;
     const int x = m.spacing + dp(2) + vis * quickItemWidth() + extra + dp(2);
     return Rect(x, (tabHeight() - side) / 2, side, side);
 }
@@ -6504,7 +6373,7 @@ void RibbonBar::setCommandSearchVisible(bool on) {
     update();
 }
 int RibbonBar::quickIndexAt(const Point& local) const {
-    for (int i = 0; i < quick_->count(); ++i) {
+    for (int i = 0; i < quick_->displayCount(); ++i) {
         const Rect r = quickAccessRect(i);
         if (!r.isEmpty() && r.contains(local)) return i;
     }
@@ -6512,12 +6381,12 @@ int RibbonBar::quickIndexAt(const Point& local) const {
 }
 
 void RibbonBar::setQuickAccessChecked(int id, bool on) {
-    quick_->setChecked(id, on);
+    if (registry_.contains(id)) registry_.setChecked(id, on);
+    else quick_->setChecked(id, on);
 }
 
 bool RibbonBar::isQuickAccessChecked(int id) const {
-    const int i = quickIndexById(id);
-    return i >= 0 && quick_->item(i).checked;
+    return quick_->isChecked(id);
 }
 
 void RibbonBar::setQuickAccessVisible(bool on) {
@@ -6554,10 +6423,10 @@ std::vector<int> RibbonBar::tabWidths() const {
 int RibbonBar::tabLead() const {
     const RibbonMetrics& m = metrics();
     int lead = m.spacing + dp(2) + tabRowLeadingExtra();
-    if (showQuick_ && !quick_->empty()) {
+    if (showQuick_ && quick_->displayCount() > 0) {
         const int vis = visibleQuickCount();
         lead += vis * quickItemWidth() + m.spacing;
-        if (vis < quick_->count()) lead += quickItemWidth();   // 「⋯」
+        if (vis < quick_->displayCount()) lead += quickItemWidth();   // 「⋯」
         if (showQuickDrop_) lead += m.controlSide + dp(2);   // 右端那颗「▾」
     }
     return lead;
@@ -6960,8 +6829,8 @@ Size RibbonBar::sizeHint() const {
         int tw = measureTextStandalone(pageTitle(i), f, scaleFactor()).w + m.tabTextPadX * 2;
         w += std::max(tw, m.tabMinWidth);
     }
-    if (showQuick_ && !quick_->empty())
-        w += quick_->count() * quickItemWidth() + m.spacing;
+    if (showQuick_ && quick_->displayCount() > 0)
+        w += quick_->displayCount() * quickItemWidth() + m.spacing;
     return Size(std::max(w, dp(240)),
                 tabHeight() + static_cast<int>(std::lround(static_cast<float>(m.pageHeight) *
                                                            std::clamp(collapseProgress_, 0.f, 1.f))));
@@ -7180,15 +7049,15 @@ void RibbonBar::paint(Canvas& c) {
 
         // 关闭叉：只在"可关闭 + （当前页 或 悬停）"时显示，避免整排页签挂满叉；
         // 宿主调过 setTabCloseAlwaysVisible(true) 就常驻（不靠悬停才冒出来）
-        if (t.closable && (tabCloseAlways_ || sel || hov || (en && hoveredTabClose_ == i))) {
+        if (t.closable && (tabCloseAlways_ || sel || hov || (en && closeFade_.level(i + 1) > 0))) {
             const Rect xr = tabCloseRect(i);
             if (!xr.isEmpty()) {
-                const bool xhot = en && hoveredTabClose_ == i;
+                const float xhot = en ? closeFade_.level(i + 1) : 0.f;
                 if (xhot && s.chipBgHover.a > 0)
-                    c.fillRoundRect(xr, 3, s.chipBgHover);
+                    c.fillRoundRect(xr, 3, s.chipBgHover.withAlpha(int(xhot * s.chipBgHover.a)));
                 const int lw = std::max(1, visualStroke(c, 1));
                 const int pad2 = std::max(dp(3), xr.w / 4);
-                const Color fg = xhot ? s.text : s.tabCloseIdle;
+                const Color fg = detail::mix01(s.tabCloseIdle, s.text, xhot);
                 c.drawLine(Point(xr.x + pad2, xr.y + pad2), Point(xr.right() - pad2, xr.bottom() - pad2), fg, lw);
                 c.drawLine(Point(xr.right() - pad2, xr.y + pad2), Point(xr.x + pad2, xr.bottom() - pad2), fg, lw);
             }
@@ -7200,12 +7069,12 @@ void RibbonBar::paint(Canvas& c) {
         for (int k = 0; k < 2; ++k) {
             const Rect ar = k == 0 ? tabOverflowLeftRect() : tabOverflowRightRect();
             if (ar.isEmpty()) continue;
-            const bool hot = en && hoverTabArrow_ == k;
+            const float hot = en ? toolsFade_.level(5 + k) : 0.f;
             const bool press = en && pressedTabArrow_ == k;
             const int rr = ribbonQatRadiusLogical(ar, c.scaleFactor());
             if (press) c.fillRoundRect(ar, rr, s.btnBgPressed);
-            else if (hot) c.fillRoundRect(ar, rr, s.btnBgHover);
-            const Color fg = hot ? s.text : s.icon;
+            else if (hot > 0) c.fillRoundRect(ar, rr, s.btnBgHover.withAlpha(int(s.btnBgHover.a * hot)));
+            const Color fg = detail::mix01(s.icon, s.text, hot);
             // 人字形箭头（两条线），左箭头指左、右箭头指右
             const int cx = ar.x + ar.w / 2;
             const int cy = ar.y + ar.h / 2;
@@ -7221,15 +7090,15 @@ void RibbonBar::paint(Canvas& c) {
     for (int i = 0; i < visibleQuickCount(); ++i) {
         const Rect r = quickAccessRect(i);
         if (r.isEmpty()) continue;
-        const RibbonQuickAccessModel::Item& q = quick_->item(i);
-        const bool hot = en && hoveredQuick_ == i;
-        const bool press = en && pressedQuick_ == i;
+        const RibbonQuickAccessModel::Item& q = quick_->displayItem(i);
+        const float hot = en && q.enabled ? quickFade_.level(i + 1) : 0.f;
+        const bool press = en && q.enabled && pressedQuick_ == i;
         // 快速访问栏是"小而密"的一条：圆角跟 ▾/搜索同一档（约 4dp），
         // 与 focusGlow 共用 ribbonQatRadiusLogical（逻辑值，由画布统一换算 DPI）。
         const int radius = ribbonQatRadiusLogical(r, c.scaleFactor());
         if (press) c.fillRoundRect(r, radius, s.btnBgPressed);
         else if (q.checked) c.fillRoundRect(r, radius, s.btnBgChecked);
-        else if (hot) c.fillRoundRect(r, radius, s.btnBgHover);
+        else if (hot > 0) c.fillRoundRect(r, radius, s.btnBgHover.withAlpha(int(s.btnBgHover.a * hot)));
         if ((q.icon == IconId::None && !q.bitmapIcon) || qatIconPx <= 0) continue;
         if (q.bitmapIcon) {
             const Rect dst(r.x + (r.w - qatIconPx) / 2, r.y + (r.h - qatIconPx) / 2,
@@ -7244,7 +7113,7 @@ void RibbonBar::paint(Canvas& c) {
             const float cy = static_cast<float>(r.y) + static_cast<float>(r.h) / 2.f;
             c.fillPath(g,
                        Point(static_cast<float>(r.x + (r.w - qatIconPx) / 2), cy - inkCy),
-                       q.checked ? s.tabIndicator : (press ? s.tabTextSelected : (hot ? s.text : s.icon)));
+                       !q.enabled ? s.textDisabled : q.checked ? s.tabIndicator : (press ? s.tabTextSelected : (detail::mix01(s.icon, s.text, hot))));
         }
     }
 
@@ -7253,11 +7122,11 @@ void RibbonBar::paint(Canvas& c) {
         const Rect orr = quickOverflowRect();
         if (!orr.isEmpty()) {
             const int rr = ribbonQatRadiusLogical(orr, c.scaleFactor());
-            const bool hotQuickMore = en && hoverQuickMore_;
+            const float hotQuickMore = en ? toolsFade_.level(1) : 0.f;
             const bool pressQuickMore = en && pressedQuickMore_;
             if (pressQuickMore) c.fillRoundRect(orr, rr, s.btnBgPressed);
-            else if (hotQuickMore) c.fillRoundRect(orr, rr, s.btnBgHover);
-            const Color fg = hotQuickMore ? s.text : s.icon;
+            else if (hotQuickMore > 0) c.fillRoundRect(orr, rr, s.btnBgHover.withAlpha(int(s.btnBgHover.a * hotQuickMore)));
+            const Color fg = detail::mix01(s.icon, s.text, hotQuickMore);
             const int r2 = std::max(dp(1), dp(2) / 2 + 1);
             const int cy = orr.y + orr.h / 2;
             const int cx = orr.x + orr.w / 2;
@@ -7270,12 +7139,12 @@ void RibbonBar::paint(Canvas& c) {
     {
         const Rect dr = quickAccessDropRect();
         if (!dr.isEmpty()) {
-            const bool hotQuickDrop = en && hoverQuickDrop_;
-            const Color fg = hotQuickDrop ? s.text : s.tabText;
+            const float hotQuickDrop = en ? toolsFade_.level(2) : 0.f;
+            const Color fg = detail::mix01(s.tabText, s.text, hotQuickDrop);
             // 箭头跟按钮同圆角口径（按尺寸现算），不再拿功能区大圆角
             const int rr2 = ribbonQatRadiusLogical(dr, c.scaleFactor());
             if (en && pressedQuickDrop_) c.fillRoundRect(dr, rr2, s.btnBgPressed);
-            else if (hotQuickDrop) c.fillRoundRect(dr, rr2, s.btnBgHover);
+            else if (hotQuickDrop > 0) c.fillRoundRect(dr, rr2, s.btnBgHover.withAlpha(int(s.btnBgHover.a * hotQuickDrop)));
             const int cw = std::min(dp(11), std::max(0, dr.w - dp(8)));
             const int chh = std::min(dp(7), std::max(0, dr.h - dp(8)));
             paintChevron(Rect(dr.x + (dr.w - cw) / 2, dr.y + (dr.h - chh) / 2, cw, chh), fg,
@@ -7288,10 +7157,10 @@ void RibbonBar::paint(Canvas& c) {
         const Rect sr = commandSearchRect();
         if (!sr.isEmpty()) {
             const int sr2 = ribbonQatRadiusLogical(sr, c.scaleFactor());
-            const bool hotSearch = en && hoverSearch_;
+            const float hotSearch = en ? toolsFade_.level(3) : 0.f;
             if (en && pressedSearch_) c.fillRoundRect(sr, sr2, s.btnBgPressed);
-            else if (hotSearch) c.fillRoundRect(sr, sr2, s.btnBgHover);
-            const Color fg = hotSearch ? s.text : s.tabText;
+            else if (hotSearch > 0) c.fillRoundRect(sr, sr2, s.btnBgHover.withAlpha(int(s.btnBgHover.a * hotSearch)));
+            const Color fg = detail::mix01(s.tabText, s.text, hotSearch);
             // 放大镜的外形总宽（镜圈 + 斜伸出去的手柄）要对齐快速访问栏图标那一档：
             // QAT 图标是 qatIconPx 见方，放大镜以前等于整个 tabIcon + 4dp 手柄，
             // 总宽就比 QAT 大一圈，看着"特别大"。这里把手柄算进总宽里。
@@ -7319,9 +7188,9 @@ void RibbonBar::paint(Canvas& c) {
         const Rect cr = collapseButtonRect();
         if (!cr.isEmpty()) {
             const int rr = ribbonQatRadiusLogical(cr, c.scaleFactor());
-            const bool hotCollapse = en && hoverCollapse_;
-            if (hotCollapse) c.fillRoundRect(cr, rr, s.btnBgHover);
-            const Color fg = hotCollapse ? s.text : s.tabText;
+            const float hotCollapse = en ? toolsFade_.level(4) : 0.f;
+            if (hotCollapse > 0) c.fillRoundRect(cr, rr, s.btnBgHover.withAlpha(int(s.btnBgHover.a * hotCollapse)));
+            const Color fg = detail::mix01(s.tabText, s.text, hotCollapse);
             const int cw = std::min(dp(12), std::max(0, cr.w - dp(8)));
             const int chh = std::min(dp(8), std::max(0, cr.h - dp(8)));
             // 折叠态箭头朝下、展开态朝上（PipeUI drawChevronRotated）
@@ -7398,8 +7267,8 @@ void RibbonBar::startTabHoverAnim(int index) {
 void RibbonBar::updateQuickHover(int index) {
     if (hoveredQuick_ == index) return;
     hoveredQuick_ = index;
-    setToolTip(index >= 0 && index < quick_->count()
-                   ? quick_->item(index).tooltip
+    setToolTip(index >= 0 && index < quick_->displayCount()
+                   ? quick_->displayItem(index).tooltip
                    : std::string());
     if (Window* w = window()) w->refreshToolTip();
     update();
@@ -7651,10 +7520,10 @@ bool RibbonBar::mouseReleaseEvent(MouseEvent& e) {
         return true;
     }
     if (wasQuick >= 0) {
-        if (quickIndexAt(e.pos()) == wasQuick && wasQuick < quick_->count()) {
-            const RibbonQuickAccessModel::Item& q = quick_->item(wasQuick);
+        if (quickIndexAt(e.pos()) == wasQuick && wasQuick < quick_->displayCount()) {
+            const RibbonQuickAccessModel::Item& q = quick_->displayItem(wasQuick);
             const int id = q.id;
-            quickAccessClicked.emit(id);
+            if (q.enabled) activateQuickAccess(id);
         }
         e.accept();
         return true;
@@ -7770,6 +7639,11 @@ bool RibbonBar::mouseMoveEvent(MouseEvent& e) {
     }
     const int qi = (overCollapse || overSearch || overDrop) ? -1 : quickIndexAt(e.pos());
     updateQuickHover(qi);
+    quickFade_.move(this, qi + 1, style().hover);
+    closeFade_.move(this, closeHot + 1, style().hover);
+    const int tool = moreHot ? 1 : overDrop ? 2 : overSearch ? 3 : overCollapse ? 4 :
+                     hoverTabArrow_ >= 0 ? 5 + hoverTabArrow_ : 0;
+    toolsFade_.move(this, tool, style().hover);
     const int hoverTab = (qi >= 0 || overCollapse || overSearch || overDrop) ? -1 : tabAt(e.pos());
     updateTabHover(hoverTab);
 
@@ -7815,6 +7689,11 @@ bool RibbonBar::wheelEvent(MouseEvent& e) {
 
 void RibbonBar::leaveEvent() {
     previewOpenTimer_.stop();
+    quickFade_.move(this, 0, style().hover);
+    closeFade_.move(this, 0, style().hover);
+    toolsFade_.move(this, 0, style().hover);
+    hoveredTabClose_ = hoverTabArrow_ = -1;
+    hoverQuickMore_ = false;
     updateTabHover(-1);
     updateQuickHover(-1);
     hoverCollapse_ = false;
@@ -7852,7 +7731,7 @@ public:
         // IME 状态、光标闪烁有一处没接上，用户看到的就是"这个框打不进字"；
         // 实体控件把光标、选区、撤销、输入法全带上了，和普通输入框一模一样。
         edit_ = new LineEdit(this);
-        edit_->setPlaceholder("搜索命令…");
+        bindLanguage(*this, [this] { edit_->setPlaceholder(nui::tr("ribbon.searchHint")); update(); });
         styleEdit();
         edit_->textChanged.connect([this](const std::string& t) {
             query_ = t;
@@ -7860,6 +7739,13 @@ public:
         });
         edit_->returnPressed.connect([this] { activate(); });
         refilter();
+    }
+
+    void replaceRows(std::vector<Row> rows) {
+        rows_ = std::move(rows);
+        refilter();
+        if (popupHost_) popupHost_->refitContent();
+        else if (window()) window()->refreshTrackedPopups(this);
     }
 
     ~RibbonCommandPalette() override {
@@ -7899,6 +7785,8 @@ public:
         if (key == Key_Up || key == Key_Down) {
             const int n = static_cast<int>(matched_.size());
             if (n > 0) {
+                pointerCursor_ = false;
+                rowFade_.clear(this);
                 cursor_ = std::max(0, std::min(n - 1, cursor_ + (key == Key_Down ? 1 : -1)));
                 if (cursor_ < scroll_) scroll_ = cursor_;
                 if (cursor_ >= scroll_ + visibleRows()) scroll_ = cursor_ - visibleRows() + 1;
@@ -8061,7 +7949,8 @@ public:
             if (idx >= static_cast<int>(matched_.size())) break;
             const Row& r = rows_[static_cast<size_t>(matched_[static_cast<size_t>(idx)])];
             const Rect rr(padX(), searchRect().bottom() + dp(2) + i * rowH, std::max(0, width() - padX() * 2), rowH);
-            if (idx == cursor_ && s.chipBgHover.a > 0) c.fillRoundRect(rr, 4, s.chipBgHover);
+            const float fade = !pointerCursor_ && idx == cursor_ ? 1.f : rowFade_.level(idx + 1);
+            if (fade > 0 && s.chipBgHover.a > 0) c.fillRoundRect(rr, 4, s.chipBgHover.withAlpha(int(fade * s.chipBgHover.a)));
             int left = rr.x + dp(6);
             if ((r.icon != IconId::None || static_cast<bool>(r.bitmapIcon)) && iconPx > 0) {
                 if (r.bitmapIcon) {
@@ -8090,18 +7979,24 @@ public:
         if (matched_.empty()) {
             c.setFont(f);
             c.drawText(Rect(padX(), searchRect().bottom() + dp(4), std::max(0, width() - padX() * 2), rowH),
-                       "没有匹配的命令", s.groupTitle, AlignLeft | AlignVCenter | TextClip);
+                       nui::tr("ribbon.noMatch"), s.groupTitle, AlignLeft | AlignVCenter | TextClip);
         }
     }
 
     bool mouseMoveEvent(MouseEvent& e) override {
         recompute();
         const int idx = rowAt(e.pos());
+        if (idx >= 0) pointerCursor_ = true;
+        rowFade_.move(this, idx + 1, {theme().motionFastMs, ease::outCubic()});
         if (idx >= 0 && idx != cursor_) {
             cursor_ = idx;
             update();
         }
         return false;
+    }
+
+    void leaveEvent() override {
+        rowFade_.move(this, 0, {theme().motionFastMs, ease::outCubic()});
     }
 
     bool mousePressEvent(MouseEvent& e) override {
@@ -8138,6 +8033,8 @@ public:
         if (k == Key_Up || k == Key_Down) {
             const int n = static_cast<int>(matched_.size());
             if (n > 0) {
+                pointerCursor_ = false;
+                rowFade_.clear(this);
                 cursor_ = std::max(0, std::min(n - 1, cursor_ + (k == Key_Down ? 1 : -1)));
                 if (cursor_ < scroll_) scroll_ = cursor_;
                 if (cursor_ >= scroll_ + visibleRows()) scroll_ = cursor_ - visibleRows() + 1;
@@ -8183,7 +8080,7 @@ public:
         return edit_ ? edit_->inputMethodRect() : Rect();
     }
 
-    Signal<int> chosen;   // 选中那条命令的 id
+    std::function<void(int)> onChosen;
 
 private:
     int padX() const { return dp(8); }
@@ -8229,6 +8126,8 @@ private:
                              });
         }
         for (const auto& s : scored) matched_.push_back(s.second);
+        pointerCursor_ = false;
+        rowFade_.clear(this);
         cursor_ = 0;
         scroll_ = 0;
         dirty_ = true;
@@ -8251,8 +8150,9 @@ private:
         const Row& r = rows_[static_cast<size_t>(matched_[static_cast<size_t>(i)])];
         if (!r.enabled) return;
         const int id = r.id;
+        const auto deliver = onChosen;
         dismissSelf();
-        chosen.emit(id);
+        if (deliver) deliver(id);
     }
 
     void recompute() const {
@@ -8270,6 +8170,8 @@ private:
     PopupWindow* popupHost_ = nullptr;
     int keyToken_ = -1;             // 窗口级按键监听（↑↓ / 回车）
     Window* keyWindow_ = nullptr;
+    detail::ItemHover<int> rowFade_;
+    bool pointerCursor_ = false;
     int cursor_ = 0;
     int scroll_ = 0;
     mutable bool dirty_ = true;
@@ -8293,40 +8195,47 @@ void RibbonBar::openCommandPalette() {
 }
 
 void RibbonBar::openCommandPaletteAt(const Rect& anchorInWindow) {
-    std::vector<RibbonCommandPalette::Row> rows;
-    // 数据源只有一处：命令注册表（命令工厂）。页签按钮、勾选项、命令组按钮、快速访问栏
-    // 里的命令都在添加入口自动登记过，所以"功能区里有、搜索搜不到"这件事不会再发生；
-    // 顺序按「分组 → 名称」，和命令表一致（不是入表顺序）。
-    // 以前是"遍历页签项 + 找不到再退回遍历"，那只是把漏登记的症状藏起来了。
-    for (int id : registry_.sortedCommandIds()) {
-        const RibbonCommand* cmd = registry_.find(id);
-        if (!cmd || cmd->id == 0 || cmd->text.empty()) continue;
-        if (!registry_.visibleForRole(*cmd)) continue;
-        RibbonCommandPalette::Row r;
-        r.id = cmd->id;
-        r.title = cmd->text;
-        // 右端那列：页签上有的显示页签，没有的（命令组按钮）显示它所在的分组
-        const std::string pageName = pageTitleOfCommand(cmd->id);
-        r.pageTitle = pageName.empty() ? cmd->category : pageName;
-        r.category = cmd->category;
-        r.shortcut = cmd->shortcut;
-        r.icon = cmd->icon;
-        r.bitmapIcon = cmd->bitmapIcon;
-        r.enabled = cmd->enabled;
-        rows.push_back(std::move(r));
-    }
+    auto collect = [this] {
+        std::vector<RibbonCommandPalette::Row> rows;
+        // 数据源只有一处：命令注册表（命令工厂）。页签按钮、勾选项、命令组按钮、快速访问栏
+        // 里的命令都在添加入口自动登记过，所以"功能区里有、搜索搜不到"这件事不会再发生；
+        // 顺序按「分组 → 名称」，和命令表一致（不是入表顺序）。
+        // 以前是"遍历页签项 + 找不到再退回遍历"，那只是把漏登记的症状藏起来了。
+        for (int id : registry_.sortedCommandIds()) {
+            const RibbonCommand* cmd = registry_.find(id);
+            if (!cmd || cmd->id == 0 || cmd->text.empty()) continue;
+            if (!registry_.visibleForRole(*cmd)) continue;
+            RibbonCommandPalette::Row r;
+            r.id = cmd->id;
+            r.title = cmd->text;
+            // 右端那列：页签上有的显示页签，没有的（命令组按钮）显示它所在的分组
+            const std::string pageName = pageTitleOfCommand(cmd->id);
+            r.pageTitle = pageName.empty() ? cmd->category : pageName;
+            r.category = cmd->category;
+            r.shortcut = cmd->shortcut;
+            r.icon = cmd->icon;
+            r.bitmapIcon = cmd->bitmapIcon;
+            r.enabled = cmd->enabled;
+            rows.push_back(std::move(r));
+        }
+        return rows;
+    };
+    auto rows = collect();
     if (rows.empty()) return;
     if (anchorInWindow.isEmpty()) return;
     RibbonCommandPalette* palette =
         RibbonCommandPalette::popupAt(this, anchorInWindow, std::move(rows));
     if (!palette) return;
-    palette->chosen.connect([this](int id) { activateCommand(id); });
+    palette->onChosen = [this, life = guard()](int id) {
+        if (life.alive()) activateCommand(id);
+    };
+    commandsRefreshed.connect(palette->guard(), [palette, collect] { palette->replaceRows(collect()); });
 }
 
 // 命令搜索里选中一条命令：页签上摆着就跳页 + 激活那一项；
 // 摆不着的（命令组按钮、纯注册进表里的命令）转成 commandActivated 交给宿主。
 void RibbonBar::activateCommand(int id) {
-    if (id == 0) return;
+    if (!registry_.canTrigger(id)) return;
     for (int i = 0; i < pageCount(); ++i) {
         RibbonPage* pg = page(i);
         if (!pg) continue;
@@ -8338,7 +8247,8 @@ void RibbonBar::activateCommand(int id) {
             return;
         }
     }
-    commandActivated.emit(id);
+    const auto life = guard();
+    if (registry_.trigger(id) && life.alive()) commandActivated.emit(id);
 }
 
 std::string RibbonBar::pageTitleOfCommand(int id) const {
@@ -8645,7 +8555,7 @@ bool RibbonBar::registerCommand(int id, const std::string& text, IconId icon,
             cmd->shortcut = shortcut;
             cmd->category = category;
         }
-        registry_.changed.emit();   // 宿主显式登记：让页 / QAT / 搜索都看到它
+        registry_.touch();   // 宿主显式登记：让页 / QAT / 搜索都看到它
         return true;
     }
     // 已登记：只补"原来空着"的字段。用后到的补丁去覆盖已有元数据，
@@ -8669,7 +8579,7 @@ bool RibbonBar::registerCommand(int id, const std::string& text, IconId icon,
         cmd->text = text;
         touched = true;
     }
-    if (touched) registry_.changed.emit();
+    if (touched) registry_.touch();
     return false;
 }
 
@@ -8683,6 +8593,7 @@ void RibbonBar::refreshCommands() {
     // 共用同一份模型的独立 RibbonQuickAccessBar 也会跟着变。
     quick_->syncFromRegistry(registry_);
     update();
+    commandsRefreshed.emit();
 }
 
 // QAT 的「▾」：自定义快速访问栏 —— 注册表里的每条命令都能勾进 / 勾出
@@ -8711,8 +8622,8 @@ void RibbonBar::openQuickCustomizeAt(const Rect& anchorInWindow) {
     // 「▾」清单的排法：**已经在 QAT 里的条目顶在最前**（按栏里的顺序，一眼看到勾着哪些、
     // 想撤掉直接点），其余命令按名称排。勾选只改勾选框，行不跳位置。
     if (quick_) {
-        for (int i = 0; i < quick_->count(); ++i) {
-            const RibbonQuickAccessModel::Item& it = quick_->item(i);
+        for (int i = 0; i < quick_->displayCount(); ++i) {
+            const RibbonQuickAccessModel::Item& it = quick_->displayItem(i);
             addCand(it.id, it.tooltip, it.icon);
         }
     }
@@ -8726,13 +8637,14 @@ void RibbonBar::openQuickCustomizeAt(const Rect& anchorInWindow) {
     std::vector<MenuItem> items;
     if (cands.empty()) {
         MenuItem m;
-        m.label = "（先往命令注册表里加命令）";
+        m.labelKey = "ribbon.empty";
+        m.label = nui::tr(m.labelKey);
         m.enabled = false;
         items.push_back(m);
     } else {
         for (const Cand& c : cands) {
             MenuItem m;
-            m.label = c.label.empty() ? std::string("（未命名命令）") : c.label;
+            m.label = c.label.empty() ? nui::tr("ribbon.unnamed") : c.label;
             m.id = c.id;
             m.icon = c.icon;   // 没图标就留 None：整列会统一让位，文字照样对齐
             m.checked = quickIndexById(c.id) >= 0;
@@ -8742,7 +8654,8 @@ void RibbonBar::openQuickCustomizeAt(const Rect& anchorInWindow) {
         sep.separator = true;
         items.push_back(sep);
         MenuItem reset;
-        reset.label = "清空快速访问栏";
+        reset.labelKey = "ribbon.clearQuick";
+        reset.label = nui::tr(reset.labelKey);
         reset.id = -1;
         reset.showCheck = false;   // 这是一条动作，不是一个开关：不摆勾选框
         items.push_back(reset);
@@ -8785,11 +8698,12 @@ void RibbonBar::openQuickCustomizeAt(const Rect& anchorInWindow) {
 void RibbonBar::openQuickOverflow() {
     std::vector<MenuItem> items;
     const int vis = visibleQuickCount();
-    for (int i = vis; i < quick_->count(); ++i) {
+    for (int i = vis; i < quick_->displayCount(); ++i) {
         MenuItem m;
-        m.label = quick_->item(i).tooltip.empty() ? std::string("项")
-                                                                : quick_->item(i).tooltip;
-        m.id = quick_->item(i).id;
+        m.label = quick_->displayItem(i).tooltip.empty() ? nui::tr("ribbon.item")
+                                                                : quick_->displayItem(i).tooltip;
+        m.id = quick_->displayItem(i).id;
+        m.enabled = quick_->displayItem(i).enabled;
         items.push_back(std::move(m));
     }
     if (items.empty()) return;
@@ -8797,7 +8711,7 @@ void RibbonBar::openQuickOverflow() {
     const Rect wr = windowRect();
     Menu* m = Menu::popupAt(this, Rect(wr.x + orr.x, wr.y + orr.y, orr.w, orr.h), items, Placement::Below);
     if (!m) return;
-    m->triggered.connect([this](int id) { quickAccessClicked.emit(id); });
+    m->triggered.connect(guard(), [this](int id) { activateQuickAccess(id); });
 }
 
 // ---- 布局导出 / 导入 ----
@@ -9086,7 +9000,7 @@ bool RibbonBar::applyLayout(const RibbonLayout& layout) {
             }
             if (cur < 0) {
                 // 布局里有、页上没这组 → 建出来（自定义对话框的「新建组」）
-                cur = pg->addGroupWithId(lg.id, lg.title.empty() ? std::string("新组") : lg.title);
+                cur = pg->addGroupWithId(lg.id, lg.title.empty() ? nui::tr("ribbon.newGroup") : lg.title);
                 if (cur < 0) continue;
                 changed = true;
             }
@@ -9623,7 +9537,7 @@ public:
         setFocusVisible(false);
 
         search_ = new LineEdit(this);
-        search_->setPlaceholder("搜索命令…");
+        search_->setPlaceholder(nui::tr("ribbon.searchHint"));
         search_->textChanged.connect([this](const std::string&) {
             if (suspend_) return;
             rebuildCatalog();
@@ -9633,15 +9547,15 @@ public:
         catalog_->setRowHeight(dp(22));
         catalog_->setIndent(dp(14));
         catalog_->setCheckMode(TreeView::CheckMode::Checkbox);
-        catalog_->setEmptyText("没有匹配的命令");
-        catalog_->setAccessibleName("可用命令");
+        catalog_->setEmptyText(nui::tr("ribbon.noMatch"));
+        catalog_->setAccessibleName(nui::tr("ribbon.available"));
         catalog_->checkChanged.connect([this](int id, bool on) { onCatalogCheck(id, on); });
 
         layout_ = new TreeView(this);
         layout_->setRowHeight(dp(22));
         layout_->setIndent(dp(14));
-        layout_->setEmptyText("布局为空");
-        layout_->setAccessibleName("功能区布局");
+        layout_->setEmptyText(nui::tr("ribbon.emptyLayout"));
+        layout_->setAccessibleName(nui::tr("ribbon.layout"));
         layout_->setColumnWidth(1, dp(76));
         layout_->currentChanged.connect([this](int id) {
             if (suspend_) return;
@@ -9660,18 +9574,37 @@ public:
         rename_->setVisible(false);
         rename_->returnPressed.connect([this] { commitRename(); });
 
-        newPage_ = makeButton("新建页", [this] { addPageDraft(); });
-        newGroup_ = makeButton("新建组", [this] { addGroupDraft(); });
-        up_ = makeButton("上移", [this] { moveSelected(-1); });
-        down_ = makeButton("下移", [this] { moveSelected(1); });
-        remove_ = makeButton("移除", [this] { removeSelected(); });
-        revert_ = makeButton("恢复选中", [this] { resetSelected(); });
-        resetAll_ = makeButton("恢复全部默认", [this] { resetAll(); });
-        apply_ = makeButton("应用", [this] { applyDraft(); });
+        newPage_ = makeButton(nui::tr("ribbon.addTab"), [this] { addPageDraft(); });
+        newGroup_ = makeButton(nui::tr("ribbon.addGroup"), [this] { addGroupDraft(); });
+        up_ = makeButton(nui::tr("ribbon.up"), [this] { moveSelected(-1); });
+        down_ = makeButton(nui::tr("ribbon.down"), [this] { moveSelected(1); });
+        remove_ = makeButton(nui::tr("ribbon.remove"), [this] { removeSelected(); });
+        revert_ = makeButton(nui::tr("ribbon.restoreSelected"), [this] { resetSelected(); });
+        resetAll_ = makeButton(nui::tr("ribbon.reset"), [this] { resetAll(); });
+        apply_ = makeButton(nui::tr("common.apply"), [this] { applyDraft(); });
         apply_->setVariant(ButtonVariant::Primary);
 
         ensureBase();
         reload();
+        bindLanguage(*this, [this] {
+            search_->setPlaceholder(nui::tr("ribbon.searchHint"));
+            catalog_->setEmptyText(nui::tr("ribbon.noMatch"));
+            catalog_->setAccessibleName(nui::tr("ribbon.available"));
+            layout_->setEmptyText(nui::tr("ribbon.emptyLayout"));
+            layout_->setAccessibleName(nui::tr("ribbon.layout"));
+            newPage_->setText(nui::tr("ribbon.addTab"));
+            newGroup_->setText(nui::tr("ribbon.addGroup"));
+            up_->setText(nui::tr("ribbon.up"));
+            down_->setText(nui::tr("ribbon.down"));
+            remove_->setText(nui::tr("ribbon.remove"));
+            revert_->setText(nui::tr("ribbon.restoreSelected"));
+            resetAll_->setText(nui::tr("ribbon.reset"));
+            apply_->setText(nui::tr("common.apply"));
+            rebuildCatalog();
+            if (!renameNode_) rebuildLayout();
+            layoutChildren();
+            update();
+        });
     }
 
     Signal<> dirtyChanged;   // 草稿是否与当前功能区不同
@@ -9728,7 +9661,7 @@ public:
         f.pointSize = th.fontNormal;
         c.setFont(f);
         c.drawText(Rect(dp(12), dp(42), std::max(0, width() - dp(24)), dp(18)),
-                   "左侧勾选命令，右侧可拖动页、组或项调整同级顺序。双击页或组可改名。",
+                   nui::tr("ribbon.help"),
                    th.textSecondary, AlignVCenter | AlignLeft | TextClip | TextEllipsis);
     }
 
@@ -9809,13 +9742,13 @@ private:
     }
 
     std::string itemLabel(const std::string& key) const {
-        if (key.rfind("label:", 0) == 0) return "文字：" + key.substr(6);
-        if (key.rfind("spacer:", 0) == 0) return "间隔 " + key.substr(7);
+        if (key.rfind("label:", 0) == 0) return nui::tr("ribbon.label", {key.substr(6)});
+        if (key.rfind("spacer:", 0) == 0) return nui::tr("ribbon.spacer", {key.substr(7)});
         const int id = commandIdOfKey(key);
         if (id == 0) return key;
         std::string t = commandTitle(id);
         const size_t at = key.find('#');
-        if (at != std::string::npos) t += "（第 " + key.substr(at + 1) + " 项）";
+        if (at != std::string::npos) t += nui::tr("ribbon.index", {key.substr(at + 1)});
         return t;
     }
 
@@ -9832,10 +9765,10 @@ private:
 
     static std::string sizeLabel(int size) {
         switch (size) {
-        case 0: return "小";
-        case 1: return "中";
-        case 2: return "大";
-        default: return "自动";
+        case 0: return nui::tr("ribbon.small");
+        case 1: return nui::tr("ribbon.medium");
+        case 2: return nui::tr("ribbon.large");
+        default: return nui::tr("ribbon.auto");
         }
     }
 
@@ -9858,7 +9791,7 @@ private:
             }
             if (c.category != cat) {
                 cat = c.category;
-                catId = catalog_->addNode(0, cat.empty() ? "其他" : cat);
+                catId = catalog_->addNode(0, cat.empty() ? nui::tr("common.other") : cat);
                 if (auto* vm = catalog_->defaultModel()) vm->setCheckable(catId, false);
             }
             if (catId == 0) continue;
@@ -9882,10 +9815,10 @@ private:
                         if (std::find(known.begin(), known.end(), -id) != known.end()) continue;
                         known.push_back(id);
                         if (extraCat == 0) {
-                            extraCat = catalog_->addNode(0, "未登记的命令");
+                            extraCat = catalog_->addNode(0, nui::tr("ribbon.unregistered"));
                             if (auto* vm = catalog_->defaultModel()) vm->setCheckable(extraCat, false);
                         }
-                        const int node = catalog_->addNode(extraCat, "命令 " + std::to_string(id));
+                        const int node = catalog_->addNode(extraCat, nui::tr("ribbon.command", {std::to_string(id)}));
                         catalog_->setData(node, "C|" + std::to_string(id));
                         catalog_->setCheckState(node, it.visible ? TreeView::CheckState::Checked
                                                                 : TreeView::CheckState::Unchecked);
@@ -9968,7 +9901,7 @@ private:
             const int pid = layout_->addNode(0, p.title.empty() ? p.id : p.title);
             layout_->setData(pid, "P|" + p.id);
             layout_->setDim(pid, !p.visible);
-            layout_->setText(pid, p.visible ? "" : "（隐藏）", 1);
+            layout_->setText(pid, p.visible ? "" : nui::tr("ribbon.hidden"), 1);
             for (size_t gi = 0; gi < p.groups.size(); ++gi) {
                 const RibbonLayoutGroup& g = p.groups[gi];
                 const int gid = layout_->addNode(pid, g.title.empty() ? g.id : g.title);
@@ -10126,11 +10059,11 @@ private:
     void addPageDraft() {
         RibbonLayoutPage p;
         p.id = nextPageId();
-        p.title = "新页";
+        p.title = nui::tr("ribbon.newTab");
         // 空页在功能区上是一片空白，给一个空组撑着，用户接着勾命令就行
         RibbonLayoutGroup g;
         g.id = "g1";
-        g.title = "新组";
+        g.title = nui::tr("ribbon.newGroup");
         p.groups.push_back(std::move(g));
         const std::string pid = p.id;
         draft_.pages.push_back(std::move(p));
@@ -10144,7 +10077,7 @@ private:
         if (!p) return;
         RibbonLayoutGroup g;
         g.id = nextGroupId(*p);
-        g.title = "新组";
+        g.title = nui::tr("ribbon.newGroup");
         p->groups.push_back(std::move(g));
         const std::string pid = p->id;
         const int gi = static_cast<int>(p->groups.size()) - 1;
@@ -10240,11 +10173,11 @@ private:
 
         std::vector<MenuItem> items;
         const int values[] = {3, 0, 1, 2};
-        const char* labels[] = {"自动（空间够按大，不够退小）", "小（一行紧凑）", "中（图标左、字右）",
-                                "大（图标上、字下）"};
+        const char* keys[] = {"ribbon.autoSize", "ribbon.smallSize", "ribbon.mediumSize", "ribbon.largeSize"};
         for (int k = 0; k < 4; ++k) {
             MenuItem mi;
-            mi.label = labels[k];
+            mi.labelKey = keys[k];
+            mi.label = nui::tr(mi.labelKey);
             mi.id = values[k] + 1;   // 0 留给"没选"
             mi.checked = (cur == values[k]);
             items.push_back(std::move(mi));
@@ -10335,7 +10268,11 @@ private:
         const int w = width();
         search_->setGeometry(Rect(pad, pad, std::max(0, w - pad * 2), dp(26)));
 
-        const int bottomH = dp(30);
+        const std::array<Button*, 8> buttons{newPage_, newGroup_, up_, down_, remove_, revert_, resetAll_, apply_};
+        int required = pad * 2 + dp(6) * 7;
+        for (auto* button : buttons) required += button->sizeHint().w;
+        const bool wrap = required > w;
+        const int bottomH = dp(wrap ? 62 : 30);
         const int treesY = pad + dp(26) + dp(24);
         const int treesH = std::max(dp(80), height() - treesY - bottomH - pad * 2);
         const int leftW = std::min(dp(280), std::max(dp(200), w * 38 / 100));
@@ -10345,21 +10282,13 @@ private:
 
         int y = treesY + treesH + dp(6);
         int x = pad;
-        int bw = dp(56);
-        newPage_->setGeometry(Rect(x, y, dp(66), dp(26)));
-        x += dp(66) + dp(6);
-        newGroup_->setGeometry(Rect(x, y, dp(66), dp(26)));
-        x += dp(66) + dp(8);
-        up_->setGeometry(Rect(x, y, bw, dp(26)));
-        x += bw + dp(6);
-        down_->setGeometry(Rect(x, y, bw, dp(26)));
-        x += bw + dp(6);
-        remove_->setGeometry(Rect(x, y, bw, dp(26)));
-        x += bw + dp(8);
-        revert_->setGeometry(Rect(x, y, dp(84), dp(26)));
-
-        resetAll_->setGeometry(Rect(std::max(pad, w - pad - dp(110) - dp(64) - dp(8)), y, dp(110), dp(26)));
-        apply_->setGeometry(Rect(w - pad - dp(64), y, dp(64), dp(26)));
+        for (size_t i = 0; i < buttons.size(); ++i) {
+            if (wrap && i == 4) { x = pad; y += dp(32); }
+            if (i == 6) x = std::max(x, w - pad - resetAll_->sizeHint().w - dp(6) - apply_->sizeHint().w);
+            const int buttonW = buttons[i]->sizeHint().w;
+            buttons[i]->setGeometry(Rect(x, y, buttonW, dp(26)));
+            x += buttonW + dp(6);
+        }
     }
 
     static std::string field(const std::string& d, int index) {
@@ -10431,9 +10360,8 @@ void RibbonBar::openCustomizeDialog(const std::string& focusPageId) {
     Window* w = window();
     if (!w) return;
     if (customizeDialog_) return;   // 已经在开着
-    auto* dlg = new Dialog(w, "自定义功能区");
-    dlg->setMessage("左侧勾选命令。右侧可拖动页、组或项调整同级顺序，双击页或组改名，点第二列改尺寸。"
-                    "点击「应用」后生效。");
+    auto* dlg = new Dialog(w, nui::tr("ribbon.customize"));
+    dlg->setMessage(nui::tr("ribbon.instructions"));
     auto* view = new RibbonCustomizeView(this);
     if (!focusPageId.empty()) {
         // 从页签右键进来时，先把那一页选中（结构树里高亮）
@@ -10443,8 +10371,14 @@ void RibbonBar::openCustomizeDialog(const std::string& focusPageId) {
     dlg->setCardWidth(dp(800));      // 宽版两栏：默认 460 排不开
     dlg->setBodyMinHeight(dp(500));
     dlg->setCardMaxHeight(dp(720));
-    dlg->addButton("取消", ButtonVariant::Secondary);
-    dlg->addButton("确定", ButtonVariant::Primary, [view] { view->applyDraft(); });   // 落实并关框
+    dlg->addButton(nui::tr("common.cancel"), ButtonVariant::Secondary);
+    dlg->addButton(nui::tr("common.ok"), ButtonVariant::Primary, [view] { view->applyDraft(); });   // 落实并关框
+    bindLanguage(*dlg, [dlg] {
+        dlg->setTitle(nui::tr("ribbon.customize"));
+        dlg->buttonAt(0)->setText(nui::tr("common.cancel"));
+        dlg->buttonAt(1)->setText(nui::tr("common.ok"));
+        dlg->notifyStyleChanged();
+    });
     customizeDialog_ = dlg;
     Dialog* raw = dlg;
     dlg->finished.connect([this, raw](int) {
@@ -10460,11 +10394,11 @@ int RibbonQuickAccessModel::add(int id, IconId icon, const std::string& tooltip,
         items_[i].icon = icon;
         items_[i].tooltip = tooltip;
         items_[i].checked = checked;
-        changed.emit();
+        publishItems();
         return static_cast<int>(i);
     }
     items_.push_back(Item{id, icon, tooltip, checked, {}});
-    changed.emit();
+    publishItems();
     return static_cast<int>(items_.size()) - 1;
 }
 
@@ -10472,7 +10406,7 @@ bool RibbonQuickAccessModel::remove(int id) {
     for (size_t i = 0; i < items_.size(); ++i) {
         if (items_[i].id != id) continue;
         items_.erase(items_.begin() + static_cast<std::ptrdiff_t>(i));
-        changed.emit();
+        publishItems();
         return true;
     }
     return false;
@@ -10481,7 +10415,18 @@ bool RibbonQuickAccessModel::remove(int id) {
 void RibbonQuickAccessModel::clear() {
     if (items_.empty()) return;
     items_.clear();
+    publishItems();
+}
+
+void RibbonQuickAccessModel::publishItems() {
+    visible_.clear();
+    for (int i = 0; i < count(); ++i)
+        if (!items_[i].hidden) visible_.push_back(i);
     changed.emit();
+}
+
+const RibbonQuickAccessModel::Item& RibbonQuickAccessModel::displayItem(int index) const {
+    return item(index >= 0 && index < displayCount() ? visible_[index] : -1);
 }
 
 const RibbonQuickAccessModel::Item& RibbonQuickAccessModel::item(int index) const {
@@ -10559,7 +10504,7 @@ bool RibbonQuickAccessModel::move(int from, int to) {
     Item tmp = items_[static_cast<size_t>(from)];
     items_.erase(items_.begin() + from);
     items_.insert(items_.begin() + to, std::move(tmp));
-    changed.emit();
+    publishItems();
     return true;
 }
 
@@ -10567,7 +10512,12 @@ void RibbonQuickAccessModel::syncFromRegistry(const RibbonCommandRegistry& reg) 
     bool any = false;
     for (Item& it : items_) {
         const RibbonCommand* c = reg.find(it.id);
+        if (c) it.bound = true;
+        const bool hidden = it.bound && (!c || !reg.visibleForRole(*c));
+        if (it.hidden != hidden) { it.hidden = hidden; any = true; }
         if (!c) continue;
+        if (it.enabled != c->enabled) { it.enabled = c->enabled; any = true; }
+        if (it.checked != c->checked) { it.checked = c->checked; any = true; }
         const std::string name = c->text.empty() ? c->tooltip : c->text;
         if (it.icon != c->icon) {
             it.icon = c->icon;
@@ -10582,7 +10532,7 @@ void RibbonQuickAccessModel::syncFromRegistry(const RibbonCommandRegistry& reg) 
             any = true;
         }
     }
-    if (any) changed.emit();
+    if (any) publishItems();
 }
 
 // ------------------------------------------------------------------ 独立快速访问栏（R4）
@@ -10590,7 +10540,7 @@ void RibbonQuickAccessModel::syncFromRegistry(const RibbonCommandRegistry& reg) 
 RibbonQuickAccessBar::RibbonQuickAccessBar() {
     setClipRadius(0);
     model_ = &owned_;
-    modelConn_ = model_->changed.connect([this] {
+    modelConn_ = model_->changed.connect(guard(), [this] {
         updateGeometry();
         update();
     });
@@ -10601,7 +10551,7 @@ void RibbonQuickAccessBar::setModel(RibbonQuickAccessModel* m) {
     if (m == model_) return;
     model_->changed.disconnect(modelConn_);
     model_ = m;
-    modelConn_ = model_->changed.connect([this] {
+    modelConn_ = model_->changed.connect(guard(), [this] {
         updateGeometry();
         update();
     });
@@ -10623,7 +10573,7 @@ int RibbonQuickAccessBar::iconSide() const {
 }
 
 int RibbonQuickAccessBar::visibleCount() const {
-    const int n = model_->count();
+    const int n = model_->displayCount();
     if (maxVisible_ <= 0 || n <= maxVisible_) return n;
     return std::max(0, maxVisible_);
 }
@@ -10638,7 +10588,7 @@ Rect RibbonQuickAccessBar::itemRect(int index) const {
 }
 
 Rect RibbonQuickAccessBar::overflowRect() const {
-    const int n = model_->count();
+    const int n = model_->displayCount();
     if (maxVisible_ <= 0 || n <= maxVisible_) return Rect();
     const int sd = side();
     const int gap = dp(2);
@@ -10652,7 +10602,7 @@ Rect RibbonQuickAccessBar::customizeRect() const {
     const int gap = dp(2);
     const int y = std::max(0, (height() - sd) / 2);
     int n = visibleCount();
-    if (maxVisible_ > 0 && model_->count() > maxVisible_) ++n;   // 先让「⋯」占一格
+    if (maxVisible_ > 0 && model_->displayCount() > maxVisible_) ++n;   // 先让「⋯」占一格
     if (n > 0) return Rect(n * (sd + gap), y, sd, sd);
     return Rect(0, y, sd, sd);
 }
@@ -10668,7 +10618,7 @@ Size RibbonQuickAccessBar::sizeHint() const {
     const int sd = side();
     const int gap = dp(2);
     int n = visibleCount();
-    if (maxVisible_ > 0 && model_->count() > maxVisible_) ++n;   // 「⋯」
+    if (maxVisible_ > 0 && model_->displayCount() > maxVisible_) ++n;   // 「⋯」
     if (customizeVisible_) ++n;                                  // 「▾」
     const int w = n > 0 ? n * sd + (n - 1) * gap : 0;
     return Size(std::max(0, w), sd);
@@ -10714,6 +10664,9 @@ void RibbonQuickAccessBar::notifyStyleChanged() {
 // 0.60（镜圈）+ 0.24（45° 手柄的横竖投影）= 0.84，所以 side = footprint / 0.84，
 // 这样"镜圈+手柄"的总占位正好等于 QAT 图标那一档，不和它错一圈。
 RibbonCommandSearchButton::RibbonCommandSearchButton() {
+    bindLanguage(*this, [this] {
+        if (!customTooltip_) tooltip_ = nui::tr("ribbon.search");
+    });
     setCursor(CursorShape::Hand);
 }
 
@@ -10780,7 +10733,7 @@ void RibbonCommandSearchButton::paint(Canvas& c) {
         if (bg.a > 0) c.fillRoundRect(r, radius, bg);
     }
 
-    const Color fg = !en ? s.textDisabled : ((hovered_ || pressed_) ? s.text : s.tabText);
+    const Color fg = !en ? s.textDisabled : detail::mix01(s.tabText, s.text, pressed_ ? 1.f : hover01_);
     const int lw = std::max(dp(2), visualStroke(c, 2));
     const int footprint = std::max(dp(12), iconExtent());
     const float side = static_cast<float>(footprint) / 0.84f;
@@ -10882,12 +10835,14 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
     const bool en = isEnabled();
     // 图标一档固定（PipeUI _iconExtent），不再按按钮边长折比例
     const int iconPx = iconSide();
+    const auto hoverColor = detail::mix01(s.btnBgHover.withAlpha(0), s.btnBgHover, hover01_);
     auto paintCell = [&](const Rect& r, int idx, bool checked, IconId icon,
-                         ImageRef bitmap = nullptr) {
+                         ImageRef bitmap, bool available) {
         const int radius = ribbonQatRadiusLogical(r, c.scaleFactor());
         if (en && idx >= 0 && pressed_ == idx) c.fillRoundRect(r, radius, s.btnBgPressed);
         else if (en && idx >= 0 && checked) c.fillRoundRect(r, radius, s.btnBgChecked);
-        else if (en && idx >= 0 && hovered_ == idx) c.fillRoundRect(r, radius, s.btnBgHover);
+        else if (en && lastHoverKind_ == 1 && lastHoverIndex_ == idx && hoverColor.a)
+            c.fillRoundRect(r, radius, hoverColor);
         if (bitmap) {
             const Rect dst(r.x + (r.w - iconPx) / 2, r.y + (r.h - iconPx) / 2,
                            iconPx, iconPx);
@@ -10903,21 +10858,21 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
         const float cy = static_cast<float>(r.y) + static_cast<float>(r.h) / 2.f;
         c.fillPath(g,
                    Point(static_cast<float>(r.x + (r.w - iconPx) / 2), cy - inkCy),
-                   !en ? s.textDisabled : (checked ? s.tabIndicator : s.icon));
+                   !en || !available ? s.textDisabled : (checked ? s.tabIndicator : s.icon));
     };
     const int n = visibleCount();
     for (int i = 0; i < n; ++i) {
-        const RibbonQuickAccessModel::Item& q = model_->item(i);
-        paintCell(itemRect(i), i, q.checked, q.icon, q.bitmapIcon);
+        const RibbonQuickAccessModel::Item& q = model_->displayItem(i);
+        paintCell(itemRect(i), i, q.checked, q.icon, q.bitmapIcon, q.enabled);
     }
     const Rect o = overflowRect();
     if (!o.isEmpty()) {
-        const bool hotOverflow = en && hoveredOverflow_ == 1;
+        const float hotOverflow = en && lastHoverKind_ == 2 ? hover01_ : 0.f;
         const bool pressOverflow = en && pressed_ == -1 && pressKind_ == 2;
         const int radius = ribbonQatRadiusLogical(o, c.scaleFactor());
         if (pressOverflow) c.fillRoundRect(o, radius, s.btnBgPressed);
-        else if (hotOverflow) c.fillRoundRect(o, radius, s.btnBgHover);
-        const Color fg = !en ? s.textDisabled : (hotOverflow ? s.text : s.icon);
+        else if (en && lastHoverKind_ == 2 && hoverColor.a) c.fillRoundRect(o, radius, hoverColor);
+        const Color fg = !en ? s.textDisabled : detail::mix01(s.icon, s.text, hotOverflow);
         const int r2 = std::max(dp(1), dp(2) / 2 + 1);
         const int cy = o.y + o.h / 2;
         const int cx = o.x + o.w / 2;
@@ -10929,8 +10884,8 @@ void RibbonQuickAccessBar::paint(Canvas& c) {
     if (!cz.isEmpty()) {
         const int radius = ribbonQatRadiusLogical(cz, c.scaleFactor());
         if (en && pressedCustomize_) c.fillRoundRect(cz, radius, s.btnBgPressed);
-        else if (en && hoveredCustomize_) c.fillRoundRect(cz, radius, s.btnBgHover);
-        const Color fg = !en ? s.textDisabled : ((hoveredCustomize_ || pressedCustomize_) ? s.text : s.icon);
+        else if (en && lastHoverKind_ == 3 && hoverColor.a) c.fillRoundRect(cz, radius, hoverColor);
+        const Color fg = !en ? s.textDisabled : detail::mix01(s.icon, s.text, pressedCustomize_ ? 1.f : lastHoverKind_ == 3 ? hover01_ : 0.f);
         const int px = std::max(dp(8), cz.w * 45 / 100);
         if (const PathRef g = iconPaintGeometry(IconId::ChevronDown, px, std::max(1.f, px / 9.f))) {
             const Rect ib = g->bounds;
@@ -10988,7 +10943,8 @@ bool RibbonQuickAccessBar::mouseReleaseEvent(MouseEvent& e) {
         pressKind_ = 0;
         detail::animate01(this, press01_, false, m);
         update();
-        if (i < visibleCount() && itemRect(i).contains(e.pos())) clicked.emit(model_->item(i).id);
+        if (isEnabled() && i < visibleCount() && itemRect(i).contains(e.pos()) && model_->displayItem(i).enabled)
+            clicked.emit(model_->displayItem(i).id);
         e.accept();
         return true;
     }

@@ -17,7 +17,9 @@
 // 仍然没做（写在 README「还没做」里）：折叠动画、SplitButton/DropDown 子项、
 // KeyTip、JSON 布局 / RibbonLayoutOverride、自定义模式（拖拽改布局）。
 #pragma once
+#include "nakedui/anim/hover.h"
 
+#include "nakedui/core/command.h"
 #include "nakedui/graphics/icon.h"
 #include "nakedui/graphics/image.h"
 #include "nakedui/theme/style.h"
@@ -60,64 +62,11 @@ struct RibbonGalleryEntry {
 // PipeUI 的 RibbonCommandRegistry / RibbonCommandSpec：一条命令的文本、图标、快捷键、
 // KeyTip、可用/勾选状态集中在一处，功能区里的项只记 id。这样"同一个命令出现在
 // 快速访问栏 / 功能区 / 命令搜索 / 自定义对话框"里时，改一处就全跟着变。
-// 命令种类：只影响搜索结果的排序提示和自定义对话框里的图标，不改变项的行为。
-enum class RibbonCommandKind { Button, Toggle, Gallery, Menu, Other };
+using RibbonCommandKind = ActionKind;
+using RibbonCommand = Action;
 
-struct RibbonCommand {
-    int id = 0;
-    std::string text;
-    std::string tooltip;
-    std::string shortcut;   // 显示用，如 "Ctrl+S"；搜索也认它
-    std::string keyTip;     // 空 = 从 text 派生
-    std::string category;   // 命令分组（搜索的第三路匹配、自定义对话框分组）
-    std::vector<std::string> roles;   // 只对这些角色可见；空 = 所有角色
-    RibbonCommandKind kind = RibbonCommandKind::Button;
-    IconId icon = IconId::None;
-    bool enabled = true;
-    bool checked = false;
-    // 位图图标（非 SVG）：非空时优先于矢量 icon
-    ImageRef bitmapIcon;
-};
-
-class RibbonCommandRegistry {
+class RibbonCommandRegistry : public CommandRegistry {
 public:
-    void add(RibbonCommand cmd);
-    void add(int id, const std::string& text, IconId icon = IconId::None,
-             const std::string& tooltip = std::string(), const std::string& shortcut = std::string(),
-             const std::string& keyTip = std::string());
-    // 幂等登记：id 已经有了就**原样不动**，返回 false。这是"任何一步加按钮都自动进命令工厂"
-    // 的底座 —— 宿主先显式 add() 写全元数据（快捷键 / 分组 / KeyTip），后面简写的
-    // addLargeButton(id, ...) 不会把那些元数据冲掉。静默（不发 changed）：
-    // 调用点自己就在往页里加项，再回头发一次整页刷新只会在加项过程中重入。
-    bool addIfAbsent(int id, const std::string& text, IconId icon = IconId::None,
-                     const std::string& tooltip = std::string(),
-                     RibbonCommandKind kind = RibbonCommandKind::Button);
-    void remove(int id);
-    void clear();
-    void replaceFrom(const RibbonCommandRegistry& source);
-    int count() const { return static_cast<int>(items_.size()); }
-    bool contains(int id) const { return find(id) != nullptr; }
-    const RibbonCommand* find(int id) const;
-    RibbonCommand* find(int id);
-    bool setEnabled(int id, bool on);
-    bool setChecked(int id, bool on);
-    bool setText(int id, const std::string& text);
-    bool setIcon(int id, IconId icon);
-    // 位图图标（非 SVG）：非空优先于矢量；传空清除
-    bool setBitmapIcon(int id, const ImageRef& bitmap);
-    // 元数据：分组 / 角色白名单 / 种类（都返回是否找到了这条命令）
-    bool setCategory(int id, const std::string& category);
-    bool setRoles(int id, std::vector<std::string> roles);
-    bool setKind(int id, RibbonCommandKind kind);
-    // 批量启停：整表，或按分组
-    int setEnabledAll(bool on);
-    int setEnabledForCategory(const std::string& category, bool on);
-
-    // 当前角色：空 = 不做角色过滤。roles 为空的命令对所有角色可见。
-    void setRole(const std::string& role);
-    const std::string& role() const { return role_; }
-    bool visibleForRole(const RibbonCommand& cmd) const;
-
     // 命令搜索打分（四路：文本 / 分组 / id / 快捷键）。0 = 不匹配，越大越靠前。
     // 全角字符先折半角、ASCII 转小写（本库没有 ICU，不做完整 NFKC）。
     static int searchScore(const RibbonCommand& cmd, const std::string& pageTitle,
@@ -129,22 +78,6 @@ public:
     std::string keyTipOf(int id) const;
     // 从文本派生 KeyTip（ASCII 字母取大写首字母，汉字取整个字）
     static std::string deriveKeyTip(const std::string& text);
-    const std::vector<RibbonCommand>& commands() const { return items_; }
-    // 按名称（text）排好序的 id 列表。命令搜索、快速访问栏「▾」清单的"其余命令"都按它显示。
-    // 排序键是字符串字节序（UTF-8 = Unicode 码点序），库内没有 ICU，不做拼音排序。
-    std::vector<int> sortedCommandIds() const;
-    // 按「分组 → 名称」排好序的 id 列表（空分组垫底）。只有需要成组展示的地方用它
-    //（自定义对话框左树那种树结构，分组必须连续，否则同名分组会重复出现）。
-    std::vector<int> groupedCommandIds() const;
-
-    // 任何一条命令的字段变了都会发（增删改、启停、勾选、改名、换图标、换分组）。
-    // RibbonBar 订阅它刷新页与快速访问栏；画廊条目的 commandId 绑定也靠它复活。
-    Signal<> changed;
-
-private:
-    void touch() { changed.emit(); }
-    std::vector<RibbonCommand> items_;
-    std::string role_;
 };
 
 // 宽度不够时的处理策略（整条功能区一份，与密度正交）。
@@ -292,7 +225,7 @@ public:
     // 注册表是**唯一**的命令工厂：addLargeButton / addSmallToggle / addWidget(CommandGroup)
     // 这些入口都会自动登记（见 registerCommandItem / CommandGroup::setCommandRegistry），
     // 命令搜索与快速访问自定义清单只从表里取，所以"界面上有、搜不到"不再可能。
-    void setCommandRegistry(RibbonCommandRegistry* reg) { registry_ = reg; }
+    void setCommandRegistry(RibbonCommandRegistry* reg);
     RibbonCommandRegistry* commandRegistry() const { return registry_; }
     int addCommand(int group, int id, ItemSize size, bool toggle = false);
     void refreshCommands();
@@ -484,6 +417,8 @@ private:
         float pageAnimMs = -1.f;
         bool checkBox = false;                     // 勾选项（RibbonCheckBox）
         bool hidden = false;                       // 布局覆盖：隐藏（不占位、不画、不可点）
+        bool commandBound = false, commandHidden = false;
+        bool hiddenNow() const { return hidden || commandHidden; }
         std::vector<MenuItem> menu;                // 非空 = 下拉按钮
         bool split = false;                        // true = 只有箭头区弹菜单
         bool autoSize = false;                     // C5：页面可把 Large 降到 Small
@@ -589,6 +524,7 @@ private:
     void registerCommandItem(int group, int id, const std::string& text, IconId icon,
                              const std::string& tooltip, RibbonCommandKind kind);
     RibbonCommandRegistry* registry_ = nullptr;
+    Connection closingRegistry_;
 
     RibbonDensity density_ = RibbonDensity::Loose;
     RibbonOverflowMode overflow_ = RibbonOverflowMode::AutoCollapse;
@@ -609,8 +545,11 @@ private:
     int lastPressed_ = -1;     // 松开后保留最后按下项，按下光晕才能淡出
     int hoveredGroup_ = -1;
     int hoveredLauncher_ = -1;
+    detail::ItemHover<int> groupFade_, pageFade_;
+    detail::ItemHover<std::pair<int, int>> chipFade_;
     int hoveredGroupBtn_ = -1; // 折叠组的组名按钮
     int hoveredChip_ = -1;     // 画廊首屏的第几条
+    int lastHoveredMenu_ = -1; // 淡出时仍然只画最后命中的区域
     int hoveredMenu_ = -1;     // SplitButton 的箭头区悬停（项下标；和主体各亮各的）
     int pressed_ = -1;
     bool pressedSplitArrow_ = false;  // pressed_ 那一下按的是 SplitButton 的箭头区
@@ -713,6 +652,7 @@ public:
         bool checked = false;
         // 位图图标（非 SVG）：非空时优先于矢量 icon
         ImageRef bitmapIcon;
+        bool bound = false, hidden = false, enabled = true;
     };
 
     // 返回按钮下标；id 已经存在时不再追加，返回已有下标（同 id 不重复）
@@ -737,10 +677,14 @@ public:
     const std::vector<Item>& items() const { return items_; }
     // 按命令注册表刷新名字与图标（id 不在表里的保持原样）
     void syncFromRegistry(const RibbonCommandRegistry& reg);
+    int displayCount() const { return static_cast<int>(visible_.size()); }
+    const Item& displayItem(int index) const;
 
     Signal<> changed;
 
 private:
+    void publishItems();
+    std::vector<int> visible_;
     std::vector<Item> items_;
 };
 
@@ -756,7 +700,7 @@ public:
     void add(int id, IconId icon, const std::string& tooltip = std::string(), bool checked = false);
     void remove(int id);
     void clear();
-    int count() const { return model_->count(); }
+    int count() const { return model_->displayCount(); }
     void setChecked(int id, bool on);
     bool isChecked(int id) const;
     void setMaxVisible(int n);   // 0 = 不限；超出部分收进右端「⋯」
@@ -823,7 +767,7 @@ public:
     int buttonSize() const;
     void setIconExtent(int logicalPx);
     int iconExtent() const;
-    void setTooltip(const std::string& text) { tooltip_ = text; }
+    void setTooltip(const std::string& text) { tooltip_ = text; customTooltip_ = true; }
     const std::string& tooltip() const { return tooltip_; }
 
     Size sizeHint() const override;
@@ -848,7 +792,8 @@ private:
     bool pressed_ = false;
     float hover01_ = 0.f;
     float press01_ = 0.f;
-    std::string tooltip_ = "搜索命令";
+    std::string tooltip_;
+    bool customTooltip_ = false;
 };
 
 // 整条功能区：顶部页签条（+ 右端 Quick Access）+ 下方当前页
@@ -914,7 +859,7 @@ public:
                        bool checked = false);
     void removeQuickAccess(int id);
     void clearQuickAccess();
-    int quickAccessCount() const { return quick_->count(); }
+    int quickAccessCount() const { return quick_->displayCount(); }
     // 共用一份 QAT 数据：宿主可以把自己的 RibbonQuickAccessModel 交给功能区，
     // 于是"内建那排图标"和挂在标题栏 / 页签行的独立 RibbonQuickAccessBar 就是同一份。
     // 传 nullptr 回到内置模型。生命周期归调用方。
@@ -966,7 +911,7 @@ public:
     // 版本号由宿主维护（比如跟软件版本走）；导入时 baseVersion < version 触发"新命令"迁移。
     void setLayoutVersion(int v) { layoutVersion_ = std::max(0, v); }
     int layoutVersion() const { return layoutVersion_; }
-    void setNewCommandsGroupTitle(const std::string& t) { newGroupTitle_ = t; }
+    void setNewCommandsGroupTitle(const std::string& t) { newGroupTitle_ = t; customGroupTitle_ = true; }
     const std::string& newCommandsGroupTitle() const { return newGroupTitle_; }
     // 读出当前布局（页顺序、页标题、可见性、组标题；不含像素与项级细节）
     RibbonLayout exportLayoutModel() const;
@@ -1043,6 +988,8 @@ public:
     // 空查询返回所有可见项（按页/项原序）。宿主自检、或自制搜索结果面板时用。
     std::vector<int> matchingCommandIds(const std::string& query) const;
     void refreshCommands();   // 把表里最新的文本/图标/勾选/可用状态刷到每一页
+    Signal<> commandsRefreshed;
+    bool activateQuickAccess(int id);
 
     // ---- KeyTip（PipeUI RibbonKeyTipOverlay）----
     // Alt 一下把当前页每一项的小徽标显示出来，接着敲字母就能定位；
@@ -1243,11 +1190,13 @@ private:
     bool pressedSearch_ = false;
     bool showQuickDrop_ = true;
     bool showSearch_ = true;
+    detail::ItemHover<int> quickFade_, closeFade_, toolsFade_;
     bool hoverQuickMore_ = false;
     bool pressedQuickMore_ = false;
     int quickMax_ = 8;   // 默认容量 10（PipeUI QAT 默认口径）；0 = 不限制
 
     RibbonCommandRegistry registry_;
+    int shortcutBinding_ = 0;
     bool keyTips_ = false;
     std::string keyTipSeq_;
     bool tabsClosable_ = false;
@@ -1288,7 +1237,8 @@ private:
     int tabRowTrailingExtra() const;   // 搜索槽/内置搜索 + trailing + gap
     // ---- R5 布局覆盖 ----
     int layoutVersion_ = 0;
-    std::string newGroupTitle_ = "新命令";
+    std::string newGroupTitle_;
+    bool customGroupTitle_ = false;
     bool customizeMode_ = false;
     Dialog* customizeDialog_ = nullptr;
     RibbonLayout defaultLayout_;

@@ -1,6 +1,12 @@
 // 独立示例：数据视图 · TreeView / TableView / VirtualList / Splitter
 #include "ui_helpers.h"
 #include "nakedui/model/filter_table_model.h"
+#include "nakedui/core/command.h"
+#include "nakedui/widgets/toolbar.h"
+#include "nakedui/widgets/propertygrid.h"
+#include "nakedui/widgets/listview.h"
+#include "nakedui/widgets/graphicsview.h"
+#include "nakedui/widgets/combobox.h"
 
 #include <memory>
 #include <string>
@@ -10,6 +16,13 @@ using namespace nui;
 
 namespace demo {
 namespace {
+
+class MaterialTable final : public TableView {
+public:
+    using TableView::TableView;
+    CommandRegistry commands;
+    UndoGroup history;
+};
 
 class VirtualRow final : public Widget {
 public:
@@ -98,12 +111,14 @@ VectorTableModel* makeWeldTable() {
 VectorTableModel* makeMaterialTable() {
     static std::vector<std::unique_ptr<VectorTableModel>> keep;
     auto model = std::make_unique<VectorTableModel>();
-    model->setHeaders({"序号", "名称", "规格", "数量", "备注"});
+    model->setHeaders({"序号", "名称", "规格", "数量 (m)", "备注"});
+    model->setColumnIds({"no", "name", "size", "length", "note"});
+    model->setColumnReadOnly(0, true);
     model->setRowCount(12);
     model->setColumnCount(5);
     for (int i = 0; i < 12; ++i) {
         model->setRow(i, {std::to_string(i + 1), "无缝钢管", "DN" + std::to_string(50 + (i % 4) * 50),
-                          std::to_string(4 + i * 3) + " m", i % 3 == 0 ? "已领料" : "待采购"});
+                          std::to_string(4 + i * 3), i % 3 == 0 ? "已领料" : "待采购"});
     }
     keep.push_back(std::move(model));
     return keep.back().get();
@@ -136,7 +151,8 @@ Widget* makeDataPage(Window* win) {
         auto* table = new TableView(splitter);
         table->setModel(makeWeldTable());
         table->setFindReplaceEnabled(true);
-        table->setRowHeight(card->dp(28));
+        table->setAsyncQueriesEnabled(true);
+        table->setRowHeight(28);
         table->setColumnWidths({130, 80, 80, 100, 80});
         table->setColumnsMovable(true);
         table->setAlternatingRowColors(true);
@@ -156,7 +172,7 @@ Widget* makeDataPage(Window* win) {
         table->rowClicked.connect([table, echo](int row) {
             echo->setText("表格点击第 " + std::to_string(row + 1) + " 行：" +
                           std::string(table->model()->cellText(row, 0)) + " · " +
-                          std::string(table->model()->cellText(row, 1)));
+                          std::string(table->cellText(row, 1)));
         });
     }
 
@@ -210,23 +226,104 @@ Widget* makeDataPage(Window* win) {
     // 3. TableView 密集行与自定义行高
     {
         Panel* card = addCard(root, lay, "表格 · 密集行与弹性列",
-                              "拖动标题调整列顺序。点漏斗筛选后，按 Ctrl+F 查找和替换当前结果，F3 查找下一个。");
-        auto* table = new TableView(card);
+                              "首列冻结。右键表头选择列，Shift 单击组合排序。双击编辑，框选后 Ctrl+C / Ctrl+V 复制粘贴，Ctrl+F 查找。");
+        auto* table = new MaterialTable(card);
         table->setMinimumSize(Size(0, card->dp(180)));
         auto* source = makeMaterialTable();
         static std::vector<std::unique_ptr<FilterTableModel>> filters;
         auto& filtered = filters.emplace_back(std::make_unique<FilterTableModel>());
         filtered->setSource(source);
         table->setModel(filtered.get());
+        table->setAsyncQueriesEnabled(true);
+        table->setConditionalFormat([](int, int column, std::string_view text) {
+            if (column == 4 && text == "待采购")
+                return TableView::CellFormat{Color::fromHex(0xFFF0C4), Color::fromHex(0x794900)};
+            return TableView::CellFormat{};
+        });
         table->setFilterEnabled(true);
         table->setFindReplaceEnabled(true);
-        table->setRowHeight(card->dp(34));
+        table->setHeaderMenuEnabled(true);
+        table->setFrozenColumnCount(1);
+        table->setMultiSortEnabled(true);
+        table->setClipboardEnabled(true);
+        table->setUndoEnabled(true);
+        table->setSelectionMode(TableView::SelectionMode::Range);
+        table->setEditable(true);
+        table->setColumnEditor(2, CellEditorFactory::comboBox({"DN50", "DN100", "DN150", "DN200"}));
+        table->setColumnEditor(3, CellEditorFactory::spinBox(0, 10000));
+        table->setRowHeight(34);
         table->setColumnWidths({92, 180, 110, 100, 120});
         table->setColumnsMovable(true);
         table->setStretchLastSection(true);
         table->setAlternatingRowColors(true);
         card->layout()->addWidget(table);
+        auto* actions = addRow(card, card->layout());
+        auto* save = new Button("暂存列布局", actions);
+        auto* restore = new Button("恢复列布局", actions);
+        actions->layout()->addWidget(save);
+        actions->layout()->addWidget(restore);
+        auto* merge = new Button("合并选区", actions);
+        auto* split = new Button("取消合并", actions);
+        actions->layout()->addWidget(merge);
+        actions->layout()->addWidget(split);
+        auto* commands = &table->commands;
+        commands->add(1, "撤销", IconId::None, "撤销上一次修改", "Ctrl+Z");
+        commands->add(2, "重做", IconId::None, "重做上一次修改", "Ctrl+Y");
+        commands->setTextKey(1, "common.undo");
+        commands->setTextKey(2, "common.redo");
+        auto* history = &table->history;
+        history->setActiveStack(&table->undoStack());
+        history->bindActions(*commands, 1, 2);
+        table->setContextCommands(commands, {1, 2});
+        auto* tools = new Toolbar(Toolbar::Orientation::Horizontal, actions);
+        tools->setButtonStyle(Toolbar::ButtonStyle::TextOnly);
+        tools->setCommands(*commands, {1, 2});
+        actions->layout()->addWidget(tools);
+        actions->layout()->addStretch(1);
         auto* echo = new Label("当前行：-", card);
+        merge->clicked.connect([table, echo] {
+            if (table->mergeCells(table->selection())) echo->setText("已合并，原始值保留在模型中");
+        });
+        split->clicked.connect([table, echo] {
+            const auto r = table->selection();
+            if (table->unmergeCell(r.top, table->logicalColumnIndex(r.left))) echo->setText("已恢复显示各格内容");
+        });
+        table->mergeRejected.connect(echo->guard(), [echo](TableView::MergeError error) {
+            using E = TableView::MergeError;
+            if (error == E::InvalidRange) echo->setText("请选择连续的多个单元格，或点击已合并的单元格取消合并");
+            else if (error == E::FrozenBoundary) echo->setText("合并区域不能跨越冻结边界");
+            else if (error == E::Overlap) echo->setText("选区与已有合并区域重叠");
+            else if (error == E::ActiveEditor) echo->setText("请先完成当前编辑");
+            else if (error == E::SourceChanged) echo->setText("数据源已改变，原合并区域失效");
+            else echo->setText("操作会拆散合并区域，请先取消合并");
+        });
+        auto layout = std::make_shared<std::string>();
+        save->clicked.connect([table, layout, echo] {
+            *layout = table->saveState();
+            echo->setText(layout->empty() ? "列布局无效" : "列布局已暂存");
+        });
+        restore->clicked.connect([table, layout, echo] {
+            echo->setText(table->restoreState(*layout) ? "列布局已恢复" : "没有可恢复的列布局");
+        });
+        table->undoStack().failed.connect(echo->guard(), [echo](UndoResult result) {
+            const auto position = "记录 " + std::to_string(result.record) + "，列 " + result.column;
+            if (result.error == UndoError::Conflict) echo->setText(position + " 已被其他操作修改，整批已停止");
+            else if (result.error == UndoError::RollbackFailed) echo->setText(position + " 回滚失败，请核查源数据");
+            else if (result.error == UndoError::MissingTarget) echo->setText("缺少可靠的数据标识，历史已清空");
+            else echo->setText(position + " 拒绝写入");
+        });
+        table->pasteFinished.connect([echo](TableView::PasteResult result) {
+            if (result.error == TableView::PasteError::MergeConflict) {
+                echo->setText("粘贴内容与合并区域冲突，未写入任何单元格");
+                return;
+            }
+            echo->setText(result.error == TableView::PasteError::None ?
+                "已写入 " + std::to_string(result.written) + " 格，跳过 " + std::to_string(result.skipped) +
+                " 格，失败 " + std::to_string(result.failed) + " 格" : "粘贴失败，请检查内容和目标选区");
+        });
+        table->editRejected.connect([echo](int row, int col, const std::string& error) {
+            echo->setText("第 " + std::to_string(row + 1) + " 行，第 " + std::to_string(col + 1) + " 列  " + error);
+        });
         echo->setMuted(true);
         echo->setFontSize(9);
         card->layout()->addWidget(echo);
@@ -235,9 +332,141 @@ Widget* makeDataPage(Window* win) {
                 echo->setText("当前行：-");
                 return;
             }
-            echo->setText("当前行：" + std::string(table->model()->cellText(row, 1)) + " · " +
-                          std::string(table->model()->cellText(row, 2)));
+            echo->setText("当前行：" + std::string(table->cellText(row, 1)) + " · " +
+                          std::string(table->cellText(row, 2)));
         });
+    }
+
+    {
+        auto* card = addCard(root, lay, "管道属性 · PropertyGrid",
+                             "双击值或按 F2 编辑。单击组名折叠分组，Delete 恢复默认值。撤销按原管道回放。");
+        auto* row = addRow(card, card->layout());
+        auto* pipes = new ComboBox(row);
+        pipes->addItem("P-101 主蒸汽");
+        pipes->addItem("P-102 冷凝水");
+        pipes->setCurrentIndex(0);
+        auto* reset = new Button("恢复默认值", row);
+        auto* undo = new Button("撤销", row);
+        auto* redo = new Button("重做", row);
+        row->layout()->addWidget(pipes, 1);
+        row->layout()->addWidget(reset);
+        row->layout()->addWidget(undo);
+        row->layout()->addWidget(redo);
+        auto* grid = new PropertyGrid(card);
+        grid->setMinimumSize({0, card->dp(300)});
+        card->layout()->addWidget(grid);
+        auto* status = new Label("口径的范围为 25 到 600 毫米", card);
+        card->layout()->addWidget(status);
+        auto makePipe = [status](std::string tag, std::string dn) {
+            auto obj = std::make_shared<PropertyObject>();
+            obj->add({"tag", "管道编号", "标识", PropertyType::Text, tag, tag, true});
+            obj->add({"note", "备注", "标识", PropertyType::Text, "", ""});
+            PropertyDescriptor diameter{"dn", "口径 (mm)", "设计/规格", PropertyType::Number, dn, "100"};
+            diameter.minimum = 25; diameter.maximum = 600; diameter.decimals = 0; diameter.step = 5;
+            diameter.validate = [](std::string_view text) {
+                return text.back() == '0' || text.back() == '5' ? "" : "请选择 5 毫米的整数倍";
+            };
+            obj->add(std::move(diameter));
+            obj->add({"material", "材质", "设计/规格", PropertyType::Choice, "碳钢", "碳钢", false,
+                      {"碳钢", "不锈钢", "合金钢"}});
+            obj->add({"insulated", "保温", "设计", PropertyType::Boolean, "true", "false"});
+            obj->add({"inspection", "复检日期", "维护", PropertyType::Date, "2027-06-01", "2027-01-01"});
+            obj->valueChanged.connect(status->guard(), [tag, status](std::string id, std::string value) {
+                status->setText(tag + " · " + id + " = " + value);
+            });
+            return obj;
+        };
+        auto steam = makePipe("P-101", "150"), water = makePipe("P-102", "80");
+        grid->setObject(steam.get());
+        pipes->currentIndexChanged.connect(grid->guard(), [grid, steam, water](int i) {
+            grid->setObject(i == 0 ? steam.get() : water.get());
+        });
+        grid->rejected.connect(status->guard(), [status](std::string id, std::string error) {
+            status->setText(id + " · " + error);
+        });
+        reset->clicked.connect([grid] { grid->resetProperty(grid->currentProperty()); });
+        undo->clicked.connect([grid] { grid->undoStack().undo(); });
+        redo->clicked.connect([grid] { grid->undoStack().redo(); });
+        auto refresh = [grid, undo, redo] {
+            undo->setEnabled(grid->undoStack().canUndo());
+            redo->setEnabled(grid->undoStack().canRedo());
+        };
+        grid->undoStack().changed.connect(refresh);
+        refresh();
+    }
+
+    {
+        auto* card = addCard(root, lay, "管段清单 · ListView",
+                             "共 100,000 项。方向键移动，Home 和 End 跳转，切换排列后保留选中的管段。");
+        auto* row = addRow(card, card->layout());
+        auto* lines = new Button("列表", row);
+        auto* icons = new Button("图标", row);
+        auto* selected = new Label("未选中管段", row);
+        row->layout()->addWidget(lines);
+        row->layout()->addWidget(icons);
+        row->layout()->addWidget(selected, 1);
+        auto* view = new ListView(card);
+        view->setMinimumSize({0, card->dp(240)});
+        view->setItems(100000, [](int index) {
+            const auto id = 120001ULL + index;
+            return ListItem{id, "P-" + std::to_string(id), index % 2 ? IconId::File : IconId::Layers};
+        });
+        card->layout()->addWidget(view);
+        lines->clicked.connect([view] { view->setMode(ListView::Mode::List); });
+        icons->clicked.connect([view] { view->setMode(ListView::Mode::Icons); });
+        view->currentChanged.connect([view, selected](int) {
+            const auto id = view->currentId();
+            selected->setText(id ? "已选管段 P-" + std::to_string(*id) : "未选中管段");
+        });
+        view->setCurrentIndex(50000);
+    }
+
+    {
+        auto* card = addCard(root, lay, "管道布置 · GraphicsView",
+                             "拖拽图元或从空白处框选。中键平移，滚轮围绕光标缩放，Esc 取消拖动。");
+        struct Drawing final : GraphicsView {
+            using GraphicsView::GraphicsView;
+            GraphicsScene content;
+        };
+        auto* view = new Drawing(card);
+        view->setMinimumSize({0, card->dp(250)});
+        auto& scene = view->content;
+        auto station = [&scene](double x, double y, const std::string& name, Color color) {
+            scene.addRect({x, y, 114, 52}, color, 1);
+            scene.addText({x+12, y+8, 94, 36}, name, Color::fromHex(0xFFFFFF), 10, 2);
+        };
+        const auto pipe = Color::fromHex(0x8095AA);
+        scene.addLine({149, 115}, {278, 115}, pipe, 5);
+        scene.addLine({278, 51}, {278, 181}, pipe, 5);
+        scene.addLine({278, 51}, {380, 51}, pipe, 5);
+        scene.addLine({278, 181}, {380, 181}, pipe, 5);
+        station(35, 89, "P-101 泵", Color::fromHex(0x3376AE));
+        station(380, 25, "E-1 预热", Color::fromHex(0x188778));
+        station(380, 155, "E-2 冷却", Color::fromHex(0x188778));
+        scene.addText({180, 80, 80, 30}, "DN150", pipe, 10, 1);
+        view->setScene(&scene);
+        card->layout()->addWidget(view);
+        auto* row = addRow(card, card->layout());
+        auto* reset = new Button("复位视图", row);
+        auto* undo = new Button("撤销移动", row);
+        auto* redo = new Button("重做移动", row);
+        auto* status = new Label("已选择 0 项", row);
+        row->layout()->addWidget(reset);
+        row->layout()->addWidget(undo);
+        row->layout()->addWidget(redo);
+        row->layout()->addWidget(status, 1);
+        reset->clicked.connect([view] { view->resetView(); });
+        undo->clicked.connect([view] { view->undoStack().undo(); });
+        redo->clicked.connect([view] { view->undoStack().redo(); });
+        view->selectionChanged.connect(status->guard(), [view, status] {
+            status->setText("已选择 " + std::to_string(view->selection().size()) + " 项");
+        });
+        auto updateActions = [view, undo, redo] {
+            undo->setEnabled(view->undoStack().canUndo());
+            redo->setEnabled(view->undoStack().canRedo());
+        };
+        view->undoStack().changed.connect(undo->guard(), updateActions);
+        updateActions();
     }
 
     // 4. VirtualList 5000 行

@@ -235,9 +235,11 @@ void DockAutoHideBar::paint(Canvas& c) {
         const Rect cell = tabRect(i);
         const Rect cellButton = cell.adjusted(dp(kRailButtonInset), dp(kRailButtonInset),
                                               dp(kRailButtonInset), dp(kRailButtonInset));
-        if (i == hover_ || cells_[i] == active_ || (i == dropCell_ && !insertMarker_)) {
+        const float level = cells_[i] == active_ || (i == dropCell_ && !insertMarker_) ? 1.f :
+                            i == lastHover_ ? hover01_ : 0.f;
+        if (level > 0.f) {
             const SurfaceGeometry g = makeSurfaceGeometry(cellButton, 4, 0, false, c.scaleFactor());
-            c.fillRoundRect(g.fill, g.fillRadius, ds.railCellHover);
+            c.fillRoundRect(g.fill, g.fillRadius, ds.railCellHover.withAlpha(int(level * ds.railCellHover.a)));
         }
         const auto* page = cells_[i];
         const bool showIcon = labelMode_ != DockAutoHideLabelMode::TextOnly && page->icon() != 0;

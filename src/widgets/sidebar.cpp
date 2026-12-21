@@ -1021,7 +1021,7 @@ void Sidebar::paint(Canvas& c) {
 
         // 关闭键：方块按钮 + 叉号
         if (!closeR.isEmpty()) {
-            if (hoverClose_) {
+            if (close01_ > 0.f) {
                 const Color& cb = st.closeHoverBg;
                 const SurfaceGeometry g = makeSurfaceGeometry(closeR, st.closeRadius, 0, false, c.scaleFactor());
                 c.fillRoundRect(g.fill, g.fillRadius,
@@ -1030,8 +1030,7 @@ void Sidebar::paint(Canvas& c) {
             const int gpx = std::max(1, closeR.w / 2);
             const PathRef g = iconGeometry(IconId::Close, gpx, 1.6f);
             if (g) {
-                const Color gc = hoverClose_ ? detail::mix01(st.closeGlyph, st.closeGlyphHover, close01_)
-                                              : st.closeGlyph;
+                const Color gc = detail::mix01(st.closeGlyph, st.closeGlyphHover, close01_);
                 c.fillPath(g, Point(closeR.x + (closeR.w - gpx) / 2, closeR.y + (closeR.h - gpx) / 2), gc);
             }
         }
@@ -1043,7 +1042,7 @@ void Sidebar::paint(Canvas& c) {
     {
         const Rect g = gripRect();
         if (!g.isEmpty()) {
-            const float t01 = draggingGrip_ ? 1.f : (hoverGrip_ ? grip01_ : 0.f);
+            const float t01 = draggingGrip_ ? 1.f : grip01_;
             const Color lineCol = detail::mix01(st.gripLine, st.gripLineHover, t01);
             const Color dotCol = detail::mix01(st.gripDot, st.gripDotHover, t01);
             const int lw = std::max(1, dp(1));

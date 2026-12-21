@@ -1523,7 +1523,7 @@ std::vector<ColorLayer> TtfFontEngine::colorLayers(FontId id, GlyphId glyphId) {
         base.c = 0.f;
         base.d = -scale;
         appendPaint(*face, tree, pal, fg, scale, base, base, 1.f, 0, 0, out);
-        // COLR 的图层号属于当前 face。交给 outline() 前补回原字形的回退槽位，
+        // COLR 的图层号属于回退字体（当前 face）。交给 outline() 前补回原字形的回退槽位，
         // 否则混排时会把表情的图层号当成主字体里的汉字编号。
         for (auto& layer : out)
             layer.glyph = encodeGlyph(glyphSlot(glyphId), glyphIndexInSlot(layer.glyph));

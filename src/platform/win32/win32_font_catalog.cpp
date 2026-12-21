@@ -114,6 +114,15 @@ void collectFromKey(HKEY root, const wchar_t* subKey, const std::wstring& match,
         while (!file.empty() && file.back() == L'\0') file.pop_back();
         if (file.empty()) continue;
 
+        // 只对匹配的字体查磁盘，避免每次预览都探测全部注册表条目。
+        std::vector<std::wstring>* matches = nullptr;
+        for (const auto& alias : displayNameAliases(valueName)) {
+            const auto a = lower(alias);
+            if (a == target) matches = &exact;
+            else if (a.size() > prefix.size() && a.compare(0, prefix.size(), prefix) == 0) matches = &loose;
+            if (matches) break;
+        }
+        if (!matches) continue;
         std::wstring full = file;
         const bool absolute = file.size() > 2 && file[1] == L':';
         if (!absolute) {
@@ -130,18 +139,7 @@ void collectFromKey(HKEY root, const wchar_t* subKey, const std::wstring& match,
             }
         }
 
-        for (const std::wstring& alias : displayNameAliases(valueName)) {
-            const std::wstring a = lower(alias);
-            if (a == target) {
-                exact.push_back(full);  // 名字完全一致的排前面，优先只加载一个文件
-                break;
-            }
-            // "Arial Bold" / "Arial Black" 这类同族不同字重：engine 会加载后按真实的 bold/italic 再挑
-            if (a.size() > prefix.size() && a.compare(0, prefix.size(), prefix) == 0) {
-                loose.push_back(full);
-                break;
-            }
-        }
+        matches->push_back(std::move(full));
     }
     RegCloseKey(key);
 }

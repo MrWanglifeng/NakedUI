@@ -11,7 +11,7 @@ void VirtualList::setAccessibleRows(std::function<std::string(int)> names) {
 }
 
 std::string VirtualList::accessibleRowName(int row) const {
-    return accessibleRows_ && row >= 0 && row < itemCount_ ? accessibleRows_(row) : std::string();
+    return accessibleRows_ && row >= 0 && row < itemCount() ? accessibleRows_(row) : std::string();
 }
 
 VirtualList::VirtualList(Widget* parent) : ScrollView(parent) {}
@@ -79,6 +79,16 @@ void VirtualList::setOverscan(int rows) {
     rowsDirty_ = true;
     updateRows();
     update();
+}
+
+void VirtualList::trimUnusedRows() {
+    while (static_cast<int>(pool_.size()) > boundCount_) {
+        auto* row = pool_.back();
+        pool_.pop_back();
+        bound_.pop_back();
+        releaseChild(row);
+        delete row;
+    }
 }
 
 void VirtualList::clearPool() {

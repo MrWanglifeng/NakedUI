@@ -40,7 +40,7 @@ else()
 endif()
 
 set(NAKEDUI_DEMO_SYSTEM_LIBS
-    user32 gdi32 imm32 shell32 d3d11 dxgi dcomp uiautomationcore oleaut32 ole32 windowscodecs uuid mpr)
+    user32 gdi32 imm32 shell32 d3d11 dxgi dcomp uiautomationcore oleaut32 ole32 windowscodecs uuid mpr dxguid)
 
 function(nakedui_add_demo target suffix builder)
     add_executable(${target} WIN32
