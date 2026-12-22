@@ -135,6 +135,17 @@ int main() {
               "earlyW=" + std::to_string(early->rect.w) + " fullW=" + std::to_string(full->rect.w) +
                   " (动画未结束)");
     }
+    // 卡片必须是实底：只画语义色时后面的界面会整片透上来（本次修复）。
+    // 卡片内容整体光栅进一张预乘 BGRA 位图，取中心像素看 alpha。
+    if (full && full->image && full->image->width > 0 && full->image->height > 0) {
+        const auto& px = full->image->pixels;
+        const size_t idx = static_cast<size_t>(full->image->height / 2) * static_cast<size_t>(full->image->width) +
+                           static_cast<size_t>(full->image->width / 2);
+        const int alpha = idx < px.size() ? static_cast<int>((px[idx] >> 24) & 0xFFu) : 0;
+        check(alpha >= 250, "卡片中心像素不透明", "alpha=" + std::to_string(alpha));
+    } else {
+        check(false, "卡片中心像素不透明", "没有卡片位图");
+    }
 
     // 离屏平台拿不到显示器工作区，至少验证宿主窗口按卡片包围盒贴合并比卡片略大（透明留边）。
     const Rect g = pw->geometry();

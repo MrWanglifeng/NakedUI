@@ -39,7 +39,7 @@
 ### S1 阴影与发光（drop shadow / inner shadow / glow）—— 2.5 天 —— **已完成**（2026-12-14，见 §10.19）
 
 **现状**：`Widget::shadowExtent()` 只是"告诉父层我要外扩多少"，**没有任何绘制支持**。
-`filterpanel.cpp` 里是"底部硬阴影"（几条半透明矩形），菜单干脆没有投影（OVERVIEW 4.5 已记）。
+`filterpanel.cpp` 里是"底部硬阴影"（几条半透明矩形），菜单干脆没有投影（OVERVIEW 第四节「已知限制」已记）。
 **后果**：卡片、弹层、菜单、悬浮工具栏、焦点光晕全部要各控件自己画硬边。
 **做什么**：`Canvas::drawShadow(Rect, radius, ShadowSpec{offset, blur, spread, color, inset})`；
 内部用可分离盒式模糊（3 次 box ≈ 高斯）生成 8 位 alpha 遮罩并缓存（键 = 尺寸 ^ 圆角 ^ 模糊半径）。
@@ -101,7 +101,7 @@
 
 | 条目 | 现状（代码事实） | 使用者的痛 | 天 |
 |---|---|---|---|
-| S7 模糊（backdrop / 高斯） | 无（OVERVIEW 记 `BlurUtils` 缺） | 弹层"磨砂玻璃"、Mica 背景、模态遮罩虚化 | 3 | **已完成**（2026-12-15，见 §10.33） |
+| S7 模糊（backdrop / 高斯） | 无（能力缺口见 `HANDOFF.md` 附录 B） | 弹层"磨砂玻璃"、Mica 背景、模态遮罩虚化 | 3 | **已完成**（2026-12-15，见 §10.33） |
 | G3 子像素坐标 | 几何是整数 `Rect`，`display_list_canvas` 用 `lround` 取整（`RectF/PointF` 已有，Canvas API 不收） | 125%/150% 缩放下细线闪、1px 边框忽有忽无 | 2 | **已完成**（2026-12-15，见 §10.28） |
 | G8 浮点线宽 | `strokePath(..., int width)`、`drawLine(..., int width)` | 0.5px 分隔线画不出来，只能取整 | 1 | **已完成**（2026-12-15，见 §10.29） |
 | G9 dash offset | `StrokeStyle.dashes` 有、`offset` 无（`stroke.cpp::splitByDash` 从 0 相位起） | 虚线动画（跑马灯边框）、PDF/图表里的相位都丢了 | 0.5 | **已完成**（2026-12-15，见 §10.29） |
@@ -156,7 +156,7 @@ R5 的 10 天已按 §10.49 的评估移出合计，替换成 R6（缩放预览 
 
 ## 六、不属于 Canvas 但同属"地基欠账"的
 
-指向 `docs/OVERVIEW.md` §4.3（`effects` 零实现、`WidgetAnimator` 控件动画编排、多色图标、
+指向 `docs/HANDOFF.md` 附录 A 的 4.3（`effects` 零实现、`WidgetAnimator` 控件动画编排、多色图标、
 `ThemeEditor`、资源打包、i18n），以及 §4.5（菜单真投影、焦点链无障碍语义）。
 滚动惯性/回弹、控件间拖放（现在只有 `WM_DROPFILES` 文件拖入）也在那一类里，不算 Canvas 的账。
 

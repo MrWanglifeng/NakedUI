@@ -1,7 +1,7 @@
 # NakedUI 交接文档：下一步做什么
 
 > 这份文档只回答两件事：**下一步做什么、即将实现的部件长什么样**。
-> 能力总览、尾项全表、已完成部件的已知缺陷，见 `docs/OVERVIEW.md`。
+> 能力总览与已知限制见 `docs/OVERVIEW.md`；尾项全表、缺陷明细、质量基线与历史记录在本文附录 A–D。
 >
 > 基线：2026-12-14，`master`（含同事的 TreeView 高级档 `2fc0524`、`PlainTextEdit`、Popover + 取色系、`GroupBox` / `CardGroupBox`、`Expander` / `AccordionMenu`、`ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar`，以及 Dock 的浮窗容器化 / 浮窗独立于主窗）。接手前先跑一遍第五节的命令，确认基线是绿的。
 
@@ -41,7 +41,7 @@
 ## 三、后续排队（按价值）
 
 1. **容器与导航件** —— 已完成（`GroupBox` / `CardGroupBox` 见 §4.4，`Expander` / `AccordionMenu` 见 §4.7，`ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` 见 §4.8）。
-2. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。2026-12-14 又补完两件：**浮窗自带 `DockContainer`（窗内四边箭头 + 窗内切分）**、**浮窗不随主窗最小化（去 owner + `WS_EX_TOOLWINDOW` + TOPMOST）**；同日二轮把浮窗内拖动的手感对齐主窗（**指针在窗里就一直画落点**、**中央/并组可命中**、**跟手窗压在浮窗和指示层之上**），修掉"拖分割条炸在光栅化里"的崩溃（`Surface::safeClip()` 全覆盖 + 浮窗销毁/延迟删除不再留野指针），并把**页签带显隐改成状态驱动**（拖出一页就收起、拖回来自己恢复），**浮窗最小化改成真的进任务栏**（最小化那一刻临时去掉 `TOOLWINDOW`/`TOPMOST`，从任务栏点回来再装回去），**整组浮窗拖回主窗改成整组搬**（窗内切了好几格也一起回来，并在主窗里并成一格多页）。同日三轮把**工作区（中央区）改成内层停靠世界**（见 §4.9：内部可劈分/并页签/占位拖动调页序，与外层双向隔离，永远钉中央，不可关，关掉最后一篇留空工作区，透视连带存内层树），并补了**两级关闭键 API**。剩四条：浮窗内多格树进快照、主区域被摘走后的 `rebindArea` 是否要"记住原主区域"、一次落点偏移实测、浮窗副格单页的页签拖不动。清单见 `OVERVIEW.md` §4.2。
+2. **Dock 尾项** —— 旧清单大半已落地（透明度、Esc、浮窗原位、整组浮动、键盘轮换、页签溢出都做了）。2026-12-14 又补完两件：**浮窗自带 `DockContainer`（窗内四边箭头 + 窗内切分）**、**浮窗不随主窗最小化（去 owner + `WS_EX_TOOLWINDOW` + TOPMOST）**；同日二轮把浮窗内拖动的手感对齐主窗（**指针在窗里就一直画落点**、**中央/并组可命中**、**跟手窗压在浮窗和指示层之上**），修掉"拖分割条炸在光栅化里"的崩溃（`Surface::safeClip()` 全覆盖 + 浮窗销毁/延迟删除不再留野指针），并把**页签带显隐改成状态驱动**（拖出一页就收起、拖回来自己恢复），**浮窗最小化改成真的进任务栏**（最小化那一刻临时去掉 `TOOLWINDOW`/`TOPMOST`，从任务栏点回来再装回去），**整组浮窗拖回主窗改成整组搬**（窗内切了好几格也一起回来，并在主窗里并成一格多页）。同日三轮把**工作区（中央区）改成内层停靠世界**（见 §4.9：内部可劈分/并页签/占位拖动调页序，与外层双向隔离，永远钉中央，不可关，关掉最后一篇留空工作区，透视连带存内层树），并补了**两级关闭键 API**。剩四条：浮窗内多格树进快照、主区域被摘走后的 `rebindArea` 是否要"记住原主区域"、一次落点偏移实测、浮窗副格单页的页签拖不动。清单见附录 A 的 4.2 节。
 3. **Ribbon 集成面** —— `effects` 消费方、`setRole` 发信号、批量灌命令入口、`applyLayout` 差量节流。
 4. **UIA 收口** —— provider 已写好（TreeView + Ribbon），差的是回归测试；按用户决定最后处理，和 i18n 一批。`PlainTextEdit` / 取色系的 UIA 也并进这一批。
 5. **`effects` 与控件级动画编排** —— 最后做。
@@ -372,5 +372,229 @@ cd D:\QtProject\NakedUI
 1. `ninja -C build` 零告警。
 2. 新能力至少一条单测断言，且相关套件 `fails=0`。
 3. `nakedui_bench --verify` 仍是 `0 px differ`。
-4. `OVERVIEW.md` 的"已具备能力"与"尾项清单"同步更新（做完的移到能力表，新发现的欠账进尾项）。
+4. `OVERVIEW.md` 的"已具备能力"同步更新；新发现的欠账进本文附录 A。
 5. 一个能力一个 commit，message 用 `feat:` / `fix:` / `docs:` 前缀，中文。
+
+## 附录 A：尾项清单（原 OVERVIEW 第四节）
+
+### 4.1 Ribbon 接入与尾项
+
+| # | 项 | 说明 |
+|---|---|---|
+| R-1 | 无障碍 UIA | 已提供 Ribbon、TreeView 等控件的 UIA 接口。`treeview_uia_test` 保留历史挂起分类，在 Windows 上单独复测 |
+| R-2 | 国际化 | 内置命令面板、搜索和自定义窗口接入 `tr()`。应用自己提供的标题和命令可按资源键绑定 |
+| R-3 | `effects` 开关 | `ribbon.h:573` 只有声明，全库无消费方，设了不生效 |
+| R-4 | `setRole` 在角色发生变化时发出 `changed` | 绑定的 Ribbon 自动刷新 |
+| R-5 | 批量添加命令 | 用 `auto update = ribbon.commands().batch()` 包围更新，最外层作用域结束后统一刷新 |
+| R-6 | 页签 hover 预览 | 折叠态悬停 300ms 弹整页缩略图，未做 |
+| R-7 | `RibbonForm` | 独立的 Ribbon 与 Dock 示例使用 `RibbonBar`，尚未把整个外壳纳入截图回归 |
+| — | 动画、就地拖拽 | 已明确排除，不再列 |
+
+### 4.2 Dock 待办（2026-12-13 复核）
+
+**已解决、不再列为尾项**（旧审查记录里挂着的，代码里已经做了）：
+
+- 跟手窗透明度：`dockmanager.cpp:1299` 拖动时 0.88、收进自动隐藏边 0.66。
+- Esc 取消拖拽：16ms 轮询里检 `VK_ESCAPE`，按 `dragOriginArea_/dragOriginIndex_` 放回。
+- 浮窗原位：`FloatOrigin` 记父分割器路径 + 索引 + 比例，`resolveOrigin` 恢复。
+- 整组浮动：`floatGroup` / `beginAreaDrag`，浮窗只剩一页时拖页签可移动现有窗口。
+- 拖拽中 tooltip：`if (moving_) setToolTip({})`，不再跟出小气泡。
+- 键盘：F6 区域轮换、Ctrl+Tab / Ctrl+Shift+Tab 面板轮换，`setKeyboardNavigationEnabled` 可关。
+- 页签 tooltip、页签溢出改滚动键（对齐 `PipeTabBar`）。
+- `clearLayout` 已实现；`collectWidgets` 已不存在（旧"空声明"一条作废）。
+- 新增能力：命名视角 `addPerspective/restorePerspective/savePerspectives`。
+- 落点预览**已是**置顶分层透明窗（`WS_EX_LAYERED|WS_EX_TRANSPARENT` + `UpdateLayeredWindow`），跨窗口也能盖住浮窗；旧记录"在主窗里绘制"作废。
+- 浮窗拖到只剩一页自动收起页签带（`DockArea::setTitleBarAutoHide` + `DockFloatWindow::syncTabs`），与 PipeUI 一致，不再需要切页签才刷新。**2026-12-14 二轮改成"状态驱动"**：规则挂在区域自己身上（`addDockWidget/removeDockWidget/takeDockWidgets` 里按页数重算），浮窗只负责把容器里每块区域都打开它，于是"拖出去再拖回来"页签带会自己恢复，不再依赖谁去记"原来要不要页签"；`endDockDrag/cancelDockDrag` 结束时还会 `syncAllFloatTabs()` 把所有浮窗拉正一遍。
+- 悬停其它浮窗正文给落点提示（多页签：页签带末尾插入线；单页签：整窗描边），以前正文一律无提示。
+- **浮窗自带停靠容器**（2026-12-14）：每扇 `DockFloatWindow` 里挂一棵 `DockContainer`（`content_` / `container()` / `adopt` / `release` / `rebindArea`，`DockArea::setContainer` 把区域的坐标终点换成浮窗容器），浮窗内部因此是真停靠树——**窗内四边箭头、窗内切一刀、把页签插进窗内另一格的页签带**全部复用主窗同一套 `dropTargetAt` / `applyDrop` / `paintDropPreview`，没有第二套判定。`refreshDragTarget` 新增 `dropContainer_`，落点在哪棵树就交给哪棵树的 `applyDrop`。
+- **浮窗独立于主窗**（2026-12-14）：`floatArea` 不再给浮窗设 owner（owned 窗口会被 owner 最小化带着一起隐藏），改用 `WS_EX_TOOLWINDOW`（不进任务栏/Alt+Tab）+ `HWND_TOPMOST`。主窗最小化后浮窗仍在屏上、仍压在主窗之上。
+- **浮窗内拖动的手感与主窗完全一致**（2026-12-14 二轮）：
+  - 落点预览改为"指针在窗里就一直画"（`refreshDragTarget` 浮窗分支不再等 `t.valid()` 才 `show`），和主窗分支同一句 `preview_->show(...)`。
+  - 取消"拖自己页签时排除源区域"的额外规则：浮窗里的单页签也能命中**中央（并组）**与四边（窗内切一刀），只有"整组拖动压在自己这扇窗上"才不给落点（那是"拖出去另开窗"）。拖出成独立窗口仍靠"松手落在所有容器之外"。
+  - `raiseDragGhost()`：指示层是 TOPMOST 层叠窗，每次刷新都会把自己提到最前；跟手窗在每次 `preview_->show` 之后补一次 `HWND_TOPMOST`，于是"拖着的窗"永远压在浮窗和指示层之上。整窗拖动起手（`beginFloatingWindowMove`）同样先提一层，避免被另一扇浮窗压住。
+- **整组浮窗拖回主窗是"整组"回来**（2026-12-14 四轮）：`endDockDrag` 的 `whole` 分支不再只搬
+  `dragArea_` 那一格，而是先把源浮窗容器里的**所有格子**收成一组（`group`，主格排第一占落点方位），
+  **副格先摘、主格最后摘**（主格摘掉时浮窗才看得见"容器空了"并关掉自己），落点用
+  `applyAreaDrop(target, 主格)` 摆位，其余格子的页再 `applyAreaDrop({主格, Center}, 副格)` 并成页签。
+  于是"窗内切了两格的浮窗拖回主窗"= 主窗里一格两页（以前只回主格，副格留在原地变一扇只剩一页的浮窗）。
+  落点仍然沿用主窗规则：中央要落在**非中央区域**上，指针压在画布中心是"不给落点"（不是不允许拖，是那块
+  不能并组）。
+- **浮窗最小化真的进任务栏**（2026-12-14 三轮，按"只在最小化时降格"的方案做）：平时仍是
+  `WS_EX_TOOLWINDOW` + `HWND_TOPMOST`（不占任务栏、永远压在主窗上），点标题栏最小化那一刻
+  临时去掉 `TOOLWINDOW`、降成 `HWND_NOTOPMOST` 再 `minimize()`——于是任务栏里立刻出现按钮、
+  能点回来；`pollTaskbarFloats()`（80ms `Timer`，iconic 的窗口收不到帧，只能轮询）发现它不再
+  iconic 就把 `TOOLWINDOW + TOPMOST` 装回去，位置也回到原处。改样式时 `ShowWindow(SW_HIDE)` →
+  改 ex-style → `SW_SHOWNA`，因为任务栏按钮是 shell 在窗口可见性变化时重算的，光改样式不生效；
+  代价是切换那一瞬间闪一下（已确认接受）。`DockManager::minimizeFloatWindow(Window*)` 是入口。
+- **崩溃修复（拖分割条）**：崩溃转储（`%LOCALAPPDATA%\CrashDumps`，5 份）一致落在软件光栅化里读越界（`Rasterizer::fillRectFast` / `fill`(scanContours) / `sampleGradient`，读地址是 `缓冲基址 + 上 GB`），即"被画的这块 Surface 的 clip/几何已经是乱的"。两条根因都堵上：
+  - `Surface::bounds()/safeClip()`：光栅化所有入口改用它，`clip` 再和像素缓冲范围求交，坏矩形退化成"什么都不画"，不再越界；`fillRectFast`、`fill`、`fillGradient`、`fillRectGradient`、`blitCoverage*`、`blitPremul*`、`blitOpaque`、`blitImage` 全覆盖，像素输出逐位不变（`--verify` 仍 0 px）。
+  - 所有权：`~DockFloatWindow` 不再让容器里的 `DockArea` 跟着窗口一起被 delete（先 `setParent(nullptr)` + `setContainer(主容器)`），`animate()` 删延迟队列里的控件前先从父分割器的 `panes_` 里摘掉——这两处都会留下"父级握着已释放对象"，下一帧重绘就是野指针。
+
+**仍然开放的**：
+
+1. 浮窗仍是自绘无边框（`setFrameless(true)`），是否改成"带系统标题栏"（Win11 圆角/阴影/双击最大化）——待拍板。
+2. 浮窗内拆分后，若"主区域"被拖回主窗或关掉，剩下那块会顶上来当主区域（`rebindArea` 会把 `titleWasVisible_` 重置为 true，多页时页签带必定显示）。想保持原样就还得再加一层"记住原主区域"的状态。
+3. 落点偏移（`dp()` 与物理像素混用）需要真机重测一次。
+4. 跨窗口拖拽只认"主窗 ↔ 浮窗"，第三个不相干窗口不认（PipeUI 也不认，可以留）。
+5. `layers` 场景 `--verify` 有 9939px 的 ±1~2 通道差（图层/平面两条路径的舍入差，非回归项）。
+6. 原浮窗正文按设计仍是"拖出去另开窗"——但只在"松手落在所有停靠容器之外"时成立；压在自己这扇窗的正文中央现在是**并组**（与主窗一致），`dock_test` 有守护用例。
+7. `DockManager::saveState` 的 v4 快照保存各浮窗完整容器树、页序、分割比例、最大化和停靠来源。恢复前校验整份布局。
+8. 浮窗里切出来的**副格只有一页时，页签拖不动**：`beginDockTabDrag` 见"浮动态 + 只有一页"就走 `beginFloatingWindowMove`，而副格不在 `floatWindows_` 里（窗口只认主格），于是整趟拖拽直接被拒。现在副格会显示页签带（多格窗口），所以"显示但抓不动"很显眼——要修得让 `detachDragWindow` 支持从浮窗容器里摘一格，属于单独一条。
+
+### 4.3 库级缺口
+
+| 优先 | 缺什么 | 说明 |
+|---|---|---|
+| P2 | `CommandLinkButton` / `CommandGroup` | 向导、引导卡 |
+| P3 | `Sidebar` / `NavigationBar` / `DockSidebar` / `DocumentTabs` | 与 Dock 标签化打通 |
+| P3 | `StatusBadge` / `NotificationBadge` / `IconWidget` / `ResizeGrip` / `RoundedFocusFrame` | 零碎但便宜，可打包一个版本 |
+
+模块层的整块缺口：`effects`（Glow/WidgetEffects 等，0 实现）、控件级动画编排（`WidgetAnimator` 一类，只有 tween 内核）、多色/分层图标、绘图基元复用层（虚线圆角框、箭头、对勾已有重复实现）、`AutoIconColor` / `BadgeUtils` / `BlurUtils`、`ThemeEditor`、资源打包初始化。
+
+Windows 分支仍待完善光标形状表和 `TableDelegate` 抽象。中英文切换已接入表格、筛选、查找、菜单、对话框与 Ribbon。Android 后端在独立分支维护。
+
+### 4.4 表格行为与限制
+
+- 框选越过视口时按距离连续滚动。松手、失去捕获或更换模型会停止。冻结区只滚动可滚动的内容。
+- 查找命中即停，最坏情况读取筛选结果的全部单元格。指定列时每行只读一格。英文大小写按 ASCII 折叠。
+- 自动行高在超 `autoRowHeightLimit`（默认 5000）行时是"量到才准"。
+- 默认编辑器为 `LineEdit`。可通过 `setColumnEditor` 或 `setCellEditorProvider` 接入选项、整数、小数、日期与时间等编辑器，表内同时只创建一个。
+- 自动列宽只量可见 200 行（`kAutoFitRows = 200`），分布不均时可能偏窄。
+- 布局动画未接（tween 已有）。
+
+`replaceAll` 指定的非负列号越界时返回 0，不写入任何数据。负列号表示不限定列。
+
+### 4.5 窗口与系统集成
+
+- Win11 Snap Layouts 已恢复：最大化按钮报 `HTMAXBUTTON`，按下自己 `toggleMaximize`，悬停靠转发 `WM_NCMOUSEMOVE` 回客户区，按钮高亮不失真。
+- 菜单没有真投影（"控件矩形即脏区"与外扩绘制冲突）。
+- 焦点链（Tab 顺序）是简单顺序，无循环与无障碍语义。
+
+### 4.6 TreeView 剩余
+
+主线（原 A1–A4、B1–B10、C1–C6、D1–D2、E1 共 23 条）已全部落地，只剩三条收尾：
+
+1. `treeview_uia_test` 历史上有同进程取根失败的记录。保留 `deferred` 标签，每次单独运行并记录结果。
+2. `setAllExpanded` 在惰性模型下只展开已加载分支（见缺陷表）。
+3. `treeview_demo` 还没挂进 `gallery`，日常回归只能单独跑这个例子。
+
+## 附录 B：已完成部件的已知缺陷（原 OVERVIEW 第五节）
+
+| 部件 | 现象 | 影响 / 规避 |
+|---|---|---|
+| Ribbon | `effects` 开关无消费方 | 设了没反应，别当功能存在 |
+| Ribbon | `applyLayout` 是"布局即权威" | 传片段会删掉未列出的页/组；宿主必须传完整布局 |
+| Ribbon | 标题带与页签行只是"视觉一体化" | 窗口按钮不在页签行里；彻底合并要改栏高与 `NCHITTEST` 模型 |
+| Ribbon | 页签行搜索是文字按钮 | `Button` 没有图标 API，只能用文字 |
+| TreeView | 同进程 UIA 曾经取根失败 | `treeview_uia_test` 在本轮 Windows 环境复测通过，继续单列，避免与常规必测重复计数 |
+| TreeView | `setAllExpanded` 只展开已加载分支 | 惰性模型下要逐层 `fetchChildren`，一次性全展开拿不到未加载的子孙 |
+| Window | ~~无 Snap Layouts~~ 已修 | 最大化按钮改报 `HTMAXBUTTON`（Snap 浮窗的唯一开关），按下自己 `toggleMaximize` 避免系统重复最大化；悬停转发 `WM_NCMOUSEMOVE` + `WM_NCMOUSELEAVE` 保住自绘高亮。最小化/关闭仍是 `HTCLIENT` |
+| Dock | 浮窗置顶是硬 TOPMOST | 压住所有其它应用窗口（PipeUI 同款取舍）；如果要做"跟着主窗的层级"，得改成 owner + 手动跟随最小化 |
+| Window | 菜单/浮层无真投影 | `Menu::shadowExtent()` 返回 0（"控件矩形即脏区"，不越界绘制），是设计取舍 |
+| 文字 | gamma 校正默认关闭 | 已实现（`EngineOptions::gammaCorrectBlend`，rasterizer 有 gamma 表），默认 `false`；深底浅字是否默认开启待定 |
+| 文字 | 竖排尚未接进控件 | `Canvas::drawTextRotated` 已有且测试通过，但全库没有控件调用它；`Label` 不支持竖排 |
+| gallery | "项目"/"设置"按钮留着点击计数器 | 调试残留，可删 |
+| SegmentedControl | 每段只有文字 | 没有图标 / 每段独立禁用 / Badge；需要时再扩 `items_` 结构 |
+| StatusBar | 没有 `addSeparator()` | 槽位之间只能靠控件自带间距分隔 |
+| BreadcrumbBar | 不接受焦点 | 键盘进不去，「…」折叠菜单只能鼠标点 |
+| ContentPanel | 裁剪依赖圆角半径 | `setContentRadius(0)` 时子控件可越界绘制，flush 场景由调用方保证不越界 |
+
+复核记录（2026-12-13，逐条对着代码与单测查过）：
+
+- 合并前的基线：30 套单测全绿（`fails=0` / `FAIL 0`），`--verify` 仍是 `0 px differ`。
+- 合并 TreeView 高级档后重跑：32 套里 31 套绿，只有 `treeview_uia_test` 红，已按挂起项登记。
+- 2026-12-13 补 `PlainTextEdit` 后：33 套里 32 套绿，仍只有 `treeview_uia_test` 红；`--verify` 仍 0 px differ。
+- 2026-12-13 补 `Popover` + 取色系后：34 套里 33 套绿，仍只有 `treeview_uia_test` 红；`--verify` 仍 0 px differ。
+- 2026-12-13 补 `GroupBox` / `CardGroupBox` 后：35 套里 34 套绿，仍只有 `treeview_uia_test` 红；`--verify` 仍 0 px differ。
+- 2026-12-13 补 `Expander` / `AccordionMenu` 后：36 套里 35 套绿，仍只有 `treeview_uia_test` 红；`--verify` 仍 0 px differ。
+- 2026-12-13 补 `ContentPanel` / `SegmentedControl` / `BreadcrumbBar` / `StatusBar` 后：40 套里 39 套绿，仍只有 `treeview_uia_test` 红（挂起项）；`--verify` 仍 0 px differ。
+- 旧清单里 Dock 的 7 条（透明度、Esc、浮窗原位、整组浮动、拖拽 tooltip、键盘轮换、页签溢出）已在代码里实现，本次从尾项清单移除，改列在 §4.2 的"已解决"里。
+- `replaceAll` 拒绝越界的非负列号，回归测试核对返回值和原始数据。
+- gamma 校正早已实现（默认关闭），旧说法"未定档"不准确，已改写。
+- 文档层小问题已清：`include/nakedui/graphics/canvas.h` 的注释原先指向已删除的 `docs/DEVELOPMENT.md §3`，现已改为 `docs/OVERVIEW.md` 第二节。
+
+## 附录 C：质量基线（原 OVERVIEW 第六节）
+
+从配置好编译器的 PowerShell 在仓库根执行。在不具备交互桌面的节点用 `-Suite auto`，随后在桌面节点另跑 `-Suite desktop`。下列 `required` 会同时执行这两组。
+
+```powershell
+$buildDir = 'build/windows-Release'
+.\build.ps1 -BuildDir $buildDir -Config Release -Generator Ninja --parallel
+if ($LASTEXITCODE) { throw 'Build failed' }
+.\tools\verify_windows.ps1 -BuildDir $buildDir -Config Release -Suite required
+.\tools\verify_windows.ps1 -BuildDir $buildDir -Config Release -Suite deferred
+& "$buildDir/nakedui_bench.exe" --verify
+if ($LASTEXITCODE) { throw 'Pixel verification failed' }
+```
+
+- Windows 测试源按目录统计为 core 16、image 1、model 1、platform 2、raster 47、text 14、widgets 47。新用例用 `nui_unit_test` 注册。配置时核对目标与源码，验证脚本再比对 CTest 清单和 JUnit 结果，拒绝空集合、漏跑、重复、跳过和禁用。JUnit 输出需要 CTest 3.21 及以上。
+- `treeview_uia_test` 涉及 COM/UIA，保留 `deferred` 标签，单独记录执行结果。`dock_bench`、`text_render_demo` 和 `gdi_nfont_compare` 不在用例清单内。
+- `nakedui_bench --verify` 在主场景或视觉原料场景出现单线程与多线程像素差异时返回 1。核对两项差异像素数与最大通道差均为 0。另按 [渲染基线说明](../bench/golden/README.md) 复查 1×、2×、gamma 和 48 张固定控件场景。
+- 在启用 AddressSanitizer 的独立构建目录执行 `./tools/verify_windows.ps1 -BuildDir build/windows-asan -Config RelWithDebInfo -Suite asan`，一次运行 32 项专项用例。若检测时需隔离第三方输入法，只在该目录配置 `-DNAKEDUI_TEST_ISOLATE_IME=ON`，普通桌面测试保留系统输入法。
+- **两侧工具链不同**：NakedUI 自己是 MinGW g++，OnePDF 通过 `add_subdirectory` 用 clang-cl 重编库源码。`-Wunused-private-field` 这类只有 clang 报，所以"零告警"必须两边都编。
+- `--verify` 里 `pixel diff vs flat : 9939 / 8294400 (max delta 2)` 是图层/平面两条路径的已知舍入差，**不是验收项**；只看 `单线程/多线程 0 px differ`。
+- 视觉类改动必须截图比对，且要声明 DPI 感知、等 ≥1s、放大 8–12 倍看细节、用 `GetPixel` 读具体 RGB——只看放大图会被抗锯齿骗过去。
+- 悬停类测试必须"移过去 → 移开 2–3px → 再移回"，光标原地不动不会产生 `WM_MOUSEMOVE`。
+
+## 附录 D：历史文档与 Windows 附录（原 OVERVIEW 第九节及之后）
+
+> 新增模块（2026-12-14，一次补完 A–H，明细见 `INFRA-ADDITIONS-2026-12-14.md`）：
+> `nui::ScrollBar`（`widgets/scrollbar.h`）、`Mat2x3` + `Canvas` 变换栈（`transform.h`）、
+> `nui::Bitmap` 值语义位图 + BMP 解码（`image.h`、`image/`）、`StrokeStyle` dash/join/cap（`stroke.h`）、
+> `nui::TaskQueue` 每线程任务队列 + `Signal::connect(TaskQueue&, …)`（`task_queue.h`）、
+> `Event`/`EventFilter`（`event.h`）、换屏/DPI 通知（`DpiChangeEvent`、`Window::frameDpiChanged`）、
+> `TableModel` 区间通知 + `VirtualList::refreshRows`。`Canvas` 还缺什么见 `docs/CANVAS-GAP.md`。
+
+原来分散的 `DEVELOPMENT.md`（架构与实现知识库）、`RIBBON_GAP.md`（功能区差集与批次记录）、`TREEVIEW_PLAN.md`（树视图清单）、`DOCK_REVIEW.md`（Dock 六轮审查）、`FONT_ENGINE.md`（字体双路径设计）、`README-v1.42.md`（旧版 README 快照）已合并进本文与 `HANDOFF.md`。需要查原始细节时从 git 历史取，删除前的最后一版在提交 `7e48f88`：
+
+```powershell
+git show 7e48f88:docs/DEVELOPMENT.md
+git show 7e48f88:docs/DOCK_REVIEW.md
+```
+
+此前散落在 `docs/` 下的 7 个 Dock 调试脚本（`dbgdrag.ps1`、`dragshot.ps1`、`dropoutside.ps1`、`droprepro.ps1`、`dropsequence.ps1`、`floatback.ps1`、`shot.ps1`）已删除，需要时同样从 `git show 7e48f88:docs/<name>` 取回。
+
+## Windows 桌面扩展
+
+- 表格列号按模型解释，`CellRange` 左右边界按显示顺序解释。按列 ID 保存和还原布局。未指定 ID 时要求列结构与保存时一致。筛选、冻结、隐藏、组合排序、自动扩选、按列编辑器、TSV 和撤销可独立启用。
+- `TableView::mergeCells` 只改视图。命中与视图读取归到左上格，被覆盖的数据保留在模型里。同一主格接收不同粘贴值时，返回 `PasteError::MergeConflict` 且整批零写入。合并区域不可跨冻结边界。切换源、删除记录或更换列 ID 后不按旧下标套用合并。共享同一内置模型的其他视图粘贴时也会先检查筛选合并区。
+- 需要跨排序和筛选撤销时，模型须提供稳定的记录 ID、反查和唯一列 ID。撤销会预检整批内容，外部改动发生冲突时通过 `UndoResult` 报告记录和列。当前编辑器先处理自身的撤销与复制。
+- `VectorTableModel` 提供分块只读快照，`FilterTableModel` 提供映射快照。表格调用 `setAsyncQueriesEnabled(true)` 后，查找窗口与筛选面板优先使用后台任务。没有快照的模型仍走同步入口，旧任务不覆盖新结果。
+- 通用示例的数据视图演示表格、属性编辑、列表和图形场景。数值与颜色、浮层页面可体验十进制步进、日历和时间编辑、输入框、向导等。公共命令、快捷键、撤销栈和语言资源位于 `include/nakedui/core`。各项限制与实测见 [桌面验收记录](WINDOWS-IMPLEMENTATION.md)。
+
+## Windows 构建、测试和安装
+
+从 VS Developer PowerShell 执行。配置和编译需要 CMake 3.20 以上和 Ninja。把变量 `$repo` 设为仓库绝对路径，也可以在仓库根目录执行下面的命令。可通过 `-Toolchain` 传入工具链文件，或在 `-ConfigureArgs` 中增加 CMake 选项。
+
+```powershell
+$repo = (Get-Location).Path
+foreach ($cfg in 'Debug','Release') {
+    $buildDir = Join-Path $repo "build/windows-$cfg"
+    & "$repo/build.ps1" -BuildDir $buildDir -Config $cfg -Generator Ninja --parallel
+    if ($LASTEXITCODE) { throw "build $cfg failed" }
+    ctest --test-dir $buildDir -N
+    ctest --test-dir $buildDir -L '^auto$' --output-on-failure --no-tests=error
+    if ($LASTEXITCODE) { throw "tests $cfg failed" }
+    cmake --install $buildDir --prefix "$repo/build/installed" --config $cfg
+    if ($LASTEXITCODE) { throw "install $cfg failed" }
+}
+```
+
+有交互桌面时另运行 `ctest --test-dir $buildDir -L '^desktop$' --output-on-failure --no-tests=error`。挂起的 `treeview_uia_test` 单独使用 `-L '^deferred$'`。关闭测试用 `-ConfigureArgs '-DBUILD_TESTING=OFF'`。各次执行的测试数量和异常记录见 [桌面验收记录](WINDOWS-IMPLEMENTATION.md)。
+
+安装后可将整个前缀移到任意位置，保留 `include` 和 `lib` 相对布局。在仓库外复制 `tests/consumer`，指定移动后的前缀即可，无需填写其他依赖。
+
+```powershell
+$sdk = Join-Path $env:TEMP "NakedUI SDK $([guid]::NewGuid())"
+Move-Item -LiteralPath "$repo/build/installed" -Destination $sdk
+$sample = Join-Path $env:TEMP "NakedUI sample $([guid]::NewGuid())"
+Copy-Item -LiteralPath "$repo/tests/consumer" -Destination $sample -Recurse
+foreach ($cfg in 'Debug','Release') {
+    cmake -S $sample -B "$sample/$cfg" -G Ninja "-DCMAKE_PREFIX_PATH=$sdk" "-DCMAKE_BUILD_TYPE=$cfg"
+    if ($LASTEXITCODE) { throw "consumer configuration failed" }
+    cmake --build "$sample/$cfg"
+    if ($LASTEXITCODE) { throw "consumer build failed" }
+    & "$sample/$cfg/consumer.exe"
+    if ($LASTEXITCODE) { throw "consumer did not run correctly" }
+}
+```

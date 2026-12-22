@@ -786,13 +786,14 @@ private:
         const Color statusFill(status.r, status.g, status.b,
                                static_cast<uint8_t>(std::lround(static_cast<float>(status.a) *
                                                                kNotificationStatusFillAlpha)));
-        // 状态色半透明底 + 边框；卡片内容全部画进同一张位图，动画期间整体缩放。
+        // 不透明卡片底 + 状态色语义层 + 边框；卡片内容全部画进同一张位图，动画期间整体缩放。
         if (st.toastShadow.a > 0) {
             const int pad = dp(st.shadowPad);
             c.fillRoundRect(Rect(card.x + dp(st.shadowDx), card.y + pad + dp(st.shadowDy),
                                  card.w, card.h),
                             radius + st.shadowPad, st.toastShadow);
         }
+        c.fillRoundRect(card, radius, st.cardBg);
         c.fillRoundRect(card, radius, statusFill);
         c.strokeRoundRect(card, radius, st.toastBorder, std::max(1, visualStroke(c, st.borderWidth)));
 

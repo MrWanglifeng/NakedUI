@@ -71,14 +71,17 @@ Ribbon 三档密度、组折叠与溢出收纳；Dock 四边停靠、并页签�
 
 ### 控件与布局
 
-- 50+ 控件公共头（含 `docktypes.h` 仅类型定义），覆盖输入、选择、数值、取色、容器、导航、命令、数据视图、浮层与窗口外壳：
+- 66 个控件公共头（含 `docktypes.h` 仅类型定义），覆盖输入、选择、数值、取色、日期时间、容器、导航、命令、数据视图、浮层与窗口外壳：
   `Label` `Button` `CheckBox` `RadioButton` `Switch` `ComboBox` `LineEdit` `PlainTextEdit`
-  `SpinBox` `Slider` `ProgressBar` `SegmentedControl` `ColorButton` `ColorPicker` `ColorEditor`
-  `FontComboBox` `Breadcrumb` `GroupBox` `Expander` `AccordionWindow` `AccordionForm`
-  `Panel` `ContentPanel` `Sidebar` `Splitter` `TabWidget` `StatusBar` `TitleBar` `Toolbar`
+  `SpinBox` `DoubleSpinBox` `Slider` `ProgressBar` `SegmentedControl` `ChipRow`
+  `Calendar` `DateEdit` `DateTimeEdit` `TimeField`
+  `ColorButton` `ColorPicker` `ColorEditor` `FontComboBox` `Breadcrumb`
+  `GroupBox` `Expander` `AccordionMenu` `AccordionWindow` `AccordionForm`
+  `Panel` `ContentPanel` `Sidebar` `Splitter` `TabWidget` `StatusBar` `TitleBar` `TitleBarButton` `Toolbar`
   `CommandButton` `CommandGroup` `RibbonBar` `RibbonForm` `ScrollView` `ScrollArea` `ScrollBar`
-  `VirtualList` `Image` `Menu` `Popover` `PopupWindow` `Dialog` `Toast` `Notification`
-  `FileDialog` `TableView` `TreeView` `FilterPanel` `ChipRow` 与 Dock 六件
+  `VirtualList` `ListView` `TableView` `TreeView` `PropertyGrid` `Chart` `GraphicsView`
+  `Image` `Menu` `Popover` `PopupWindow` `Dialog` `InputDialog` `Wizard` `LoadingSpinner`
+  `Toast` `Notification` `FileDialog` `FilterPanel` 与 Dock 六件
 - 盒式布局（伸缩因子 / 最小尺寸回退 / 外边距 / 间距）与 `GridLayout`（跨行跨列、弹性轨道）
 - 信号槽 `Signal<Args...>` 基于 `std::function`，连接返回 ID 可断开，槽内可安全断开自身
 - 样式与控件解耦：`paintButtonVisual` 这类自由函数只认“矩形 + token + 状态”，同一套外观能在表格单元格、自绘容器里复用，零控件对象
@@ -89,11 +92,16 @@ Ribbon 三档密度、组折叠与溢出收纳；Dock 四边停靠、并页签�
 - **`RibbonBar`**：页签条 + 分组 + 大/小项 + 密度三档 + 两种溢出策略（整组折叠 / 滚动档）+ 组折叠弹层 + Quick Access + 画廊 + 双击折叠；SplitButton 的“主体”与“箭头”各自独立按下态，箭头松手才弹菜单
 - **`Dock`**：四边停靠、并页签、十字切分、浮出成独立窗口、自动隐藏侧条、布局快照（JSON）与恢复、跨 HWND 拖拽、`Ctrl+Tab` 切换区域
 - **`AccordionWindow` / `AccordionForm`**：左侧整高 `AccordionMenu` + 右侧内容列；`AccordionForm` 为库内默认窗体，无整宽顶部标题栏，展开时标识标题在手风琴头部、收成窄轨后回到右侧 `TitleBar`；支持圆角窗体外轮廓与手风琴圆角联动、可折叠/展开动画、窄轨点击弹出段内容、段标题加粗与段内正文字号差 2pt 且提供字号设置 API
-- **`TableView`**：104 万行虚拟化、三态排序、值集合筛选与级联、列宽语义对齐 `QHeaderView`、自动行高、列级对齐、格内部件（`CellLayout`）、横/纵网格线独立开关
+- **`TableView`**：104 万行虚拟化、三态排序、值集合筛选与级联、列宽语义对齐 `QHeaderView`、自动行高、列级对齐、格内部件（`CellLayout`）、横/纵网格线独立开关；选中行左侧 2dp 主题色指示条与 TreeView 同口径
+- **`TreeView`**：`TreeModel` 抽象 + 代理（排序 / 过滤，保留命中路径）、惰性加载、多列 + 表头、三档选择、三态勾选、行内编辑、格内真控件与装饰器、拖拽换序改父、固定行高除法 / 可变行高前缀和二分、`saveState` / `restoreState`。展开与收起是**真动画**：收起前把要退场的子行几何一次性快照下来（结构一改这些行就没了），展开后按新行重取，滚动与视口变化只重锚不中断动画；箭头旋转、勾选淡入按 `TreeViewStyle.expand` 过渡，节点首次被绘制也不会瞬跳
+- **`Calendar` / `DateEdit` / `DateTimeEdit` / `TimeField`**：日历支持单日 / 区间选择、`min`/`max` 限制、点标题进 4×3 年视图、月份翻页带方向动画；日格 hover 淡入光晕（与按钮同一处 `paintSurfaceGlow`，同心不偏）、年月标题改为文字变主题色；`TimeField` 是时分秒单列滚动轮，滚轮 / 点上下格 / 方向键都能改，值变化从 ±1 过渡回 0，看起来是真滚了一格
+- **`Chart`**：线 / 柱 / 饼三种图形，平涂 + 1dp 背景色切缝（饼图不再画径向亮斑与白球高光）；折线入场按弧长驱动的笔尖描线（520ms `inOutCubic`），面积、数据点与轴标签随笔尖到达；柱状图入场与数据切换会重播
+- **`SpinBox`**：连点箭头接 `WM_LBUTTONDBLCLK`（系统把第二次按下发成双击，不接就等于丢一次点击），点起来跟手；`PropertyGrid` 内的数值格同样连续编辑
+- **`CommandGroup`**：按 Ribbon 三档密度自动适配，组内承载真 `RibbonButton`；选中滑块按组矩形（含圆角）裁剪，组四周留 4dp 光晕渲染空间；溢出翻页器常态完全透明、只留 chevron，hover / 按下铺主题色底
 - **`Toolbar`**：自绘条目 + `»` 溢出收纳 + 自动换行 + 真控件槽位；DropDown 主体点击只发 `clicked`、箭头弹菜单，两块按下态互不干扰
 - **`LineEdit`**：回显模式 `Normal / NoEcho / Password`（掩码按原码点字节数替换，正文、选区、剪贴板、输入法全按原文）
 - **`ColorPicker`**：外置粗边框取色板、色相/透明度滑轨、`ColorButton` 色块与 Hex/Alpha 显示；取色面板在顶层弹出窗口中继承父级透明度
-- 模态 `Dialog`（焦点锁定 + Tab 循环）与不挡鼠标的 `Toast` / `Notification`
+- 模态 `Dialog`（焦点锁定 + Tab 循环）与不挡鼠标的 `Toast` / `Notification`；两者都是**不透明卡片底 + 语义色层**（成功 / 警告 / 错误各一色 + 左侧类型竖条），长文本压在任意背景上都读得清，入场缩放淡入、到期缩小淡出
 - `Dialog::open(DialogPresentation::NativeWindow)` 可在独立的系统窗口中使用同一套正文、按钮与结果回调。窗口关闭后恢复宿主窗体输入。消息框、确认框和文件浏览器也可指定该模式。
 - **`showFileDialog`**：窗口内自绘文件浏览器，支持打开、保存、选目录、异步搜索、详情和图标视图，以及新建目录、改名与回收站操作。需要跨进程记忆目录时，由宿主加载并保存 `Settings`。
 - **`FontComboBox`**：系统字体枚举、搜索、最近使用和虚拟化预览。
@@ -112,11 +120,16 @@ Ribbon 三档密度、组折叠与溢出收纳；Dock 四边停靠、并页签�
 - `Theme` 是唯一颜色 / 尺寸 / 时长来源，控件只持有解析出的 Style 结构体，换主题整批失效重算
 - **12 套内置主题**：2 套基础主题（`darkModern` / `darkIndustrial`）+ 5 套亮色现代主题 + 5 套暗色现代主题；`Theme::builtinTheme(i)` / `builtinThemeInfo(i)` 可枚举与切换
 - `setAccent()` / `setDensity()` / `checkContrast()` 用于品牌化与可读性自检；`setThemeOverride()` 可让某棵子树挂另一套 token
-- 统一顶层 hover / 按下光晕，主题级 `glowEnabled` 总开关控制；光晕与圆角底色共用同一套 `SurfaceGeometry`
+- 统一顶层 hover / 按下光晕，主题级 `glowEnabled` 总开关控制；光晕只有一处绘制实现 `paintSurfaceGlow`，按钮、日历日格、命令组与功能区翻页器共用同一套 `SurfaceGeometry` 与圆角
 - 14 条内置缓动（含 `cubicBezier`），`tween(&f, a, b, ms, ease)->attach(w)->start()`
 - 帧时钟由平台按 `DwmFlush` 对齐显示器刷新率；没有动画时线程睡在消息队列上
 - `anim::transition` 从当前值替换同一属性的旧动画。`Application::setReducedMotion` 与 `Widget::setMotionEnabled` 提供减少动效及子树开关
-- 页签切换、Ribbon 折叠、Dock 页签翻页、手风琴展开/收起、ComboBox 箭头翻转等均带动画
+- 页签切换、Ribbon 折叠、Dock 页签翻页、手风琴展开/收起、ComboBox 箭头翻转、日期面板进出场均带动画
+- **浮层进出场**：`revealTransform` 按浮层尺寸分级缩放（大面板 0.97）并沿 origin 方向回缩 8dp，配 300ms 淡入 / 220ms 淡出
+- **图表入场**：`Chart::startEnter` / `startDataMix`——折线按笔尖描线画出、柱子与饼片逐项淡入上浮，切换数据时从旧值混到新值
+- **主题切换**：`Window::beginThemeFade` 让整窗穿过底色淡入到新配色，中途取新 token
+- **滚动惯性**：`Application::setScrollInertia(true)` 是总开关，**库默认关闭**，示例程序自行打开；关闭时滚轮与拖动即时落位
+- 命令组与功能区的溢出翻页按钮常态完全透明（只留 chevron），hover / 按下铺主题色底，透明度由主题 token 派生
 
 ## 文件对话框
 
@@ -247,7 +260,7 @@ docs/      OVERVIEW / HANDOFF / CANVAS-GAP / DIRECTORY-PLAN 等
 
 ## 文档
 
-- [`docs/OVERVIEW.md`](docs/OVERVIEW.md) —— 能力总览、尾项清单、已完成部件的已知缺陷
+- [`docs/OVERVIEW.md`](docs/OVERVIEW.md) —— 能力总览：形态、架构、能力清单、已知限制、代码地图、硬约定
 - [`docs/HANDOFF.md`](docs/HANDOFF.md) —— 下一步做什么、即将实现的部件功能需求（第一次接触先看这个）
 - [`examples/NakedUIDemo/README.md`](examples/NakedUIDemo/README.md) —— 示例程序说明与页面组织
 

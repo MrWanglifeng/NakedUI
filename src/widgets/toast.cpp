@@ -268,7 +268,10 @@ public:
                                          card.w + dp(st.shadowPad) * 2, card.h + dp(st.shadowPad) * 2),
                                     radius + st.shadowPad, fade(st.toastShadow));
                 }
-                // 底色：按提示类型的状态色半透明填充（高亮/成功/警告/错误各有语义底色）。
+                // 底色：先铺一层不透明卡片底，再叠语义色。
+                // 原来只画 38% 状态色，后面的界面会整片透上来，长文本读不清；
+                // 现在语义色只负责"这是哪类提示"，实底负责可读性。
+                c.fillRoundRect(card, radius, fade(st.cardBg));
                 c.fillRoundRect(card, radius, fade(statusFill));
                 c.strokeRoundRect(card, radius, fade(st.toastBorder),
                                   std::max(1, visualStroke(c, st.borderWidth)));
