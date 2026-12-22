@@ -135,16 +135,20 @@ int main() {
               "earlyW=" + std::to_string(early->rect.w) + " fullW=" + std::to_string(full->rect.w) +
                   " (动画未结束)");
     }
-    // 卡片必须是实底：只画语义色时后面的界面会整片透上来（本次修复）。
-    // 卡片内容整体光栅进一张预乘 BGRA 位图，取中心像素看 alpha。
+    // 卡片是 95% 实底：只画语义色时后面的界面会整片透上来，全不透明又太死板。
+    // 卡片内容整体光栅进一张预乘 BGRA 位图，取出现次数最多的 alpha（卡片底占绝大多数面积）。
     if (full && full->image && full->image->width > 0 && full->image->height > 0) {
         const auto& px = full->image->pixels;
-        const size_t idx = static_cast<size_t>(full->image->height / 2) * static_cast<size_t>(full->image->width) +
-                           static_cast<size_t>(full->image->width / 2);
-        const int alpha = idx < px.size() ? static_cast<int>((px[idx] >> 24) & 0xFFu) : 0;
-        check(alpha >= 250, "卡片中心像素不透明", "alpha=" + std::to_string(alpha));
+        int hist[256] = {0};
+        for (uint32_t p : px) ++hist[(p >> 24) & 0xFFu];
+        int modeAlpha = 0;
+        for (int a = 1; a < 256; ++a) {
+            if (hist[a] > hist[modeAlpha]) modeAlpha = a;
+        }
+        check(modeAlpha >= 230, "卡片底已压成实底", "alpha=" + std::to_string(modeAlpha));
+        check(modeAlpha < 250, "卡片底保留一点透感", "alpha=" + std::to_string(modeAlpha));
     } else {
-        check(false, "卡片中心像素不透明", "没有卡片位图");
+        check(false, "卡片底已压成实底", "没有卡片位图");
     }
 
     // 离屏平台拿不到显示器工作区，至少验证宿主窗口按卡片包围盒贴合并比卡片略大（透明留边）。

@@ -27,6 +27,8 @@ namespace {
 
 constexpr float kToastMinScale = 0.86f;
 constexpr float kToastStatusFillAlpha = 0.38f;
+// 卡片整体（底色层 + 状态色层）合成后的不透明度：留一点透感，又不至于让背后的界面穿透到读不清。
+constexpr float kToastCardOpacity = 0.95f;
 constexpr int kToastDefaultWidthDp = 260;
 
 float easeOutCubic(float t) {
@@ -247,6 +249,14 @@ public:
             const Color status = kindColor(st, it.kind);
             Color statusFill = status;
             statusFill.a = static_cast<uint8_t>(std::lround(static_cast<float>(status.a) * kToastStatusFillAlpha));
+            // 底色层 alpha 由合成目标反解：状态色层在上，A + B(1 - A) = kToastCardOpacity。
+            // 这样两层叠完正好 95%，不是"底色 95% 再加上状态色"的 97%。
+            const float tintAlpha = static_cast<float>(statusFill.a) / 255.0f;
+            const float baseAlpha = tintAlpha >= kToastCardOpacity
+                                        ? 1.0f
+                                        : (kToastCardOpacity - tintAlpha) / (1.0f - tintAlpha);
+            const Color cardBase =
+                st.cardBg.withAlpha(static_cast<int>(std::lround(255.0f * std::clamp(baseAlpha, 0.f, 1.f))));
 
             // 缩放围绕卡片中心：小→大出现，大→小消失；文字/图标/关闭按钮一起缩放。
             if (scaled) {
@@ -268,10 +278,9 @@ public:
                                          card.w + dp(st.shadowPad) * 2, card.h + dp(st.shadowPad) * 2),
                                     radius + st.shadowPad, fade(st.toastShadow));
                 }
-                // 底色：先铺一层不透明卡片底，再叠语义色。
-                // 原来只画 38% 状态色，后面的界面会整片透上来，长文本读不清；
-                // 现在语义色只负责"这是哪类提示"，实底负责可读性。
-                c.fillRoundRect(card, radius, fade(st.cardBg));
+                // 底色：先铺卡片底，再叠语义色。两层合成后约 95% 不透明（kToastCardOpacity），
+                // 状态色只负责"这是哪类提示"，底色负责可读性，同时保留一点透感。
+                c.fillRoundRect(card, radius, fade(cardBase));
                 c.fillRoundRect(card, radius, fade(statusFill));
                 c.strokeRoundRect(card, radius, fade(st.toastBorder),
                                   std::max(1, visualStroke(c, st.borderWidth)));

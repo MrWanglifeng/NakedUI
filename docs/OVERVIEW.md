@@ -46,7 +46,7 @@
 | 布局 | 盒式布局（横/纵、伸缩、间距、边距）+ `GridLayout`（`Fixed`/`Stretch`/`Content` 轨道、跨行列） |
 | 样式 | token 表、12 套内置主题（2 基础 + 5 亮 + 5 暗现代）、三级覆盖、样式函数与控件解耦、14 条 tween 缓动 |
 | 动效与光效 | `paintSurfaceGlow` 是**唯一**一处光晕绘制实现（按钮 / 日历日格 / 命令组 / 功能区翻页器共用，同心同圆角）；浮层分级缩放 + 8dp 上浮 + 组透明（300/220ms）；图表入场与数据切换；主题切换穿底淡入；`Application::setScrollInertia` 滚动惯性总开关（默认关）；`Application::setReducedMotion` 与 `Widget::setMotionEnabled` 逐级可关 |
-| 浮层 | 菜单级联、Tooltip、Toast / Notification（不透明卡片底 + 语义色层 + 左侧类型竖条、堆叠与排队、入场缩放淡入 / 到期缩小淡出、可带操作按钮）、Esc/点外关闭、贴边翻转定位 |
+| 浮层 | 菜单级联、Tooltip、Toast / Notification（95% 实底卡片 + 语义色层 + 左侧类型竖条、堆叠与排队、入场缩放淡入 / 到期缩小淡出、可带操作按钮）、Esc/点外关闭、贴边翻转定位 |
 | 滚动 | `ScrollView`（视口裁剪 + 子控件剔除）、`ScrollArea`、`VirtualList`（池化 + 变高前缀和）；滚动条三态策略 × 两档位置、静止 4dp / 显形 9dp、宽判定带 |
 | 窗口 | 无边框窗口、自绘标题栏（五段布局 + 插槽）、窗口按钮、缩放边、跨 DPI、1px 描边 |
 | 资源 | SVG 路径解析（91 个字形 / 266 条路径，供 51 个 `IconId` 取用）、PNG 解码、位图、九宫格 |
@@ -85,7 +85,7 @@
 - **原生 Acrylic 与派生表面透明度（2026-12 新增）**：`Window::setAcrylicBackdrop(true, opacity)` 在 Win11 走 DWM 材质 + DirectComposition 透明合成，旧系统回退背景抓取模糊；透明窗体子树内的控件按窗口强度派生表面透明度，只作用于表面底色填充，边框、文字、图标与强交互指示控件（`RadioButton` / `CheckBox` / `Switch` / `Slider` / `ProgressBar` / `SegmentedControl`）保持不透明；`Popover` / `Menu` / `ComboBox` 下拉等顶层弹层自动判断父部件透明状态并沿嵌套层级继承。
 - **取色系**：`ColorPickerPanel`（饱和度/明度板 + 色相条 + 透明度条 + 16 格预设）、`ColorEditor`（RGB / HSV / Hex / Alpha 四种输入互相同步）、`ColorPickerPopup`（Panel + Editor 装进 Popover）、`ColorButton`（色块 + Hex + 下拉箭头）。HSV↔RGB 全网格往返最大通道误差 0；拖动时只脏色板/色相条/透明度条；出口永远是一个 `Color`（直通 alpha，不做预乘）；色相在灰阶/纯黑上保留上一次的值，不会拖回明度时跳回红。取色板边框绘制在板外紧贴边缘。
 - **Dialog**：卡片式布局，`OverlayPolicy::Modal`，`setCardWidth` / `setCardMaxHeight` / `setBodyMinHeight` / `setBodyScrollable` / `buttonAt` / `setButtonEnabled` / `cardSize`。
-- **Toast / Notification**：卡片先铺不透明 `OverlayStyle::cardBg`，再叠语义色层（`toastInfo` / `toastSuccess` / `toastWarning` / `toastError`）与左侧类型竖条——底色不再是"半透明语义色"，长文本压在任何背景上都读得清。Toast 顶部弹出、多条堆叠（`toastGap`）、入场缩放淡入 / 到期缩小淡出、可点击关闭；`Notification` 默认独立顶层窗口（不改主窗脏区），支持标题 + 正文 + 操作按钮、同屏上限与排队提升、`dismiss` / `dismissAll`，卡片内容整体光栅后随动画缩放。
+- **Toast / Notification**：卡片先铺 `OverlayStyle::cardBg` 实底、再叠语义色层（`toastInfo` / `toastSuccess` / `toastWarning` / `toastError`）与左侧类型竖条，两层合成后 95% 不透明（`kToastCardOpacity` / `kNotificationCardOpacity`，底色层 alpha 由这个目标反解）——既不是"半透明语义色"那样被背景穿透到读不清，也不至于死板无透感。Toast 顶部弹出、多条堆叠（`toastGap`）、入场缩放淡入 / 到期缩小淡出、可点击关闭；`Notification` 默认独立顶层窗口（不改主窗脏区），支持标题 + 正文 + 操作按钮、同屏上限与排队提升、`dismiss` / `dismissAll`，卡片内容整体光栅后随动画缩放。
 - **Dock**：分割树、四步落点（容器四边条 + 区域十字 + 页签插入光标）、页签拖拽浮出与拖回、整组浮出（拖标题带 / 拖页签组）、浮窗停回原位（记父分割器路径 + 索引 + 比例）、跟手窗透明度（拖动 0.88 / 收进自动隐藏边 0.66）、拖拽中抑制 tooltip、Esc 取消、Flyout 四边自动隐藏、页签溢出改滚动键、JSON v4 快照（兼容 v2 和 v3）、命名视角（perspective）、真中央块、Toast 抬到模态之上、F6 区域轮换与 Ctrl+Tab 面板轮换、跨窗口（主窗 ↔ 浮窗）拖拽。
 - **字体**：双路径可切换——GDI `GetGlyphOutlineW` 与自研 `TtfFontEngine`（`nkfont`：GPOS、CFF、可变字体、彩色字形、子集化、回退链），默认走自研路径。
 

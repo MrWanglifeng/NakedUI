@@ -23,6 +23,8 @@ namespace {
 
 constexpr float kNotificationMinScale = 0.86f;
 constexpr float kNotificationStatusFillAlpha = 0.32f;
+// 卡片整体（底色层 + 状态色层）合成后的不透明度，与 Toast 同档：留一点透感又保证可读。
+constexpr float kNotificationCardOpacity = 0.95f;
 constexpr int kNotificationDefaultMaxVisible = 3;
 constexpr int kNotificationDefaultWidthDp = 340;
 int g_nextNotificationId = 0;
@@ -786,14 +788,21 @@ private:
         const Color statusFill(status.r, status.g, status.b,
                                static_cast<uint8_t>(std::lround(static_cast<float>(status.a) *
                                                                kNotificationStatusFillAlpha)));
-        // 不透明卡片底 + 状态色语义层 + 边框；卡片内容全部画进同一张位图，动画期间整体缩放。
+        // 底色层 alpha 由合成目标反解：状态色层在上，A + B(1 - A) = kNotificationCardOpacity。
+        const float tintAlpha = static_cast<float>(statusFill.a) / 255.0f;
+        const float baseAlpha = tintAlpha >= kNotificationCardOpacity
+                                    ? 1.0f
+                                    : (kNotificationCardOpacity - tintAlpha) / (1.0f - tintAlpha);
+        const Color cardBase =
+            st.cardBg.withAlpha(static_cast<int>(std::lround(255.0f * std::clamp(baseAlpha, 0.f, 1.f))));
+        // 卡片底 + 状态色语义层 + 边框；卡片内容全部画进同一张位图，动画期间整体缩放。
         if (st.toastShadow.a > 0) {
             const int pad = dp(st.shadowPad);
             c.fillRoundRect(Rect(card.x + dp(st.shadowDx), card.y + pad + dp(st.shadowDy),
                                  card.w, card.h),
                             radius + st.shadowPad, st.toastShadow);
         }
-        c.fillRoundRect(card, radius, st.cardBg);
+        c.fillRoundRect(card, radius, cardBase);
         c.fillRoundRect(card, radius, statusFill);
         c.strokeRoundRect(card, radius, st.toastBorder, std::max(1, visualStroke(c, st.borderWidth)));
 

@@ -126,20 +126,24 @@ int main() {
               "alpha=" + std::to_string(full->color.a));
     }
 
-    // 卡片必须是实底：只画语义色时后面的界面会整片透上来（本次修复）
+    // 卡片是 95% 实底：只画语义色时后面的界面会整片透上来；全不透明又太死板，留一点透感。
+    // 状态色层叠在底色层上，底色 alpha 由 toast.cpp 的 kToastCardOpacity 反解得到。
     {
         const DrawCmd* base = nullptr;
         long bestArea = 0;
         for (const DrawCmd& c : fullList.cmds) {
-            if (c.type != CmdType::FillRoundRect || c.color.a < 250 || !sameRgb(c.color, st.cardBg)) continue;
+            if (c.type != CmdType::FillRoundRect || c.color.a < 230 || !sameRgb(c.color, st.cardBg)) continue;
             const long area = static_cast<long>(c.rect.w) * c.rect.h;
             if (area > bestArea) {
                 bestArea = area;
                 base = &c;
             }
         }
-        check(base != nullptr, "卡片有不透明实底", base ? rectStr(base->rect) : "未找到");
-        if (base && full) check(base->rect == full->rect, "实底与卡片同矩形", rectStr(base->rect));
+        check(base != nullptr, "卡片有 95% 实底", base ? rectStr(base->rect) : "未找到");
+        if (base && full) {
+            check(base->rect == full->rect, "实底与卡片同矩形", rectStr(base->rect));
+            check(base->color.a < 250, "实底保留一点透感", "alpha=" + std::to_string(base->color.a));
+        }
     }
 
     // ---- 2. 自然到期离场缩小 ----
