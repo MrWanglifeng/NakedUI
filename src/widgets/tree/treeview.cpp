@@ -126,6 +126,7 @@ void TreeView::setCheckMode(CheckMode mode) {
 
 void TreeView::setCheckState(int id, CheckState state) {
     if (!model_->checkable(id)) return;
+    seedPaintCaches(id);
     if (usingDefaultModel()) {
         const int value = state == CheckState::Checked ? 1 : (state == CheckState::Partial ? 2 : 0);
         owned_->setCheckState(id, value);
@@ -141,6 +142,8 @@ TreeView::CheckState TreeView::checkState(int id) const {
 }
 
 void TreeView::toggleCheck(int id) {
+    if (!model_->checkable(id)) return;
+    seedPaintCaches(id);
     model_->setChecked(id, checkState(id) != CheckState::Checked);
 }
 
@@ -154,10 +157,75 @@ bool TreeView::isExpanded(int id) const {
     return contains(id) && model_->hasChildren(id) && isOpen(id);
 }
 
-void TreeView::stopBranch() {
-    if (!branch_.id) return;
+// 分支动画的几何全部停在内容坐标系里（rowTop 是内容 y，滚动不改它），
+// 所以滚动/改视口只需要按新视口重算可见高度，动画本身照走。
+TreeView::Branch TreeView::branchSnapshot(int id, bool opening) const {
+    Branch next;
+    const int row = rowOfId(id);
+    if (row < 0) return next;
+    const Rect view = contentViewport();
+    const int end = subtreeEnd(row);
+    next.top = rowTop(row + 1);
+    next.height = rowTop(end) - next.top;
+    if (next.height <= 0 || next.top >= view.bottom()) return next;
+    next.extent = std::min(next.height, view.bottom() - next.top);
+    next.id = id;
+    next.parent = row;
+    next.opening = opening;
+    next.tail = opening ? end : row + 1;
+    if (!opening) {
+        // 收起前把要退场的子行几何一次性抄下来：结构一改，这些行就从 rows_ 里没了。
+        const auto widths = columnWidths();
+        for (int i = row + 1; i < end && rowTop(i) < view.bottom(); ++i)
+            next.children.emplace_back(idAtRow(i), geomOfRow(i, widths, viewport().w));
+    }
+    return next;
+}
+
+void TreeView::resetBranch() {
     anim::stopTransition(this, &reveal_);
     branch_ = {};
+    branchPainted_ = false;
+}
+
+void TreeView::cancelBranch() {
+    if (!branch_.id) return;
+    if (!branchPainted_) {
+        // 起步第一帧里来的结构/布局抖动：几何还能用，重锚让动画活下来。
+        reanchorBranch();
+        return;
+    }
+    resetBranch();
+}
+
+void TreeView::reanchorBranch() {
+    if (!branch_.id) return;
+    const Rect view = contentViewport();
+    const int visible = std::max(0, view.bottom() - branch_.top);
+    branch_.extent = std::min(branch_.height, visible);
+    if (branch_.extent <= 0) {
+        // 整个分支滚出视口：留着几何会让 treePoint 把命中区算错。
+        // 丢掉几何但保留 reveal_ 的 tween，让它自己走完（onFinished 会再清一次）。
+        branch_ = {};
+        branchPainted_ = false;
+        return;
+    }
+    // 收起中的子行一旦从 rows_ 里消失就定位不回来了（行的位置没有变，抄下来的几何仍然有效），
+    // 还在 rows_ 里的按当前行位置修正，避免同一帧里插入/删除行把退场子行画错位置。
+    if (!branch_.opening) {
+        const auto widths = columnWidths();
+        for (auto& [id, geom] : branch_.children) {
+            const int row = rowOfId(id);
+            if (row >= 0) geom = geomOfRow(row, widths, viewport().w);
+        }
+    }
+}
+
+void TreeView::seedPaintCaches(int id) {
+    if (!chevronAnim01_.contains(id) && model_->hasChildren(id))
+        chevronAnim01_.emplace(id, isOpen(id) ? 1.f : 0.f);
+    if (!checkAnim01_.contains(id) && checkMode_ != CheckMode::None && model_->checkable(id))
+        checkAnim01_.emplace(id, checkState(id) == CheckState::Unchecked ? 0.f : 1.f);
 }
 
 int TreeView::revealedHeight() const {
@@ -178,30 +246,15 @@ Point TreeView::treePoint(Point local) const {
 void TreeView::setExpanded(int id, bool on) {
     if (!contains(id) || (!on && model_->wantsExpanded(id)) || on == isOpen(id)) return;
     const float from = branch_.id == id ? reveal_ : (on ? 0.f : 1.f);
-    stopBranch();
+    resetBranch();
     const auto motion = style().expand;
     const auto view = contentViewport();
-    const bool animate = motion.ms > 0 && motionEnabled() && window() && window()->isShown() &&
+    // 动画不再要求「已经挂在显示的窗口上」：tween 走全局动画表，没窗口时推进无害，
+    // 等控件挂进窗口正好接上。还能不能画出来由几何决定（行是否落在视口里）。
+    const bool animate = motion.ms > 0 && motionEnabled() &&
         !widgetFactory_ && explicitWidgets_.empty() && !editor_ && !rowRect(id).intersected(view).isEmpty();
     Branch next;
-    auto snapshot = [&] {
-        const int row = rowOfId(id);
-        if (row < 0) return;
-        const int end = subtreeEnd(row);
-        next.top = rowTop(row + 1);
-        next.height = rowTop(end) - next.top;
-        if (next.height <= 0 || next.top >= view.bottom()) return;
-        next.extent = std::min(next.height, view.bottom() - next.top);
-        next.id = id;
-        next.parent = row;
-        next.opening = on;
-        next.tail = on ? end : row + 1;
-        if (!on) {
-            const auto widths = columnWidths();
-            for (int i = row + 1; i < end && rowTop(i) < view.bottom(); ++i)
-                next.children.emplace_back(idAtRow(i), geomOfRow(i, widths, viewport().w));
-        }
-    };
+    seedPaintCaches(id);
     if (on) {
         collapsed_.erase(id);
         if (model_->isLazy(id)) {
@@ -209,15 +262,16 @@ void TreeView::setExpanded(int id, bool on) {
             model_->fetchChildren(id);
         }
     } else {
-        if (animate) snapshot();
+        if (animate) next = branchSnapshot(id, false);
         collapsed_.insert(id);
         openedLazy_.erase(id);
     }
     if (contains(id)) {
         reflowBranch(id);
-        if (animate && on) snapshot();
+        if (animate && on) next = branchSnapshot(id, true);
         if (next.id && view.y == scrollY() && rowOfId(id) == next.parent && isOpen(id) == on) {
             branch_ = std::move(next);
+            branchPainted_ = false;
             reveal_ = from;
             anim::tween(&reveal_, from, on ? 1.f : 0.f, motion.ms, motion.ease)
                 ->attach(this)->onFinished([this] { branch_ = {}; })->start();
@@ -294,7 +348,7 @@ void TreeView::appendChildren(int parent, int depth, std::vector<Row>& into) con
 }
 
 void TreeView::rebuild() {
-    stopBranch();
+    resetBranch();
     rows_.clear();
     rows_.reserve(static_cast<size_t>(model_->rootCount()));
     appendChildren(0, 0, rows_);
@@ -304,7 +358,7 @@ void TreeView::rebuild() {
 }
 
 void TreeView::replaceRows(int first, int end, const std::vector<Row>& replacement) {
-    stopBranch();
+    resetBranch();
     for (int i = first; i < end; ++i) rowIndex_.erase(idAtRow(i));
     rows_.erase(rows_.begin() + first, rows_.begin() + end);
     rows_.insert(rows_.begin() + first, replacement.begin(), replacement.end());
@@ -347,7 +401,7 @@ void TreeView::onStructureChanged() {
 }
 
 void TreeView::onChildInserted(int parent, int index) {
-    stopBranch();
+    cancelBranch();
     const int parentRow = rowOfId(parent);
     if (parent != 0 && (parentRow < 0 || !isOpen(parent))) {
         update();  // 被折叠的父节点可能需要显示箭头
@@ -369,7 +423,7 @@ void TreeView::onChildInserted(int parent, int index) {
 }
 
 void TreeView::onChildRemoved(int parent, int index) {
-    stopBranch();
+    cancelBranch();
     const ViewAnchor anchor = viewAnchor();
     const int parentRow = rowOfId(parent);
     const bool hadVisibleChildren = parentRow >= 0 && parentRow + 1 < visibleRowCount() &&
@@ -393,7 +447,7 @@ void TreeView::onNodeChanged(int id) {
         const int height = logicalHeightFor(id);
         if (height != item.heightLogical) {
             const ViewAnchor anchor = viewAnchor();
-            stopBranch();
+            cancelBranch();
             item.heightLogical = height;
             updateRowTops(row);
             restoreAnchor(anchor);
@@ -590,7 +644,7 @@ Size TreeView::contentSize() const {
 }
 
 void TreeView::refreshLayout() {
-    stopBranch();
+    cancelBranch();
     setScrollOffset(scrollX(), scrollY());
     layoutCellWidgets();
     update();
@@ -602,8 +656,8 @@ void TreeView::notifyStyleChanged() {
     refreshLayout();
 }
 
-void TreeView::onViewportResized() { stopBranch(); layoutCellWidgets(); }
-void TreeView::onScrollChanged() { stopBranch(); layoutCellWidgets(); }
+void TreeView::onViewportResized() { reanchorBranch(); layoutCellWidgets(); }
+void TreeView::onScrollChanged() { reanchorBranch(); layoutCellWidgets(); }
 
 void TreeView::setSelection(int current, std::set<int> ids, bool scroll) {
     const bool currentDidChange = current_ != current;

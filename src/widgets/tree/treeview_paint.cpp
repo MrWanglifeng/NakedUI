@@ -521,6 +521,8 @@ void TreeView::paintContent(Canvas& c, const Rect& view) {
         if (!branch_.id) {
             drawRange(first, end, view);
         } else {
+            // 分支真的画到屏幕上了：起步宽限期到此结束，之后的滚动/结构事件按正常语义处理。
+            branchPainted_ = true;
             const auto& b = branch_;
             drawRange(first, std::min(end, b.parent + 1), view);
             const int h = revealedHeight();

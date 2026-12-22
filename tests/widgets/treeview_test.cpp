@@ -2,6 +2,7 @@
 // 期望输出末行 fails=0。
 #include "nakedui/graphics/font.h"
 #include "nakedui/theme/theme.h"
+#include "nakedui/anim/anim.h"
 #include "nakedui/widgets/button.h"
 #include "nakedui/widgets/lineedit.h"
 #include "nakedui/widgets/menu.h"
@@ -205,7 +206,9 @@ void testPaint() {
     check(lines + paths >= 1, "展开箭头画了", std::to_string(lines) + "/" + std::to_string(paths));
 
     // 勾一个再画：勾选框从描边变填色
+    // 勾选现在是过渡动画（首帧画到旧值、180ms 淡入），要断言"终态外观"就得先把它推完。
     tv.setCheckState(p, TreeView::CheckState::Checked);
+    anim::finishAll();
     DisplayList list2;
     DisplayListCanvas c2(list2, Rect(0, 0, 320, 160), 1.f);
     tv.paintContent(c2, Rect(0, 0, 320, 160));

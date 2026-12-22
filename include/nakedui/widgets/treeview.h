@@ -336,7 +336,19 @@ private:
         std::vector<std::pair<int, RowGeom>> children;
     } branch_;
     float reveal_ = 0;
-    void stopBranch();
+    // 分支动画还没画出过第一帧：这期间到达的滚动/布局抖动只重锚，不掐动画。
+    // 首次点击折叠时焦点、hover、滚动条可见性会在同一帧里各引发一次布局，
+    // 原来这一下会把刚起步的 180ms 动画当场取消，表现就是「第一次点没有动画」。
+    bool branchPainted_ = false;
+    // 结构变了：无条件停 tween、丢几何（切换节点、增删行、重建、改行高）。
+    void resetBranch();
+    // 声明结构的路径：第一帧内降级为重锚，其余同 resetBranch。
+    void cancelBranch();
+    // 滚动/视口变了：只按新视口重算可见高度，动画照走。
+    void reanchorBranch();
+    Branch branchSnapshot(int id, bool opening) const;
+    // 状态改变前先把旧值播种进绘制缓存，避免「首次画到就是新状态」导致箭头/勾选瞬跳。
+    void seedPaintCaches(int id);
     int revealedHeight() const;
     Point treePoint(Point local) const;
     // 行内可点部件（1=展开箭头，2=勾选框）的悬停/按下光晕状态

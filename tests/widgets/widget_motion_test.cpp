@@ -179,6 +179,87 @@ void branchMotion() {
     CHECK(tailY() == folded);
     window.close();
 }
+// A 型回归：「只有第一次折叠没动画」。
+// 1) 树还没进已显示的窗口时首次折叠也要插值（animate 不再要求 window()/isShown()）；
+// 2) 起步第一帧内插进来的布局刷新 / 结构变化 / 视口变化只重锚，不能把动画吞掉。
+void branchFirstFold() {
+    Window window;
+    window.resize(500, 400);
+    auto* tree = new TreeView(&window);          // 刻意不 show：等价于「页面还没挂进布局」
+    tree->setGeometry({0, 0, 460, 350});
+    const int root = tree->addNode(0, "root");
+    const int child = tree->addNode(root, "child");
+    tree->addNode(root, "child2");
+    tree->addNode(0, "tail");
+    auto tailY = [&] {
+        DisplayList list;
+        DisplayListCanvas canvas(list, tree->rect(), tree->scaleFactor());
+        tree->paintContent(canvas, tree->rect());
+        for (const auto& cmd : list.cmds)
+            if (cmd.type == CmdType::Text && cmd.text == "tail") return cmd.rect.y;
+        return -1;
+    };
+    const int expanded = tailY();
+    CHECK(expanded > 0);
+
+    tree->setExpanded(root, false);
+    anim::tickAll(32);
+    const int middle = tailY();
+    CHECK(middle > 0 && middle < expanded);
+
+    // 布局刷新插进来（分支还没画过第一帧）
+    tree->setExpanded(root, true);
+    anim::finishAll();
+    tree->setExpanded(root, false);
+    tree->notifyStyleChanged();
+    anim::tickAll(32);
+    const int afterRefresh = tailY();
+    CHECK(afterRefresh > 0 && afterRefresh < expanded);
+
+    // 结构变化插进来（同一帧内）
+    tree->setExpanded(root, true);
+    anim::finishAll();
+    tree->setExpanded(root, false);
+    tree->removeNode(child);
+    anim::tickAll(32);
+    const int afterRemove = tailY();
+    CHECK(afterRemove > 0 && afterRemove < expanded);
+    anim::finishAll();
+    CHECK(tree->visibleRowCount() == 2);
+
+    // 视口变化插进来
+    tree->addNode(root, "child");
+    tree->setExpanded(root, true);
+    anim::finishAll();
+    tree->setExpanded(root, false);
+    tree->setGeometry({0, 0, 460, 380});
+    anim::tickAll(32);
+    const int afterResize = tailY();
+    CHECK(afterResize > 0 && afterResize < expanded);
+    anim::finishAll();
+    window.close();
+}
+
+// 勾选/箭头的首次绘制瞬跳：状态在「这一行还没被画过」时变化，也要走过渡而不是直接跳变。
+void checkFirstPaint() {
+    TreeView tree;
+    tree.setGeometry({0, 0, 320, 200});
+    tree.setCheckMode(TreeView::CheckMode::Checkbox);
+    const int a = tree.addNode(0, "alpha");
+    tree.addNode(0, "beta");
+    const int before = anim::activeCount();
+    tree.setCheckState(a, TreeView::CheckState::Checked);
+    CHECK(anim::activeCount() == before);        // 播种只填初值，不该自己起动画
+    auto paint = [&] {
+        DisplayList list;
+        DisplayListCanvas canvas(list, tree.rect(), tree.scaleFactor());
+        tree.paintContent(canvas, tree.rect());
+    };
+    paint();                                     // 该行第一次被画到
+    CHECK(anim::activeCount() == before + 1);    // 过渡被启动（原来这里直接是终态）
+    anim::finishAll();
+    CHECK(anim::activeCount() == before);
+}
 } // namespace
 
 int main() {
@@ -188,6 +269,8 @@ int main() {
     app.setReducedMotion(false);
     navigation();
     branchMotion();
+    branchFirstFold();
+    checkFirstPaint();
     itemMotion();
     propertyMotion();
     std::printf("motion failures=%d\n", failures);
